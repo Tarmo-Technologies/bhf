@@ -4,8 +4,9 @@
 
 This is a CI policy check, not a signature verifier or an enterprise-readiness
 certification. JSON supplied outside the workflow is an untrusted assertion.
-Only PASS_FULL_CI records a complete run of the jobs listed below; a permitted
-documentation-only skip is deliberately reported as PASS_DOCS_ONLY instead.
+Only PASS_FULL_CI records a complete run of the jobs listed below. A permitted
+documentation-only skip is reported as PASS_DOCS_ONLY, and a pull request run
+that skipped the extended platform lanes as PASS_PR_CI; neither is full CI.
 """
 from __future__ import annotations
 
@@ -18,9 +19,15 @@ import sys
 import tempfile
 from typing import Any
 
-HEAVY_JOBS = (
+# Run for every code change, pull requests included.
+PR_HEAVY_JOBS = (
     "minimum-rust",
     "build-test",
+)
+# The extended platform, release-compatibility and container lanes. They run
+# for pushes to a branch, tags, manual and release (force_full) runs, and pull
+# requests labelled `full-ci`; an ordinary pull request skips them.
+EXTENDED_JOBS = (
     "arm64-build",
     "macos-build",
     "container-core",
@@ -32,6 +39,7 @@ HEAVY_JOBS = (
     "windows-build",
     "windows-current-build",
 )
+HEAVY_JOBS = (*PR_HEAVY_JOBS, *EXTENDED_JOBS)
 ALWAYS_REQUIRED = ("changes", "ci-policy")
 # Run (and required) only for a documentation-only change; a full run covers
 # the same tests in build-test, so there they may be skipped.
@@ -126,19 +134,33 @@ def evaluate(
     changes = needs.get("changes")
     outputs = changes.get("outputs") if isinstance(changes, dict) else None
     heavy = outputs.get("heavy") if isinstance(outputs, dict) else None
+    full = outputs.get("full") if isinstance(outputs, dict) else None
     # GitHub workflow outputs are strings, not booleans. Missing, empty, or
-    # malformed classifier output must never authorize a documentation skip.
-    scope = "full" if heavy == "true" else "docs_only" if heavy == "false" else "unknown"
+    # malformed classifier output must never authorize a skip.
+    if heavy == "true" and full == "true":
+        scope = "full"
+    elif heavy == "true" and full == "false":
+        scope = "pull_request"
+    elif heavy == "false" and full == "false":
+        scope = "docs_only"
+    else:
+        scope = "unknown"
     if scope == "unknown":
-        blockers.append("changes: heavy output must be exactly 'true' or 'false'")
+        blockers.append("changes: heavy and full outputs must each be exactly 'true' or 'false', "
+                        "and a documentation-only scope cannot be full")
     if (require_full or event == "workflow_dispatch") and scope != "full":
-        blockers.append("this invocation requires a full CI run; documentation skips are not accepted")
+        blockers.append("this invocation requires a full CI run; documentation or pull request skips are not accepted")
+    if scope == "pull_request" and event != "pull_request":
+        blockers.append("only a pull_request run may skip the extended lanes")
 
     for job in ALWAYS_REQUIRED:
         if results[job] != "success":
             blockers.append(f"{job}: required success, observed {results[job]}")
     for job in HEAVY_JOBS:
-        allowed = ("success", "skipped") if scope == "docs_only" else ("success",)
+        if scope == "docs_only" or (scope == "pull_request" and job in EXTENDED_JOBS):
+            allowed = ("success", "skipped")
+        else:
+            allowed = ("success",)
         if results[job] not in allowed:
             blockers.append(f"{job}: observed {results[job]}, expected {' or '.join(allowed)}")
     for job in DOCS_LANE_JOBS:
@@ -152,7 +174,9 @@ def evaluate(
         "commit": commit,
         "event": event,
         "scope": scope,
-        "decision": "BLOCKED" if blockers else "PASS_FULL_CI" if scope == "full" else "PASS_DOCS_ONLY",
+        "decision": "BLOCKED" if blockers else {
+            "full": "PASS_FULL_CI", "pull_request": "PASS_PR_CI", "docs_only": "PASS_DOCS_ONLY",
+        }[scope],
         "accepted": accepted,
         "full_ci_passed": accepted and scope == "full",
         "enterprise_readiness": "not_assessed",

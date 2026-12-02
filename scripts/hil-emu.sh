@@ -121,7 +121,7 @@ echo
 
 echo "== RV-3: live_fullsystem (qemu-system-arm mps2-an385 snapshot) =="
 BHF_HIL_REQUIRE=1 cargo test --locked -p target_transport --test live_fullsystem -- --nocapture
-# The benchmarks are nightly checks (#346, #347): the schedule, a manual
+# The benchmarks are scheduled checks (#346, #347): the weekly schedule, a manual
 # dispatch and a local run take them; a pull request or a push does not wait
 # on a shared runner's timing.
 rv3_benchmark_runs() {
@@ -135,7 +135,7 @@ if rv3_benchmark_runs; then
   BHF_HIL_REQUIRE=1 cargo test --locked -p target_transport --test live_fullsystem -- \
     --ignored --nocapture
 else
-  echo "== RV-3 benchmarks: not run on ${GITHUB_EVENT_NAME} (they run nightly) =="
+  echo "== RV-3 benchmarks: not run on ${GITHUB_EVENT_NAME} (they run on the weekly schedule) =="
 fi
 echo
 

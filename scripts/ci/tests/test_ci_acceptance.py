@@ -20,14 +20,28 @@ SPEC.loader.exec_module(GATE)
 SHA = "1234567890abcdef1234567890abcdef12345678"
 
 
-def observation(heavy: str = "true") -> dict:
-    """A passing run: a full run skips the documentation lane, and a
-    documentation-only run skips the heavy jobs."""
+def observation(heavy: str = "true", full: str | None = None) -> dict:
+    """A passing run: a full run skips the documentation lane, a pull request
+    run also skips the extended lanes, and a documentation-only run skips the
+    heavy jobs."""
+    if full is None:
+        full = heavy
     jobs = {job: {"result": "success", "outputs": {}} for job in GATE.EXPECTED_JOBS}
     jobs["changes"]["outputs"]["heavy"] = heavy
-    for job in GATE.HEAVY_JOBS if heavy == "false" else GATE.DOCS_LANE_JOBS:
+    jobs["changes"]["outputs"]["full"] = full
+    if heavy == "false":
+        skipped = GATE.HEAVY_JOBS
+    elif full == "false":
+        skipped = (*GATE.DOCS_LANE_JOBS, *GATE.EXTENDED_JOBS)
+    else:
+        skipped = GATE.DOCS_LANE_JOBS
+    for job in skipped:
         jobs[job]["result"] = "skipped"
     return jobs
+
+
+def pr_observation() -> dict:
+    return observation("true", "false")
 
 
 class PolicyTests(unittest.TestCase):
@@ -60,6 +74,7 @@ class PolicyTests(unittest.TestCase):
     def test_docs_scope_does_not_infer_full_pass_from_successes(self):
         jobs = observation()
         jobs["changes"]["outputs"]["heavy"] = "false"
+        jobs["changes"]["outputs"]["full"] = "false"
         jobs["doc-contracts"]["result"] = "success"
         self.assertEqual(self.evaluate(jobs)["decision"], "PASS_DOCS_ONLY")
 
@@ -164,6 +179,60 @@ class PolicyTests(unittest.TestCase):
     def test_unknown_event_is_rejected(self):
         with self.assertRaises(GATE.InvalidInput):
             self.evaluate(observation(), event="workflow_run")
+
+    def test_heavy_jobs_are_the_pull_request_and_extended_lanes(self):
+        self.assertEqual(GATE.HEAVY_JOBS, (*GATE.PR_HEAVY_JOBS, *GATE.EXTENDED_JOBS))
+        self.assertEqual(GATE.PR_HEAVY_JOBS, ("minimum-rust", "build-test"))
+        self.assertFalse(set(GATE.PR_HEAVY_JOBS) & set(GATE.EXTENDED_JOBS))
+        for job in ("windows-build", "macos-build", "arm64-build", "rhel7-build", "container-full"):
+            self.assertIn(job, GATE.EXTENDED_JOBS)
+
+    def test_pull_request_run_without_extended_lanes_is_not_a_full_pass(self):
+        report = self.evaluate(pr_observation(), event="pull_request")
+        self.assertEqual(report["decision"], "PASS_PR_CI")
+        self.assertTrue(report["accepted"])
+        self.assertFalse(report["full_ci_passed"])
+        self.assertEqual(report["scope"], "pull_request")
+
+    def test_pull_request_scope_accepts_extended_lanes_that_ran(self):
+        jobs = pr_observation()
+        jobs["windows-build"]["result"] = "success"
+        self.assertEqual(self.evaluate(jobs, event="pull_request")["decision"], "PASS_PR_CI")
+
+    def test_pull_request_scope_still_requires_the_linux_gate(self):
+        for job in (*GATE.ALWAYS_REQUIRED, *GATE.PR_HEAVY_JOBS):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=job, result=result):
+                    jobs = pr_observation()
+                    jobs[job]["result"] = result
+                    self.assert_blocked(jobs, event="pull_request")
+
+    def test_pull_request_scope_never_excuses_a_failed_extended_lane(self):
+        for job in GATE.EXTENDED_JOBS:
+            for result in ("failure", "cancelled"):
+                with self.subTest(job=job, result=result):
+                    jobs = pr_observation()
+                    jobs[job]["result"] = result
+                    self.assert_blocked(jobs, event="pull_request")
+
+    def test_only_a_pull_request_may_skip_the_extended_lanes(self):
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assert_blocked(pr_observation(), event=event)
+        self.assert_blocked(pr_observation(), event="pull_request", require_full=True)
+
+    def test_invalid_full_output_cannot_authorize_skips(self):
+        for full in (None, "", "True", True, False, "yes"):
+            for heavy in ("true", "false"):
+                with self.subTest(heavy=heavy, full=full):
+                    jobs = observation(heavy)
+                    jobs["changes"]["outputs"]["full"] = full
+                    self.assert_blocked(jobs, event="pull_request")
+        jobs = observation("true")
+        del jobs["changes"]["outputs"]["full"]
+        self.assert_blocked(jobs)
+        # A documentation-only scope cannot also claim the extended lanes.
+        self.assert_blocked(observation("false", "true"), event="pull_request")
 
     def test_input_is_not_modified(self):
         jobs = observation()

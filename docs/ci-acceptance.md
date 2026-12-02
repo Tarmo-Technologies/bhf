@@ -10,14 +10,17 @@ The `CI acceptance` job (`ci-acceptance`) in `.github/workflows/ci.yml` aggregat
 | Decision | Meaning | Full CI evidence? |
 | --- | --- | --- |
 | `PASS_FULL_CI` | The classifier, policy tests, and every required build, test and platform job succeeded. | Yes, for the recorded commit and the jobs of this workflow. |
+| `PASS_PR_CI` | A pull request run: the classifier, policy tests, the minimum-Rust check and `build-test` succeeded; the extended lanes were skipped (or ran and passed). | No. |
 | `PASS_DOCS_ONLY` | Classification explicitly permitted documentation-only skips; mandatory policy checks and the release and docs contract tests (`doc-contracts`) succeeded and no listed job failed or was cancelled. | No. |
 | `BLOCKED` | A required result is missing, unsuccessful, malformed, or incompatible with the selected scope. | No. |
 
-A successful job label, an empty result set, or an earlier commit's result does not count as a complete run. A documentation-only pass is not release-candidate build evidence. A manual `workflow_dispatch` run always selects full CI, and the aggregator then refuses a documentation exemption.
+A successful job label, an empty result set, or an earlier commit's result does not count as a complete run. A documentation-only or pull request pass is not release-candidate build evidence. A manual `workflow_dispatch` run always selects full CI, and the aggregator then refuses a documentation or pull request exemption.
 
 ## Required coverage and regression safeguards
 
-The gate requires the minimum-Rust check, the workspace build and tests (including the optional-feature steps), the RHEL 7 build, the RHEL-family and Ubuntu release compatibility matrices, the Windows build and tests, Windows Server 2025 compatibility, the path classifier, and the CI policy tests.
+The gate requires the minimum-Rust check, the workspace build and tests (including the optional-feature steps), the path classifier, and the CI policy tests on every code change. A full run also requires the extended lanes: the RHEL 7 build, the RHEL-family and Ubuntu release compatibility matrices, the Windows build and tests, Windows Server 2025 compatibility, the macOS and ARM64 builds, the ARM64 release archives, the core and all-language container acceptance, and `build-test`'s release-build extension end-to-end test.
+
+The classifier's `full` output selects the extended lanes for a push (a merge to `main`), a tag, a manual run, a release run (`force_full`), and a pull request labelled `full-ci`. An ordinary pull request skips them, which keeps per-PR CI to the Linux gate; its merge to `main` runs them. To run them on a pull request before merging, add the `full-ci` label and push, or start CI on the branch by hand (`gh workflow run CI --ref <branch>`). The aggregator accepts skipped extended lanes only for a `pull_request` event; a failed or cancelled one blocks in every scope. Pull request runs are cancelled by a newer push to the same pull request; runs on `main`, on tags and release runs are never cancelled.
 
 The workflow-contract tests check that every job declared in `ci.yml` is in the aggregation policy and in the gate's `needs` list, so adding a job without a policy update fails those tests. A matrix job counts through GitHub's aggregate result for the whole job, never one matrix entry.
 

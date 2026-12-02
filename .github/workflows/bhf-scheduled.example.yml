@@ -19,6 +19,7 @@ jobs:
   scheduled:
     if: ${{ github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       max-parallel: 1 # one job's saved corpus is the next one's
       matrix:
@@ -37,6 +38,7 @@ jobs:
   dispatched:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: Tarmo-Technologies/bhf/.github/actions/bhf-pr@main

@@ -62,7 +62,7 @@ class WorkflowContractTests(unittest.TestCase):
         # heavy integration suites and the auto smoke, on every heavy change.
         job = self.jobs["arm64-build"]
         self.assertIn("runs-on: ubuntu-24.04-arm", job)
-        self.assertIn("if: needs.changes.outputs.heavy == 'true'", job)
+        self.assertIn(self.EXTENDED_IF, job)
         self.assertIn("cargo build --locked --workspace", job)
         self.assertIn("bash scripts/ci/install-nextest.sh", job)
         self.assertIn("-E 'not (package(bhf) & kind(test))'", job)
@@ -78,7 +78,7 @@ class WorkflowContractTests(unittest.TestCase):
         # every heavy change; CI acceptance requires it.
         job = self.jobs["macos-build"]
         self.assertIn("runs-on: macos-15", job)
-        self.assertIn("if: needs.changes.outputs.heavy == 'true'", job)
+        self.assertIn(self.EXTENDED_IF, job)
         steps = [
             "cargo build --locked --workspace",
             "Mach-O 64-bit executable arm64",
@@ -101,7 +101,7 @@ class WorkflowContractTests(unittest.TestCase):
         # installers install them, and the archives run on the ARM64 runner.
         job = self.jobs["arm64-release-build"]
         self.assertIn("runs-on: ubuntu-24.04-arm", job)
-        self.assertIn("if: needs.changes.outputs.heavy == 'true'", job)
+        self.assertIn(self.EXTENDED_IF, job)
         self.assertRegex(job, r"RHEL7_BUILD_IMAGE: quay\.io/pypa/manylinux2014_aarch64@sha256:[0-9a-f]{64}\n")
         steps = [
             "bash scripts/ci/install-rustup.sh -y --profile minimal",
@@ -118,6 +118,40 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertLess(job.index(earlier), job.index(later), later)
         for script in ("install-rustup.sh", "install-cargo-dist.sh"):
             self.assertIn('"Linux aarch64")', (ROOT / "scripts/ci" / script).read_text(), script)
+
+    EXTENDED_IF = "    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'\n"
+
+    def test_extended_lanes_run_only_for_full_scope(self):
+        # The expensive platform, release and container lanes skip on an
+        # ordinary pull request; their dependents skip with them.
+        for job in GATE.EXTENDED_JOBS:
+            block = self.jobs[job]
+            with self.subTest(job=job):
+                if re.search(r"(?m)^    needs: changes$", block):
+                    self.assertIn(self.EXTENDED_IF, block)
+                else:
+                    upstream = re.search(r"(?m)^    needs: ([a-z0-9-]+)$", block)
+                    self.assertIsNotNone(upstream, job)
+                    self.assertIn(upstream[1], GATE.EXTENDED_JOBS)
+                    self.assertIn(self.EXTENDED_IF, self.jobs[upstream[1]])
+        for job in GATE.PR_HEAVY_JOBS:
+            with self.subTest(job=job):
+                self.assertIn("    if: needs.changes.outputs.heavy == 'true'\n", self.jobs[job])
+                self.assertNotIn("outputs.full", self.jobs[job].split("    steps:", 1)[0])
+
+    def test_release_build_extension_e2e_runs_with_the_extended_lanes(self):
+        step = self.jobs["build-test"].split("      - name: Test extension e2e (release build)\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn("        if: needs.changes.outputs.full == 'true'\n", step)
+        self.assertIn("--profile ci-release", step)
+
+    def test_only_pull_request_runs_are_cancelled(self):
+        header = self.source.split("\njobs:\n", 1)[0]
+        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", header)
+
+    def test_gate_accepts_the_pull_request_decision(self):
+        gate = self.jobs["ci-acceptance"]
+        self.assertIn('{"PASS_FULL_CI", "PASS_PR_CI", "PASS_DOCS_ONLY"}', gate)
 
     def test_gate_runs_after_failure_and_uses_same_run_observations(self):
         gate = self.jobs["ci-acceptance"]
@@ -265,7 +299,8 @@ class WorkflowContractTests(unittest.TestCase):
 
 
 class ClassificationStepTests(unittest.TestCase):
-    def run_step(self, *, event="push", diff_status=0, paths=("README.md",), refs_exist=True, base="a" * 40):
+    def run_step(self, *, event="push", diff_status=0, paths=("README.md",), refs_exist=True, base="a" * 40,
+                 label=None, force=None):
         workflow = (ROOT / ".github/workflows/classify-ci-scope.yml").read_text()
         step = workflow.split("      - name: Classify changed paths\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -298,6 +333,10 @@ exit 99
                        GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
                        FAKE_REFS_STATUS="0" if refs_exist else "1", FAKE_DIFF_STATUS=str(diff_status),
                        FAKE_PATHS=str(data))
+            if label is not None:
+                env["FULL_CI_LABEL"] = label
+            if force is not None:
+                env["FORCE_FULL_CI"] = force
             result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=work,
                                     env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -305,29 +344,51 @@ exit 99
 
     def test_successful_docs_comparison_skips_heavy_jobs(self):
         output, _ = self.run_step()
-        self.assertEqual(output, "heavy=false\n")
+        self.assertEqual(output, "heavy=false\nfull=false\n")
 
     def test_partial_failed_diff_cannot_authorize_docs_skip(self):
         for event in ("push", "pull_request"):
             with self.subTest(event=event):
                 output, summary = self.run_step(event=event, diff_status=1, paths=("README.md",))
-                self.assertEqual(output, "heavy=true\n")
+                self.assertEqual(output, "heavy=true\nfull=%s\n" % ("false" if event == "pull_request" else "true"))
                 self.assertIn("comparison failed", summary)
 
     def test_manual_run_always_selects_full_ci(self):
         output, _ = self.run_step(event="workflow_dispatch", refs_exist=False)
-        self.assertEqual(output, "heavy=true\n")
+        self.assertEqual(output, "heavy=true\nfull=true\n")
 
     def test_missing_refs_and_new_branch_select_full_ci(self):
-        self.assertEqual(self.run_step(refs_exist=False)[0], "heavy=true\n")
-        self.assertEqual(self.run_step(base="0" * 40)[0], "heavy=true\n")
+        self.assertEqual(self.run_step(refs_exist=False)[0], "heavy=true\nfull=true\n")
+        self.assertEqual(self.run_step(base="0" * 40)[0], "heavy=true\nfull=true\n")
 
     def test_empty_diff_selects_full_ci(self):
-        self.assertEqual(self.run_step(paths=())[0], "heavy=true\n")
+        self.assertEqual(self.run_step(paths=())[0], "heavy=true\nfull=true\n")
 
     def test_nul_delimited_names_are_preserved(self):
         output, _ = self.run_step(paths=("docs/a file.md", "tests/fixtures/two\nlines.md"))
-        self.assertEqual(output, "heavy=true\n")
+        self.assertEqual(output, "heavy=true\nfull=true\n")
+
+    def test_pull_request_code_change_skips_the_extended_lanes(self):
+        output, summary = self.run_step(event="pull_request", paths=("crates/cli/src/main.rs",))
+        self.assertEqual(output, "heavy=true\nfull=false\n")
+        self.assertIn("full-ci", summary)
+        output, _ = self.run_step(event="pull_request", paths=("crates/cli/src/main.rs",), label="false")
+        self.assertEqual(output, "heavy=true\nfull=false\n")
+
+    def test_full_ci_label_selects_the_extended_lanes_on_a_pull_request(self):
+        output, _ = self.run_step(event="pull_request", paths=("crates/cli/src/main.rs",), label="true")
+        self.assertEqual(output, "heavy=true\nfull=true\n")
+        # The label never turns a documentation-only change into a heavy one.
+        output, _ = self.run_step(event="pull_request", paths=("README.md",), label="true")
+        self.assertEqual(output, "heavy=false\nfull=false\n")
+
+    def test_push_code_change_selects_the_extended_lanes(self):
+        output, _ = self.run_step(event="push", paths=("crates/cli/src/main.rs",))
+        self.assertEqual(output, "heavy=true\nfull=true\n")
+
+    def test_forced_and_tag_runs_select_the_extended_lanes_on_a_pull_request_event_too(self):
+        output, _ = self.run_step(event="pull_request", paths=("README.md",), force="true")
+        self.assertEqual(output, "heavy=true\nfull=true\n")
 
 
 if __name__ == "__main__":

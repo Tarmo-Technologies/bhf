@@ -2,10 +2,14 @@
 
 name: GNAT Matrix
 
+# 32 cells of about three billed minutes each. The matrix checks GNAT
+# toolchain and dialect compatibility, which changes slowly and has passed on
+# almost every nightly, so it runs weekly (Mondays) and by hand; build-test and
+# the nightly integration suite cover the Ada lane on every change.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
