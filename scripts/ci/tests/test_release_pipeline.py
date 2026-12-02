@@ -30,10 +30,22 @@ JOBS = ("changes", "ci-policy", "minimum-rust", "build-test", "arm64-build", "ma
 DOCS_LANE = ("doc-contracts",)
 
 
-def ci_observation(heavy="true"):
+# Skipped by an ordinary pull request run.
+EXTENDED = JOBS[4:]
+
+
+def ci_observation(heavy="true", full=None):
+    full = heavy if full is None else full
     observation = {job: {"result": "success", "outputs": {}} for job in JOBS + DOCS_LANE}
     observation["changes"]["outputs"]["heavy"] = heavy
-    for job in JOBS[2:] if heavy == "false" else DOCS_LANE:
+    observation["changes"]["outputs"]["full"] = full
+    if heavy == "false":
+        skipped = JOBS[2:]
+    elif full == "false":
+        skipped = DOCS_LANE + EXTENDED
+    else:
+        skipped = DOCS_LANE
+    for job in skipped:
         observation[job]["result"] = "skipped"
     return observation
 
@@ -46,7 +58,7 @@ def ci_acceptance_shell():
 
 class GateChainTests(unittest.TestCase):
     def execute_chain(self, observation, require_full="true", exported_changes=None,
-                      expected_sha=SHA, checked_out_sha=SHA, run_attempt="2"):
+                      expected_sha=SHA, checked_out_sha=SHA, run_attempt="2", event="push"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts/ci").mkdir(parents=True)
@@ -63,7 +75,7 @@ class GateChainTests(unittest.TestCase):
             git.chmod(0o755)
             env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                        FIXTURE_SHA=checked_out_sha, GITHUB_SHA=expected_sha,
-                       EVENT_NAME="push", REQUIRE_FULL_CI=require_full,
+                       EVENT_NAME=event, REQUIRE_FULL_CI=require_full,
                        NEEDS_JSON=json.dumps(observation), GITHUB_RUN_ID="1234",
                        GITHUB_RUN_ATTEMPT=run_attempt, GITHUB_OUTPUT=str(root / "ci-output"))
             ci = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", ci_acceptance_shell()],
@@ -113,6 +125,21 @@ class GateChainTests(unittest.TestCase):
         ci, exports, release, report = self.execute_chain(ci_observation("false"), require_full="false")
         self.assertEqual(ci, 0)
         self.assertEqual(exports["decision"], "PASS_DOCS_ONLY")
+        self.assertNotEqual(release, 0)
+        self.assertFalse(report["accepted"])
+
+    def test_pull_request_pass_cannot_become_release_authorization(self):
+        ci, exports, release, report = self.execute_chain(ci_observation("true", "false"), require_full="false",
+                                                          event="pull_request")
+        self.assertEqual(ci, 0)
+        self.assertEqual(exports["decision"], "PASS_PR_CI")
+        self.assertNotEqual(release, 0)
+        self.assertFalse(report["accepted"])
+
+    def test_forced_pull_request_scope_cannot_export_a_pass(self):
+        ci, exports, release, report = self.execute_chain(ci_observation("true", "false"), event="pull_request")
+        self.assertNotEqual(ci, 0)
+        self.assertEqual(exports, {})
         self.assertNotEqual(release, 0)
         self.assertFalse(report["accepted"])
 

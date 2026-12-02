@@ -13,6 +13,9 @@ on:
       heavy:
         description: Whether a path requiring heavy CI changed
         value: ${{ jobs.classify.outputs.heavy }}
+      full:
+        description: Whether the extended platform, release and container lanes run too
+        value: ${{ jobs.classify.outputs.full }}
 
 permissions:
   contents: read
@@ -24,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       heavy: ${{ steps.classify.outputs.heavy }}
+      full: ${{ steps.classify.outputs.full }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,13 +54,35 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
           set -euo pipefail
+
+          # `heavy` selects the build and test jobs; `full` adds the extended
+          # platform, release-compatibility and container lanes (Windows,
+          # macOS, ARM64, RHEL 7 and the release smokes, the container
+          # acceptance). Every run but an ordinary pull request selects them:
+          # a push, a tag, a manual or forced run, and a pull request labelled
+          # `full-ci`. A pull request without the label leaves them to the
+          # push of its merge to main, which keeps per-PR CI to the Linux gate.
+          full_for_heavy=true
+          if [[ "$EVENT_NAME" == pull_request && "${FULL_CI_LABEL:-false}" != true ]]; then
+            full_for_heavy=false
+          fi
+          emit() {
+            local full=false
+            if [[ "$1" == true ]]; then full="$full_for_heavy"; fi
+            {
+              echo "heavy=$1"
+              echo "full=$full"
+            } >> "$GITHUB_OUTPUT"
+          }
 
           # Missing env is compatible with direct shell tests; malformed
           # non-false values cannot authorize a documentation-only exemption.
           if [[ "$EVENT_NAME" == workflow_dispatch || "${FORCE_FULL_CI-false}" != false || "${REF_TYPE:-}" == tag ]]; then
-            echo "heavy=true" >> "$GITHUB_OUTPUT"
+            full_for_heavy=true
+            emit true
             echo "Manual, forced, and tag acceptance runs always execute full CI." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -64,8 +90,8 @@ jobs:
           if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] ||
             ! git cat-file -e "${BASE_SHA}^{commit}" ||
             ! git cat-file -e "${HEAD_SHA}^{commit}"; then
-            echo "heavy=true" >> "$GITHUB_OUTPUT"
-            echo "Unable to resolve a complete comparison; running full CI." >> "$GITHUB_STEP_SUMMARY"
+            emit true
+            echo "Unable to resolve a complete comparison; running heavy CI." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -78,17 +104,19 @@ jobs:
             comparison="${BASE_SHA}...${HEAD_SHA}"
           fi
           if ! git diff --name-only --no-renames -z "$comparison" > "$paths_file"; then
-            echo "heavy=true" >> "$GITHUB_OUTPUT"
-            echo "Path comparison failed; running full CI." >> "$GITHUB_STEP_SUMMARY"
+            emit true
+            echo "Path comparison failed; running heavy CI." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           mapfile -d '' changed_files < "$paths_file"
 
           heavy="$(scripts/ci/should-run-heavy-ci.sh "${changed_files[@]}")"
-          echo "heavy=$heavy" >> "$GITHUB_OUTPUT"
+          emit "$heavy"
 
-          if [[ "$heavy" == true ]]; then
-            echo "A code, build, packaging, installer, or CI path changed; running heavy CI jobs." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$heavy" == true && "$full_for_heavy" == true ]]; then
+            echo "A code, build, packaging, installer, or CI path changed; running heavy CI jobs and the extended lanes." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$heavy" == true ]]; then
+            echo "A code, build, packaging, installer, or CI path changed; running heavy CI jobs. The extended platform, release and container lanes run after the merge to main, or now with the \`full-ci\` label." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Only documentation or repository text/template paths changed; skipping heavy CI jobs." >> "$GITHUB_STEP_SUMMARY"
           fi

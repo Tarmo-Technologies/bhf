@@ -275,20 +275,23 @@ class ForcedClassificationShellTests(unittest.TestCase):
             return (root / 'output').read_text()
 
     def test_forced_true_overrides_docs_change(self):
-        self.assertEqual(self.run_step(force='true'), 'heavy=true\n')
+        self.assertEqual(self.run_step(force='true'), 'heavy=true\nfull=true\n')
 
     def test_tag_push_overrides_docs_change(self):
-        self.assertEqual(self.run_step(force='false', ref_type='tag'), 'heavy=true\n')
+        self.assertEqual(self.run_step(force='false', ref_type='tag'), 'heavy=true\nfull=true\n')
 
     def test_manual_run_remains_full(self):
-        self.assertEqual(self.run_step(force='false', event='workflow_dispatch'), 'heavy=true\n')
+        self.assertEqual(self.run_step(force='false', event='workflow_dispatch'), 'heavy=true\nfull=true\n')
 
     def test_unset_and_false_preserve_ordinary_docs_classification(self):
-        for force in (None, 'false'): self.assertEqual(self.run_step(force=force), 'heavy=false\n')
+        for force in (None, 'false'): self.assertEqual(self.run_step(force=force), 'heavy=false\nfull=false\n')
+
+    def test_forced_release_run_selects_the_extended_lanes_even_on_a_pull_request_event(self):
+        self.assertEqual(self.run_step(force='true', event='pull_request'), 'heavy=true\nfull=true\n')
 
     def test_malformed_force_values_fail_closed(self):
         for force in ('', 'False', '0', 'unknown'):
-            self.assertEqual(self.run_step(force=force), 'heavy=true\n')
+            self.assertEqual(self.run_step(force=force), 'heavy=true\nfull=true\n')
 
 
 class CiExportStepTests(unittest.TestCase):
@@ -311,6 +314,10 @@ class CiExportStepTests(unittest.TestCase):
     def test_docs_export_is_labelled_docs_not_full(self):
         status, output = self.export(dict(accepted=True, commit='a' * 40, decision='PASS_DOCS_ONLY'))
         self.assertEqual(status, 0); self.assertIn('decision=PASS_DOCS_ONLY', output)
+
+    def test_pull_request_export_is_labelled_pr_not_full(self):
+        status, output = self.export(dict(accepted=True, commit='a' * 40, decision='PASS_PR_CI'))
+        self.assertEqual(status, 0); self.assertIn('decision=PASS_PR_CI', output)
 
     def test_malformed_or_failed_export_writes_nothing(self):
         for receipt in ({'accepted': False}, {'accepted': True, 'commit': 'b' * 40, 'decision': 'PASS_FULL_CI'},

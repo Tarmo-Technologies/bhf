@@ -342,7 +342,7 @@ def classify(*paths: str) -> str:
                    GITHUB_STEP_SUMMARY=str(work / "summary"), FAKE_PATHS=str(work / "paths.bin"))
         subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=work, env=env,
                        check=True, capture_output=True, timeout=10)
-        return re.fullmatch(r"heavy=(true|false)\n", output.read_text())[1]
+        return re.fullmatch(r"heavy=(true|false)\nfull=(true|false)\n", output.read_text())[1]
 
 
 class DocContractLaneTests(unittest.TestCase):

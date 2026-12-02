@@ -642,7 +642,7 @@ class KernelGuestLaneTests(unittest.TestCase):
 
 class PersistentLoopBenchmarkTests(unittest.TestCase):
     """The reset=persistent and reset=fast benchmarks run in hil-emu on the
-    nightly schedule and by hand, not on a pull request or a push (#346,
+    weekly schedule and by hand, not on a pull request or a push (#346,
     #347)."""
 
     def test_the_benchmark_runs_on_the_schedule_and_by_hand_only(self) -> None:

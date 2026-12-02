@@ -17,8 +17,32 @@
 name: HIL-emu
 
 on:
+  # A push to main runs it when the same transport paths a pull request
+  # checks changed; the weekly schedule covers toolchain and QEMU drift.
   push:
     branches: [main]
+    paths:
+      - "crates/target_transport/**"
+      - "crates/event_log/**"
+      - "crates/cli/src/auto/cross_target.rs"
+      - "crates/cli/src/transport_*.rs"
+      - "crates/cli/src/fuzz.rs"
+      - "crates/cli/tests/transport_fuzz_qemu_cli.rs"
+      - "crates/cli/tests/transport_freertos_agent_cli.rs"
+      - "c_runtime/bhf_agent.*"
+      - "c_runtime/zephyr/**"
+      - "crates/cli/tests/transport_zephyr_agent_cli.rs"
+      - "scripts/ci/install-zephyr.sh"
+      - "crates/cli/tests/transport_fuzz_renode_cli.rs"
+      - "scripts/ci/install-renode.sh"
+      - "c_runtime/kernel_executor.c"
+      - "crates/cli/src/kernel*.rs"
+      - "crates/cli/tests/kernel_guest_cli.rs"
+      - "scripts/ci/build-kcov-guest-kernel.sh"
+      - "tests/fixtures/kernel_widget/**"
+      - "scripts/ci/fetch.sh"
+      - "scripts/hil-emu.sh"
+      - ".github/workflows/hil-emu.yml"
   pull_request:
     paths:
       - "crates/target_transport/**"
@@ -43,8 +67,9 @@ on:
       - "scripts/hil-emu.sh"
       - ".github/workflows/hil-emu.yml"
   schedule:
-    # Nightly, so a toolchain/qemu regression surfaces even without a code change.
-    - cron: "37 4 * * *"
+    # Weekly (Mondays), so a toolchain/qemu regression surfaces even without a
+    # code change. The scheduled run also runs the ignored RV-3 benchmarks.
+    - cron: "37 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -52,7 +77,7 @@ permissions:
 
 concurrency:
   group: hil-emu-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   hil-emu:

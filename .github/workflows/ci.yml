@@ -31,9 +31,21 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run it supersedes. Runs on main,
+# on tags and release callers are never cancelled: they queue instead.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# What runs where (the classifier, classify-ci-scope.yml, decides):
+#  - every pull request with a code change: the CI policy tests, the Rust 1.88
+#    check and build-test (Linux build, clippy, tests and the smoke subset);
+#  - pushes to main, tags, manual and release (force_full) runs, and pull
+#    requests labelled `full-ci`: also the extended lanes (Windows, macOS,
+#    ARM64, the RHEL 7 build and the release compatibility smokes, the
+#    container acceptance) and build-test's release-build extension e2e;
+#  - a documentation-only change: the CI policy tests and doc-contracts.
+# CI acceptance records PASS_PR_CI, PASS_FULL_CI or PASS_DOCS_ONLY.
 
 jobs:
   changes:
@@ -190,7 +202,11 @@ jobs:
       # the dev profile. Scoped to the extension end-to-end only (the `extension_cli`
       # CLI round-trip plus the `extension_host` subprocess tests that drive the
       # dependency-free Python reference extension), never the whole suite.
+      # The release build is a third of this job's time, so it runs with the
+      # extended lanes (main, tags, manual and `full-ci` runs), not on every
+      # pull request push.
       - name: Test extension e2e (release build)
+        if: needs.changes.outputs.full == 'true'
         env:
           RAYON_NUM_THREADS: "1"
         run: cargo nextest run --locked --release --no-fail-fast --profile ci-release -E 'binary(=extension_cli) | (package(extension_host) & kind(test))'
@@ -242,7 +258,7 @@ jobs:
   arm64-build:
     name: ARM64 build, tests and auto smoke
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -300,7 +316,7 @@ jobs:
   macos-build:
     name: macOS build, shim gating and auto smoke
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: macos-15
     timeout-minutes: 75
     steps:
@@ -404,7 +420,7 @@ jobs:
   container-core:
     name: Core container build and run
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Image blockers (a CVE published upstream since the change, as often as
@@ -435,7 +451,7 @@ jobs:
   container-full:
     name: Default all-language container acceptance
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Image blockers (a CVE published upstream since the change, as often as
@@ -462,7 +478,7 @@ jobs:
   rhel7-build:
     name: RHEL 7 compatible build
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -670,7 +686,7 @@ jobs:
   arm64-release-build:
     name: ARM64 release archives and smoke
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -747,7 +763,7 @@ jobs:
   windows-build:
     name: Windows MSVC build and tests
     needs: changes
-    if: needs.changes.outputs.heavy == 'true'
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.full == 'true'
     runs-on: windows-2022
     # The full unit-test suite, clippy and the Windows integration suites run
     # before the release build.
@@ -1031,6 +1047,8 @@ jobs:
   ci-acceptance:
     # Make this the required check in branch protection. It is intentionally
     # not skipped when an upstream job fails or a documentation job is skipped.
+    # A pull request passes it without the extended lanes (PASS_PR_CI); a
+    # push, tag, manual or release run requires them (PASS_FULL_CI).
     name: CI acceptance
     outputs:
       decision: ${{ steps.acceptance.outputs.decision }}
@@ -1081,7 +1099,7 @@ jobs:
               receipt = json.load(source)
           if (receipt.get("accepted") is not True
                   or receipt.get("commit") != os.environ["GITHUB_SHA"]
-                  or receipt.get("decision") not in {"PASS_FULL_CI", "PASS_DOCS_ONLY"}):
+                  or receipt.get("decision") not in {"PASS_FULL_CI", "PASS_PR_CI", "PASS_DOCS_ONLY"}):
               raise SystemExit("invalid CI acceptance export")
           for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
               if not re.fullmatch(r"[1-9][0-9]{0,19}", os.environ[key]):

@@ -6,7 +6,7 @@
 #    network and proves a real Ada build-and-target-entry offline against the
 #    hermetic `ada_local` fixture (plus the manifest contract). It is the
 #    always-on subset the acceptance criteria require in normal CI.
-#  - `network-gate` runs on a schedule / on demand: it clones the pinned C, C++,
+#  - `network-gate` runs weekly / on demand: it clones the pinned C, C++,
 #    and Ada repositories, runs bounded build-and-enter-target checks end to end,
 #    and FAILS if the readiness gate is not `pass` (or was skipped), so a
 #    regression that yields no fuzz successes cannot ship silently.
@@ -17,8 +17,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly (Mondays): the offline gate is hermetic and already runs on every
+  # push and pull request, and the network gate clones pinned commits.
   schedule:
-    - cron: "41 4 * * *"
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -26,7 +28,7 @@ permissions:
 
 concurrency:
   group: real-code-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   offline-gate:

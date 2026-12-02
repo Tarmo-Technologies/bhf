@@ -16,6 +16,9 @@ on:
       - '.github/workflows/report-comparison.yml'
 permissions:
   contents: read
+concurrency:
+  group: report-comparison-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   report-comparison:
     name: Native report comparison (${{ matrix.os }})

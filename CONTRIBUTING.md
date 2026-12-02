@@ -26,7 +26,7 @@ cargo clippy --workspace --all-targets    # a deny-level lint fails CI
 cargo run -p spdx_check -- generate       # update SPDX/manifest.json after adding/removing files
 ```
 
-CI runs clippy on Linux and Windows; the Windows job also fails on any warning (`-D warnings`). The License Audit workflow runs `cargo deny check`, `spdx_check -- check`, and `spdx_check -- generate` followed by a diff of `SPDX/manifest.json`.
+CI runs clippy on Linux and Windows; the Windows job also fails on any warning (`-D warnings`). A pull request runs the Linux gate (build, clippy, tests and the integration smoke subset); the Windows, macOS, ARM64, RHEL 7, release-compatibility and container lanes run after the merge to `main`. For a change that needs them first (platform code, packaging, containers), add the `full-ci` label and push, or run `gh workflow run CI --ref <branch>`. See [CI acceptance](./docs/ci-acceptance.md). The License Audit workflow runs `cargo deny check`, `spdx_check -- check`, and `spdx_check -- generate` followed by a diff of `SPDX/manifest.json`.
 
 - **SPDX header on every new file.** Source files start with `// SPDX-License-Identifier: Apache-2.0` (or the language's comment form); `docs/` and root Markdown use `<!-- SPDX-License-Identifier: Apache-2.0 -->`. After adding or removing any tracked file, re-run `spdx_check -- generate`. The License Audit workflow fails on a file missing from `SPDX/manifest.json`; [SPDX/README.md](./SPDX/README.md) lists which files it audits.
 - **Markdown source lines.** Keep each paragraph and list item on one source line. Terminals and Markdown viewers wrap the text.

@@ -40,7 +40,16 @@ permissions:
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
+  # `dist plan` on a pull request checks the release configuration, so it runs
+  # only when that configuration or the workspace manifests change.
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/release.yml"
+      - "scripts/ci/install-cargo-dist.sh"
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
