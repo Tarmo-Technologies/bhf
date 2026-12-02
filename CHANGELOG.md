@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+### Added
+- Offline update package (#471): `scripts/package-offline-update.sh` builds one package with the signed native distribution and the `bhf:<version>` image (`docker save` format) of a clean release commit, plus a signed `manifest.json`, `SHA256SUMS` and `install-offline-update.sh`. On the air-gapped host the installer verifies the package, installs the native distribution, loads the image, checks the image ID and `bhf --version` against the manifest, and passes the tag to the consumer's activation hook (`<hook> bhf:<version>`, exit 0 = activated). It prints the rollback steps if the hook fails. Reinstalling the same version keeps an identical content pack and refuses a changed one. `verify-offline-dist.sh --manifest` verifies the manifest signature, which uses its own signing domain.
+
 ## 0.5.0 - 2026-11-23
 
 ### Added
