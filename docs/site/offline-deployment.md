@@ -396,6 +396,74 @@ On the same offline machine you can drop in a newer package and run `./install.s
 
 ---
 
+## Offline update package: native install and container image
+
+One package updates both the native install and the `bhf` container image on an air-gapped host, so the host can update bhf on its own schedule. A service that runs the image switches to the new tag through an activation hook it provides.
+
+On the **build machine**, from a clean checkout of the release commit:
+
+```sh
+scripts/package-offline-update.sh \
+  --signing-key keys/publisher.der --key-id publisher-v1 \
+  --trusted-public-key keys/publisher.pub
+# -> dist/offline-update/bhf-offline-update-<version>.tar and its .sha256
+```
+
+The script builds the signed native distribution with release version stamping, so `bhf --version` reports `v<version>` and the full commit. It also builds the `bhf:<version>` image, checks that the image and the native binary report the same `bhf --version`, and writes the package. `--reuse-image` saves the local `bhf:<version>` image instead of rebuilding it; the image's `org.opencontainers.image.revision` label must be HEAD. `--dist-dir DIR` uses a signed distribution that was already built from HEAD. To package an earlier release with this tooling, check that release out in a clean worktree and pass `--source-root DIR` with `--dist-dir` and `--reuse-image`; its commit and version are read from DIR. `--no-tar` leaves only the directory, and `--dry-run` prints the build steps without running them.
+
+The package directory `bhf-offline-update-<version>/` contains:
+
+| File | Contents |
+|---|---|
+| `bhf-dist-v<version>-<triple>.tar.gz`, with its `.sig`, `.sha256` and `.sig.sha256` | The signed native distribution described in [A0](#a0-build-a-binary-only-distribution-package-from-source) |
+| `bhf-image-<version>.tar` | The image as `docker save` writes it. `docker load` reads this format on both the classic and the containerd image store. A buildx OCI-only archive fails to load on the classic store. |
+| `manifest.json` | Version, commit, image tag and ID, the expected `bhf --version` output, the content pack ID, the SHA-256 of the image and dist archives, and the SHA-256 of every other file |
+| `manifest.json.sig` | Detached Ed25519 signature over `manifest.json`, made with the publisher key |
+| `SHA256SUMS` | Checksums of every file in the directory |
+| `install-offline-update.sh`, `verify-offline-dist.sh` | The installer and the signature verifier |
+
+On the **destination host**, as root, with the publisher key in `/etc/bhf/trust/publisher.pub` and the operator policy in `/etc/bhf/trust/operator-policy.json`:
+
+```sh
+sha256sum -c bhf-offline-update-<version>.tar.sha256
+tar xf bhf-offline-update-<version>.tar
+cd bhf-offline-update-<version>
+# Verify the manifest with a verifier from a trusted channel (this release's
+# verify-offline-dist.sh or later), then check that the installer and the
+# packaged verifier match their "files" entries in manifest.json:
+bash /trusted/verify-offline-dist.sh --manifest manifest.json \
+  --signature manifest.json.sig --trusted-public-key /etc/bhf/trust/publisher.pub
+sha256sum install-offline-update.sh verify-offline-dist.sh
+./install-offline-update.sh
+```
+
+The installer checks `SHA256SUMS`, verifies the manifest signature, checks every file against the signed manifest, and verifies the native distribution's signature. It then runs the distribution's `install.sh --non-interactive --languages all --targets native --fuzzers builtin --extras archives --no-system-packages --no-rustup` and checks that `<prefix>/bhf --version` matches the manifest. Next it runs `docker load`, confirms that the loaded `bhf:<version>` has the image ID and revision label from the manifest, and runs `docker run --rm --network none bhf:<version> bhf --version` to compare the output with the manifest. Last, it runs the activation hook. It prints the time for each step and the total.
+
+| Option | Default |
+|---|---|
+| `--trusted-public-key FILE` | `/etc/bhf/trust/publisher.pub` |
+| `--trust-policy FILE` | `/etc/bhf/trust/operator-policy.json` |
+| `--prefix DIR` | `/opt/bhf` |
+| `--activate-hook PATH`, or `--no-activate-hook` | `/usr/local/sbin/vams-bhf-activate`, if it exists and is executable |
+| `--no-native`, `--no-image` | Install both |
+| `--dry-run` | Verify the package, print the install, load and hook commands, and change nothing |
+
+Reinstalling the same version: `install.sh` keeps `<prefix>/packs/` and refuses to install a content pack whose ID is already there. If the installed pack has the same ID and the same item hashes as the new one, the installer passes `--no-content` and keeps it. If the ID matches but the items or files differ, it stops before installing and says which file changed.
+
+### Activation hook contract
+
+- The installer runs `<hook> bhf:<version>` only after the image has loaded and its ID, revision label and `bhf --version` match the signed manifest.
+- Exit 0 means the consumer now uses that tag. Any other exit stops the installer with exit 1 and prints the rollback steps.
+- The installer does not tag or retag images. The hook decides how the consumer refers to the image.
+- With no hook, the installer prints that the image is loaded as `bhf:<version>`, and the consumer must switch to it.
+
+### Rollback
+
+- Native: `install.sh` moves the previous install to `<prefix>.backup.<timestamp>`, and the installer prints that path. Restore it with `mv -T /opt/bhf /opt/bhf.failed && mv -T /opt/bhf.backup.<timestamp> /opt/bhf`.
+- Image: `docker load` does not remove earlier images, and the consumer keeps its current image until the hook succeeds. To go back after a successful activation, run the hook with the earlier tag, for example `/usr/local/sbin/vams-bhf-activate bhf:<previous-version>`. On failure, the installer lists the `bhf` images that were present before the update, and the image `bhf:<version>` pointed at if it already existed.
+
+---
+
 ## When bhf itself errors: `--debug` and `bug-report.json`
 
 If bhf itself fails on your tree (an internal panic, or a harness whose generated code bhf left broken), it records the failure in a bug report. Findings are bugs in your target, and `missing-deps.txt` lists dependencies your environment lacks; the bug report lists bhf's own defects, with what a maintainer needs to fix them offline.
