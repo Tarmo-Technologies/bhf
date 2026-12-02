@@ -13,6 +13,7 @@ OUT_DIR=""
 TARGET_TRIPLE=""
 DIST_DIR=""
 REUSE_IMAGE=0
+SOURCE_ROOT=""
 NO_TAR=0
 DRY_RUN=0
 
@@ -37,6 +38,9 @@ Options:
                              instead of running package-offline-dist.sh
   --reuse-image              Save the local bhf:<version> image instead of
                              rebuilding it; its revision label must equal HEAD
+  --source-root DIR          Package the release checked out in DIR (a clean
+                             checkout at the release commit) with this script's
+                             tooling; needs --dist-dir and --reuse-image
   --no-tar                   Leave the package as a directory only
   --dry-run                  Check inputs and print the build steps only
   -h, --help                 Show this help
@@ -90,6 +94,7 @@ while [[ $# -gt 0 ]]; do
     --target-triple) [[ $# -ge 2 ]] || usage_error "--target-triple requires a value"; TARGET_TRIPLE="$2"; shift 2 ;;
     --dist-dir) [[ $# -ge 2 ]] || usage_error "--dist-dir requires a directory"; DIST_DIR="$2"; shift 2 ;;
     --reuse-image) REUSE_IMAGE=1; shift ;;
+    --source-root) [[ $# -ge 2 ]] || usage_error "--source-root requires a directory"; SOURCE_ROOT="$2"; shift 2 ;;
     --no-tar) NO_TAR=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -108,12 +113,17 @@ PUBLIC_HEX="$(tr -d '\r\n' <"$TRUSTED_PUBLIC_KEY")"
 if [[ -n "$DIST_DIR" ]]; then
   [[ -d "$DIST_DIR" ]] || die "--dist-dir is not a directory: $DIST_DIR"
 fi
+if [[ -n "$SOURCE_ROOT" ]]; then
+  [[ -d "$SOURCE_ROOT" ]] || die "--source-root is not a directory: $SOURCE_ROOT"
+  [[ -n "$DIST_DIR" && "$REUSE_IMAGE" -eq 1 ]] \
+    || usage_error "--source-root needs --dist-dir and --reuse-image (nothing is built from it)"
+fi
 for tool in git python3 openssl sha256sum tar docker; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+REPO_ROOT="$(cd "${SOURCE_ROOT:-$SCRIPT_DIR/..}" && pwd -P)"
 cd "$REPO_ROOT"
 
 [[ -z "$(git status --porcelain)" ]] || die "release packaging requires a clean source checkout"

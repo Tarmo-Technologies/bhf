@@ -360,6 +360,35 @@ class PackagerTests(OfflineUpdateFixture):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("image and native bhf --version differ", result.stderr)
 
+    def test_source_root_packages_a_release_checkout_with_newer_tooling(self):
+        tool = self.work / "tool"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(tool)], check=True, timeout=30)
+        subprocess.run(["git", "-C", str(tool), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", "newer tooling"], check=True, timeout=30)
+        base = ["bash", str(tool / "scripts/package-offline-update.sh"), "--signing-key", str(self.keys.v2),
+                "--key-id", "test-v1", "--trusted-public-key", str(self.keys.public),
+                "--dist-dir", str(self.dist_dir), "--reuse-image"]
+        env = self.env_for(self.work)
+        # Without --source-root the tooling checkout's own HEAD is packaged: it does not match.
+        mismatch = subprocess.run([*base, "--out", str(self.work / "out1")], cwd=tool, env=env,
+                                  capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(mismatch.returncode, 0)
+        result = subprocess.run([*base, "--out", str(self.work / "out2"), "--source-root", str(self.repo)],
+                                cwd=tool, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"commit:  {self.commit}", result.stdout)
+        manifest = json.loads((self.work / "out2" / f"bhf-offline-update-{VERSION}" / "manifest.json").read_text())
+        self.assertEqual(manifest["commit"], self.commit)
+
+    def test_source_root_requires_an_existing_dist_and_image(self):
+        result = subprocess.run(
+            ["bash", str(self.repo / "scripts/package-offline-update.sh"), "--signing-key", str(self.keys.v2),
+             "--key-id", "test-v1", "--trusted-public-key", str(self.keys.public), "--out",
+             str(self.work / "out"), "--source-root", str(self.repo)],
+            cwd=self.repo, env=self.env_for(self.work), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--source-root needs --dist-dir and --reuse-image", result.stderr)
+
     def test_dry_run_builds_with_release_version_stamp_and_writes_nothing(self):
         result = subprocess.run(
             ["bash", str(self.repo / "scripts/package-offline-update.sh"), "--signing-key", str(self.keys.v2),

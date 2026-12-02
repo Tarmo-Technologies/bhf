@@ -409,7 +409,7 @@ scripts/package-offline-update.sh \
 # -> dist/offline-update/bhf-offline-update-<version>.tar and its .sha256
 ```
 
-The script builds the signed native distribution with release version stamping, so `bhf --version` reports `v<version>` and the full commit. It also builds the `bhf:<version>` image, checks that the image and the native binary report the same `bhf --version`, and writes the package. `--reuse-image` saves the local `bhf:<version>` image instead of rebuilding it; the image's `org.opencontainers.image.revision` label must be HEAD. `--dist-dir DIR` uses a signed distribution that was already built from HEAD. `--no-tar` leaves only the directory, and `--dry-run` prints the build steps without running them.
+The script builds the signed native distribution with release version stamping, so `bhf --version` reports `v<version>` and the full commit. It also builds the `bhf:<version>` image, checks that the image and the native binary report the same `bhf --version`, and writes the package. `--reuse-image` saves the local `bhf:<version>` image instead of rebuilding it; the image's `org.opencontainers.image.revision` label must be HEAD. `--dist-dir DIR` uses a signed distribution that was already built from HEAD. To package an earlier release with this tooling, check that release out in a clean worktree and pass `--source-root DIR` with `--dist-dir` and `--reuse-image`; its commit and version are read from DIR. `--no-tar` leaves only the directory, and `--dry-run` prints the build steps without running them.
 
 The package directory `bhf-offline-update-<version>/` contains:
 
