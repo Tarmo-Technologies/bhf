@@ -35,6 +35,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": ".github/workflows/codeql.yml",
+      "license": "Apache-2.0"
+    },
+    {
       "path": ".github/workflows/container-release.yml",
       "license": "Apache-2.0"
     },
