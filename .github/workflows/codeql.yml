@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# CodeQL code scanning. Pull requests and main pushes analyse the languages most
+# of bhf is written in (Rust, the C/C++ runtimes, the workflows themselves);
+# every language bhf ships (the per-language runtimes, examples and benchmarks)
+# is analysed on the 1st of each month and on manual dispatch.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 1 * *"
+  workflow_dispatch:
+    inputs:
+      all-languages:
+        description: Analyse every language, not just rust, c-cpp and actions
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  languages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          ALL: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all-languages) }}
+        run: |
+          core='[{"language":"rust","build-mode":"none"},{"language":"c-cpp","build-mode":"none"},{"language":"actions","build-mode":"none"}]'
+          rest='[{"language":"csharp","build-mode":"none"},{"language":"go","build-mode":"autobuild"},{"language":"java-kotlin","build-mode":"none"},{"language":"javascript-typescript","build-mode":"none"},{"language":"python","build-mode":"none"},{"language":"ruby","build-mode":"none"}]'
+          if [[ "$ALL" == true ]]; then
+            matrix=$(jq -cn --argjson a "$core" --argjson b "$rest" '$a + $b')
+          else
+            matrix=$core
+          fi
+          echo "matrix={\"include\":$matrix}" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    needs: languages
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.languages.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
