@@ -861,10 +861,16 @@ BHF_NOCOV static void bhf_cmp_open(void) {
     void *m = bhf_map_shared(p, BHF_CMP_BYTES);
     if (m) bhf_cmp_map = (unsigned char *)m;
 }
-BHF_NOCOV static int bhf_cmp_armed(void) {
+/* Whether the engine armed the ring for this input. It does for the one
+ * capture run of a corpus entry, so for nearly every comparison of a campaign
+ * the answer is no: the check is one load, made in the comparison hook itself,
+ * which then skips the call that would record the operands. */
+BHF_NOCOV static inline int bhf_cmp_armed(void) {
     unsigned char *m = bhf_cmp_map;
+    uint32_t armed;
     if (!m) return 0;
-    return m[0] | m[1] | m[2] | m[3];
+    BHF_MEMCPY(&armed, m, 4);
+    return armed != 0;
 }
 BHF_NOCOV static void bhf_cmp_push(const unsigned char *a, unsigned la,
                                            const unsigned char *b, unsigned lb) {
@@ -1026,11 +1032,16 @@ BHF_NOCOV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *st
     bhf_ev_open();
 }
 BHF_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
-    if (!*guard || !bhf_cov_map) return;
+    /* Read once: a store to a map could be to the guard, for all the
+     * compiler knows, and it would load the guard again after each. */
+    uint32_t edge = *guard;
+    unsigned char *counts;
+    if (!edge || !bhf_cov_map) return;
     if (bhf_stack_map) BHF_STACK_NOTE();
-    bhf_cov_map[*guard & (BHF_COV_BITS - 1)] = 1;
-    if (bhf_cov_cnt_map && bhf_cov_cnt_map[*guard & (BHF_COV_BITS - 1)] != 255)
-        bhf_cov_cnt_map[*guard & (BHF_COV_BITS - 1)]++;
+    edge &= BHF_COV_BITS - 1;
+    bhf_cov_map[edge] = 1;
+    counts = bhf_cov_cnt_map;
+    if (counts && counts[edge] != 255) counts[edge]++;
 }
 /* GCC has no `trace-pc-guard`; GCC-family builds instrument with
  * `-fsanitize-coverage=trace-pc`, which calls this guard-less hook at each edge.
@@ -1049,20 +1060,20 @@ BHF_NOCOV void __sanitizer_cov_trace_pc(void) {
     if (bhf_cov_cnt_map && bhf_cov_cnt_map[h] != 255)
         bhf_cov_cnt_map[h]++;
 }
-BHF_NOCOV void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, 0, BHF_RA); bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, 0, BHF_RA); bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, 0, BHF_RA); bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, 0, BHF_RA); bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); }
 /* Float/double comparison hooks (Fortran numeric code + float-heavy C/C++ emit
  * these under trace-cmp; missing them fails the link). Feed the bit patterns to
  * the same cmplog so a magic float/double constant stays learnable. */
-BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) { uint32_t ua, ub; BHF_MEMCPY(&ua, &a, 4); BHF_MEMCPY(&ub, &b, 4); bhf_ev_int(BHF_EV_FLOAT, ua, ub, 4, 0, BHF_RA); bhf_cmp_int(ua, ub, 4); bhf_cmpp_int(ua, ub, 4, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmpd(double a, double b) { uint64_t ua, ub; BHF_MEMCPY(&ua, &a, 8); BHF_MEMCPY(&ub, &b, 8); bhf_ev_int(BHF_EV_DOUBLE, ua, ub, 8, 0, BHF_RA); bhf_cmp_int(ua, ub, 8); bhf_cmpp_int(ua, ub, 8, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) { uint32_t ua, ub; BHF_MEMCPY(&ua, &a, 4); BHF_MEMCPY(&ub, &b, 4); bhf_ev_int(BHF_EV_FLOAT, ua, ub, 4, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(ua, ub, 4); bhf_cmpp_int(ua, ub, 4, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmpd(double a, double b) { uint64_t ua, ub; BHF_MEMCPY(&ua, &a, 8); BHF_MEMCPY(&ub, &b, 8); bhf_ev_int(BHF_EV_DOUBLE, ua, ub, 8, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(ua, ub, 8); bhf_cmpp_int(ua, ub, 8, BHF_RA); }
 /* In a const_cmp callback the FIRST argument is the compile-time constant. */
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, BHF_EV_CONST_A, BHF_RA); bhf_vp_add(&a, 1); bhf_vp_add(&b, 1); bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 2); bhf_vp_add((unsigned char *)&b, 2); bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); bhf_cmplog_int(BHF_RA, a, 2); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 4); bhf_vp_add((unsigned char *)&b, 4); bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); bhf_cmplog_int(BHF_RA, a, 4); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 8); bhf_vp_add((unsigned char *)&b, 8); bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); bhf_cmplog_int(BHF_RA, a, 8); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, BHF_EV_CONST_A, BHF_RA); bhf_vp_add(&a, 1); bhf_vp_add(&b, 1); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 2); bhf_vp_add((unsigned char *)&b, 2); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); bhf_cmplog_int(BHF_RA, a, 2); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 4); bhf_vp_add((unsigned char *)&b, 4); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); bhf_cmplog_int(BHF_RA, a, 4); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 8); bhf_vp_add((unsigned char *)&b, 8); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); bhf_cmplog_int(BHF_RA, a, 8); }
 BHF_NOCOV void __sanitizer_cov_trace_switch(uint64_t val, uint64_t *cases) {
     uint64_t n = cases[0], bits = cases[1];
     unsigned len = (unsigned)(bits / 8);
