@@ -1255,16 +1255,53 @@ fn read_uint(buf: &[u8], range: Range<usize>, width: IntWidth, endian: Endian) -
     })
 }
 
+/// What eight shifts of the CRC-32 register do to each value of its low byte:
+/// a frame's checksum is recomputed for every execution of a `--frame` run, a
+/// byte at a time from this table in place of a bit at a time.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut value = 0;
+    while value < 256 {
+        let mut crc = value as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[value] = crc;
+        value += 1;
+    }
+    table
+};
+
+/// [`CRC32_TABLE`] for CRC-16/CCITT-FALSE, by the register's high byte.
+const CRC16_CCITT_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut value = 0;
+    while value < 256 {
+        let mut crc = (value as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+            bit += 1;
+        }
+        table[value] = crc;
+        value += 1;
+    }
+    table
+};
+
 /// CRC-32/ISO-HDLC (zlib). Reflected algorithm, poly `0xEDB88320`, init/xorout
 /// `0xFFFFFFFF`. Bounded: one pass over `bytes`.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -1274,14 +1311,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 pub fn crc16_ccitt(bytes: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
     for &byte in bytes {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            if crc & 0x8000 != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = CRC16_CCITT_TABLE[usize::from((crc >> 8) as u8 ^ byte)] ^ (crc << 8);
     }
     crc
 }
@@ -1301,6 +1331,56 @@ mod tests {
     fn crc16_ccitt_matches_standard_check_vector() {
         // The canonical CRC-16/CCITT-FALSE check value for "123456789".
         assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+    }
+
+    /// The checksums a bit at a time, as their definitions give them.
+    fn crc32_by_bit(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn crc16_ccitt_by_bit(bytes: &[u8]) -> u16 {
+        let mut crc = 0xFFFFu16;
+        for &byte in bytes {
+            crc ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    #[test]
+    fn the_table_checksums_are_the_bit_at_a_time_ones() {
+        let mut rng = MutationRng::new(0x00C0_FFEE);
+        for len in (0..300).chain([4096, 65_537]) {
+            let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+            assert_eq!(crc32(&bytes), crc32_by_bit(&bytes), "CRC-32 of {len} bytes");
+            assert_eq!(
+                crc16_ccitt(&bytes),
+                crc16_ccitt_by_bit(&bytes),
+                "CRC-16 of {len} bytes"
+            );
+        }
+        // Every value of one byte, after every value of the byte before it.
+        for first in 0..=255u8 {
+            for second in 0..=255u8 {
+                let bytes = [first, second];
+                assert_eq!(crc32(&bytes), crc32_by_bit(&bytes));
+                assert_eq!(crc16_ccitt(&bytes), crc16_ccitt_by_bit(&bytes));
+            }
+        }
     }
 
     /// Build the acceptance fixture: a big-endian frame of

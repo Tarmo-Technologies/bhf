@@ -52,8 +52,9 @@ With a number of executions instead of a time (`--iterations`), the two builds r
 | cJSON | 30,000, `--rng-seed 7` | 177, 344 | yes | 3.2 s, 1.2 s (20,000 executions) |
 | zlib | 200,000, `--rng-seed 11` | 3, 90 | yes | 12.1 s, 4.0 s |
 | zlib | 1,200,000, `--rng-seed 11` | 211, 544 | yes | 80.6 s, 24.5 s |
+| cJSON, `--frame` (a length, a payload, a CRC-32) | 150,000, `--rng-seed 7` | 231, 335 | yes | 14.4 s, 3.8 s |
 
-Stability was 100% and every new entry's fresh-process re-run came back clean in each run of both builds.
+Stability was 100% and every new entry's fresh-process re-run came back clean in each run of both builds. The `--frame` run is with the later commit that sums a frame's CRC from a table and does not repair a second time the child the codec has just made; that commit took the run from 4.0 s to 3.8 s.
 
 ## Where the time went
 

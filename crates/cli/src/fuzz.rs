@@ -6798,6 +6798,8 @@ fn run_builtin_with_progress(
         let mut parents = crate::fuzz_lineage::InputParents::Queued(iteration);
         // The derivation tree of a grammar-made child (#329).
         let mut input_tree = None;
+        // `--frame`: whether the codec made this input, as a frame.
+        let mut codec_made = false;
         // A peer's entry runs as it is, once the seeds have run.
         let imported = match peer_sync.as_mut() {
             Some(sync) if iteration >= initial_seed_count => {
@@ -6924,6 +6926,7 @@ fn run_builtin_with_progress(
                         donor: None,
                     },
                 };
+                codec_made = true;
                 bytes
             } else {
                 let (bytes, made_from, tree) = mutate_from_pool(
@@ -6943,9 +6946,14 @@ fn run_builtin_with_progress(
             }
         };
         // `--frame`: an input from another worker or an extension stage is
-        // repaired too (a frame comes back unchanged).
+        // repaired too. A frame comes back unchanged, so the child the codec
+        // has just made is not decoded, encoded and summed a second time.
         let input = match frame.as_ref() {
-            Some(codec) => codec.repair(&input),
+            Some(codec) if !codec_made => codec.repair(&input),
+            Some(codec) => {
+                debug_assert_eq!(codec.repair(&input), input, "the codec's child is a frame");
+                input
+            }
             None => input,
         };
         // RedQueen colorization can execute up to 65 probes before the main
