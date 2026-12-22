@@ -22,6 +22,18 @@ A review of where `bhf fuzz --engine builtin` and `bhf auto` spend time and memo
 
 Each rate is the mean of two runs. Before, the rate fell as a campaign went on: the mutator's work grew with the length of the inputs in the corpus, which is why the 240-second run is slower than the 30-second one. zlib's base rate was spent on a corpus of four inputs that did not get past the stream header in 20 seconds.
 
+## The same campaign
+
+With a number of executions instead of a time (`--iterations`), the two builds run the same campaign: the same inputs in the same order, the same entries kept. The queue each wrote was compared by its files' names, which are the sha256 of their contents.
+
+| Target | Executions, seed | Queue entries, edges | Queue the same | Wall time, before and after |
+|---|---|---|---|---|
+| cJSON | 30,000, `--rng-seed 7` | 177, 344 | yes | 3.2 s, 1.2 s (20,000 executions) |
+| zlib | 200,000, `--rng-seed 11` | 3, 90 | yes | 12.1 s, 4.0 s |
+| zlib | 1,200,000, `--rng-seed 11` | 211, 544 | yes | 80.6 s, 24.5 s |
+
+Stability was 100% and every new entry's fresh-process re-run came back clean in each run of both builds.
+
 ## Where the time went
 
 Measured with `perf` on the cJSON campaign, as shares of all CPU time of bhf and the harness together.
