@@ -1607,6 +1607,8 @@ struct PreparedFuzzRun {
     _local_stack_map: Option<shared_map::SharedMapFile>,
     /// Keeps the per-exec edge hit-count map (#420, #401) alive for the run.
     _local_count_map: Option<shared_map::SharedMapFile>,
+    /// Keeps the driver's edge-count word ([`COV_EXTENT_ENV`]) alive for the run.
+    _local_extent_map: Option<shared_map::SharedMapFile>,
     cmplog_log: Option<PathBuf>,
     grammar_file: Option<PathBuf>,
     frame_file: Option<PathBuf>,
@@ -4469,6 +4471,23 @@ fn prepare_with_runner(
             None
         };
 
+    // The driver says how many edges it has numbered, so the loop reads and
+    // clears only the part of the 64 KiB maps a harness with a few thousand
+    // edges can write ([`CoverageTracker::rescan_bound`]). Not for a launcher
+    // of an interpreted target: its interpreter's coverage is hashed over
+    // the whole map.
+    let local_extent_map = if builtin_framed
+        && extra_env.iter().any(|(key, _)| key == "BHF_COV_SHM")
+        && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV)
+        && !is_interpreter_launcher(&harness_path)
+    {
+        let (path, value) = arm_shared_map(&work_dir, COV_EXTENT_BYTES)?;
+        extra_env.push((COV_EXTENT_ENV.to_owned(), value));
+        Some(path)
+    } else {
+        None
+    };
+
     // #220 stack depth: the driver records each exec's deepest stack, and a
     // deeper one is novelty, so recursion depth compounds toward exhaustion.
     // `BHF_DISABLE_STACK_DEPTH=1` turns the channel off.
@@ -4585,6 +4604,7 @@ fn prepare_with_runner(
         _local_vp_map: local_vp_map,
         _local_stack_map: local_stack_map,
         _local_count_map: local_count_map,
+        _local_extent_map: local_extent_map,
         cmplog_log: args.cmplog_log,
         grammar_file: args.grammar_file,
         frame_file: args.frame_file,
@@ -4864,11 +4884,54 @@ fn unmap_shared(ptr: *mut u8, _len: usize) {
     win_shm::unmap(ptr);
 }
 
+/// The variable naming the driver's edge-count word: four bytes the driver
+/// writes the number of edges it has numbered into (`bhf_cov_extent_publish`
+/// in `c_runtime/bhf_driver.c`), whenever a module registers its guards. A
+/// harness that does not know the variable leaves the word zero.
+const COV_EXTENT_ENV: &str = "BHF_COV_EXTENT_SHM";
+const COV_EXTENT_BYTES: usize = 8;
+
+/// How many executions pass between two looks at the part of the maps the
+/// loop does not read ([`CoverageTracker::rescan_bound`]).
+#[cfg(any(unix, windows))]
+const COV_TAIL_CHECK_EVERY: u32 = 8;
+
+/// Whether `harness` is the launcher of an interpreted target (Python, Perl,
+/// Ruby, Lua, PHP), by the marker in it: such a harness's process is the
+/// interpreter's.
+fn is_interpreter_launcher(harness: &Path) -> bool {
+    read_bounded_marker_text(harness, true)
+        .map(|s| {
+            s.contains("BHF_PY_LAUNCHER")
+                || s.contains("BHF_PL_LAUNCHER")
+                || s.contains("BHF_RB_LAUNCHER")
+                || s.contains("BHF_LUA_LAUNCHER")
+                || s.contains("BHF_PHP_LAUNCHER")
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(any(unix, windows))]
 struct CoverageTracker {
     map: *mut u8,
     len: usize,
     last_count: usize,
+    /// The driver's edge-count word ([`COV_EXTENT_ENV`]); null without one.
+    extent_map: *mut u8,
+    /// How many bytes of the edge and hit-count maps each execution's scans
+    /// and the hit-count map's clearing cover: all of them, or, once the
+    /// driver said how many edges it numbers, the blocks those edges index.
+    /// See [`Self::rescan_bound`].
+    bound: usize,
+    /// The edges set in the edge map at and past `bound`, which `count`
+    /// adds without reading them again (an earlier pass's, of another build
+    /// of the harness).
+    edges_past_bound: usize,
+    /// Executions since the part past `bound` was last looked at.
+    since_tail_check: u32,
+    /// A byte past `bound` changed: something other than the driver writes
+    /// these maps, and they are read whole from then on.
+    bound_given_up: bool,
     /// #420 hit-count buckets: a SEPARATE, PARALLEL channel to the presence map
     /// above. `cnt_map` is the driver's per-exec edge hit-count map
     /// (`BHF_COV_CNT_SHM`); null when that env is unset (e.g. the Ada
@@ -4970,10 +5033,20 @@ impl CoverageTracker {
             .find(|(k, _)| k == "BHF_STACK_DEPTH_SHM")
             .and_then(|(_, path)| map_shared_file(path, BHF_STACK_DEPTH_BYTES))
             .unwrap_or(std::ptr::null_mut());
+        let extent_map = extra_env
+            .iter()
+            .find(|(k, _)| k == COV_EXTENT_ENV)
+            .and_then(|(_, path)| map_shared_file(path, COV_EXTENT_BYTES))
+            .unwrap_or(std::ptr::null_mut());
         let mut tracker = Self {
             map,
             len: BHF_COV_BITS,
             last_count: 0,
+            extent_map,
+            bound: BHF_COV_BITS,
+            edges_past_bound: 0,
+            since_tail_check: 0,
+            bound_given_up: false,
             cnt_map,
             cnt_len,
             virgin_buckets,
@@ -4990,17 +5063,94 @@ impl CoverageTracker {
     }
 
     /// Number of distinct edges hit so far (set bytes in the bitmap), which
-    /// every execution asks for.
+    /// every execution asks for: those below [`Self::bound`] counted now,
+    /// and those past it as last counted.
     fn count(&self) -> usize {
-        // SAFETY: `self.map` is a valid `self.len`-byte read-only mapping for the
-        // tracker's lifetime; `self.len` is a multiple of 8.
-        let words = unsafe { std::slice::from_raw_parts(self.map as *const u64, self.len / 8) };
+        self.edges_in(0, self.bound) + self.edges_past_bound
+    }
+
+    /// The set bytes of the edge map from byte `from` up to byte `to`, both
+    /// multiples of 8.
+    fn edges_in(&self, from: usize, to: usize) -> usize {
+        // SAFETY: `self.map` is a valid, page-aligned `self.len`-byte mapping
+        // for the tracker's lifetime, and `from <= to <= self.len`.
+        let words = unsafe {
+            std::slice::from_raw_parts(self.map.add(from) as *const u64, (to - from) / 8)
+        };
         count_nonzero_bytes(words)
+    }
+
+    /// Whether any byte of the hit-count map at or past byte `from` is set.
+    fn counts_set_from(&self, from: usize) -> bool {
+        if self.cnt_map.is_null() {
+            return false;
+        }
+        // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is a valid,
+        // page-aligned mapping, and `from <= self.cnt_len`.
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                self.cnt_map.add(from) as *const u64,
+                (self.cnt_len - from) / 8,
+            )
+        };
+        words.iter().any(|word| *word != 0)
+    }
+
+    /// The bytes of the maps a driver that numbered `edges` edges can write:
+    /// edge `n` is byte `n` (an index past the map wraps around it), so the
+    /// blocks up to byte `edges`. All of the map for a driver that said
+    /// nothing (zero), or numbered more edges than the map has bytes.
+    fn bound_for(edges: u32, len: usize) -> usize {
+        const BLOCK: usize = MAP_BLOCK_WORDS * 8;
+        match (edges as usize).saturating_add(1) {
+            1 => len,
+            used if used >= len => len,
+            used => used.next_multiple_of(BLOCK).min(len),
+        }
+    }
+
+    /// Take the driver's edge count as the bound of the scans, after an
+    /// execution and before its maps are read.
+    ///
+    /// The driver numbers its edges from the start of the maps, and a target
+    /// has a few thousand, so most of each 64 KiB map is never written; the
+    /// count, the hit-count fold and the clearing before each execution then
+    /// cover the blocks that can be. That holds only while the driver is the
+    /// maps' one writer. The rest of the maps is looked at when the bound
+    /// moves and every [`COV_TAIL_CHECK_EVERY`] executions: the edge map's
+    /// set bytes there must be the number last counted, and the hit-count
+    /// map's all clear. If not, something else writes the maps, and they are
+    /// read whole from then on.
+    fn rescan_bound(&mut self) {
+        if self.extent_map.is_null() || self.bound_given_up {
+            return;
+        }
+        // SAFETY: `self.extent_map` is a valid mapping of `COV_EXTENT_BYTES`.
+        let edges = unsafe { std::ptr::read_volatile(self.extent_map as *const u32) };
+        let bound = Self::bound_for(edges, self.len);
+        self.since_tail_check += 1;
+        if bound == self.bound && self.since_tail_check < COV_TAIL_CHECK_EVERY {
+            return;
+        }
+        self.since_tail_check = 0;
+        let moved = bound != self.bound;
+        let past_bound = self.edges_in(bound, self.len);
+        let foreign_writer =
+            (!moved && past_bound != self.edges_past_bound) || self.counts_set_from(bound);
+        if foreign_writer {
+            self.bound_given_up = true;
+            self.bound = self.len;
+            self.edges_past_bound = 0;
+        } else {
+            self.bound = bound;
+            self.edges_past_bound = past_bound;
+        }
     }
 
     /// Number of edges the just-executed input added. Stateful: updates the
     /// running maximum, so call exactly once per exec.
     fn input_increased_coverage(&mut self) -> usize {
+        self.rescan_bound();
         let now = self.count();
         let added = now.saturating_sub(self.last_count);
         if added > 0 {
@@ -5046,12 +5196,16 @@ impl CoverageTracker {
     /// Zero the per-exec hit-count map (#420) so the NEXT exec records its edge
     /// hit counts in isolation; the harness only ever increments it. Called
     /// before EVERY main exec. No-op when the count map is absent (Ada/legacy).
+    ///
+    /// Clears the bytes below [`Self::bound`]: the rest is clear, and stays
+    /// so ([`Self::rescan_bound`]).
     fn zero_counts(&self) {
         if self.cnt_map.is_null() {
             return;
         }
-        // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is our writable mapping.
-        unsafe { std::ptr::write_bytes(self.cnt_map, 0, self.cnt_len) }
+        // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is our writable
+        // mapping, and `self.bound <= self.cnt_len`.
+        unsafe { std::ptr::write_bytes(self.cnt_map, 0, self.bound.min(self.cnt_len)) }
     }
 
     /// Whether the just-executed input pushed any edge into an AFL hit-count
@@ -5067,9 +5221,11 @@ impl CoverageTracker {
         }
         // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is a valid,
         // page-aligned mapping for the tracker's lifetime, `self.cnt_len` a
-        // multiple of 8; `virgin_buckets` is sized to `cnt_len`.
-        let counts =
-            unsafe { std::slice::from_raw_parts(self.cnt_map as *const u64, self.cnt_len / 8) };
+        // multiple of 8 and `self.bound` one no greater; `virgin_buckets` is
+        // sized to `cnt_len`.
+        let counts = unsafe {
+            std::slice::from_raw_parts(self.cnt_map as *const u64, self.bound.min(self.cnt_len) / 8)
+        };
         // count 0 == edge not hit this exec; only bucket edges actually run.
         fold_new_classes(counts, &mut self.virgin_buckets, |count| {
             BUCKET_BITS[usize::from(count)]
@@ -5149,6 +5305,7 @@ impl CoverageTracker {
 impl Drop for CoverageTracker {
     fn drop(&mut self) {
         unmap_shared(self.map, self.len);
+        unmap_shared(self.extent_map, COV_EXTENT_BYTES);
         unmap_shared(self.cnt_map, self.cnt_len);
         unmap_shared(self.cmpp_map, self.cmpp_len);
         unmap_shared(self.stack_map, BHF_STACK_DEPTH_BYTES);
@@ -5853,15 +6010,7 @@ fn run_builtin_with_progress(
     // file activity the shim traces; there the resource-leak oracle is taint-gated
     // to avoid flagging the interpreter's fixed env/stdlib opens as target leaks.
     // Detected once from the launcher `main` marker.
-    let interpreted_lane = read_bounded_marker_text(&prepared.harness_path, true)
-        .map(|s| {
-            s.contains("BHF_PY_LAUNCHER")
-                || s.contains("BHF_PL_LAUNCHER")
-                || s.contains("BHF_RB_LAUNCHER")
-                || s.contains("BHF_LUA_LAUNCHER")
-                || s.contains("BHF_PHP_LAUNCHER")
-        })
-        .unwrap_or(false);
+    let interpreted_lane = is_interpreter_launcher(&prepared.harness_path);
     // The harness's language names the resource-leak oracle (an Ada harness's
     // leak is `resource-leak-ada`, any other's `resource-leak`).
     let harness_language = if is_instrumented_ada_harness(&prepared.runner) {
@@ -13867,6 +14016,7 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
     const SHARED_WITH_THE_FORK_SERVER: &[&str] = &[
         "BHF_COV_SHM",
         "BHF_COV_CNT_SHM",
+        COV_EXTENT_ENV,
         "BHF_STACK_DEPTH_SHM",
         "BHF_CMP_PROGRESS_SHM",
         "BHF_CMP_SHM",
@@ -14289,6 +14439,7 @@ const DIFFERENTIAL_OWN_CHANNELS: &[&str] = &[
     "BHF_DIFF_SHM",
     "BHF_COV_SHM",
     "BHF_COV_CNT_SHM",
+    COV_EXTENT_ENV,
     "BHF_STACK_DEPTH_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_TARGET_ENTRY_SHM",
@@ -16887,6 +17038,151 @@ mod coverage_tracker_tests {
         CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS,
     };
     use std::io::{Seek, SeekFrom, Write};
+
+    /// The driver's edge count bounds what each execution's scans read and
+    /// what is cleared before one. Edges an earlier pass left past the bound
+    /// still count; an edge and a hit count below it register as they do
+    /// unbounded; and the bound follows the driver's count up.
+    #[test]
+    fn the_drivers_edge_count_bounds_the_scans_without_changing_what_they_find() {
+        let dir = crate::test_support::TestDir::new("cov-extent");
+        let cov = dir.join("coverage.shm");
+        let cnt = dir.join("coverage_cnt.shm");
+        let extent = dir.join("coverage_extent.shm");
+        let env = vec![
+            ("BHF_COV_SHM".to_owned(), cov.display().to_string()),
+            ("BHF_COV_CNT_SHM".to_owned(), cnt.display().to_string()),
+            (
+                super::COV_EXTENT_ENV.to_owned(),
+                extent.display().to_string(),
+            ),
+        ];
+        // An earlier pass (another build of the harness) reached edge 40000.
+        std::fs::write(&cov, vec![0u8; BHF_COV_BITS]).unwrap();
+        set_edge(&cov, 40_000);
+        let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
+        assert_eq!(tracker.count(), 1);
+        assert_eq!(tracker.bound, BHF_COV_BITS, "no count from the driver yet");
+        let publish = |edges: u32| {
+            let mut word = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&extent)
+                .unwrap();
+            word.write_all(&edges.to_ne_bytes()).unwrap();
+        };
+        let exec = |tracker: &mut CoverageTracker, edges: &[(u64, u8)]| -> (usize, usize) {
+            tracker.zero_counts();
+            for (edge, count) in edges {
+                set_edge(&cov, *edge);
+                set_count(&cnt, *edge, *count);
+            }
+            (
+                tracker.input_increased_coverage(),
+                tracker.input_grew_buckets(),
+            )
+        };
+
+        // The driver numbered 1000 edges: the scans cover the blocks to byte 1000.
+        publish(1000);
+        assert_eq!(exec(&mut tracker, &[(1, 1), (1000, 3)]), (2, 2));
+        assert_eq!(tracker.bound, 1024);
+        assert_eq!(tracker.count(), 3, "the earlier pass's edge still counts");
+        assert!(!tracker.bound_given_up);
+        // Many executions on, nothing is new, and the bound holds.
+        for _ in 0..40 {
+            assert_eq!(exec(&mut tracker, &[(1, 1), (1000, 3)]), (0, 0));
+        }
+        assert_eq!(exec(&mut tracker, &[(1, 2), (999, 1)]), (1, 2));
+        assert_eq!(tracker.bound, 1024);
+        assert!(!tracker.bound_given_up);
+        // A module loaded later has more edges: the driver says so first.
+        publish(5000);
+        assert_eq!(exec(&mut tracker, &[(4999, 1)]), (1, 1));
+        assert_eq!(tracker.bound, 5120);
+        assert_eq!(tracker.count(), 5);
+        // More edges than the map has bytes: all of it.
+        assert_eq!(
+            CoverageTracker::bound_for(u32::MAX, BHF_COV_BITS),
+            BHF_COV_BITS
+        );
+        assert_eq!(
+            CoverageTracker::bound_for(65_535, BHF_COV_BITS),
+            BHF_COV_BITS
+        );
+        assert_eq!(CoverageTracker::bound_for(65_279, BHF_COV_BITS), 65_280);
+        assert_eq!(
+            CoverageTracker::bound_for(65_280, BHF_COV_BITS),
+            BHF_COV_BITS
+        );
+        assert_eq!(CoverageTracker::bound_for(65_000, BHF_COV_BITS), 65_024);
+        assert_eq!(CoverageTracker::bound_for(1, BHF_COV_BITS), 256);
+        assert_eq!(CoverageTracker::bound_for(0, BHF_COV_BITS), BHF_COV_BITS);
+    }
+
+    /// Something that writes the maps past the driver's edge count is not the
+    /// driver (a runtime that hashes its coverage over the whole map). The
+    /// part of the maps the scans leave out is looked at every few
+    /// executions: the first look after such a write gives the bound up, and
+    /// the edge is counted.
+    #[test]
+    fn a_write_past_the_drivers_edge_count_gives_the_bound_up() {
+        for hashed_into_counts in [false, true] {
+            let dir = crate::test_support::TestDir::new("cov-extent-foreign");
+            let cov = dir.join("coverage.shm");
+            let cnt = dir.join("coverage_cnt.shm");
+            let extent = dir.join("coverage_extent.shm");
+            let env = vec![
+                ("BHF_COV_SHM".to_owned(), cov.display().to_string()),
+                ("BHF_COV_CNT_SHM".to_owned(), cnt.display().to_string()),
+                (
+                    super::COV_EXTENT_ENV.to_owned(),
+                    extent.display().to_string(),
+                ),
+            ];
+            let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&extent)
+                .unwrap()
+                .write_all(&500u32.to_ne_bytes())
+                .unwrap();
+            tracker.zero_counts();
+            set_edge(&cov, 7);
+            set_count(&cnt, 7, 1);
+            assert_eq!(tracker.input_increased_coverage(), 1);
+            assert_eq!(tracker.input_grew_buckets(), 1);
+            assert_eq!(tracker.bound, 512);
+
+            // The other writer sets an edge the driver has no number for.
+            tracker.zero_counts();
+            set_edge(&cov, 30_000);
+            if hashed_into_counts {
+                set_count(&cnt, 30_000, 1);
+            }
+            let mut found = 0;
+            let mut executions = 0;
+            while found == 0 {
+                executions += 1;
+                assert!(
+                    executions <= super::COV_TAIL_CHECK_EVERY,
+                    "the write is seen within {} executions",
+                    super::COV_TAIL_CHECK_EVERY
+                );
+                found = tracker.input_increased_coverage();
+                tracker.input_grew_buckets();
+                tracker.zero_counts();
+            }
+            assert_eq!(found, 1, "the edge past the bound is counted");
+            assert!(tracker.bound_given_up);
+            assert_eq!(tracker.bound, BHF_COV_BITS);
+            assert_eq!(tracker.count(), 2);
+            // From here on the maps are read whole.
+            set_edge(&cov, 60_000);
+            set_count(&cnt, 60_000, 2);
+            assert_eq!(tracker.input_increased_coverage(), 1);
+            assert_eq!(tracker.input_grew_buckets(), 1);
+        }
+    }
 
     /// The map scans read words, and skip blocks of them that are empty.
     /// Over maps that are empty, sparse, dense and full, they count and fold

@@ -654,6 +654,27 @@ BHF_NOCOV static void bhf_cov_cnt_open(void) {
     void *m = bhf_map_shared(p, BHF_COV_BITS);
     if (m) bhf_cov_cnt_map = (unsigned char *)m;
 }
+/* How much of the maps this harness writes, for the engine: a word named by
+ * BHF_COV_EXTENT_SHM that holds the number of edges numbered so far. Edge n is
+ * byte n of the edge and hit-count maps, and a target has a few thousand
+ * edges, so the engine reads and clears that much of each 64 KiB map after an
+ * input instead of all of it. Written again whenever a module registers its
+ * guards or counters (a library loaded later has more). A build whose edges
+ * are hashed return addresses (`trace-pc`) can write any byte: it says so with
+ * the largest count. No-op when unset. */
+static uint32_t *bhf_cov_extent_map = 0;
+static int bhf_cov_hashed = 0;
+BHF_NOCOV static void bhf_cov_extent_publish(void) {
+    if (!bhf_cov_extent_map) {
+        const char *p = getenv("BHF_COV_EXTENT_SHM");
+        void *m;
+        if (!p || !*p) return;
+        m = bhf_map_shared(p, 8);
+        if (!m) return;
+        bhf_cov_extent_map = (uint32_t *)m;
+    }
+    *bhf_cov_extent_map = bhf_cov_hashed ? 0xffffffffu : bhf_cov_next;
+}
 /* Stack depth (#220): a FOURTH MAP_SHARED word named by BHF_STACK_DEPTH_SHM,
  * 8 bytes: the deepest this exec's stack reached, in bytes below the frame the
  * framed loop ran the input from. The coverage callbacks note their own frame
@@ -966,6 +987,7 @@ BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *star
     bhf_c8_modules++;
     bhf_cov_open();
     bhf_cov_cnt_open();
+    bhf_cov_extent_publish();
     bhf_stack_open();
     bhf_cmp_open();
     bhf_cmpp_open();
@@ -997,6 +1019,7 @@ BHF_NOCOV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *st
     for (uint32_t *x = start; x < stop; x++) *x = ++bhf_cov_next;
     bhf_cov_open();
     bhf_cov_cnt_open();
+    bhf_cov_extent_publish();
     bhf_stack_open();
     bhf_cmp_open();
     bhf_cmpp_open();
@@ -1015,6 +1038,10 @@ BHF_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
  * engine's coverage reader stays platform-agnostic. */
 BHF_NOCOV void __sanitizer_cov_trace_pc(void) {
     if (!bhf_cov_map) return;
+    if (!bhf_cov_hashed) {
+        bhf_cov_hashed = 1;
+        bhf_cov_extent_publish();
+    }
     if (bhf_stack_map) BHF_STACK_NOTE();
     uintptr_t pc = (uintptr_t)BHF_RA;
     uint32_t h = ((uint32_t)(pc * 2654435761u) >> 4) & (BHF_COV_BITS - 1);
@@ -1464,6 +1491,7 @@ int main(int argc, char **argv) {
      * silently degrades to black-box (zero-coverage) fuzzing. */
     bhf_cov_open();
     bhf_cov_cnt_open();
+    bhf_cov_extent_publish();
     bhf_stack_open();
     bhf_cmpp_open();
     bhf_cmp_open();
