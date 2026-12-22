@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# BHF v0.6.0
+# BHF v0.6.1
 
 2026-12-22
+
+This is the first published release of the 0.6 line. The 0.6.0 tag was not published: its container images did not pass the release's vulnerability scan.
 
 - The builtin engine runs several times as many executions a second, with the same mutations and the same coverage feedback. On one core, with ASan and UBSan, a cJSON harness went from about 7,400 to about 58,000 and a zlib harness from about 21,000 to about 81,000, and the rate no longer falls as the corpus's inputs grow. A campaign of a set number of executions from one `--rng-seed` keeps the same queue as in 0.5.0.
 - Ada, Python, Ruby, Perl, PHP and Lua harnesses run two to nine times as many executions a second, a Java harness a fifth more and a Go harness a quarter more. Harnesses pick up the faster drivers and coverage agents when they are next built.
@@ -10,9 +12,9 @@
 - The `covered-lines.txt` of a Python, Ruby, Perl, PHP or Lua campaign lists every line the campaign ran; a re-run of one input used to overwrite it.
 - Where the sandbox is firejail (bubblewrap cannot make a user namespace on Ubuntu 24.04 by default), a harness that crashes is seen to crash, a replay runs with the runtrace shim, and harnesses start under a debug build of the shim.
 - `scripts/package-offline-update.sh` builds one signed package with the native distribution and the `bhf:<version>` image for an air-gapped host, with an installer that verifies and activates it (#471).
-- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the container images install from the 20261222 Ubuntu archive snapshot, which carries the fixed glibc, binutils, GCC, git, Python and expat packages (#468).
 
-See the [changelog](CHANGELOG.md#060---2026-12-22) for the full list of changes.
+See the [changelog](CHANGELOG.md#061---2026-12-22) for the full list of changes.
 
 ## Previous release: v0.5.0
 

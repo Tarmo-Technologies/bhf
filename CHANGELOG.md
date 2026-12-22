@@ -4,10 +4,9 @@
 
 ## Unreleased
 
-### Fixed
-- The container images install from the 20261222T000000Z Ubuntu archive snapshot (#468). The 20261120T000000Z snapshot's glibc, binutils, GCC, git, Python 3.12, expat and other packages have fixed vulnerabilities that the release's image scan blocks on; the new snapshot carries the fixed versions.
+## 0.6.1 - 2026-12-22
 
-## 0.6.0 - 2026-12-22
+The 0.6.0 tag was not published: its container images did not pass the release's vulnerability scan. 0.6.1 is the same changes with the images on a newer archive snapshot.
 
 ### Changed
 - The builtin engine runs several times as many executions a second ([record](docs/validation/2026-12-22-builtin-engine-throughput.md)): on one core, with ASan and UBSan, a cJSON harness went from about 7,400 to about 58,000 and a zlib harness from about 21,000 to about 81,000, and the rate no longer falls as the corpus's inputs grow. The mutators no longer build every candidate to pick one, the coverage maps are read a word at a time and only as far as the edges the driver has numbered (a new `BHF_COV_EXTENT_SHM` word; a harness built by an earlier bhf is read whole, as before), a base's CmpLog splice sites are counted once, the pool is picked from through a tree of its weights, and the loop no longer makes directories or opens its logs by path on every execution. An Ada harness, on the same loop, runs two to three and a half times as many, and a Python, Ruby, Perl, PHP or Lua harness three and a half to nine times as many: its coverage agent hashes a line the first time the line runs, not on every line event, and the Lua hook asks what a function is once a function, not at every call and return. A Java harness runs a fifth more and a Go harness a quarter more: their agents say they write no hit-count map (a flag in the second half of the `BHF_COV_EXTENT_SHM` word), and the engine no longer clears and reads one for each input; the Go runtime also reads its own counters with less work. The mutations a `--rng-seed` gives and the coverage feedback are unchanged: a campaign of a set number of executions keeps the same queue as before.
@@ -15,6 +14,7 @@
 - `bhf auto` asks the compiler where its C++ standard library is once a run, not before every `make` (a tenth of a sweep's CPU time on a C library).
 
 ### Fixed
+- The container images install from the 20261222T000000Z Ubuntu archive snapshot (#468). The 20261120T000000Z snapshot's glibc, binutils, GCC, git, Python 3.12, expat and other packages have fixed vulnerabilities that the release's image scan blocks on; the new snapshot carries the fixed versions.
 - A long campaign holds on to less: a pool entry no longer keeps room for a whole CmpLog capture or a second copy of its bytes, the end-of-campaign merge of a `--workers` campaign keeps digests instead of every queue's inputs, the cmplog harvest and the worker-log copy no longer read a whole runtrace log into memory, and the in-loop symbolization cache is capped.
 - A `--workers` campaign that returns an error stops the workers it started; a per-spawn run removes its events file and stops its harness on every error return; and the loop no longer waits without limit on a stderr pipe a descendant of the harness still holds.
 - On Windows the section handle of each shared coverage map is closed once the map is mapped.
