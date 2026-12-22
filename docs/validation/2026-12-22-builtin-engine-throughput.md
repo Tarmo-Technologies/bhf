@@ -81,6 +81,7 @@ What a long campaign could hold on to, found by reading the code and fixed:
 - The cmplog harvest after a pass, and the copy of a worker's log into its parent's, read a whole runtrace log into memory; the log has no size limit.
 - The in-loop symbolization cache had no limit; the sink-taint tracker kept an input for sinks that can no longer be confirmed.
 - On Windows a section handle stayed open for each shared map of each pass.
+- The fork server's event log, which a harness with the event runtime (an Ada harness) appends to for every execution, was kept whole on disk until the fork server stopped: 35.7 MB after 7 seconds of the Ada index-check harness above, which is about 18 GB an hour. On Linux the part that has been read is now released every 4 MiB (a hole in the file: its length and the harness's offset stay as they were), and the same run holds 2.3 MB on disk at the same point, at the same rate.
 - A `--workers` campaign that returned an error left its workers running; a per-spawn run left its events file, and on a failed wait its harness, behind; the loop could wait for good on a stderr pipe a descendant of the harness still held.
 
 ## `bhf auto`

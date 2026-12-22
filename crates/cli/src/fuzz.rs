@@ -5945,6 +5945,57 @@ impl ResidentSize {
     }
 }
 
+/// How much of a fork-server event log is read before its disk blocks are
+/// given back. A harness with the event runtime appends to the log for every
+/// execution, megabytes a second at the rate the loop runs one, and the log is
+/// removed only when the fork server stops: a campaign of a day held tens to
+/// hundreds of gigabytes of events it had read once and would not read again.
+const EVENT_LOG_RELEASE_EVERY: u64 = 4 * 1024 * 1024;
+
+/// The unit a log's read part is released in: whole file-system blocks.
+const EVENT_LOG_BLOCK: u64 = 4096;
+
+/// Give back the disk blocks of bytes `from..to` of the log at `path`, which
+/// its reader has read and will not read again. The file keeps its length, and
+/// the process appending to it its offset: the range becomes a hole that reads
+/// as zeros. Whether the blocks were released; a file system that cannot, or a
+/// platform without the call, keeps the log whole as before.
+fn release_read_log(path: &Path, from: u64, to: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(from),
+            libc::off_t::try_from(to.saturating_sub(from)),
+        ) else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+            return false;
+        };
+        // SAFETY: `fallocate` on a descriptor this function holds open, with a
+        // range and flags passed by value; it touches no memory of this
+        // process.
+        let done = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+        };
+        done == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, from, to);
+        false
+    }
+}
+
 /// A log another process appends to, read from where the last read ended.
 /// Its file is opened once: a loop that asks after every execution whether
 /// the log grew then asks for the open file's size, and opens the path again
@@ -13088,6 +13139,9 @@ struct ForkServer {
     events_path: PathBuf,
     /// The event log at `events_path`, held open between inputs.
     events: TailedLog,
+    /// How far into the event log its disk blocks have been given back
+    /// ([`release_read_log`]).
+    events_released_to: u64,
     events_offset: u64,
     /// The most event log one input may add ([`max_event_delta_bytes`]),
     /// taken when the process starts.
@@ -14356,6 +14410,7 @@ impl ForkServer {
             stdout,
             frame: Vec::new(),
             events: TailedLog::new(events_path.clone()),
+            events_released_to: 0,
             events_path,
             events_offset: 0,
             event_delta_limit: max_event_delta_bytes(),
@@ -14485,6 +14540,16 @@ impl ForkServer {
         )
         .map_err(|error| format!("read fork-server event log: {error}"))?;
         self.events_offset = size;
+        // What was read is never read again: give its disk blocks back.
+        let release_to = size / EVENT_LOG_BLOCK * EVENT_LOG_BLOCK;
+        if release_to
+            >= self
+                .events_released_to
+                .saturating_add(EVENT_LOG_RELEASE_EVERY)
+        {
+            release_read_log(&self.events_path, self.events_released_to, release_to);
+            self.events_released_to = release_to;
+        }
         let events = EventReader::new(bytes.as_slice())
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -18258,6 +18323,53 @@ mod auto_path_tests {
             symbolization.classify(&symbolized, None, &mut dedup),
             InLoopCrash::AsIs
         );
+    }
+
+    /// The read part of an event log is given back to the file system without
+    /// the log changing for its reader or its writer: the same length, the
+    /// unread bytes where they were, and an append lands at the end as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_logs_read_part_is_released_and_the_rest_stays_where_it_was() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::test_support::TestDir::new("event-log-release");
+        let path = dir.path().join("events.bin");
+        let block = EVENT_LOG_BLOCK as usize;
+        let written: Vec<u8> = (0..64 * block).map(|i| (i % 251) as u8 + 1).collect();
+        fs::write(&path, &written).unwrap();
+        let mut appender = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let before = fs::metadata(&path).unwrap();
+
+        let read_to = 48 * EVENT_LOG_BLOCK;
+        if !release_read_log(&path, 0, read_to) {
+            eprintln!("skipping: this file system does not release a file's blocks");
+            return;
+        }
+        appender.write_all(b"appended").unwrap();
+
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len() + 8, "the log's length");
+        assert!(
+            after.blocks() + 40 * 8 <= before.blocks(),
+            "blocks before {} and after {}",
+            before.blocks(),
+            after.blocks()
+        );
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes[..read_to as usize].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            bytes[read_to as usize..written.len()],
+            written[read_to as usize..]
+        );
+        assert_eq!(&bytes[written.len()..], b"appended");
+        // Nothing to release, and a log that is not there.
+        assert!(!release_read_log(&path, read_to, read_to));
+        assert!(!release_read_log(
+            &dir.path().join("absent.bin"),
+            0,
+            read_to
+        ));
     }
 
     /// The signatures remembered are capped: one past the cap is symbolized
