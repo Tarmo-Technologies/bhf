@@ -226,6 +226,10 @@ impl CmpLog {
             .into_iter()
             .any(|(src, dst)| !src.is_empty() && src != dst && find_subslice(input, src).is_some())
         });
+        // The log is kept with the input from here on. A capture fills a
+        // few thousand entries and this keeps a handful: without giving the
+        // rest back, every such log held on to room for all of them.
+        self.entries.shrink_to_fit();
     }
 
     /// The candidates of `splice_candidates`, found lazily. An operand is
@@ -251,32 +255,60 @@ impl CmpLog {
         &'a self,
         input: &'a [u8],
     ) -> impl Iterator<Item = SpliceSite<'a>> + 'a {
+        self.splice_site_refs(input)
+            .filter_map(|site| self.splice_site(site))
+    }
+
+    /// The candidates of [`Self::splice_sites`], in its order, each as its
+    /// place in the log: small enough to keep for an input that is mutated
+    /// many times, where finding them again each time is most of the cost of
+    /// a mutation. [`Self::splice_site`] gives the candidate back.
+    pub fn splice_site_refs<'a>(
+        &'a self,
+        input: &'a [u8],
+    ) -> impl Iterator<Item = SpliceSiteRef> + 'a {
         let stride = (input.len() / SPLICE_OFFSETS_PER_OPERAND).max(1);
         self.entries
             .iter()
-            .filter(|entry| entry.kind != CmpKind::IntegerConstant)
-            .flat_map(|entry| {
+            .enumerate()
+            .filter(|(_, entry)| entry.kind != CmpKind::IntegerConstant)
+            .flat_map(|(index, entry)| {
                 [
-                    (entry, &entry.operand_a, &entry.operand_b),
-                    (entry, &entry.operand_b, &entry.operand_a),
+                    (index, false, &entry.operand_a),
+                    (index, true, &entry.operand_b),
                 ]
             })
-            .filter(|(_, src, _)| !src.is_empty())
-            .flat_map(move |(entry, src, dst)| {
+            .filter(|(_, _, src)| !src.is_empty())
+            .flat_map(move |(index, swapped, src)| {
                 let operand = OperandSearch::new(src);
                 let mut search_from = 0usize;
                 std::iter::from_fn(move || {
                     let pos = operand.find(input.get(search_from..)?)?;
                     let absolute = search_from + pos;
                     search_from = (absolute / stride + 1) * stride;
-                    Some(SpliceSite {
-                        site_id: entry.site_id,
-                        offset: absolute,
-                        replacement: dst.as_slice(),
-                        original_len: src.len(),
+                    Some(SpliceSiteRef {
+                        entry: u32::try_from(index).ok()?,
+                        offset: u32::try_from(absolute).ok()?,
+                        swapped,
                     })
                 })
             })
+    }
+
+    /// The candidate `site` names, when this is the log it was found in.
+    pub fn splice_site(&self, site: SpliceSiteRef) -> Option<SpliceSite<'_>> {
+        let entry = self.entries.get(site.entry as usize)?;
+        let (src, dst) = if site.swapped {
+            (&entry.operand_b, &entry.operand_a)
+        } else {
+            (&entry.operand_a, &entry.operand_b)
+        };
+        Some(SpliceSite {
+            site_id: entry.site_id,
+            offset: site.offset as usize,
+            replacement: dst.as_slice(),
+            original_len: src.len(),
+        })
     }
 }
 
@@ -313,6 +345,16 @@ pub struct SpliceSite<'a> {
     pub offset: usize,
     pub replacement: &'a [u8],
     pub original_len: usize,
+}
+
+/// A [`SpliceSite`] as its place in the log it was found in: the entry, the
+/// operand of it that the input holds (`operand_b` when `swapped`), and the
+/// offset it holds it at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpliceSiteRef {
+    entry: u32,
+    offset: u32,
+    swapped: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

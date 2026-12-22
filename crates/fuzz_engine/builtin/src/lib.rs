@@ -29,7 +29,7 @@ pub use engine_feedback::{
 };
 pub use grammar::Grammar;
 pub use mutator::{
-    MutationInput, MutationKind, MutationResult, MutatorConfig, MutatorSuite,
+    cmplog_splice_sites, MutationInput, MutationKind, MutationResult, MutatorConfig, MutatorSuite,
     OperationSequenceLayout, OperationSequenceLayoutError, OperationStepSpan,
 };
 pub use persistent::{

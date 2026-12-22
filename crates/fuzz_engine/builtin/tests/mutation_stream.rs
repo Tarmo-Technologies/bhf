@@ -8,8 +8,8 @@
 
 use cmplog::{CmpEntry, CmpKind, CmpLog};
 use fuzz_engine_builtin::{
-    Dictionary, Grammar, MutationInput, MutationRng, MutatorConfig, MutatorSuite,
-    OperationSequenceLayout, OperationStepSpan, TypedSpan, TypedValueKind,
+    cmplog_splice_sites, Dictionary, Grammar, MutationInput, MutationRng, MutatorConfig,
+    MutatorSuite, OperationSequenceLayout, OperationStepSpan, TypedSpan, TypedValueKind,
 };
 
 /// FNV-1a over everything a scenario produced.
@@ -197,6 +197,10 @@ enum Suite {
     /// One that remembers nothing ([`MutatorSuite::without_memory`]), as the
     /// fuzz loop's `mutate_from_pool` builds.
     WithoutMemory,
+    /// The same, handed each base's CmpLog splice sites instead of finding
+    /// them on every mutation, as the fuzz loop keeps them with a pool
+    /// entry.
+    WithKeptSites,
     /// One for every mutation, which remembers its recent outputs.
     Remembering,
 }
@@ -239,8 +243,19 @@ fn stream_digest(seed: u64, rounds: usize, suite: Suite) -> u64 {
                     let base_tree = grammar.generate_tree(64, &mut rng);
                     let peer_tree = grammar.generate_tree(64, &mut rng);
                     let mut input = MutationInput::new(base, dictionary).with_peer(peer);
-                    if let Extra::CmpLog(which) = extra {
-                        input = input.with_cmplog(&cmplogs[which]);
+                    let log = match extra {
+                        Extra::CmpLog(which) => Some(&cmplogs[which]),
+                        Extra::Everything => Some(&cmplogs[0]),
+                        _ => None,
+                    };
+                    let sites: Vec<_> = log
+                        .map(|log| cmplog_splice_sites(log, base).collect())
+                        .unwrap_or_default();
+                    if let Some(log) = log {
+                        input = input.with_cmplog(log);
+                        if suite == Suite::WithKeptSites {
+                            input = input.with_cmplog_sites(&sites);
+                        }
                     }
                     if matches!(extra, Extra::TypedSpans | Extra::Everything) {
                         input = input.with_typed_spans(&typed_spans);
@@ -253,9 +268,6 @@ fn stream_digest(seed: u64, rounds: usize, suite: Suite) -> u64 {
                             .with_grammar(&grammar)
                             .with_grammar_trees(base_tree.as_ref(), peer_tree.as_ref());
                     }
-                    if extra == Extra::Everything {
-                        input = input.with_cmplog(&cmplogs[0]);
-                    }
                     digest.word(config_index as u64);
                     digest.word(dictionary_index as u64);
                     digest.word(base_index as u64);
@@ -264,7 +276,9 @@ fn stream_digest(seed: u64, rounds: usize, suite: Suite) -> u64 {
                             Suite::FreshPerMutation => {
                                 MutatorSuite::new(config).mutate(&input, &mut rng)
                             }
-                            Suite::WithoutMemory => forgetful.mutate(&input, &mut rng),
+                            Suite::WithoutMemory | Suite::WithKeptSites => {
+                                forgetful.mutate(&input, &mut rng)
+                            }
                             Suite::Remembering => shared.mutate(&input, &mut rng),
                         };
                         match result {
@@ -304,6 +318,15 @@ fn a_fresh_suite_per_mutation_gives_the_pinned_stream() {
 fn a_suite_without_memory_gives_the_fresh_suite_stream() {
     for (seed, digest) in FORGETFUL_STREAM {
         assert_eq!(stream_digest(seed, 6, Suite::WithoutMemory), digest);
+    }
+}
+
+/// Splice sites found once and handed in give the mutations that finding
+/// them on every mutation gives.
+#[test]
+fn kept_cmplog_sites_give_the_fresh_suite_stream() {
+    for (seed, digest) in FORGETFUL_STREAM {
+        assert_eq!(stream_digest(seed, 6, Suite::WithKeptSites), digest);
     }
 }
 

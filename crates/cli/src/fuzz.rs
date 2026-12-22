@@ -4655,13 +4655,45 @@ const BUCKET_BITS: [u8; 256] = {
     bits
 };
 
-/// How many of a word's eight bytes are not zero. A byte's high bit is set
-/// in the sum when any of its low seven bits is, and no sum carries into the
-/// next byte.
+/// A word with a 1 in each byte that is not zero in `word`. A byte's high
+/// bit is set in the sum when any of its low seven bits is, and no sum
+/// carries into the next byte.
 #[cfg(any(unix, windows))]
-const fn nonzero_bytes(word: u64) -> u32 {
+const fn nonzero_byte_flags(word: u64) -> u64 {
     const LOW_SEVEN: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    ((((word & LOW_SEVEN) + LOW_SEVEN) | word) & !LOW_SEVEN).count_ones()
+    ((((word & LOW_SEVEN) + LOW_SEVEN) | word) & !LOW_SEVEN) >> 7
+}
+
+/// How many words of a coverage map are tested together for a byte that is
+/// set. The maps are mostly empty (an execution sets a few hundred of a
+/// map's 65,536 bytes, and a target's edges are numbered from the map's
+/// start), so most of a scan is this test, which the compiler vectorizes.
+#[cfg(any(unix, windows))]
+const MAP_BLOCK_WORDS: usize = 32;
+
+/// How many of `words`' bytes are not zero.
+#[cfg(any(unix, windows))]
+fn count_nonzero_bytes(words: &[u64]) -> usize {
+    let mut count = 0usize;
+    for block in words.chunks(MAP_BLOCK_WORDS) {
+        if block.iter().fold(0, |any, word| any | word) == 0 {
+            continue;
+        }
+        // Each byte of `set` counts the block's words whose byte in that
+        // place is not zero: at most `MAP_BLOCK_WORDS`, so none overflows.
+        // (A population count per word is slower: the baseline x86-64
+        // target has no instruction for it.)
+        let mut set = 0u64;
+        for word in block {
+            set += nonzero_byte_flags(*word);
+        }
+        count += set
+            .to_ne_bytes()
+            .iter()
+            .map(|n| usize::from(*n))
+            .sum::<usize>();
+    }
+    count
 }
 
 /// Fold one execution's map (`words`, a byte per edge or comparison site)
@@ -4669,21 +4701,20 @@ const fn nonzero_bytes(word: u64) -> u32 {
 /// gives the class of a byte that is not zero as one bit. Returns how many
 /// bytes showed a class new to them.
 ///
-/// An execution sets a few hundred of a map's 65,536 bytes, so the map is
-/// read a word at a time, and sixty-four bytes at once where none is set.
+/// The map is read a word at a time, and [`MAP_BLOCK_WORDS`] words at once
+/// where none has a byte set.
 #[cfg(any(unix, windows))]
 fn fold_new_classes(words: &[u64], seen: &mut [u8], class_bit: impl Fn(u8) -> u8) -> usize {
-    const WORDS_AT_ONCE: usize = 8;
     let mut novel = 0usize;
-    for (chunk_index, chunk) in words.chunks(WORDS_AT_ONCE).enumerate() {
-        if chunk.iter().fold(0, |any, word| any | word) == 0 {
+    for (block_index, block) in words.chunks(MAP_BLOCK_WORDS).enumerate() {
+        if block.iter().fold(0, |any, word| any | word) == 0 {
             continue;
         }
-        for (word_index, word) in chunk.iter().enumerate() {
+        for (word_index, word) in block.iter().enumerate() {
             if *word == 0 {
                 continue;
             }
-            let first_byte = (chunk_index * WORDS_AT_ONCE + word_index) * 8;
+            let first_byte = (block_index * MAP_BLOCK_WORDS + word_index) * 8;
             // In memory order, so a byte's place in the word is its place
             // in the map on either byte order.
             for (offset, byte) in word.to_ne_bytes().into_iter().enumerate() {
@@ -4952,14 +4983,13 @@ impl CoverageTracker {
         Some(tracker)
     }
 
-    /// Number of distinct edges hit so far (set bytes in the bitmap). Counted
-    /// a u64 word at a time, without a branch, so the scan every execution
-    /// pays for vectorizes.
+    /// Number of distinct edges hit so far (set bytes in the bitmap), which
+    /// every execution asks for.
     fn count(&self) -> usize {
         // SAFETY: `self.map` is a valid `self.len`-byte read-only mapping for the
         // tracker's lifetime; `self.len` is a multiple of 8.
         let words = unsafe { std::slice::from_raw_parts(self.map as *const u64, self.len / 8) };
-        words.iter().map(|word| nonzero_bytes(*word) as usize).sum()
+        count_nonzero_bytes(words)
     }
 
     /// Number of edges the just-executed input added. Stateful: updates the
@@ -5171,6 +5201,9 @@ struct PoolEntry {
     /// #400: operand pairs observed while running this entry (driver path only),
     /// `None` until it is first selected for mutation (and on non-driver paths).
     cmplog: Option<cmplog::CmpLog>,
+    /// Where `cmplog`'s operands are in the mutation base, kept from one
+    /// mutation of this entry to the next ([`PoolEntry::keep_splice_sites`]).
+    splice_sites: Option<KeptSpliceSites>,
     /// #400 colorization: a coverage-equivalent variant of `bytes` whose
     /// don't-care positions hold near-unique values, so `cmplog` operands splice
     /// at the offset they were compared instead of every occurrence of a common
@@ -5373,6 +5406,21 @@ impl StabilitySummary {
     }
 }
 
+/// The splice sites of a pool entry's CmpLog in its mutation base, cut to the
+/// length the mutator was last given: the sites depend on that length, which
+/// length control can change.
+struct KeptSpliceSites {
+    base_len: usize,
+    /// `None` for an entry with more sites than are worth keeping
+    /// ([`MAX_KEPT_SPLICE_SITES`]): the mutator finds those each time.
+    sites: Option<Box<[cmplog::SpliceSiteRef]>>,
+}
+
+/// The most splice sites kept with one pool entry (twelve bytes each). An
+/// entry with more has a base full of some operand; nearly every entry has
+/// a few dozen.
+const MAX_KEPT_SPLICE_SITES: usize = 256;
+
 impl PoolEntry {
     fn seed(bytes: Vec<u8>) -> Self {
         Self {
@@ -5380,6 +5428,7 @@ impl PoolEntry {
             energy: 1,
             selections: 0,
             cmplog: None,
+            splice_sites: None,
             colored: None,
             typed_spans: None,
             retired: false,
@@ -5391,6 +5440,41 @@ impl PoolEntry {
     /// raw corpus bytes.
     fn mutation_base(&self) -> &[u8] {
         self.colored.as_deref().unwrap_or(&self.bytes)
+    }
+
+    /// Find where this entry's CmpLog operands are in its mutation base, cut
+    /// to `max_len`, unless they are kept for that length already. A base is
+    /// mutated many times, and the search (every operand, through the whole
+    /// base) was most of what a mutation of a captured base cost.
+    fn keep_splice_sites(&mut self, max_len: usize) {
+        let Some(log) = self.cmplog.as_ref() else {
+            return;
+        };
+        let base = self.mutation_base();
+        let base = &base[..base.len().min(max_len)];
+        if self
+            .splice_sites
+            .as_ref()
+            .is_some_and(|kept| kept.base_len == base.len())
+        {
+            return;
+        }
+        let sites: Vec<cmplog::SpliceSiteRef> = fuzz_engine_builtin::cmplog_splice_sites(log, base)
+            .take(MAX_KEPT_SPLICE_SITES + 1)
+            .collect();
+        self.splice_sites = Some(KeptSpliceSites {
+            base_len: base.len(),
+            sites: (sites.len() <= MAX_KEPT_SPLICE_SITES).then(|| sites.into_boxed_slice()),
+        });
+    }
+
+    /// The sites [`Self::keep_splice_sites`] kept for a base of `base_len`
+    /// bytes, if it kept them.
+    fn kept_splice_sites(&self, base_len: usize) -> Option<&[cmplog::SpliceSiteRef]> {
+        self.splice_sites
+            .as_ref()
+            .filter(|kept| kept.base_len == base_len)
+            .and_then(|kept| kept.sites.as_deref())
     }
 }
 
@@ -6533,6 +6617,9 @@ fn run_builtin_with_progress(
                     }
                 }
             }
+            if let Some(entry) = pool.get_mut(base_index) {
+                entry.keep_splice_sites(effective_max_len);
+            }
             if let (Some(layout), Some(entry)) = (arg_layout.as_ref(), pool.get_mut(base_index)) {
                 if entry.typed_spans.is_none() {
                     entry.typed_spans = Some(typed_spans::arg_layout_typed_spans(
@@ -7161,6 +7248,7 @@ fn run_builtin_with_progress(
                 energy: input_energy,
                 selections: 0,
                 cmplog: None,
+                splice_sites: None,
                 colored: None,
                 typed_spans: None,
                 retired: false,
@@ -10991,12 +11079,22 @@ fn mutate_from_pool(
     {
         mutation_input = mutation_input.with_typed_spans(spans);
     }
-    let cmplog = pool
-        .get(base_index)
-        .and_then(|entry| entry.cmplog.as_ref())
-        .or(global_cmplog);
-    if let Some(log) = cmplog {
-        mutation_input = mutation_input.with_cmplog(log);
+    // The base's own CmpLog, with the splice sites kept for it, else the
+    // run's `--cmplog-log`.
+    match pool.get(base_index) {
+        Some(entry) if entry.cmplog.is_some() => {
+            if let Some(log) = entry.cmplog.as_ref() {
+                mutation_input = mutation_input.with_cmplog(log);
+            }
+            if let Some(sites) = entry.kept_splice_sites(base.len()) {
+                mutation_input = mutation_input.with_cmplog_sites(sites);
+            }
+        }
+        _ => {
+            if let Some(log) = global_cmplog {
+                mutation_input = mutation_input.with_cmplog(log);
+            }
+        }
     }
     if let Some(g) = grammar {
         // #329: the base's and the peer's derivation trees, for the tree
@@ -16732,9 +16830,69 @@ mod resolve_iterations_tests {
 #[cfg(all(test, unix))]
 mod coverage_tracker_tests {
     use super::{
-        count_to_bucket, stack_depth_bucket, CoverageNovelty, CoverageTracker, BHF_COV_BITS,
+        count_nonzero_bytes, count_to_bucket, fold_new_classes, stack_depth_bucket,
+        CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS,
     };
     use std::io::{Seek, SeekFrom, Write};
+
+    /// The map scans read words, and skip blocks of them that are empty.
+    /// Over maps that are empty, sparse, dense and full, they count and fold
+    /// what reading every byte in turn does.
+    #[test]
+    fn the_word_scans_agree_with_a_scan_of_every_byte() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for set_one_in in [0u64, 1, 2, 9, 200, 5000] {
+            let mut seen_by_words = vec![0u8; BHF_COV_BITS];
+            let mut seen_by_bytes = vec![0u8; BHF_COV_BITS];
+            // Several executions' maps over the same history of classes.
+            for _ in 0..4 {
+                let mut map = vec![0u8; BHF_COV_BITS];
+                if set_one_in > 0 {
+                    for byte in map.iter_mut() {
+                        if next() % set_one_in == 0 {
+                            *byte = (next() % 255) as u8 + 1;
+                        }
+                    }
+                }
+                // The last byte of the map and of a block, and the first.
+                map[BHF_COV_BITS - 1] = 255;
+                map[255] = 3;
+                map[0] = 1;
+                let words: Vec<u64> = map
+                    .chunks_exact(8)
+                    .map(|word| u64::from_ne_bytes(word.try_into().unwrap()))
+                    .collect();
+                assert_eq!(
+                    count_nonzero_bytes(&words),
+                    map.iter().filter(|byte| **byte != 0).count(),
+                    "one byte in {set_one_in} set"
+                );
+                let mut novel_by_bytes = 0usize;
+                for (edge, count) in map.iter().enumerate() {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let bit = 1u8 << count_to_bucket(*count);
+                    if seen_by_bytes[edge] & bit == 0 {
+                        seen_by_bytes[edge] |= bit;
+                        novel_by_bytes += 1;
+                    }
+                }
+                let novel = fold_new_classes(&words, &mut seen_by_words, |count| {
+                    BUCKET_BITS[usize::from(count)]
+                });
+                assert_eq!(novel, novel_by_bytes, "one byte in {set_one_in} set");
+                assert_eq!(seen_by_words, seen_by_bytes);
+            }
+        }
+        assert_eq!(count_nonzero_bytes(&[]), 0);
+    }
 
     // Set one bitmap byte (an "edge") the way the driver's coverage runtime would.
     // A write() to the file shares the page cache with the tracker's MAP_SHARED

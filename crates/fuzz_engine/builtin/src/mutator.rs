@@ -431,6 +431,9 @@ pub struct MutationInput<'a> {
     pub typed_spans: &'a [TypedSpan],
     pub operation_sequence: Option<&'a OperationSequenceLayout>,
     pub cmplog: Option<&'a cmplog::CmpLog>,
+    /// [`cmplog_splice_sites`] of `cmplog` in `bytes`, when the caller keeps
+    /// them with the input ([`MutationInput::with_cmplog_sites`]).
+    pub cmplog_sites: Option<&'a [cmplog::SpliceSiteRef]>,
     pub grammar: Option<&'a crate::grammar::Grammar>,
     /// The base's `--grammar` derivation tree, when it has one.
     pub grammar_tree: Option<&'a crate::grammar::Derivation>,
@@ -447,6 +450,7 @@ impl<'a> MutationInput<'a> {
             typed_spans: &[],
             operation_sequence: None,
             cmplog: None,
+            cmplog_sites: None,
             grammar: None,
             grammar_tree: None,
             peer_grammar_tree: None,
@@ -470,6 +474,17 @@ impl<'a> MutationInput<'a> {
 
     pub fn with_cmplog(mut self, cmplog: &'a cmplog::CmpLog) -> Self {
         self.cmplog = Some(cmplog);
+        self.cmplog_sites = None;
+        self
+    }
+
+    /// The splice sites of the CmpLog in these bytes, exactly as
+    /// [`cmplog_splice_sites`] gives them for the two: a caller that mutates
+    /// one input many times finds them once and hands them in, and the
+    /// mutator does not search the input for every operand again. Given
+    /// after [`MutationInput::with_cmplog`].
+    pub fn with_cmplog_sites(mut self, sites: &'a [cmplog::SpliceSiteRef]) -> Self {
+        self.cmplog_sites = Some(sites);
         self
     }
 
@@ -792,7 +807,9 @@ impl MutatorSuite {
             MutationKind::OpSequence => {
                 self.operation_sequence(input.bytes, input.operation_sequence?, rng)
             }
-            MutationKind::CmpLogSplice => self.cmplog_splice(input.bytes, input.cmplog?, rng),
+            MutationKind::CmpLogSplice => {
+                self.cmplog_splice(input.bytes, input.cmplog?, input.cmplog_sites, rng)
+            }
             MutationKind::RepeatToken => self.repeat_token(input.bytes, input.dictionary, rng),
         }?;
 
@@ -912,9 +929,21 @@ impl MutatorSuite {
                 input.bytes.len() < self.config.max_len
                     && !nesting_openers(input.bytes, input.dictionary).is_empty()
             }
-            MutationKind::CmpLogSplice => input
-                .cmplog
-                .is_some_and(|log| cmplog_splice_candidates(log, input.bytes).next().is_some()),
+            MutationKind::CmpLogSplice => {
+                input.cmplog.is_some_and(|log| match input.cmplog_sites {
+                    Some(sites) => {
+                        debug_assert!(
+                            sites
+                                .iter()
+                                .copied()
+                                .eq(cmplog_splice_sites(log, input.bytes)),
+                            "the sites handed in are not this log's in these bytes"
+                        );
+                        !sites.is_empty()
+                    }
+                    None => cmplog_splice_sites(log, input.bytes).next().is_some(),
+                })
+            }
         }
     }
 
@@ -1066,33 +1095,60 @@ impl MutatorSuite {
         &self,
         bytes: &[u8],
         log: &cmplog::CmpLog,
+        kept_sites: Option<&[cmplog::SpliceSiteRef]>,
         rng: &mut MutationRng,
     ) -> Option<Vec<u8>> {
-        let mut candidates: Vec<_> = cmplog_splice_candidates(log, bytes).collect();
-        while !candidates.is_empty() {
-            let index = rng.choose_index(candidates.len())?;
-            let candidate = candidates.swap_remove(index);
-            let new_len = bytes
-                .len()
-                .checked_sub(candidate.original_len)?
-                .checked_add(candidate.replacement.len())?;
-            if new_len > self.config.max_len {
-                continue;
+        // One site is picked, and another only when the pick does not fit:
+        // with the sites kept, the first pick copies none of them.
+        let mut sites: Vec<cmplog::SpliceSiteRef> = match kept_sites {
+            Some(kept) => {
+                let index = rng.choose_index(kept.len())?;
+                if let Some(output) = self.splice_at(bytes, log.splice_site(kept[index])?)? {
+                    return Some(output);
+                }
+                let mut rest = kept.to_vec();
+                rest.swap_remove(index);
+                rest
             }
-            let end = candidate.offset.checked_add(candidate.original_len)?;
-            if end > bytes.len() {
-                continue;
+            None => cmplog_splice_sites(log, bytes).collect(),
+        };
+        while !sites.is_empty() {
+            let index = rng.choose_index(sites.len())?;
+            let site = sites.swap_remove(index);
+            if let Some(output) = self.splice_at(bytes, log.splice_site(site)?)? {
+                return Some(output);
             }
-            if bytes[candidate.offset..end] == candidate.replacement[..] {
-                continue;
-            }
-            let mut output = Vec::with_capacity(new_len);
-            output.extend_from_slice(&bytes[..candidate.offset]);
-            output.extend_from_slice(candidate.replacement);
-            output.extend_from_slice(&bytes[end..]);
-            return Some(output);
         }
         None
+    }
+
+    /// `bytes` with `candidate`'s replacement spliced in: `Some(None)` for a
+    /// candidate to pass over (the result would be longer than `max_len`),
+    /// `None` for one that cannot be a site of `bytes` at all.
+    fn splice_at(
+        &self,
+        bytes: &[u8],
+        candidate: cmplog::SpliceSite<'_>,
+    ) -> Option<Option<Vec<u8>>> {
+        let new_len = bytes
+            .len()
+            .checked_sub(candidate.original_len)?
+            .checked_add(candidate.replacement.len())?;
+        if new_len > self.config.max_len {
+            return Some(None);
+        }
+        let end = candidate.offset.checked_add(candidate.original_len)?;
+        if end > bytes.len() {
+            return Some(None);
+        }
+        if bytes[candidate.offset..end] == candidate.replacement[..] {
+            return Some(None);
+        }
+        let mut output = Vec::with_capacity(new_len);
+        output.extend_from_slice(&bytes[..candidate.offset]);
+        output.extend_from_slice(candidate.replacement);
+        output.extend_from_slice(&bytes[end..]);
+        Some(Some(output))
     }
 
     fn dictionary_insert(
@@ -2385,12 +2441,16 @@ impl NestingOpeners {
 /// to keep only those that (a) sit in-bounds, (b) actually change a
 /// byte, and (c) the operand was found in the input. Used both by
 /// `kind_available` and `cmplog_splice` so the availability gate and
-/// the mutation see the same set.
-fn cmplog_splice_candidates<'a>(
+/// the mutation see the same set, and by a caller that keeps them with the
+/// input ([`MutationInput::with_cmplog_sites`]).
+pub fn cmplog_splice_sites<'a>(
     log: &'a cmplog::CmpLog,
     bytes: &'a [u8],
-) -> impl Iterator<Item = cmplog::SpliceSite<'a>> + 'a {
-    log.splice_sites(bytes).filter(|candidate| {
+) -> impl Iterator<Item = cmplog::SpliceSiteRef> + 'a {
+    log.splice_site_refs(bytes).filter(|site| {
+        let Some(candidate) = log.splice_site(*site) else {
+            return false;
+        };
         let Some(end) = candidate.offset.checked_add(candidate.original_len) else {
             return false;
         };
