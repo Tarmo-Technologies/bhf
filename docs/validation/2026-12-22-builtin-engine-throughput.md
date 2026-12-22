@@ -100,7 +100,8 @@ A sweep's time is the compiler's: on a six-target sweep of libyaml (`--max-targe
 - Five `replay_cli` tests failed on this host before any change, for the same reason. One was a fault in bhf, fixed in `595d134f`: a replay under firejail ran without the runtrace shim, because firejail takes `LD_PRELOAD` out of the environment and `bhf replay` did not pass it on as `bhf fuzz` does. The other four assumed no sandbox (the signal that killed a harness, a process id the harness wrote) and now ask for none. All 67 pass.
 - The lanes' own tests (`auto_python_lane`, `auto_ruby_lane`, `auto_perl_lane`, `auto_php_lane`, `auto_php_coverage`, `auto_lua_lane`, `auto_lua_hook`, `auto_lua_methods`, `auto_coverage_scope`, `auto_ada_coverage`, `replay_cli`, `binary_fuzz_cli`) pass with the later commits, and the lists above were run again on them.
 - The four gates of `benchmarks/engine-comparison/run.py` (`--case all --engines builtin --trials 5 --budget 8`): five of five solved for each, before and after, at a median of 0.25 to 0.28 s.
-- `cargo check --target x86_64-pc-windows-gnu -p bhf --lib` passes.
+- The tests only the nightly runs, on the last commit: the three cold-solve discriminators of `redqueen_cmplog`, the `engine_parity` cold-solve sweep (magic byte, constant gate and length field, each solved), the `fuzz_crash_throughput` benchmark and the Lua hook's timing test pass.
+- `cargo clippy --workspace --all-targets` has no warning, and `cargo check --target x86_64-pc-windows-gnu -p bhf --lib` passes.
 
 ## Measured and not changed
 
