@@ -5411,15 +5411,43 @@ impl StabilitySummary {
 /// length control can change.
 struct KeptSpliceSites {
     base_len: usize,
-    /// `None` for an entry with more sites than are worth keeping
-    /// ([`MAX_KEPT_SPLICE_SITES`]): the mutator finds those each time.
+    /// `None` for an entry whose sites are not kept (it has more than
+    /// [`MAX_KEPT_SPLICE_SITES`], or the pool's [`SpliceSiteBudget`] is
+    /// spent): the mutator finds those each time.
     sites: Option<Box<[cmplog::SpliceSiteRef]>>,
 }
 
-/// The most splice sites kept with one pool entry (twelve bytes each). An
-/// entry with more has a base full of some operand; nearly every entry has
-/// a few dozen.
-const MAX_KEPT_SPLICE_SITES: usize = 256;
+/// The most splice sites kept with one pool entry (eight bytes each). A text
+/// input compared a byte at a time has an operand at most of its offsets, and
+/// up to 33 sites for each: thousands, where a binary input has a few dozen.
+const MAX_KEPT_SPLICE_SITES: usize = 8192;
+
+/// The most splice sites kept over the whole pool: 32 MiB of them. The pool
+/// can hold hundreds of thousands of entries, and the sites are not part of
+/// its byte budget.
+const MAX_POOL_SPLICE_SITES: usize = (32 << 20) / std::mem::size_of::<cmplog::SpliceSiteRef>();
+
+/// How many splice sites the pool's entries keep between them, against
+/// [`MAX_POOL_SPLICE_SITES`].
+#[derive(Default)]
+struct SpliceSiteBudget {
+    kept: usize,
+}
+
+impl SpliceSiteBudget {
+    /// Take room for `sites` more; `false` when the budget cannot hold them.
+    fn take(&mut self, sites: usize) -> bool {
+        if self.kept.saturating_add(sites) > MAX_POOL_SPLICE_SITES {
+            return false;
+        }
+        self.kept += sites;
+        true
+    }
+
+    fn give_back(&mut self, sites: usize) {
+        self.kept = self.kept.saturating_sub(sites);
+    }
+}
 
 impl PoolEntry {
     fn seed(bytes: Vec<u8>) -> Self {
@@ -5446,7 +5474,7 @@ impl PoolEntry {
     /// to `max_len`, unless they are kept for that length already. A base is
     /// mutated many times, and the search (every operand, through the whole
     /// base) was most of what a mutation of a captured base cost.
-    fn keep_splice_sites(&mut self, max_len: usize) {
+    fn keep_splice_sites(&mut self, max_len: usize, budget: &mut SpliceSiteBudget) {
         let Some(log) = self.cmplog.as_ref() else {
             return;
         };
@@ -5462,9 +5490,15 @@ impl PoolEntry {
         let sites: Vec<cmplog::SpliceSiteRef> = fuzz_engine_builtin::cmplog_splice_sites(log, base)
             .take(MAX_KEPT_SPLICE_SITES + 1)
             .collect();
+        let base_len = base.len();
+        // The sites kept for another length go first.
+        if let Some(sites) = self.splice_sites.take().and_then(|kept| kept.sites) {
+            budget.give_back(sites.len());
+        }
+        let keep = sites.len() <= MAX_KEPT_SPLICE_SITES && budget.take(sites.len());
         self.splice_sites = Some(KeptSpliceSites {
-            base_len: base.len(),
-            sites: (sites.len() <= MAX_KEPT_SPLICE_SITES).then(|| sites.into_boxed_slice()),
+            base_len,
+            sites: keep.then(|| sites.into_boxed_slice()),
         });
     }
 
@@ -5878,6 +5912,7 @@ fn run_builtin_with_progress(
         .collect();
     let mut pool_bytes: usize = pool.iter().map(|entry| entry.bytes.len()).sum();
     let mut pool_weights = PoolWeights::of(&pool);
+    let mut splice_site_budget = SpliceSiteBudget::default();
     // What each pool entry descends from, kept beside the queue.
     let mut lineage = crate::fuzz_lineage::QueueLineage::start(
         &prepared.work_dir,
@@ -6618,7 +6653,7 @@ fn run_builtin_with_progress(
                 }
             }
             if let Some(entry) = pool.get_mut(base_index) {
-                entry.keep_splice_sites(effective_max_len);
+                entry.keep_splice_sites(effective_max_len, &mut splice_site_budget);
             }
             if let (Some(layout), Some(entry)) = (arg_layout.as_ref(), pool.get_mut(base_index)) {
                 if entry.typed_spans.is_none() {
@@ -16865,8 +16900,10 @@ mod coverage_tracker_tests {
                 map[255] = 3;
                 map[0] = 1;
                 let words: Vec<u64> = map
-                    .chunks_exact(8)
-                    .map(|word| u64::from_ne_bytes(word.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|word| u64::from_ne_bytes(*word))
                     .collect();
                 assert_eq!(
                     count_nonzero_bytes(&words),

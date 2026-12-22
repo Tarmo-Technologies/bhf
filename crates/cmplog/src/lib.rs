@@ -286,19 +286,15 @@ impl CmpLog {
                     let pos = operand.find(input.get(search_from..)?)?;
                     let absolute = search_from + pos;
                     search_from = (absolute / stride + 1) * stride;
-                    Some(SpliceSiteRef {
-                        entry: u32::try_from(index).ok()?,
-                        offset: u32::try_from(absolute).ok()?,
-                        swapped,
-                    })
+                    SpliceSiteRef::new(index, swapped, absolute)
                 })
             })
     }
 
     /// The candidate `site` names, when this is the log it was found in.
     pub fn splice_site(&self, site: SpliceSiteRef) -> Option<SpliceSite<'_>> {
-        let entry = self.entries.get(site.entry as usize)?;
-        let (src, dst) = if site.swapped {
+        let entry = self.entries.get(site.entry())?;
+        let (src, dst) = if site.swapped() {
             (&entry.operand_b, &entry.operand_a)
         } else {
             (&entry.operand_a, &entry.operand_b)
@@ -350,11 +346,36 @@ pub struct SpliceSite<'a> {
 /// A [`SpliceSite`] as its place in the log it was found in: the entry, the
 /// operand of it that the input holds (`operand_b` when `swapped`), and the
 /// offset it holds it at.
+///
+/// Eight bytes, so that the sites of an input mutated many times can be kept
+/// with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpliceSiteRef {
-    entry: u32,
+    /// The entry's index, shifted up one bit, and `swapped` in the low bit.
+    entry_and_side: u32,
     offset: u32,
-    swapped: bool,
+}
+
+impl SpliceSiteRef {
+    /// `None` for an entry index or an offset too large to hold, which no
+    /// log or input bhf reads reaches.
+    fn new(entry: usize, swapped: bool, offset: usize) -> Option<Self> {
+        let entry = u32::try_from(entry)
+            .ok()
+            .filter(|entry| *entry <= u32::MAX >> 1)?;
+        Some(Self {
+            entry_and_side: entry << 1 | u32::from(swapped),
+            offset: u32::try_from(offset).ok()?,
+        })
+    }
+
+    fn entry(self) -> usize {
+        (self.entry_and_side >> 1) as usize
+    }
+
+    fn swapped(self) -> bool {
+        self.entry_and_side & 1 == 1
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
