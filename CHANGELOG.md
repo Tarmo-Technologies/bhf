@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+### Fixed
+- The container images install from the 20261222T000000Z Ubuntu archive snapshot (#468). The 20261120T000000Z snapshot's glibc, binutils, GCC, git, Python 3.12, expat and other packages have fixed vulnerabilities that the release's image scan blocks on; the new snapshot carries the fixed versions.
+
 ## 0.6.0 - 2026-12-22
 
 ### Changed
