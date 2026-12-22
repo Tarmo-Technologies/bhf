@@ -1441,30 +1441,52 @@ impl CoverageRunSummary {
 /// Read the bhf driver's edge-coverage bitmap (one byte per hit edge) from the
 /// path in `BHF_COV_SHM`, counting distinct edges. The bitmap is MAP_SHARED so
 /// it accumulates across every per-spawn child and within a persistent process.
-/// Parse the driver's value-profile token log written at `path`
-/// (`[u32 cursor][ {u8 len}{len bytes} ... ]`, native-endian cursor), returning
-/// the mined comparison-operand tokens for the mutator dictionary (#398).
-fn read_vp_tokens(path: &Path) -> Vec<Vec<u8>> {
-    let Ok((bytes, _)) = read_seed_file_prefix(path, BHF_VP_BYTES) else {
-        return Vec::new();
-    };
-    if bytes.len() < 4 {
-        return Vec::new();
+/// The driver's value-profile token log
+/// (`[u32 cursor][ {u8 len}{len bytes} ... ]`, native-endian cursor): the
+/// comparison operands it mined for the mutator dictionary (#398).
+///
+/// The log is read from where the last read ended. The driver only appends
+/// to it, and the loop asks every 2,048 executions: reading every token again
+/// each time, to find that the dictionary has them all, cost more than a
+/// percent of a fast campaign.
+struct VpTokenLog {
+    path: PathBuf,
+    /// The offset in the log's tokens the last read stopped at.
+    read_to: usize,
+}
+
+impl VpTokenLog {
+    fn new(path: PathBuf) -> Self {
+        Self { path, read_to: 0 }
     }
-    let cursor = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let end = (4 + cursor).min(bytes.len());
-    let mut out = Vec::new();
-    let mut i = 4usize;
-    while i < end {
-        let len = bytes[i] as usize;
-        i += 1;
-        if len == 0 || len > 8 || i + len > end {
-            break;
+
+    /// The tokens the driver logged since the last call.
+    fn new_tokens(&mut self) -> Vec<Vec<u8>> {
+        let Ok((bytes, _)) = read_seed_file_prefix(&self.path, BHF_VP_BYTES) else {
+            return Vec::new();
+        };
+        if bytes.len() < 4 {
+            return Vec::new();
         }
-        out.push(bytes[i..i + len].to_vec());
-        i += len;
+        let cursor = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if cursor < self.read_to {
+            // A log made anew: read it from its start.
+            self.read_to = 0;
+        }
+        let end = (4 + cursor).min(bytes.len());
+        let mut out = Vec::new();
+        let mut i = 4 + self.read_to;
+        while i < end {
+            let len = bytes[i] as usize;
+            if len == 0 || len > 8 || i + 1 + len > end {
+                break;
+            }
+            out.push(bytes[i + 1..i + 1 + len].to_vec());
+            i += 1 + len;
+        }
+        self.read_to = i - 4;
+        out
     }
-    out
 }
 
 fn coverage_from_env(extra_env: &[(String, String)], harness: &Path) -> CoverageRunSummary {
@@ -5371,8 +5393,12 @@ struct PoolEntry {
     /// don't-care positions hold near-unique values, so `cmplog` operands splice
     /// at the offset they were compared instead of every occurrence of a common
     /// byte. `None` until captured, and where colorization changed no byte;
-    /// mutation draws from it when present.
-    colored: Option<Vec<u8>>,
+    /// mutation draws from it when present. Colorization changes none but
+    /// the first [`MAX_COLORIZE_PROBES`] bytes, so only those are kept: the
+    /// variant is this head and then the rest of `bytes`
+    /// ([`PoolEntry::mutation_base`]). A whole second copy of every base
+    /// doubled the pool's memory, outside its byte budget.
+    colored_head: Option<Box<[u8]>>,
     /// The spans of the mutation base's decoded scalar arguments (#299),
     /// from the harness's `arg-layout.json`; `None` until first selected.
     typed_spans: Option<Vec<fuzz_engine_builtin::TypedSpan>>,
@@ -5620,17 +5646,37 @@ impl PoolEntry {
             selections: 0,
             cmplog: None,
             splice_sites: None,
-            colored: None,
+            colored_head: None,
             typed_spans: None,
             retired: false,
             tree: None,
         }
     }
 
-    /// The bytes to mutate from: the colorized variant once captured, else the
-    /// raw corpus bytes.
-    fn mutation_base(&self) -> &[u8] {
-        self.colored.as_deref().unwrap_or(&self.bytes)
+    /// The bytes to mutate from: the colorized variant once captured, put
+    /// together in `scratch`, else the raw corpus bytes.
+    fn mutation_base<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        match self.colored_head.as_deref() {
+            None => &self.bytes,
+            Some(head) => {
+                scratch.clear();
+                scratch.extend_from_slice(head);
+                scratch.extend_from_slice(&self.bytes[head.len().min(self.bytes.len())..]);
+                scratch
+            }
+        }
+    }
+
+    /// Keep the colorized variant of this entry's bytes, when colorization
+    /// changed any: the head of it that can differ from them.
+    fn keep_colored(&mut self, colored: Option<Vec<u8>>) {
+        self.colored_head = colored
+            .filter(|colored| colored.len() == self.bytes.len())
+            .map(|colored| {
+                let head = colored.len().min(MAX_COLORIZE_PROBES);
+                debug_assert_eq!(colored[head..], self.bytes[head..]);
+                colored[..head].into()
+            });
     }
 
     /// Find where this entry's CmpLog operands are in its mutation base, cut
@@ -5641,7 +5687,8 @@ impl PoolEntry {
         let Some(log) = self.cmplog.as_ref() else {
             return;
         };
-        let base = self.mutation_base();
+        let mut scratch = Vec::new();
+        let base = self.mutation_base(&mut scratch);
         let base = &base[..base.len().min(max_len)];
         if self
             .splice_sites
@@ -6068,6 +6115,7 @@ fn run_builtin_with_progress(
     let mut pool_bytes: usize = pool.iter().map(|entry| entry.bytes.len()).sum();
     let mut pool_weights = PoolWeights::of(&pool);
     let mut splice_site_budget = SpliceSiteBudget::default();
+    let mut mutation_scratch = MutationScratch::default();
     // What each pool entry descends from, kept beside the queue.
     let mut lineage = crate::fuzz_lineage::QueueLineage::start(
         &prepared.work_dir,
@@ -6105,11 +6153,11 @@ fn run_builtin_with_progress(
     // during the run; fold newly seen tokens into the dictionary on a cadence so a
     // later input can splice the magic byte and reach gated code. Track membership
     // so re-merges stay cheap; `None` path for harnesses without the driver runtime.
-    let vp_path = prepared
+    let mut vp_log = prepared
         .extra_env
         .iter()
         .find(|(k, _)| k == "BHF_VP_SHM")
-        .map(|(_, v)| PathBuf::from(v));
+        .map(|(_, v)| VpTokenLog::new(PathBuf::from(v)));
     let mut dictionary_token_set: HashSet<Vec<u8>> = dictionary_tokens.iter().cloned().collect();
     let mut dictionary = Dictionary::from_tokens(dictionary_tokens.clone());
     // Op-program geometry for a sequence harness, if this is one. Present only
@@ -6803,7 +6851,7 @@ fn run_builtin_with_progress(
                     };
                     if let Some(entry) = pool.get_mut(base_index) {
                         entry.cmplog = Some(log);
-                        entry.colored = colored;
+                        entry.keep_colored(colored);
                     }
                 }
             }
@@ -6812,16 +6860,19 @@ fn run_builtin_with_progress(
             }
             if let (Some(layout), Some(entry)) = (arg_layout.as_ref(), pool.get_mut(base_index)) {
                 if entry.typed_spans.is_none() {
-                    entry.typed_spans = Some(typed_spans::arg_layout_typed_spans(
+                    let spans = typed_spans::arg_layout_typed_spans(
                         layout,
-                        entry.mutation_base(),
-                    ));
+                        entry.mutation_base(&mut mutation_scratch.base),
+                    );
+                    entry.typed_spans = Some(spans);
                 }
             }
             // One child in four is an extension stage's, when the extension
             // has one (#314, #373).
             let from_extension = extension_stage.as_mut().and_then(|stage| {
-                let base = pool.get(base_index).map(PoolEntry::mutation_base)?;
+                let base = pool
+                    .get(base_index)?
+                    .mutation_base(&mut mutation_scratch.base);
                 stage.child(base, &mut rng)
             });
             if let Some(bytes) = from_extension {
@@ -6846,6 +6897,7 @@ fn run_builtin_with_progress(
                             grammar.as_ref(),
                             mutator_config(prepared.structured_inputs, effective_max_len),
                             sequence_geometry,
+                            &mut mutation_scratch,
                             rng,
                         );
                         made_from = Some((parents, tree));
@@ -6871,6 +6923,7 @@ fn run_builtin_with_progress(
                     grammar.as_ref(),
                     mutator_config(prepared.structured_inputs, effective_max_len),
                     sequence_geometry,
+                    &mut mutation_scratch,
                     &mut rng,
                 );
                 parents = made_from;
@@ -7096,11 +7149,12 @@ fn run_builtin_with_progress(
         let input_new_coverage = input_novelty.made_progress();
         // Fold newly-mined value-profile operands into the dictionary every 2048
         // execs so the mutator can splice magic bytes it just observed (#398).
-        if let Some(vp) = &vp_path {
+        if let Some(vp) = vp_log.as_mut() {
             if executions.is_multiple_of(2048) {
                 let mut added = false;
-                for token in read_vp_tokens(vp) {
-                    if dictionary_token_set.insert(token.clone()) {
+                for token in vp.new_tokens() {
+                    if !dictionary_token_set.contains(&token) {
+                        dictionary_token_set.insert(token.clone());
                         dictionary_tokens.push(token);
                         added = true;
                     }
@@ -7439,7 +7493,7 @@ fn run_builtin_with_progress(
                 selections: 0,
                 cmplog: None,
                 splice_sites: None,
-                colored: None,
+                colored_head: None,
                 typed_spans: None,
                 retired: false,
                 tree,
@@ -11247,6 +11301,14 @@ pub(crate) fn expand_sequence_portfolio_seeds(harness_dir: &Path, seeds: &mut Ve
     }
 }
 
+/// Where a mutation puts a colorized base and peer together
+/// ([`PoolEntry::mutation_base`]), kept from one mutation to the next.
+#[derive(Default)]
+struct MutationScratch {
+    base: Vec<u8>,
+    peer: Vec<u8>,
+}
+
 /// Build one mutated child from pool entry `base_index`. Prefers that entry's
 /// per-input RedQueen cmplog (#400) so `CmpLogSplice` injects the operands it
 /// observed at the offsets they were compared; falls back to the global
@@ -11262,6 +11324,7 @@ fn mutate_from_pool(
     grammar: Option<&Grammar>,
     config: MutatorConfig,
     sequence: Option<SequenceGeometry>,
+    scratch: &mut MutationScratch,
     rng: &mut MutationRng,
 ) -> (
     Vec<u8>,
@@ -11272,13 +11335,13 @@ fn mutate_from_pool(
     let suite = MutatorSuite::without_memory(config);
     let full_base = pool
         .get(base_index)
-        .map(PoolEntry::mutation_base)
+        .map(|entry| entry.mutation_base(&mut scratch.base))
         .unwrap_or(&[]);
     let base = &full_base[..full_base.len().min(config.max_len)];
     let peer_index = splice_peer(pool, base_index);
     let full_peer = pool
         .get(peer_index)
-        .map(PoolEntry::mutation_base)
+        .map(|entry| entry.mutation_base(&mut scratch.peer))
         .unwrap_or(&[]);
     let peer = &full_peer[..full_peer.len().min(config.max_len)];
     let mut mutation_input = MutationInput::new(base, dictionary).with_peer(peer);
@@ -16649,6 +16712,32 @@ mod entropic_tests {
     };
     use fuzz_engine_builtin::MutationRng;
 
+    /// A pool entry keeps the head of its colorized variant, the only part
+    /// colorization can change, and its mutation base is that head and then
+    /// the rest of its bytes: the variant, without a second copy of them.
+    #[test]
+    fn a_colorized_base_is_its_kept_head_and_the_rest_of_the_bytes() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        let mut colored = bytes.clone();
+        colored[0] = 0xee;
+        colored[63] = 0xdd;
+        let mut entry = PoolEntry::seed(bytes.clone());
+        let mut scratch = vec![1, 2, 3];
+        assert_eq!(entry.mutation_base(&mut scratch), bytes.as_slice());
+
+        entry.keep_colored(Some(colored.clone()));
+        assert_eq!(entry.colored_head.as_deref().map(<[u8]>::len), Some(64));
+        assert_eq!(entry.mutation_base(&mut scratch), colored.as_slice());
+        assert_eq!(entry.bytes, bytes, "the corpus bytes are as they were");
+
+        // An input shorter than the head, and one colorization left alone.
+        let mut short = PoolEntry::seed(vec![7, 8, 9, 10, 11]);
+        short.keep_colored(Some(vec![7, 0xaa, 9, 10, 11]));
+        assert_eq!(short.mutation_base(&mut scratch), [7, 0xaa, 9, 10, 11]);
+        short.keep_colored(None);
+        assert_eq!(short.mutation_base(&mut scratch), [7, 8, 9, 10, 11]);
+    }
+
     /// The loop picks its bases through [`PoolWeights`]. Over a pool that
     /// grows, is picked from and has entries retired, as the loop's does,
     /// every pick is the index the pick over the whole pool gives, and the
@@ -16836,6 +16925,7 @@ mod grammar_tree_tests {
                     Some(&grammar),
                     config,
                     None,
+                    &mut super::MutationScratch::default(),
                     rng,
                 );
                 if let Some(tree) = tree {
@@ -16886,7 +16976,21 @@ mod typed_span_tests {
         };
         let mut rng = MutationRng::new(299);
         (0..4000)
-            .map(|_| mutate_from_pool(&pool, 0, &dictionary, None, None, config, None, &mut rng).0)
+            .map(|_| {
+                let mut scratch = super::MutationScratch::default();
+                mutate_from_pool(
+                    &pool,
+                    0,
+                    &dictionary,
+                    None,
+                    None,
+                    config,
+                    None,
+                    &mut scratch,
+                    &mut rng,
+                )
+                .0
+            })
             .collect()
     }
 
@@ -16996,8 +17100,8 @@ mod calibration_tests {
 
 #[cfg(test)]
 mod vp_tokens_tests {
-    use super::read_vp_tokens;
-    use std::io::Write;
+    use super::VpTokenLog;
+    use std::io::{Seek, Write};
 
     #[test]
     fn parses_driver_value_profile_log() {
@@ -17016,21 +17120,40 @@ mod vp_tokens_tests {
         f.write_all(&[0u8; 64]).unwrap();
         drop(f);
 
-        let tokens = read_vp_tokens(&path);
+        let mut log = VpTokenLog::new(path.clone());
         assert_eq!(
-            tokens,
+            log.new_tokens(),
             vec![
                 b"{".to_vec(),
                 b"true".to_vec(),
                 vec![0x50, 0x4b, 0x03, 0x04],
             ]
         );
+        // Read again, the log has nothing new; a token the driver appends
+        // (its bytes, then the cursor) is the next read's.
+        assert!(log.new_tokens().is_empty());
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start(4 + body.len() as u64))
+            .unwrap();
+        f.write_all(&[2, b'n', b'o']).unwrap();
+        f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        f.write_all(&(body.len() as u32 + 3).to_ne_bytes()).unwrap();
+        drop(f);
+        assert_eq!(log.new_tokens(), vec![b"no".to_vec()]);
+        assert!(log.new_tokens().is_empty());
+        // A log made anew (a shorter cursor) is read from its start.
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&2u32.to_ne_bytes()).unwrap();
+        f.write_all(&[1, b'x', 0, 0, 0, 0]).unwrap();
+        drop(f);
+        assert_eq!(log.new_tokens(), vec![b"x".to_vec()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_or_empty_log_yields_no_tokens() {
-        assert!(read_vp_tokens(std::path::Path::new("/nonexistent/vp.shm")).is_empty());
+        let mut log = VpTokenLog::new(std::path::PathBuf::from("/nonexistent/vp.shm"));
+        assert!(log.new_tokens().is_empty());
     }
 }
 
