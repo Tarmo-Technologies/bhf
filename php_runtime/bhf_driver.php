@@ -30,24 +30,42 @@ function bhf_fnv(string $s, int $line): int {
     return $h & COV_MASK;
 }
 
-function bhf_fold_coverage(): void {
-    global $cov, $cov_prefix, $covered, $have_pcov;
-    if (!$have_pcov) return;
-    $data = \pcov\collect();
+// The map index of each line that has run, by file: a line is hashed, and
+// noted as covered, the first time it runs, not after every input (hashing the
+// path of every line that ran was most of what an execution cost). `false` for
+// a file outside the traced prefix.
+$cov_files = [];
+
+// Fold what pcov collected for one input (file => line => hits) into the map.
+function bhf_fold_lines(array $data): void {
+    global $cov, $cov_prefix, $cov_files, $covered;
     foreach ($data as $file => $lines) {
-        if ($cov_prefix !== '' && strncmp($file, $cov_prefix, strlen($cov_prefix)) !== 0) {
-            continue;
+        if (!isset($cov_files[$file])) {
+            $cov_files[$file] =
+                ($cov_prefix !== '' && strncmp($file, $cov_prefix, strlen($cov_prefix)) !== 0)
+                ? false : [];
         }
+        if ($cov_files[$file] === false) continue;
         foreach ($lines as $line => $hit) {
             // pcov lists every executable line of a loaded file, -1 for one that
             // did not run; only a line that ran is coverage.
             if ($hit <= 0) continue;
-            $covered["$file:$line"] = true;
-            $idx = bhf_fnv($file, (int)$line);
+            $idx = $cov_files[$file][$line] ?? null;
+            if ($idx === null) {
+                $idx = bhf_fnv($file, (int)$line);
+                $cov_files[$file][$line] = $idx;
+                $covered["$file:$line"] = true;
+            }
             $v = ord($cov[$idx]);
             if ($v < 0xFF) $cov[$idx] = chr($v + 1);
         }
     }
+}
+
+function bhf_fold_coverage(): void {
+    global $have_pcov;
+    if (!$have_pcov) return;
+    bhf_fold_lines(\pcov\collect());
     \pcov\clear();
 }
 

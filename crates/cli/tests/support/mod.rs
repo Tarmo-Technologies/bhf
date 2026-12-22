@@ -339,3 +339,52 @@ fn cxx_compiles_std_headers(compiler: &str, src: &Path) -> bool {
             .unwrap_or(false)
     })
 }
+
+/// The block id the Ruby, Perl and PHP coverage agents give a line: FNV-1a
+/// (32 bits) over the file's path and the line's low two bytes, folded to the
+/// map's 16 bits. What the agents' tests check the agents against.
+pub fn line_block_fnv32(path: &str, line: u32) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    let line_bytes = [(line & 0xff) as u8, ((line >> 8) & 0xff) as u8];
+    for byte in path.bytes().chain(line_bytes) {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    (hash & 0xffff) as usize
+}
+
+/// The edge map of one input's line events, in order: each line an edge from
+/// the line before it (`(prev ^ block)`, `prev = block >> 1`, from 0), a count
+/// that stays at 255.
+pub fn edge_map_of_lines(blocks: impl IntoIterator<Item = usize>) -> Vec<u8> {
+    let mut map = vec![0u8; 1 << 16];
+    let mut prev = 0usize;
+    for block in blocks {
+        let index = (prev ^ block) & 0xffff;
+        map[index] = map[index].saturating_add(1);
+        prev = block >> 1;
+    }
+    map
+}
+
+/// The indexes at which two coverage maps differ, the first few of them.
+pub fn map_differences(recorded: &[u8], expected: &[u8]) -> Vec<(usize, u8, u8)> {
+    assert_eq!(recorded.len(), expected.len(), "the maps' sizes");
+    recorded
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .filter(|(_, (got, want))| got != want)
+        .map(|(index, (got, want))| (index, *got, *want))
+        .take(8)
+        .collect()
+}
+
+/// A covered-line sidecar's lines, as a sorted set.
+pub fn covered_lines(path: &Path) -> std::collections::BTreeSet<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}

@@ -30,16 +30,35 @@ def bhf_fnv(str, line)
   h & COV_MASK
 end
 
-COV_TP = TracePoint.new(:line) do |tp|
-  path = tp.path
-  next if !$cov_prefix.empty? && !path.start_with?($cov_prefix)
-  $covered["#{path}:#{tp.lineno}"] = true
-  block = bhf_fnv(path, tp.lineno)
+# The block id of each line that has run, by file: a line is hashed, and noted
+# as covered, the first time it runs, not on every line event (a loop over the
+# input's bytes is a line event or more a byte, and hashing the path each time
+# was most of what an execution cost). `false` for a file outside the traced
+# prefix.
+$cov_files = {}
+
+def bhf_file_lines(path)
+  $cov_files[path] = !$cov_prefix.empty? && !path.start_with?($cov_prefix) ? false : {}
+end
+
+# One line event of `path`: the edge from the line before it.
+def bhf_record_line(path, lineno)
+  lines = $cov_files[path]
+  lines = bhf_file_lines(path) if lines.nil?
+  return unless lines
+
+  block = lines[lineno]
+  if block.nil?
+    block = lines[lineno] = bhf_fnv(path, lineno)
+    $covered["#{path}:#{lineno}"] = true
+  end
   idx = ($cov_prev ^ block) & COV_MASK
   v = $cov_map.getbyte(idx)
   $cov_map.setbyte(idx, v + 1) if v < 0xFF
-  $cov_prev = (block >> 1) & COV_MASK
+  $cov_prev = block >> 1
 end
+
+COV_TP = TracePoint.new(:line) { |tp| bhf_record_line(tp.path, tp.lineno) }
 
 def bhf_reset_prev
   $cov_prev = 0

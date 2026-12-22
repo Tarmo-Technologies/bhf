@@ -17,16 +17,27 @@ sub _fnv {
     $h = (($h ^ (($line >> 8) & 0xFF)) * 0x01000193) & 0xFFFFFFFF;
     return $h & $MASK;
 }
+# The block id of each line that has run, by file: a line is hashed, and noted
+# as covered, the first time it runs, not at every statement (a loop over the
+# input's bytes is a statement or more a byte, and hashing the path each time
+# was most of what an execution cost). 0 for a file outside the traced prefix.
+my %files;
 sub record {
     my ($file, $line) = @_;
-    return if length($prefix) && index($file, $prefix) != 0;
-    $covered{"$file:$line"} = 1;
-    my $block = _fnv($file, $line);
+    my $lines = $files{$file};
+    if (!defined $lines) {
+        $lines = $files{$file} = (length($prefix) && index($file, $prefix) != 0) ? 0 : {};
+    }
+    return if !$lines;
+    my $block = $lines->{$line};
+    if (!defined $block) {
+        $block = $lines->{$line} = _fnv($file, $line);
+        $covered{"$file:$line"} = 1;
+    }
     my $idx = ($prev ^ $block) & $MASK;
-    my $v = ord(substr($map, $idx, 1));
-    $v++ if $v != 0xFF;
-    substr($map, $idx, 1) = chr($v);
-    $prev = ($block >> 1) & $MASK;
+    my $v = vec($map, $idx, 8);
+    vec($map, $idx, 8) = $v + 1 if $v != 0xFF;
+    $prev = $block >> 1;
 }
 sub reset_prev { $prev = 0; }
 sub dump_covered_lines {

@@ -114,3 +114,95 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
             .any(|c| c.as_u64() == Some(cwe))
     })
 }
+
+/// The agent's map is the lines pcov reports as run, one block a line by the
+/// hash the lanes share: a line that did not run (pcov's -1) is none, a count
+/// stays at 255, a file outside the traced prefix gives nothing, and each line
+/// is listed as covered once. The process runs one input, so its lines join
+/// the list that was there.
+#[test]
+fn the_coverage_agent_folds_the_lines_pcov_reports() {
+    if !have_php() {
+        eprintln!("skipping: no php");
+        return;
+    }
+    let dir = TestDir::new("php-coverage-agent");
+    let root = dir.path();
+    // What pcov collects after an input: file => line => hits.
+    let fold = serde_json::json!({
+        "/t/in/target.php": {"3": 1, "4": -1, "5": 2, "300": 1, "9": 0},
+        "/t/vendor/dep.php": {"3": 1, "8": 4},
+        "/t/in/other.php": {"3": 1},
+    });
+    let later = serde_json::json!({"/t/in/target.php": {"4": 1}});
+    let mut folds = vec![fold; 300];
+    folds.push(later);
+    let folds_path = root.join("folds.json");
+    std::fs::write(&folds_path, serde_json::to_vec(&folds).unwrap()).unwrap();
+    let harness = root.join("harness.php");
+    std::fs::write(
+        &harness,
+        "<?php\n\
+         return function (string $data): void {\n\
+         \x20   $folds = json_decode(file_get_contents(getenv('BHF_TEST_FOLDS')), true);\n\
+         \x20   foreach ($folds as $fold) {\n\
+         \x20       bhf_fold_lines($fold);\n\
+         \x20   }\n\
+         };\n",
+    )
+    .unwrap();
+    let input = root.join("input.bin");
+    std::fs::write(&input, b"x").unwrap();
+    let map = root.join("coverage.shm");
+    let covered = root.join("covered-lines.txt");
+    std::fs::write(&covered, "/elsewhere/earlier.php:7").unwrap();
+
+    let output = Command::new("php")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../php_runtime/bhf_driver.php"))
+        .arg(&input)
+        .env("BHF_HARNESS", &harness)
+        .env("BHF_TEST_FOLDS", &folds_path)
+        .env("BHF_TRACE_PREFIX", "/t/in")
+        .env("BHF_COV_SHM", &map)
+        .env("BHF_COVERED_LINES", &covered)
+        .env_remove("BHF_FRAMED")
+        .output()
+        .expect("run the PHP driver");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut expected = vec![0u8; 1 << 16];
+    let mut bump = |file: &str, line: u32, times: usize| {
+        let index = support::line_block_fnv32(file, line);
+        for _ in 0..times {
+            expected[index] = expected[index].saturating_add(1);
+        }
+    };
+    bump("/t/in/target.php", 3, 300);
+    bump("/t/in/target.php", 5, 300);
+    bump("/t/in/target.php", 300, 300);
+    bump("/t/in/other.php", 3, 300);
+    bump("/t/in/target.php", 4, 1);
+    assert_eq!(expected.iter().copied().max(), Some(255));
+    assert_eq!(
+        support::map_differences(&std::fs::read(&map).unwrap(), &expected),
+        Vec::new()
+    );
+    assert_eq!(
+        support::covered_lines(&covered)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [
+            "/elsewhere/earlier.php:7",
+            "/t/in/other.php:3",
+            "/t/in/target.php:3",
+            "/t/in/target.php:300",
+            "/t/in/target.php:4",
+            "/t/in/target.php:5",
+        ]
+    );
+}

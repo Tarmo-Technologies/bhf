@@ -118,3 +118,138 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
             .any(|c| c.as_u64() == Some(cwe))
     })
 }
+
+/// The harness the coverage agent is checked through: it runs the target, and
+/// from its first call takes the target's line events with a `TracePoint` of
+/// its own, which it writes out as the process ends.
+const AGENT_CHECK_HARNESS: &str = r##"
+require File.join(ENV['BHF_TEST_ROOT'], 'traced', 'tgt.rb')
+$reference_lines = []
+$reference = nil
+
+def bhf_run_one(data)
+  if $reference.nil?
+    traced = File.join(ENV['BHF_TEST_ROOT'], 'traced')
+    $reference = TracePoint.new(:line) do |tp|
+      $reference_lines << "#{tp.path}\t#{tp.lineno}" if tp.path.start_with?(traced)
+    end
+    $reference.enable
+  end
+  Tgt.work(data)
+end
+
+at_exit { File.write(ENV['BHF_TEST_LINES'], $reference_lines.join("\n")) }
+"##;
+
+/// The agent's map and its covered-line list are those of the lines that ran:
+/// each traced line an edge from the line before it by the hash the lanes
+/// share, a count that stays at 255, nothing from a file outside the traced
+/// prefix, and a traced method still recorded when a file outside the prefix
+/// calls it. The process runs one input, so its lines join the list that was
+/// there.
+#[test]
+fn the_coverage_agent_records_the_edges_of_the_lines_that_ran() {
+    if !have_ruby() {
+        eprintln!("skipping: no ruby");
+        return;
+    }
+    let dir = TestDir::new("ruby-coverage-agent");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("traced")).unwrap();
+    std::fs::create_dir_all(root.join("untraced")).unwrap();
+    std::fs::write(
+        root.join("traced/tgt.rb"),
+        "require File.join(ENV['BHF_TEST_ROOT'], 'untraced', 'helper_other.rb')\n\
+         \n\
+         module Tgt\n\
+         \x20 def self.called_back(value)\n\
+         \x20   value + 1\n\
+         \x20 end\n\
+         \n\
+         \x20 def self.work(data)\n\
+         \x20   total = 0\n\
+         \x20   data.each_byte do |byte|\n\
+         \x20     if byte % 3 == 0\n\
+         \x20       total += HelperOther.twice(byte) { |value| called_back(value) }\n\
+         \x20     elsif byte % 3 == 1\n\
+         \x20       total -= 1\n\
+         \x20     else\n\
+         \x20       total ^= byte\n\
+         \x20     end\n\
+         \x20   end\n\
+         \x20   total\n\
+         \x20 end\n\
+         end\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("untraced/helper_other.rb"),
+        "module HelperOther\n\
+         \x20 def self.twice(value)\n\
+         \x20   doubled = value * 2\n\
+         \x20   yield doubled\n\
+         \x20 end\n\
+         end\n",
+    )
+    .unwrap();
+    let harness = root.join("harness.rb");
+    std::fs::write(&harness, AGENT_CHECK_HARNESS).unwrap();
+    let input = root.join("input.bin");
+    std::fs::write(
+        &input,
+        (0..600u32).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let map = root.join("coverage.shm");
+    let covered = root.join("covered-lines.txt");
+    std::fs::write(&covered, "/elsewhere/earlier.rb:7").unwrap();
+    let reference = root.join("reference-lines.txt");
+
+    let output = Command::new("ruby")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ruby_runtime/bhf_driver.rb"))
+        .arg(&input)
+        .env("BHF_HARNESS", &harness)
+        .env("BHF_TEST_ROOT", root)
+        .env("BHF_TEST_LINES", &reference)
+        .env("BHF_TRACE_PREFIX", root.join("traced"))
+        .env("BHF_COV_SHM", &map)
+        .env("BHF_COVERED_LINES", &covered)
+        .env_remove("BHF_FRAMED")
+        .output()
+        .expect("run the Ruby driver");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lines: Vec<(String, u32)> = std::fs::read_to_string(&reference)
+        .unwrap()
+        .lines()
+        .map(|event| {
+            let (path, line) = event.split_once('\t').expect("path and line");
+            (path.to_owned(), line.parse().expect("a line number"))
+        })
+        .collect();
+    let called_back = format!("{}:5", root.join("traced/tgt.rb").display());
+    let expected = support::edge_map_of_lines(
+        lines
+            .iter()
+            .map(|(path, line)| support::line_block_fnv32(path, *line)),
+    );
+    assert_eq!(expected.iter().copied().max(), Some(255));
+    assert_eq!(
+        support::map_differences(&std::fs::read(&map).unwrap(), &expected),
+        Vec::new()
+    );
+    let mut expected_covered: std::collections::BTreeSet<String> = lines
+        .iter()
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect();
+    assert!(
+        expected_covered.contains(&called_back),
+        "{expected_covered:?}"
+    );
+    expected_covered.insert("/elsewhere/earlier.rb:7".to_owned());
+    assert_eq!(support::covered_lines(&covered), expected_covered);
+}

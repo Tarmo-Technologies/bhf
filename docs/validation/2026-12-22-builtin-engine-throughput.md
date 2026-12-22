@@ -27,13 +27,18 @@ An Ada harness runs on the same loop with an event log in place of the driver's 
 | A loop over the input's characters | 34,700 | 79,000 | 2.3x |
 | An index check that fails on half the inputs (a handler event every execution) | 25,200 | 90,200 | 3.6x |
 
-A Python harness spends its time in the interpreter, and there in the coverage agent (`python_runtime/bhf_cov.py`): bhf itself was 4% of the CPU. The agent hashed the file name and line, and formatted the line for the covered-line list, on every line event; it now does both the first time a line runs, and stops the events of files outside the traced prefix. A function that loops over the input's bytes, built by `bhf auto` (CPython 3.12, `sys.monitoring`), same command:
+A harness in an interpreted language spends its time in the interpreter, and there in bhf's coverage agent: with the Python harness, bhf itself was 4% of the CPU. The Python (`python_runtime/bhf_cov.py`), Ruby (`ruby_runtime/bhf_driver.rb`) and Perl (`perl_runtime/Devel/BhfCov.pm`) agents hashed the file's path and the line, and formatted the line for the covered-line list, on every line event, and the PHP driver did the same for every line pcov reported after every input. Each now does both the first time a line runs; the Python agent also stops the events of files outside the traced prefix. A function that loops over the input's bytes in each language, built by `bhf auto`, then `bhf fuzz --workers 1 --sandbox none` on one CPU for 8 seconds (Python) or 6 (the others):
 
-| Python target | Before | After | Ratio |
+| Target: a loop over the input's bytes | Before | After | Ratio |
 |---|---|---|---|
-| A loop over the input's bytes | 6,750 | 23,470 | 3.5x |
+| Python (CPython 3.12, `sys.monitoring`) | 6,750 | 23,470 | 3.5x |
+| Ruby 3.2 | 1,570 | 12,900 | 8.2x |
+| Perl 5.38 | 1,930 | 10,100 | 5.2x |
+| PHP 8.3 (pcov 1.0.11) | 7,630 | 38,490 | 5.0x |
 
-The agent's map is the same byte for byte: 4,000 executions from one seed leave the same coverage map, covered-line list and queue with either agent, and so do both of its backends (`sys.monitoring`, `sys.settrace`) with and without a traced prefix.
+Each agent's map is the same byte for byte: a campaign of a set number of executions from one seed (4,000 for Python, 1,500 for the others) leaves the same coverage map and the same queue with either agent, and the Python agent's two backends (`sys.monitoring`, `sys.settrace`) agree with and without a traced prefix. The lanes' tests now check each agent's map against the documented hash of the lines that ran.
+
+The covered-line list (`covered-lines.txt`) is not the same, and was not the same from run to run before: the engine re-runs each new queue entry in a process of its own, and that process, like the campaign's, wrote the lines it had covered over the list. A campaign's list ended as the lines of whichever process wrote last. With the old agents the Ruby campaign above listed 9 of the 11 lines it ran and the Perl campaign 11 of 12; a process that runs one input now adds its lines to the list, and the three lanes list every line in each of three runs.
 
 Each rate is the mean of two runs. Before, the rate fell as a campaign went on: the mutator's work grew with the length of the inputs in the corpus, which is why the 240-second run is slower than the 30-second one. zlib's base rate was spent on a corpus of four inputs that did not get past the stream header in 20 seconds.
 

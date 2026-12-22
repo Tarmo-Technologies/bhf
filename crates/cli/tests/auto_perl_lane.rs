@@ -118,3 +118,126 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
             .any(|c| c.as_u64() == Some(cwe))
     })
 }
+
+/// The coverage agent given line events itself, in place of the debugger hook
+/// that gives it a statement's: what it writes to its map and to the
+/// covered-line list.
+fn run_agent_on_lines(
+    events: &[(&str, u32)],
+    prefix: &str,
+    dir: &Path,
+    framed: bool,
+) -> (Vec<u8>, std::collections::BTreeSet<String>) {
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../perl_runtime");
+    let sequence = dir.join("lines.txt");
+    let listed: String = events
+        .iter()
+        .map(|(file, line)| format!("{file}\t{line}\n"))
+        .collect();
+    std::fs::write(&sequence, listed).unwrap();
+    let map = dir.join("coverage.shm");
+    let covered = dir.join("covered-lines.txt");
+    let mut command = Command::new("perl");
+    command
+        .arg("-I")
+        .arg(&runtime)
+        .arg("-MDevel::BhfCov")
+        .arg("-e")
+        .arg(
+            "Devel::BhfCov::reset_prev(); \
+             open(my $in, '<', $ARGV[0]) or die; \
+             while (my $event = <$in>) { chomp $event; \
+               my ($file, $line) = split /\\t/, $event; \
+               Devel::BhfCov::record($file, $line); } \
+             Devel::BhfCov::flush(); Devel::BhfCov::dump_covered_lines();",
+        )
+        .arg(&sequence)
+        .env("BHF_TRACE_PREFIX", prefix)
+        .env("BHF_COV_SHM", &map)
+        .env("BHF_COVERED_LINES", &covered)
+        .env_remove("BHF_FRAMED");
+    if framed {
+        command.env("BHF_FRAMED", "1");
+    }
+    let output = command.output().expect("run the Perl coverage agent");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        std::fs::read(&map).unwrap(),
+        support::covered_lines(&covered),
+    )
+}
+
+/// The agent's map is the edges of the lines it is given, by the hash its
+/// lanes share: a line an edge from the line before it, a count that stays at
+/// 255, nothing for a file outside the traced prefix, and each line listed as
+/// covered once however often it runs.
+#[test]
+fn the_coverage_agent_records_the_edges_of_the_lines_it_is_given() {
+    if !have_perl() {
+        eprintln!("skipping: no perl");
+        return;
+    }
+    let dir = TestDir::new("perl-coverage-agent");
+    let (target, other, vendor) = ("/t/in/Target.pm", "/t/in/Other.pm", "/t/vendor/Dep.pm");
+    let mut events = vec![
+        (target, 3),
+        (target, 4),
+        (vendor, 9),
+        (other, 300),
+        (target, 4),
+    ];
+    // A loop of two lines, long enough that its edges pass 255.
+    for _ in 0..300 {
+        events.extend([(target, 7), (vendor, 2), (target, 8)]);
+    }
+    events.extend([(other, 300), (target, 3)]);
+
+    let (map, covered) = run_agent_on_lines(&events, "/t/in", dir.path(), false);
+
+    let traced = events.iter().filter(|(file, _)| file.starts_with("/t/in"));
+    let expected = support::edge_map_of_lines(
+        traced
+            .clone()
+            .map(|(file, line)| support::line_block_fnv32(file, *line)),
+    );
+    assert_eq!(expected.iter().copied().max(), Some(255));
+    assert_eq!(support::map_differences(&map, &expected), Vec::new());
+    let expected_covered: std::collections::BTreeSet<String> = traced
+        .map(|(file, line)| format!("{file}:{line}"))
+        .collect();
+    assert_eq!(covered, expected_covered);
+}
+
+/// A process that runs one input adds its lines to the covered-line list that
+/// is there (it is the engine's re-run of a queue entry while the campaign's
+/// own process keeps the list); the campaign's process writes its own.
+#[test]
+fn a_single_input_process_adds_to_the_covered_line_list() {
+    if !have_perl() {
+        eprintln!("skipping: no perl");
+        return;
+    }
+    let dir = TestDir::new("perl-covered-lines");
+    let listed = dir.path().join("covered-lines.txt");
+    std::fs::write(&listed, "/t/in/Earlier.pm:7\n/t/in/Target.pm:3").unwrap();
+
+    let (_, one_input) = run_agent_on_lines(&[("/t/in/Target.pm", 5)], "/t/in", dir.path(), false);
+    assert_eq!(
+        one_input.into_iter().collect::<Vec<_>>(),
+        [
+            "/t/in/Earlier.pm:7",
+            "/t/in/Target.pm:3",
+            "/t/in/Target.pm:5"
+        ]
+    );
+
+    let (_, campaign) = run_agent_on_lines(&[("/t/in/Target.pm", 9)], "/t/in", dir.path(), true);
+    assert_eq!(
+        campaign.into_iter().collect::<Vec<_>>(),
+        ["/t/in/Target.pm:9"]
+    );
+}
