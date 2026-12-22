@@ -583,12 +583,19 @@ impl SinkTaintTracker {
                 Some(offset) => {
                     if stat.taint_offset.is_none() {
                         stat.taint_offset = Some(offset);
-                        stat.representative_input =
-                            input[..input.len().min(self.representative_input_bytes)].to_vec();
+                        // A sink seen untainted is never confirmed: it needs
+                        // no input to show for it.
+                        if !stat.untainted_seen {
+                            stat.representative_input =
+                                input[..input.len().min(self.representative_input_bytes)].to_vec();
+                        }
                         stat.api = api.to_owned();
                     }
                 }
-                None => stat.untainted_seen = true,
+                None => {
+                    stat.untainted_seen = true;
+                    stat.representative_input = Vec::new();
+                }
             }
         }
     }
@@ -2177,6 +2184,29 @@ mod tests {
             tracker.confirmed().is_empty(),
             "a path also opened untainted must be suppressed (program constant)"
         );
+        // A sink that cannot be confirmed keeps no input, whichever of the
+        // two it was seen as first.
+        let held = |tracker: &SinkTaintTracker| -> usize {
+            tracker
+                .entries
+                .values()
+                .map(|stat| stat.representative_input.len())
+                .sum()
+        };
+        assert_eq!(held(&tracker), 0);
+        let mut untainted_first = SinkTaintTracker::default();
+        for taint_offset in [None, Some(7)] {
+            untainted_first.observe(
+                &[RuntraceEvent::FileMissing {
+                    syscall: "open".to_owned(),
+                    path: "/etc/app.conf".to_owned(),
+                    taint_offset,
+                }],
+                b"junk...../etc/app.conf",
+            );
+        }
+        assert!(untainted_first.confirmed().is_empty());
+        assert_eq!(held(&untainted_first), 0);
     }
 
     #[test]

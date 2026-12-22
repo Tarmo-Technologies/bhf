@@ -603,14 +603,17 @@ fn sync_worker_corpora(
     lineage_record_cap: usize,
 ) -> Result<CorpusSyncReport, MulticoreError> {
     std::fs::create_dir_all(shared_queue)?;
-    let mut seen = HashSet::<Vec<u8>>::new();
+    // The inputs met so far, by sha256: the bytes of every queue of the
+    // campaign would be the whole corpus in memory, once per worker.
+    let mut seen = HashSet::<corpus::lineage::Digest>::new();
     // What the shared queue holds once merged, by sha256: the lineage the
     // merge keeps first.
     let mut queued = Vec::new();
     for seed_file in queue_seed_files(shared_queue)? {
         if let Ok(bytes) = std::fs::read(seed_file) {
-            queued.push(corpus::lineage::digest(&bytes));
-            seen.insert(bytes);
+            let digest = corpus::lineage::digest(&bytes);
+            queued.push(digest);
+            seen.insert(digest);
         }
     }
 
@@ -624,7 +627,8 @@ fn sync_worker_corpora(
             .join("queue");
         for queue_file in queue_seed_files(&worker_queue)? {
             let bytes = std::fs::read(&queue_file)?;
-            if !seen.insert(bytes.clone()) {
+            let digest = corpus::lineage::digest(&bytes);
+            if !seen.insert(digest) {
                 duplicate_inputs += 1;
                 continue;
             }
@@ -640,7 +644,7 @@ fn sync_worker_corpora(
                 ));
             }
             std::fs::write(destination, &bytes)?;
-            queued.push(corpus::lineage::digest(&bytes));
+            queued.push(digest);
             imported_inputs += 1;
         }
     }
@@ -656,7 +660,7 @@ fn sync_worker_corpora(
                 continue;
             };
             let destination = held.join(name);
-            if seen.contains(&bytes) || destination.exists() {
+            if seen.contains(&corpus::lineage::digest(&bytes)) || destination.exists() {
                 std::fs::remove_file(&file)?;
                 continue;
             }

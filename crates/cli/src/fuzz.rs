@@ -2937,11 +2937,14 @@ fn append_logs(parent: &Path, copies: &[PathBuf]) {
     else {
         return;
     };
+    // Copied through, not read whole: a worker's runtrace log can be
+    // hundreds of megabytes.
     for copy in copies {
-        if let Ok(bytes) = fs::read(copy) {
-            let _ = out.write_all(&bytes);
+        if let Ok(mut log) = fs::File::open(copy) {
+            let _ = std::io::copy(&mut log, &mut out);
         }
     }
+    let _ = out.flush();
 }
 
 /// Drive AFL++ against an already-built `main_afl` for `bhf auto`'s attempt
@@ -4765,11 +4768,13 @@ mod win_shm {
             bytes: usize,
         ) -> *mut core::ffi::c_void;
         fn UnmapViewOfFile(addr: *const core::ffi::c_void) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
     }
     /// Map `len` bytes of `file` as a shared read+write view, or `None`. The
-    /// section handle is intentionally leaked for the process lifetime (the view
-    /// stays valid even after `file` is dropped; the OS reclaims it at exit),
-    /// mirroring the Linux mmap-outlives-fd contract.
+    /// section handle is closed once the view is mapped: the view keeps the
+    /// section alive until it is unmapped, as a Linux mapping outlives its
+    /// descriptor. A handle left open for each map of each pass added up over
+    /// a sweep, and kept the files under `fuzz_shm` from being deleted.
     pub fn map(file: &std::fs::File, len: usize) -> Option<*mut u8> {
         // SAFETY: `file` is a valid open handle; we map exactly `len` bytes of the
         // section it backs and never read/write beyond `len`.
@@ -4786,6 +4791,7 @@ mod win_shm {
                 return None;
             }
             let p = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, len);
+            CloseHandle(m);
             if p.is_null() {
                 None
             } else {
@@ -6034,7 +6040,7 @@ fn run_builtin_with_progress(
         HashSet::<String>::from_iter(existing_findings.oracles.keys().cloned());
     // Sanitizer-crash dedup (#389): one finding per root cause, not one per
     // crashing input.
-    let mut in_loop_symbolization = InLoopSymbolization::default();
+    let mut in_loop_symbolization = InLoopSymbolization::remembering(finding_dedup_limit);
     let mut sanitizer_dedup = SanitizerClusterDedup::new(
         existing_findings.clusters.keys().cloned(),
     )
@@ -10352,14 +10358,24 @@ enum InLoopCrash {
 /// (rule, kind and the top frames' `module+offset`) and the root-cause key its
 /// symbolized re-run was reported under, so a crash with a signature seen
 /// before costs no re-run.
-#[derive(Default)]
 struct InLoopSymbolization {
     keys: HashMap<String, String>,
+    /// The most signatures remembered (the run's finding-dedup limit). A
+    /// crash reached by ever new call paths has ever new signatures; one
+    /// past the limit is symbolized again when it comes back.
+    limit: usize,
 }
 
 impl InLoopSymbolization {
     /// Frames of the signature: enough to tell two call paths apart.
     const FRAMES: usize = 5;
+
+    fn remembering(limit: usize) -> Self {
+        Self {
+            keys: HashMap::new(),
+            limit,
+        }
+    }
 
     fn signature(report: &corpus::SanitizerReport, stderr: Option<&str>) -> Option<String> {
         let frames = corpus::sanitizer::unsymbolized_frames(stderr?);
@@ -10396,7 +10412,9 @@ impl InLoopSymbolization {
 
     /// The re-run of `signature`'s input was reported under `key`.
     fn symbolized(&mut self, signature: String, key: String) {
-        self.keys.insert(signature, key);
+        if self.keys.len() < self.limit || self.keys.contains_key(&signature) {
+            self.keys.insert(signature, key);
+        }
     }
 }
 
@@ -17752,7 +17770,7 @@ mod auto_path_tests {
     #[test]
     fn a_crash_with_a_reported_signature_is_not_symbolized_again() {
         let mut dedup = SanitizerClusterDedup::new(Vec::new());
-        let mut symbolization = InLoopSymbolization::default();
+        let mut symbolization = InLoopSymbolization::remembering(64);
         let (first, first_stderr) = unsymbolized(&["0x12b1b2", "0x13f001"]);
         let InLoopCrash::Symbolize(signature) =
             symbolization.classify(&first, Some(&first_stderr), &mut dedup)
@@ -17784,10 +17802,41 @@ mod auto_path_tests {
         );
     }
 
+    /// The signatures remembered are capped: one past the cap is symbolized
+    /// again when it comes back, and those within it stay settled.
+    #[test]
+    fn signatures_past_the_limit_are_not_remembered() {
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(1);
+        let symbolized = sanitizer_report("BHF-201", vec!["copy_record", "bhf_run_one"]);
+        let key = dedup.first_sighting(&symbolized).unwrap();
+        dedup.consumed(key.clone());
+        for path in ["0x13f001", "0x140aa0"] {
+            let (report, stderr) = unsymbolized(&["0x12b1b2", path]);
+            let InLoopCrash::Symbolize(signature) =
+                symbolization.classify(&report, Some(&stderr), &mut dedup)
+            else {
+                panic!("a new signature is symbolized");
+            };
+            symbolization.symbolized(signature, key.clone());
+        }
+        assert_eq!(symbolization.keys.len(), 1);
+        let (first, first_stderr) = unsymbolized(&["0x12b1b2", "0x13f001"]);
+        assert_eq!(
+            symbolization.classify(&first, Some(&first_stderr), &mut dedup),
+            InLoopCrash::Duplicate
+        );
+        let (second, second_stderr) = unsymbolized(&["0x12b1b2", "0x140aa0"]);
+        assert!(matches!(
+            symbolization.classify(&second, Some(&second_stderr), &mut dedup),
+            InLoopCrash::Symbolize(_)
+        ));
+    }
+
     #[test]
     fn a_signature_whose_rerun_never_crashes_is_given_up() {
         let mut dedup = SanitizerClusterDedup::new(Vec::new());
-        let symbolization = InLoopSymbolization::default();
+        let symbolization = InLoopSymbolization::remembering(64);
         let (report, stderr) = unsymbolized(&["0x4242"]);
         for _ in 0..MAX_UNCONFIRMED_SANITIZER_ATTEMPTS {
             let InLoopCrash::Symbolize(signature) =
