@@ -41,12 +41,15 @@ def bhf_file_lines(path)
   $cov_files[path] = !$cov_prefix.empty? && !path.start_with?($cov_prefix) ? false : {}
 end
 
-# One line event of `path`: the edge from the line before it.
-def bhf_record_line(path, lineno)
+# One line event: the edge from the line before it. In the block itself: a
+# method call for every line is a twentieth of an execution.
+COV_TP = TracePoint.new(:line) do |tp|
+  path = tp.path
   lines = $cov_files[path]
   lines = bhf_file_lines(path) if lines.nil?
-  return unless lines
+  next unless lines
 
+  lineno = tp.lineno
   block = lines[lineno]
   if block.nil?
     block = lines[lineno] = bhf_fnv(path, lineno)
@@ -57,8 +60,6 @@ def bhf_record_line(path, lineno)
   $cov_map.setbyte(idx, v + 1) if v < 0xFF
   $cov_prev = block >> 1
 end
-
-COV_TP = TracePoint.new(:line) { |tp| bhf_record_line(tp.path, tp.lineno) }
 
 def bhf_reset_prev
   $cov_prev = 0
