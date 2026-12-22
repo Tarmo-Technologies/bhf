@@ -149,7 +149,8 @@ fn run_agent_on_lines(
              while (my $event = <$in>) { chomp $event; \
                my ($file, $line) = split /\\t/, $event; \
                Devel::BhfCov::record($file, $line); } \
-             Devel::BhfCov::flush(); Devel::BhfCov::dump_covered_lines();",
+             Devel::BhfCov::flush(); Devel::BhfCov::dump_covered_lines(); \
+             print Devel::BhfCov::files_kept(), qq{\n};",
         )
         .arg(&sequence)
         .env("BHF_TRACE_PREFIX", prefix)
@@ -164,6 +165,18 @@ fn run_agent_on_lines(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    // Only the traced files are kept: a file outside the prefix leaves
+    // nothing behind, however many of them there are.
+    let traced: std::collections::BTreeSet<&str> = events
+        .iter()
+        .map(|(file, _)| *file)
+        .filter(|file| file.starts_with(prefix))
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        traced.len().to_string(),
+        "files kept"
     );
     (
         std::fs::read(&map).unwrap(),
@@ -195,6 +208,9 @@ fn the_coverage_agent_records_the_edges_of_the_lines_it_is_given() {
         events.extend([(target, 7), (vendor, 2), (target, 8)]);
     }
     events.extend([(other, 300), (target, 3)]);
+    // Evaluated strings: each a "file" of its own, none of them traced.
+    let evals: Vec<String> = (0..500).map(|n| format!("(eval {n})")).collect();
+    events.extend(evals.iter().map(|name| (name.as_str(), 1)));
 
     let (map, covered) = run_agent_on_lines(&events, "/t/in", dir.path(), false);
 

@@ -275,7 +275,13 @@ else:
 for data in INPUTS:
     bhf_cov.reset_prev()
     tgt.work(data)
+# Code compiled from strings, each under a file name of its own: none is the
+# target's, and the agent keeps nothing of them.
+for generated in range(300):
+    exec(compile("x = 1\ny = x + 1\n", "<generated {0}>".format(generated), "exec"), {})
 sys.settrace(None)
+kept = sorted(bhf_cov._file_blocks)
+assert kept and all(name.startswith(traced) for name in kept), kept
 bhf_cov.dump_covered_lines()
 
 with open(os.environ["BHF_COV_SHM"], "rb") as fh:

@@ -20,15 +20,16 @@ sub _fnv {
 # The block id of each line that has run, by file: a line is hashed, and noted
 # as covered, the first time it runs, not at every statement (a loop over the
 # input's bytes is a statement or more a byte, and hashing the path each time
-# was most of what an execution cost). 0 for a file outside the traced prefix.
+# was most of what an execution cost). Only a traced file is kept: a target
+# that evals strings names a new "file" for each (`(eval 12)`), without end.
 my %files;
 sub record {
     my ($file, $line) = @_;
     my $lines = $files{$file};
     if (!defined $lines) {
-        $lines = $files{$file} = (length($prefix) && index($file, $prefix) != 0) ? 0 : {};
+        return if length($prefix) && index($file, $prefix) != 0;
+        $lines = $files{$file} = {};
     }
-    return if !$lines;
     my $block = $lines->{$line};
     if (!defined $block) {
         $block = $lines->{$line} = _fnv($file, $line);
@@ -40,6 +41,8 @@ sub record {
     $prev = $block >> 1;
 }
 sub reset_prev { $prev = 0; }
+# How many files' lines are kept (the traced ones that have run).
+sub files_kept { return scalar keys %files; }
 sub dump_covered_lines {
     my $path = $ENV{BHF_COVERED_LINES} or return;
     my $n = scalar keys %covered;

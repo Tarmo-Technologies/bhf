@@ -153,18 +153,18 @@ def _block_id(filename, lineno):
 # The block id of each line that has run, by file name: a line is hashed, and
 # noted as covered, the first time it runs, not on every line event. A loop
 # over the input's bytes is a line event or more for each byte, and hashing and
-# formatting the line each time was most of what an execution cost. `False`
-# for a file outside the traced prefix.
+# formatting the line each time was most of what an execution cost. Only a
+# traced file is kept: code compiled from a string can be given any file name,
+# and so any number of them.
 _file_blocks = {}
 
 
 def _file_lines(filename, prefix):
     """The line -> block table of `filename`, made at its first line event;
-    False for a file that is not traced."""
-    lines = _file_blocks.get(filename)
-    if lines is None:
-        lines = {} if (prefix is None or filename.startswith(prefix)) else False
-        _file_blocks[filename] = lines
+    None for a file that is not traced."""
+    if prefix is not None and not filename.startswith(prefix):
+        return None
+    lines = _file_blocks[filename] = {}
     return lines
 
 
@@ -192,9 +192,9 @@ def _install_monitoring(prefix):
         lines = blocks.get(fn)
         if lines is None:
             lines = _file_lines(fn, prefix)
-        if lines is False:
-            # Not the target's: this line reports no more.
-            return disable
+            if lines is None:
+                # Not the target's: this line reports no more.
+                return disable
         block = lines.get(line_number)
         if block is None:
             block = _first_run(lines, fn, line_number)
@@ -220,7 +220,7 @@ def _install_settrace(prefix):
             lines = blocks.get(fn)
             if lines is None:
                 lines = _file_lines(fn, prefix)
-            if lines is not False:
+            if lines is not None:
                 lineno = frame.f_lineno
                 block = lines.get(lineno)
                 if block is None:
@@ -228,10 +228,7 @@ def _install_settrace(prefix):
                 _record(block)
         elif event == "call":
             fn = frame.f_code.co_filename
-            lines = blocks.get(fn)
-            if lines is None:
-                lines = _file_lines(fn, prefix)
-            if lines is False:
+            if blocks.get(fn) is None and _file_lines(fn, prefix) is None:
                 # A frame of a file that is not traced has no line to report.
                 return None
         return tracer

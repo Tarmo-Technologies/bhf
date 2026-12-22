@@ -33,22 +33,20 @@ end
 # The block id of each line that has run, by file: a line is hashed, and noted
 # as covered, the first time it runs, not on every line event (a loop over the
 # input's bytes is a line event or more a byte, and hashing the path each time
-# was most of what an execution cost). `false` for a file outside the traced
-# prefix.
+# was most of what an execution cost). Only a traced file is kept: evaluated
+# code can be given any name, and so any number of them.
 $cov_files = {}
-
-def bhf_file_lines(path)
-  $cov_files[path] = !$cov_prefix.empty? && !path.start_with?($cov_prefix) ? false : {}
-end
 
 # One line event: the edge from the line before it. In the block itself: a
 # method call for every line is a twentieth of an execution.
 COV_TP = TracePoint.new(:line) do |tp|
   path = tp.path
   lines = $cov_files[path]
-  lines = bhf_file_lines(path) if lines.nil?
-  next unless lines
+  if lines.nil?
+    next if !$cov_prefix.empty? && !path.start_with?($cov_prefix)
 
+    lines = $cov_files[path] = {}
+  end
   lineno = tp.lineno
   block = lines[lineno]
   if block.nil?

@@ -135,10 +135,17 @@ def bhf_run_one(data)
     end
     $reference.enable
   end
-  Tgt.work(data)
+  total = Tgt.work(data)
+  # Evaluated strings, each under a name of its own: none is the target's.
+  300.times { |n| eval("x = 1\ny = x + 1", binding, "(generated #{n})", 1) }
+  total
 end
 
-at_exit { File.write(ENV['BHF_TEST_LINES'], $reference_lines.join("\n")) }
+at_exit do
+  File.write(ENV['BHF_TEST_LINES'], $reference_lines.join("\n"))
+  traced = File.join(ENV['BHF_TEST_ROOT'], 'traced')
+  File.write(ENV['BHF_TEST_KEPT'], $cov_files.keys.reject { |path| path.start_with?(traced) }.join("\n"))
+end
 "##;
 
 /// The agent's map and its covered-line list are those of the lines that ran:
@@ -211,6 +218,7 @@ fn the_coverage_agent_records_the_edges_of_the_lines_that_ran() {
         .env("BHF_HARNESS", &harness)
         .env("BHF_TEST_ROOT", root)
         .env("BHF_TEST_LINES", &reference)
+        .env("BHF_TEST_KEPT", root.join("kept-untraced.txt"))
         .env("BHF_TRACE_PREFIX", root.join("traced"))
         .env("BHF_COV_SHM", &map)
         .env("BHF_COVERED_LINES", &covered)
@@ -223,6 +231,13 @@ fn the_coverage_agent_records_the_edges_of_the_lines_that_ran() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    // Only the traced files are kept: code evaluated under other names
+    // leaves nothing behind, however many names there are.
+    assert_eq!(
+        std::fs::read_to_string(root.join("kept-untraced.txt")).unwrap(),
+        "",
+        "files kept that are not the target's"
+    );
     let lines: Vec<(String, u32)> = std::fs::read_to_string(&reference)
         .unwrap()
         .lines()
