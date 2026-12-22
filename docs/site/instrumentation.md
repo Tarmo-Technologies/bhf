@@ -52,6 +52,8 @@ C/C++ harnesses are instrumented at compile time, not by source rewriting. The g
 
 The driver also writes the number of edges it has numbered to a word (`BHF_COV_EXTENT_SHM`). Edge `n` is byte `n` of the edge and hit-count maps, so after an execution the engine reads and clears the part of each 64 KiB map those edges index, not all of it. It looks at the rest every few executions, and reads the maps whole from then on if anything there changed (something other than the driver writes them). A build instrumented with `trace-pc` hashes its edges over the whole map and says so; the launcher of an interpreted target is not given the word.
 
+The word is two 32-bit values. The second holds flags, and bit 0 says the harness writes no hit-count map: the Java agent and the Go harness runtime keep their counts in the edge map's own bytes, set the bit (with all ones in the first value, since they hash their edges over the whole map), and the engine then neither clears nor reads a hit-count map for each input. It still looks at that map every few executions, and reads it from then on if a count ever appears there.
+
 The same `trace-cmp` callbacks also feed RedQueen/cmplog input-to-state operand capture and value-profile dictionary mining. See [libFuzzer feature parity](libfuzzer-parity.md) for how these map to libFuzzer options.
 
 ### Comparison evidence

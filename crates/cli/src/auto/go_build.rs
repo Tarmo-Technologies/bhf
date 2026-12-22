@@ -1871,6 +1871,17 @@ func bhfCovInit() {
 	}
 	bhfCovMap = bhfMapShared(path, bhfCovBits)
 	_ = coverage.ClearCounters()
+	// The engine's word (BHF_COV_EXTENT_SHM, two 32-bit words): all ones in the
+	// first, since blocks are hashed over the whole map, and bit 0 of the second,
+	// since no hit-count map is written. The engine then neither clears nor
+	// reads one for every input. Little-endian bytes: on a big-endian host the
+	// bit is not the one the engine reads, and it reads every map as before.
+	if extent := os.Getenv("BHF_COV_EXTENT_SHM"); extent != "" && bhfCovMap != nil {
+		if f, err := os.OpenFile(extent, os.O_WRONLY, 0); err == nil {
+			_, _ = f.WriteAt([]byte{0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0}, 0)
+			_ = f.Close()
+		}
+	}
 }
 
 func bhfCovClear() {

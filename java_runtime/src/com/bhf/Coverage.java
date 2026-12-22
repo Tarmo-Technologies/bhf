@@ -46,10 +46,37 @@ public final class Coverage {
             MappedByteBuffer m = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, COV_BITS);
             // The channel/file can be closed; the mapping stays valid until GC.
             raf.close();
+            publishExtent();
             return m;
         } catch (Throwable t) {
             // Coverage is best-effort — never let a mapping failure break fuzzing.
             return null;
+        }
+    }
+
+    /**
+     * Tell the engine what this agent writes, in the word BHF_COV_EXTENT_SHM names
+     * (two 32-bit words, as the C driver writes them): all ones in the first, since
+     * edges are hashed over the whole map, and bit 0 of the second, since the hit
+     * counts are the edge map's own bytes and no hit-count map is written. The
+     * engine then neither clears nor reads a hit-count map for every input.
+     */
+    private static void publishExtent() {
+        try {
+            String path = System.getenv("BHF_COV_EXTENT_SHM");
+            if (path == null || path.isEmpty()) {
+                return;
+            }
+            byte[] word = java.nio.ByteBuffer.allocate(8)
+                    .order(java.nio.ByteOrder.nativeOrder())
+                    .putInt(-1)
+                    .putInt(1)
+                    .array();
+            try (RandomAccessFile raf = new RandomAccessFile(path, "rw")) {
+                raf.write(word);
+            }
+        } catch (Throwable t) {
+            // Best-effort: without the word the engine reads every map, as before.
         }
     }
 

@@ -4941,6 +4941,11 @@ fn unmap_shared(ptr: *mut u8, _len: usize) {
 /// harness that does not know the variable leaves the word zero.
 const COV_EXTENT_ENV: &str = "BHF_COV_EXTENT_SHM";
 const COV_EXTENT_BYTES: usize = 8;
+/// A bit of the word's second half: the harness writes no hit-count map. A
+/// coverage agent that keeps its counts in the edge map (Java, Go) sets it,
+/// and the loop then neither clears nor reads a map nothing writes
+/// ([`CoverageTracker::rescan_bound`]).
+const COV_EXTENT_NO_COUNTS: u32 = 1;
 /// The word's file beside an edge map the caller of `bhf fuzz` named.
 const COV_EXTENT_FILE: &str = "coverage_extent.shm";
 
@@ -4982,6 +4987,13 @@ struct CoverageTracker {
     edges_past_bound: usize,
     /// Executions since the part past `bound` was last looked at.
     since_tail_check: u32,
+    /// The harness said it writes no hit-count map ([`COV_EXTENT_NO_COUNTS`])
+    /// and the map was clear when last looked at: it is neither cleared nor
+    /// read.
+    counts_off: bool,
+    /// The harness said so and the map was written all the same: it is not
+    /// taken at its word again.
+    no_counts_claim_broken: bool,
     /// A byte past `bound` changed: something other than the driver writes
     /// these maps, and they are read whole from then on.
     bound_given_up: bool,
@@ -5100,6 +5112,8 @@ impl CoverageTracker {
             edges_past_bound: 0,
             since_tail_check: 0,
             bound_given_up: false,
+            counts_off: false,
+            no_counts_claim_broken: false,
             cnt_map,
             cnt_len,
             virgin_buckets,
@@ -5180,9 +5194,15 @@ impl CoverageTracker {
         }
         // SAFETY: `self.extent_map` is a valid mapping of `COV_EXTENT_BYTES`.
         let edges = unsafe { std::ptr::read_volatile(self.extent_map as *const u32) };
+        // SAFETY: the mapping is `COV_EXTENT_BYTES` long, two words.
+        let flags = unsafe { std::ptr::read_volatile((self.extent_map as *const u32).add(1)) };
+        let says_no_counts = flags & COV_EXTENT_NO_COUNTS != 0 && !self.no_counts_claim_broken;
         let bound = Self::bound_for(edges, self.len);
         self.since_tail_check += 1;
-        if bound == self.bound && self.since_tail_check < COV_TAIL_CHECK_EVERY {
+        if bound == self.bound
+            && says_no_counts == self.counts_off
+            && self.since_tail_check < COV_TAIL_CHECK_EVERY
+        {
             return;
         }
         self.since_tail_check = 0;
@@ -5194,9 +5214,17 @@ impl CoverageTracker {
             self.bound_given_up = true;
             self.bound = self.len;
             self.edges_past_bound = 0;
-        } else {
-            self.bound = bound;
-            self.edges_past_bound = past_bound;
+            self.counts_off = false;
+            return;
+        }
+        self.bound = bound;
+        self.edges_past_bound = past_bound;
+        // A harness that says it writes no hit counts is taken at its word
+        // while the map is clear, which is looked at here: when it says so,
+        // and every `COV_TAIL_CHECK_EVERY` executions after.
+        self.counts_off = says_no_counts && !self.counts_set_from(0);
+        if says_no_counts && !self.counts_off {
+            self.no_counts_claim_broken = true;
         }
     }
 
@@ -5253,7 +5281,7 @@ impl CoverageTracker {
     /// Clears the bytes below [`Self::bound`]: the rest is clear, and stays
     /// so ([`Self::rescan_bound`]).
     fn zero_counts(&self) {
-        if self.cnt_map.is_null() {
+        if self.cnt_map.is_null() || self.counts_off {
             return;
         }
         // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is our writable
@@ -5269,7 +5297,7 @@ impl CoverageTracker {
     /// call exactly once per main exec, AFTER the exec and BEFORE `zero_counts`
     /// for the next one. No-op (false) when the count map is absent.
     fn input_grew_buckets(&mut self) -> usize {
-        if self.cnt_map.is_null() {
+        if self.cnt_map.is_null() || self.counts_off {
             return 0;
         }
         // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is a valid,
@@ -17348,6 +17376,91 @@ mod coverage_tracker_tests {
 
     /// Something that writes the maps past the driver's edge count is not the
     /// driver (a runtime that hashes its coverage over the whole map). The
+    /// A harness whose word says it writes no hit-count map is not asked for
+    /// one: the map is neither cleared nor read, and its edges count as
+    /// before. It is taken at its word only while the map is clear: a count
+    /// written all the same is seen within a few executions, and the map is
+    /// read from then on.
+    #[test]
+    fn a_harness_that_says_it_writes_no_hit_counts_is_not_asked_for_them() {
+        let dir = crate::test_support::TestDir::new("cov-extent-no-counts");
+        let cov = dir.join("coverage.shm");
+        let cnt = dir.join("coverage_cnt.shm");
+        let extent = dir.join("coverage_extent.shm");
+        let env = vec![
+            ("BHF_COV_SHM".to_owned(), cov.display().to_string()),
+            ("BHF_COV_CNT_SHM".to_owned(), cnt.display().to_string()),
+            (
+                super::COV_EXTENT_ENV.to_owned(),
+                extent.display().to_string(),
+            ),
+        ];
+        let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
+        // Before the harness has said anything, the counts are read.
+        tracker.zero_counts();
+        set_edge(&cov, 7);
+        set_count(&cnt, 7, 1);
+        assert_eq!(tracker.input_increased_coverage(), 1);
+        assert_eq!(tracker.input_grew_buckets(), 1);
+        assert!(!tracker.counts_off);
+
+        // An agent that hashes its edges over the whole map and keeps no
+        // count map: all ones, then the flag.
+        let mut word = u32::MAX.to_ne_bytes().to_vec();
+        word.extend(super::COV_EXTENT_NO_COUNTS.to_ne_bytes());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&extent)
+            .unwrap()
+            .write_all(&word)
+            .unwrap();
+        tracker.zero_counts();
+        set_edge(&cov, 40_000);
+        assert_eq!(
+            tracker.input_increased_coverage(),
+            1,
+            "edges count as before"
+        );
+        assert!(
+            tracker.counts_off,
+            "the map was clear when the harness said so"
+        );
+        assert_eq!(tracker.input_grew_buckets(), 0);
+        assert_eq!(tracker.bound, BHF_COV_BITS, "hashed edges: the whole map");
+
+        // A count written all the same: not read at once, and not cleared.
+        set_count(&cnt, 9, 3);
+        tracker.zero_counts();
+        let mut executions = 0;
+        let grew = loop {
+            executions += 1;
+            assert!(
+                executions <= super::COV_TAIL_CHECK_EVERY,
+                "the count is seen within {} executions",
+                super::COV_TAIL_CHECK_EVERY
+            );
+            assert_eq!(tracker.input_increased_coverage(), 0);
+            let grew = tracker.input_grew_buckets();
+            if !tracker.counts_off {
+                break grew;
+            }
+            assert_eq!(grew, 0, "not read while the harness is taken at its word");
+            tracker.zero_counts();
+        };
+        assert_eq!(grew, 1, "the look that finds the count reads it");
+        assert!(tracker.no_counts_claim_broken);
+        // From here on the map is cleared and read again, whatever the word says.
+        tracker.zero_counts();
+        set_count(&cnt, 11, 1);
+        assert_eq!(tracker.input_increased_coverage(), 0);
+        assert_eq!(tracker.input_grew_buckets(), 1);
+        for _ in 0..2 * super::COV_TAIL_CHECK_EVERY {
+            tracker.zero_counts();
+            tracker.input_increased_coverage();
+            assert!(!tracker.counts_off);
+        }
+    }
+
     /// part of the maps the scans leave out is looked at every few
     /// executions: the first look after such a write gives the bound up, and
     /// the edge is counted.
