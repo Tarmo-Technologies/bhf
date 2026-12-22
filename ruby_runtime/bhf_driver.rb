@@ -63,17 +63,25 @@ def bhf_reset_prev
   $cov_prev = 0
 end
 
+# The map's file, opened once: the engine reads the one file for as long as
+# this process runs, and opening and closing it for every input was half of
+# what a flush cost.
+$cov_file = nil
+
 def bhf_flush_cov
   path = ENV['BHF_COV_SHM']
   return if path.nil? || path.empty?
   begin
-    File.open(path, File::RDWR | File::CREAT) do |f|
-      f.binmode
-      f.seek(0)
-      f.write($cov_map)
+    if $cov_file.nil?
+      $cov_file = File.open(path, File::RDWR | File::CREAT)
+      $cov_file.binmode
+      $cov_file.sync = true
     end
+    $cov_file.seek(0)
+    $cov_file.write($cov_map)
   rescue StandardError
-    # best-effort
+    # best-effort: the file is opened again for the next input
+    $cov_file = nil
   end
 end
 

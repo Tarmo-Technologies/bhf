@@ -27,14 +27,14 @@ An Ada harness runs on the same loop with an event log in place of the driver's 
 | A loop over the input's characters | 34,700 | 79,000 | 2.3x |
 | An index check that fails on half the inputs (a handler event every execution) | 25,200 | 90,200 | 3.6x |
 
-A harness in an interpreted language spends its time in the interpreter, and there in bhf's coverage agent: with the Python harness, bhf itself was 4% of the CPU. The Python (`python_runtime/bhf_cov.py`), Ruby (`ruby_runtime/bhf_driver.rb`) and Perl (`perl_runtime/Devel/BhfCov.pm`) agents hashed the file's path and the line, and formatted the line for the covered-line list, on every line event, and the PHP driver did the same for every line pcov reported after every input. Each now does both the first time a line runs; the Python agent also stops the events of files outside the traced prefix. The Lua driver's hook (`lua_runtime/bhf_driver.lua`) asked Lua what a function is, which builds its source strings, at every call and return, those of the C function a target calls for each byte among them; it now asks once a function. A function that loops over the input's bytes in each language, built by `bhf auto`, then `bhf fuzz --workers 1 --sandbox none` on one CPU for 8 seconds (Python) or 6 (the others):
+A harness in an interpreted language spends its time in the interpreter, and there in bhf's coverage agent: with the Python harness, bhf itself was 4% of the CPU. The Python (`python_runtime/bhf_cov.py`), Ruby (`ruby_runtime/bhf_driver.rb`) and Perl (`perl_runtime/Devel/BhfCov.pm`) agents hashed the file's path and the line, and formatted the line for the covered-line list, on every line event, and the PHP driver did the same for every line pcov reported after every input. Each now does both the first time a line runs; the Python agent also stops the events of files outside the traced prefix. The Lua driver's hook (`lua_runtime/bhf_driver.lua`) asked Lua what a function is, which builds its source strings, at every call and return, those of the C function a target calls for each byte among them; it now asks once a function. The Ruby, Perl and PHP drivers also hold the map's file open, where they opened and closed it for every input (a twentieth to a tenth of the rate). A function that loops over the input's bytes in each language, built by `bhf auto`, then `bhf fuzz --workers 1 --sandbox none` on one CPU for 8 seconds (Python) or 6 (the others):
 
 | Target: a loop over the input's bytes | Before | After | Ratio |
 |---|---|---|---|
 | Python (CPython 3.12, `sys.monitoring`) | 6,750 | 23,470 | 3.5x |
-| Ruby 3.2 | 1,570 | 12,900 | 8.2x |
-| Perl 5.38 | 1,930 | 10,100 | 5.2x |
-| PHP 8.3 (pcov 1.0.11) | 7,630 | 38,490 | 5.0x |
+| Ruby 3.2 | 1,570 | 13,900 | 8.9x |
+| Perl 5.38 | 1,930 | 10,500 | 5.4x |
+| PHP 8.3 (pcov 1.0.11) | 7,630 | 43,000 | 5.6x |
 | Lua 5.4 | 406 | 1,437 | 3.5x |
 
 Each agent's map is the same byte for byte: a campaign of a set number of executions from one seed (4,000 for Python, 1,500 for the others) leaves the same coverage map and the same queue with either agent (and, for Lua, the same covered-line list), and the Python agent's two backends (`sys.monitoring`, `sys.settrace`) agree with and without a traced prefix. The Python, Ruby, Perl and PHP lanes' tests now check each agent's map against the documented hash of the lines that ran, and that an agent keeps nothing for a file name that is not the target's (an evaluated string has a name of its own each time); the Lua lane's follow the line events through a C call and a call into another chunk and back.

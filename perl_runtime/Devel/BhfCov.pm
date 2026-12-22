@@ -66,11 +66,19 @@ sub dump_covered_lines {
     rename("$path.tmp", $path);
     $covered_dumped = $n;
 }
+# The map's file, opened once: the engine reads the one file for as long as
+# this process runs, and opening and closing it for every input was half of
+# what a flush cost.
+my $map_fh;
 sub flush {
-    my $path = $ENV{BHF_COV_SHM} or return;
-    my $fh;
-    open($fh, '+<', $path) or open($fh, '>', $path) or return;
-    binmode $fh; sysseek($fh, 0, 0); syswrite($fh, $map); close($fh);
+    if (!defined $map_fh) {
+        my $path = $ENV{BHF_COV_SHM} or return;
+        my $fh;
+        open($fh, '+<', $path) or open($fh, '>', $path) or return;
+        binmode $fh;
+        $map_fh = $fh;
+    }
+    sysseek($map_fh, 0, 0); syswrite($map_fh, $map);
 }
 package DB;
 sub DB {

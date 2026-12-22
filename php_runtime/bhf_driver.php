@@ -69,15 +69,23 @@ function bhf_fold_coverage(): void {
     \pcov\clear();
 }
 
+// The map's file, opened once: the engine reads the one file for as long as
+// this process runs, and opening and closing it for every input was a third
+// of what a flush cost.
+$cov_file = null;
+
 function bhf_flush_cov(): void {
-    global $cov;
-    $path = getenv('BHF_COV_SHM');
-    if (!$path) return;
-    $f = @fopen($path, 'cb');
-    if (!$f) return;
-    fseek($f, 0);
-    fwrite($f, $cov);
-    fclose($f);
+    global $cov, $cov_file;
+    if ($cov_file === null) {
+        $path = getenv('BHF_COV_SHM');
+        if (!$path) return;
+        $f = @fopen($path, 'cb');
+        if (!$f) return;
+        $cov_file = $f;
+    }
+    fseek($cov_file, 0);
+    fwrite($cov_file, $cov);
+    fflush($cov_file);
 }
 
 function bhf_dump_covered(): void {
