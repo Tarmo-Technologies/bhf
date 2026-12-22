@@ -65,7 +65,15 @@ def bhf_dump_covered
   n = $covered.size
   return if n == $covered_dumped
   begin
-    File.write("#{path}.tmp", $covered.keys.sort.join("\n"))
+    lines = $covered.keys
+    # A process that runs one input (the engine's re-run of a queue entry in a
+    # process of its own, a replay) adds its lines to the ones already listed;
+    # it used to replace the list, so that a campaign's list ended as the few
+    # lines of whichever re-run wrote last.
+    if !ENV.key?('BHF_FRAMED') && File.file?(path)
+      lines |= File.read(path).split("\n").reject(&:empty?)
+    end
+    File.write("#{path}.tmp", lines.sort.join("\n"))
     File.rename("#{path}.tmp", path)
     $covered_dumped = n
   rescue StandardError

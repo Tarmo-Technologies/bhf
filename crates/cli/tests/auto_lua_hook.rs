@@ -216,3 +216,58 @@ fn the_line_hook_costs_under_ten_times_plain_lua() {
     eprintln!("plain {plain_time:?}, harnessed {hooked_time:?}, ratio {ratio:.1}x");
     assert!(ratio < 10.0, "harnessed/plain is {ratio:.1}x");
 }
+
+/// A process that runs one input adds its lines to the covered-line list that
+/// is there: it is the engine's re-run of a queue entry while the campaign's
+/// own process keeps the list, and it used to leave the list as its own few
+/// lines.
+#[test]
+fn a_single_input_process_adds_to_the_covered_line_list() {
+    let Some(lua) = lua() else {
+        eprintln!("skipping: no Lua 5.4 on PATH");
+        return;
+    };
+    let root = TestDir::new("lua-covered-lines");
+    let target_dir = root.join("target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(
+        target_dir.join("calc.lua"),
+        "local M = {}\nfunction M.run(data)\n  local n = #data\n  return n + 1\nend\nreturn M\n",
+    )
+    .unwrap();
+    let harness = root.join("bhfgen.lua");
+    std::fs::write(
+        &harness,
+        format!(
+            "local mod = dofile('{}')\nreturn function(data)\n  return mod.run(data)\nend\n",
+            target_dir.join("calc.lua").display()
+        ),
+    )
+    .unwrap();
+    let covered = root.join("covered-lines.txt");
+    std::fs::write(&covered, "/elsewhere/earlier.lua:7").unwrap();
+
+    let out = run_driver(lua, &harness, &target_dir, &covered);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(&covered).unwrap();
+    let calc = target_dir.join("calc.lua").display().to_string();
+    assert!(
+        lines.lines().any(|line| line == "/elsewhere/earlier.lua:7"),
+        "the line listed before: {lines}"
+    );
+    assert!(
+        lines.lines().any(|line| line == format!("{calc}:3")),
+        "the target's lines: {lines}"
+    );
+    let mut sorted: Vec<&str> = lines.lines().collect();
+    sorted.sort_unstable();
+    assert_eq!(
+        lines.lines().collect::<Vec<_>>(),
+        sorted,
+        "sorted as before"
+    );
+}

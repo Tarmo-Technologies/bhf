@@ -45,15 +45,24 @@ def note_line(filename, lineno):
 
 def dump_covered_lines():
     """Write the covered (file:line) set to BHF_COVERED_LINES when it grew.
-    Cheap + best-effort: skipped if unset, no-op if nothing new since last dump."""
+    Cheap + best-effort: skipped if unset, no-op if nothing new since last dump.
+
+    A process that runs one input (no BHF_FRAMED: the engine's re-run of a queue
+    entry in a process of its own, a replay) adds its lines to the ones already
+    listed. It used to replace the list, so that a campaign's list ended as the
+    few lines of whichever re-run wrote last."""
     global _covered_dumped
     path = os.environ.get("BHF_COVERED_LINES")
     if not path or len(_covered) == _covered_dumped:
         return
     try:
+        lines = set(_covered)
+        if os.environ.get("BHF_FRAMED") is None and os.path.isfile(path):
+            with open(path) as fh:
+                lines.update(line for line in fh.read().split("\n") if line)
         tmp = path + ".tmp"
         with open(tmp, "w") as fh:
-            fh.write("\n".join(sorted(_covered)))
+            fh.write("\n".join(sorted(lines)))
         _replace(tmp, path)
         _covered_dumped = len(_covered)
     except Exception:

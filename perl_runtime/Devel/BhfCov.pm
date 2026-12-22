@@ -33,9 +33,21 @@ sub dump_covered_lines {
     my $path = $ENV{BHF_COVERED_LINES} or return;
     my $n = scalar keys %covered;
     return if $n == $covered_dumped;
+    my %lines = %covered;
+    # A process that runs one input (the engine's re-run of a queue entry in a
+    # process of its own, a replay) adds its lines to the ones already listed;
+    # it used to replace the list, so that a campaign's list ended as the few
+    # lines of whichever re-run wrote last.
+    if (!defined $ENV{BHF_FRAMED} && open(my $old, '<', $path)) {
+        while (my $listed = <$old>) {
+            chomp $listed;
+            $lines{$listed} = 1 if length $listed;
+        }
+        close($old);
+    }
     my $fh;
     open($fh, '>', "$path.tmp") or return;
-    print $fh join("\n", sort keys %covered);
+    print $fh join("\n", sort keys %lines);
     close($fh);
     rename("$path.tmp", $path);
     $covered_dumped = $n;

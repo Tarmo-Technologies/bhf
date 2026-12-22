@@ -168,9 +168,27 @@ local function dump_covered()
   local n = 0
   for _ in pairs(covered) do n = n + 1 end
   if n == covered_dumped then return end
-  local keys = {}
+  local keys, listed = {}, {}
   for key in pairs(covered) do
-    keys[#keys + 1] = chunk_path[key // LINE_IDS] .. ":" .. (key % LINE_IDS)
+    local line = chunk_path[key // LINE_IDS] .. ":" .. (key % LINE_IDS)
+    keys[#keys + 1] = line
+    listed[line] = true
+  end
+  -- A process that runs one input (the engine's re-run of a queue entry in a
+  -- process of its own, a replay) adds its lines to the ones already listed;
+  -- it used to replace the list, so that a campaign's list ended as the few
+  -- lines of whichever re-run wrote last.
+  if not os.getenv("BHF_FRAMED") then
+    local old = io.open(path, "r")
+    if old then
+      for line in old:lines() do
+        if line ~= "" and not listed[line] then
+          keys[#keys + 1] = line
+          listed[line] = true
+        end
+      end
+      old:close()
+    end
   end
   table.sort(keys)
   local f = io.open(path .. ".tmp", "w")

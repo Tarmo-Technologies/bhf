@@ -68,8 +68,18 @@ function bhf_dump_covered(): void {
     if (!$path) return;
     $n = count($covered);
     if ($n === $covered_dumped) return;
-    $keys = array_keys($covered);
-    sort($keys);
+    $lines = $covered;
+    // A process that runs one input (the engine's re-run of a queue entry in a
+    // process of its own, a replay) adds its lines to the ones already listed;
+    // it used to replace the list, so that a campaign's list ended as the few
+    // lines of whichever re-run wrote last.
+    if (getenv('BHF_FRAMED') === false && is_file($path)) {
+        foreach (explode("\n", (string)@file_get_contents($path)) as $listed) {
+            if ($listed !== '') $lines[$listed] = true;
+        }
+    }
+    $keys = array_map('strval', array_keys($lines));
+    sort($keys, SORT_STRING);
     if (@file_put_contents("$path.tmp", implode("\n", $keys)) !== false) {
         @rename("$path.tmp", $path);
         $covered_dumped = $n;

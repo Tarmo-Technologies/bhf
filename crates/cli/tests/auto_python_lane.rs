@@ -289,7 +289,9 @@ assert max(expected) == 0xFF, max(expected)
 assert any(name.endswith("tgt.py:{0}".format(tgt.CALLED_BACK_LINE)) for name in lines_run), lines_run
 wrong = [i for i in range(1 << 16) if recorded[i] != expected[i]]
 assert not wrong, "map differs at {0}".format(wrong[:8])
-assert covered == lines_run, (sorted(covered), sorted(lines_run))
+# The process runs inputs of its own accord, not a campaign's (no BHF_FRAMED):
+# its lines join the list that was there.
+assert covered == lines_run | {"/elsewhere/earlier.py:7"}, (sorted(covered), sorted(lines_run))
 print("edges={0} lines={1}".format(edges, len(lines_run)))
 "#;
 
@@ -360,6 +362,7 @@ fn the_coverage_agent_records_the_documented_edges_of_the_lines_that_ran() {
     for backend in backends {
         let map = root.join(format!("coverage-{backend}.shm"));
         let covered = root.join(format!("covered-{backend}.txt"));
+        std::fs::write(&covered, "/elsewhere/earlier.py:7").unwrap();
         let output = Command::new(python)
             .arg(&script)
             .arg(&runtime)
@@ -368,6 +371,7 @@ fn the_coverage_agent_records_the_documented_edges_of_the_lines_that_ran() {
             .env("BHF_COV_SHM", &map)
             .env("BHF_COVERED_LINES", &covered)
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("BHF_FRAMED")
             .output()
             .expect("run the coverage agent check");
         assert!(
