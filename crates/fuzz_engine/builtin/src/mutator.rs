@@ -1322,24 +1322,34 @@ impl MutatorSuite {
 
         let mut output = Vec::with_capacity((depth * min_unit + 16).min(self.config.max_len));
         // Pending close delimiters, innermost last.
-        let mut closes: Vec<&[u8]> = Vec::with_capacity(depth);
+        let mut closes: Vec<&[u8]> = Vec::new();
         let mut close_reserve = 0usize;
-        for _ in 0..depth {
-            let (open, close) = if mixed {
-                pairs[rng.choose_index(pairs.len())?]
-            } else {
-                (primary_open, primary_close)
-            };
-            // Keep room for this level's close plus every already-pending close.
-            if output.len() + open.len() + close_reserve + close.len() > self.config.max_len {
-                break;
+        // With one delimiter pair for every level there is nothing to draw
+        // for a level, and the levels that fit are known at once: the opens
+        // are written in one piece, and the closes after the terminal.
+        let mut same_pair_levels = 0usize;
+        if mixed {
+            closes.reserve(depth);
+            for _ in 0..depth {
+                let (open, close) = pairs[rng.choose_index(pairs.len())?];
+                // Keep room for this level's close plus every already-pending close.
+                if output.len() + open.len() + close_reserve + close.len() > self.config.max_len {
+                    break;
+                }
+                output.extend_from_slice(open);
+                closes.push(close);
+                close_reserve += close.len();
             }
-            output.extend_from_slice(open);
-            closes.push(close);
-            close_reserve += close.len();
-        }
-        if closes.is_empty() {
-            return None;
+            if closes.is_empty() {
+                return None;
+            }
+        } else {
+            same_pair_levels = depth.min(self.config.max_len / min_unit);
+            if same_pair_levels == 0 {
+                return None;
+            }
+            output.extend_from_slice(&primary_open.repeat(same_pair_levels));
+            close_reserve = primary_close.len() * same_pair_levels;
         }
 
         // Optional innermost terminal mined from the dictionary, sized to leave
@@ -1364,6 +1374,7 @@ impl MutatorSuite {
         while let Some(close) = closes.pop() {
             output.extend_from_slice(close);
         }
+        output.extend_from_slice(&primary_close.repeat(same_pair_levels));
         Some(output)
     }
 

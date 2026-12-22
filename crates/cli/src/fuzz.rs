@@ -5978,6 +5978,26 @@ impl TailedLog {
         self.file.as_ref().map(|file| (file, size))
     }
 
+    /// The `len` bytes of `file` from `offset`: what a log of size
+    /// `offset + len` gained since it was `offset` long. One positioned read
+    /// where the platform has one, in place of a seek and reads to the end.
+    fn read_range(file: &fs::File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0u8; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(&mut bytes, offset)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = file;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
     /// Whether the open file is still the one its path names: an unlinked or
     /// renamed-over file has no link left. Where that cannot be told, the
     /// path is opened for every read.
@@ -7864,7 +7884,7 @@ impl RuntraceLogCursor {
     }
 
     fn read_new_events(&mut self) -> Vec<crate::auto::runtrace::RuntraceEvent> {
-        let Some((mut file, len)) = self.log.as_mut().and_then(TailedLog::current) else {
+        let Some((file, len)) = self.log.as_mut().and_then(TailedLog::current) else {
             return Vec::new();
         };
         if len < self.offset {
@@ -7877,14 +7897,9 @@ impl RuntraceLogCursor {
             self.offset = len;
             return Vec::new();
         }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            self.offset = len;
+        let Ok(buf) = TailedLog::read_range(file, self.offset, (len - self.offset) as usize) else {
             return Vec::new();
-        }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return Vec::new();
-        }
+        };
         self.offset = len;
         crate::auto::runtrace::parse_str(&String::from_utf8_lossy(&buf))
     }
@@ -14432,8 +14447,7 @@ impl ForkServer {
     }
 
     fn read_event_delta(&mut self) -> Result<HarnessRun, String> {
-        use std::io::{Read, Seek, SeekFrom};
-        let (mut file, size) = self
+        let (file, size) = self
             .events
             .current()
             .ok_or_else(|| "open fork-server event log: no readable file".to_owned())?;
@@ -14456,11 +14470,12 @@ impl ForkServer {
                 event_delta_limit / (1024 * 1024)
             ));
         }
-        file.seek(SeekFrom::Start(self.events_offset))
-            .map_err(|error| format!("seek fork-server event log: {error}"))?;
-        let mut bytes = Vec::with_capacity((size - self.events_offset) as usize);
-        file.read_to_end(&mut bytes)
-            .map_err(|error| format!("read fork-server event log: {error}"))?;
+        let bytes = TailedLog::read_range(
+            file,
+            self.events_offset,
+            (size - self.events_offset) as usize,
+        )
+        .map_err(|error| format!("read fork-server event log: {error}"))?;
         self.events_offset = size;
         let events = EventReader::new(bytes.as_slice())
             .into_iter()
