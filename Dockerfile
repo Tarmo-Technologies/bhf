@@ -63,7 +63,7 @@ RUN source /usr/local/share/bhf/toolchain-platform.sh; bhf_toolchain_platform "$
     mkdir -p /out/usr/local/bin /out/usr/share/bhf/licenses/javascript; \
     if bhf_has_language "$languages" javascript || bhf_has_language "$languages" typescript; then \
       apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
-      && curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 5 -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${BHF_NODE_ARCH}.tar.xz" \
+      && curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 5 -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${BHF_NODE_ARCH}.tar.xz" \
       && echo "${BHF_NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
       && mkdir -p /opt/node && tar -xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node \
       && cp /opt/node/bin/node /out/usr/local/bin/node \
@@ -192,7 +192,7 @@ RUN source /usr/local/share/bhf/language-selection.sh; \
     && printf '%s\n' "$BHF_ENGINES" > /usr/local/share/bhf/selected-engines.txt
 
 # Go from upstream (pinned + checksum-verified).
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 RUN source /usr/local/share/bhf/language-selection.sh; \
     languages="$(cat /usr/local/share/bhf/selected-languages.txt)"; \
     if bhf_has_language "$languages" go; then \
@@ -233,8 +233,8 @@ COPY --from=afl-binary-modes /out/ /
 RUN source /usr/local/share/bhf/language-selection.sh; \
     languages="$(cat /usr/local/share/bhf/selected-languages.txt)"; \
     if bhf_has_language "$languages" java; then \
-    curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 5 -fsSLo /tmp/maven.tgz https://archive.apache.org/dist/maven/maven-3/3.10.0/binaries/apache-maven-3.10.0-bin.tar.gz \
-    && echo '908b1501bfb420bf7c8affb855534a9c407fd6099367bfb9f2f2dcb8e9799102bffb84518cde74c679bd76870247c6528683abdd620581bffa90f95d92d175aa  /tmp/maven.tgz' | sha512sum -c - \
+    curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 5 -fsSLo /tmp/maven.tgz https://archive.apache.org/dist/maven/maven-3/3.10.3/binaries/apache-maven-3.10.3-bin.tar.gz \
+    && echo '7d3df2acfb4fd2a6e0e2bd19509e336484cc7c205e6c26bdba4cf5656a6513ee64d97e8de0350eb484b8e905c9b4b0058b9a14086293fed788599b593a3c16ff  /tmp/maven.tgz' | sha512sum -c - \
     && mkdir /opt/maven && tar -xzf /tmp/maven.tgz --strip-components=1 -C /opt/maven \
     && ln -s /opt/maven/bin/mvn /usr/local/bin/mvn && rm /tmp/maven.tgz \
     && mvn --version ; \

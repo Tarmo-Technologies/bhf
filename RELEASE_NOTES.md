@@ -12,7 +12,7 @@ This is the first published release of the 0.6 line. The 0.6.0 tag was not publi
 - The `covered-lines.txt` of a Python, Ruby, Perl, PHP or Lua campaign lists every line the campaign ran; a re-run of one input used to overwrite it.
 - Where the sandbox is firejail (bubblewrap cannot make a user namespace on Ubuntu 24.04 by default), a harness that crashes is seen to crash, a replay runs with the runtrace shim, and harnesses start under a debug build of the shim.
 - `scripts/package-offline-update.sh` builds one signed package with the native distribution and the `bhf:<version>` image for an air-gapped host, with an installer that verifies and activates it (#471).
-- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the container images install from the 20261222 Ubuntu archive snapshot, which carries the fixed glibc, binutils, GCC, git, Python and expat packages (#468).
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the container images install from the 20261222 Ubuntu archive snapshot, which carries the fixed glibc, binutils, GCC, git, Python and expat packages, with Go 1.27.5, Node 24.24.0 and Maven 3.10.3 in the all-language image (#468).
 
 See the [changelog](CHANGELOG.md#061---2026-12-22) for the full list of changes.
 

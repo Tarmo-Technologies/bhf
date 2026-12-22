@@ -14,7 +14,7 @@ The 0.6.0 tag was not published: its container images did not pass the release's
 - `bhf auto` asks the compiler where its C++ standard library is once a run, not before every `make` (a tenth of a sweep's CPU time on a C library).
 
 ### Fixed
-- The container images install from the 20261222T000000Z Ubuntu archive snapshot (#468). The 20261120T000000Z snapshot's glibc, binutils, GCC, git, Python 3.12, expat and other packages have fixed vulnerabilities that the release's image scan blocks on; the new snapshot carries the fixed versions.
+- The container images install from the 20261222T000000Z Ubuntu archive snapshot (#468). The 20261120T000000Z snapshot's glibc, binutils, GCC, git, Python 3.12, expat and other packages have fixed vulnerabilities that the release's image scan blocks on; the new snapshot carries the fixed versions. The all-language image also moves to Go 1.27.5, Node 24.24.0 and Maven 3.10.3 (whose guava is 33.8.0), the fixed releases of the three toolchains it installs from upstream.
 - A long campaign holds on to less: a pool entry no longer keeps room for a whole CmpLog capture or a second copy of its bytes, the end-of-campaign merge of a `--workers` campaign keeps digests instead of every queue's inputs, the cmplog harvest and the worker-log copy no longer read a whole runtrace log into memory, and the in-loop symbolization cache is capped.
 - A `--workers` campaign that returns an error stops the workers it started; a per-spawn run removes its events file and stops its harness on every error return; and the loop no longer waits without limit on a stderr pipe a descendant of the harness still holds.
 - On Windows the section handle of each shared coverage map is closed once the map is mapped.
