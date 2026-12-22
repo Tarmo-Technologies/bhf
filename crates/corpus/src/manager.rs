@@ -22,7 +22,12 @@ pub struct CorpusManager {
     root: PathBuf,
     retention: Option<RetentionLimits>,
     usage: HashMap<String, RetentionUsage>,
-    seen_unpersisted: HashSet<(String, String)>,
+    /// The signatures [`Self::record`] has met, by harness: on disk already,
+    /// or new and recorded (written, or left out by the retention limits).
+    /// A harness that raises on most inputs shows the same few signatures on
+    /// every execution, and each is then a duplicate by this set alone,
+    /// without its hex, its path or a look at the file system.
+    known_signatures: HashMap<String, HashSet<Signature>>,
     /// The harnesses whose corpus directories [`Self::record`] has made: it
     /// is called for every execution, and making them again each time cost
     /// six system calls an execution.
@@ -47,7 +52,7 @@ impl CorpusManager {
             root,
             retention: None,
             usage: HashMap::new(),
-            seen_unpersisted: HashSet::new(),
+            known_signatures: HashMap::new(),
             record_dirs_made: HashSet::new(),
         }
     }
@@ -99,13 +104,27 @@ impl CorpusManager {
                     continue;
                 };
                 let signature = compute_signature(&testcase, handler.as_ref());
+                if self
+                    .known_signatures
+                    .get(harness_id)
+                    .is_some_and(|known| known.contains(&signature))
+                {
+                    records.push(SignatureRecord {
+                        signature,
+                        class: SignatureClass::Duplicate,
+                        classification,
+                    });
+                    continue;
+                }
+                self.known_signatures
+                    .entry(harness_id.to_owned())
+                    .or_default()
+                    .insert(signature);
                 let sig_hex = signature.hex();
                 let sig_path = sigs_dir.join(&sig_hex);
-                let memory_key = (harness_id.to_owned(), sig_hex.clone());
-                let class = if sig_path.exists() || self.seen_unpersisted.contains(&memory_key) {
+                let class = if sig_path.exists() {
                     SignatureClass::Duplicate
                 } else {
-                    self.seen_unpersisted.insert(memory_key);
                     let swallowed = is_swallowed(classification);
                     let lengths = if swallowed {
                         vec![sig_hex.len(), input.len(), input.len()]
@@ -439,6 +458,34 @@ mod tests {
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].class, SignatureClass::Duplicate);
+    }
+
+    /// A signature is met in three ways: on disk from an earlier run, new to
+    /// this manager, or one this manager has met already. The last is told
+    /// from memory alone, per harness, and the first two by the file.
+    #[test]
+    fn record_knows_a_signature_by_harness_from_disk_or_from_memory() {
+        let (_root_guard, root) = temp_dir("known-signatures");
+        let events = swallowed_events(1);
+        let first = CorpusManager::new(root.clone())
+            .record("harness", b"input", &events)
+            .unwrap();
+        assert_eq!(first[0].class, SignatureClass::New);
+
+        // Another manager over the same work directory (a later pass): the
+        // signature is on disk.
+        let mut later = CorpusManager::new(root.clone());
+        let on_disk = later.record("harness", b"other", &events).unwrap();
+        assert_eq!(on_disk[0].class, SignatureClass::Duplicate);
+        // Met once, it stays a duplicate without its file.
+        fs::remove_dir_all(root.join("corpus/harness/sigs")).unwrap();
+        let from_memory = later.record("harness", b"other", &events).unwrap();
+        assert_eq!(from_memory[0].class, SignatureClass::Duplicate);
+        assert!(!root.join("corpus/harness/sigs").exists());
+        // Another harness's signatures are its own.
+        let other_harness = later.record("harness-b", b"input", &events).unwrap();
+        assert_eq!(other_harness[0].class, SignatureClass::New);
+        assert_eq!(other_harness[0].signature, first[0].signature);
     }
 
     #[test]
