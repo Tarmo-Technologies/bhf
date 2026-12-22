@@ -615,6 +615,40 @@ fn probe_bwrap(program: &Path) -> BwrapProbe {
     verdict
 }
 
+/// The firejail option that makes it exit with the status of the program it
+/// ran. Without it firejail exits with the status of the last process of the
+/// sandbox to end, and a harness that crashed under ASan is survived by the
+/// symbolizer it started: firejail then exits 0, and a replay or a
+/// minimization takes the crash for a clean run.
+const FIREJAIL_FIRST_EXIT: &str = "--deterministic-exit-code";
+
+/// Whether the firejail at `program` takes [`FIREJAIL_FIRST_EXIT`] (0.9.66
+/// and later do; an earlier one stops at an option it does not know). Asked
+/// once per program, by running `true` under it.
+fn firejail_reports_first_exit(program: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(known) = cache.lock().expect("firejail probe cache").get(program) {
+        return *known;
+    }
+    let target = find_on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
+    let mut command = Command::new(program);
+    command
+        .args(["--quiet", "--net=none", FIREJAIL_FIRST_EXIT, "--"])
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let takes_it = matches!(command.status(), Ok(status) if status.success());
+    cache
+        .lock()
+        .expect("firejail probe cache")
+        .insert(program.to_path_buf(), takes_it);
+    takes_it
+}
+
 /// Run the static prefix of our real sandbox command against `/bin/true`,
 /// optionally with `--unshare-net`. Returns whether it exited cleanly.
 fn run_bwrap_probe(program: &Path, unshare_net: bool) -> bool {
@@ -661,8 +695,11 @@ fn wrap_command<'a>(
     let args = args.into_iter().collect::<Vec<_>>();
     match sandbox {
         Some(ResolvedSandbox::Firejail(firejail)) => {
-            let mut command = Command::new(firejail);
+            let mut command = Command::new(&firejail);
             command.args(["--quiet", "--net=none"]);
+            if firejail_reports_first_exit(&firejail) {
+                command.arg(FIREJAIL_FIRST_EXIT);
+            }
             for (key, value) in sandbox_env {
                 command.arg(format!("--env={key}={value}"));
             }
@@ -1176,9 +1213,55 @@ mod tests {
         assert_eq!(fs::read(capture_path).unwrap(), testcase);
         let sandbox_argv = fs::read_to_string(sandbox_log_path).unwrap();
         assert!(sandbox_argv.contains("--net=none\n"));
+        // The wrapper takes the option that keeps the harness's exit status.
+        assert!(sandbox_argv.contains("--deterministic-exit-code\n"));
         assert!(sandbox_argv.contains("--env=LD_PRELOAD=/opt/bhf/libbhf_runtrace.so\n"));
         assert!(sandbox_argv.contains("--\n"));
         assert!(sandbox_argv.contains(&format!("{}\n", harness_path.display())));
+    }
+
+    /// A firejail that does not know `--deterministic-exit-code` (before
+    /// 0.9.66) stops at it: the harness then runs without the option.
+    #[test]
+    fn a_firejail_without_the_exit_status_option_is_not_given_it() {
+        let _guard = replay_event_file_lock();
+        let (_root_guard, root) = temp_dir("firejail-old");
+        let capture_path = root.join("stdin.bin");
+        let harness_path = compile_stdin_capture_harness(&root, &capture_path);
+        let log_path = root.join("sandbox-argv.txt");
+        let old_firejail = root.join("old_firejail");
+        // Refuses the option as firejail does an unknown one; otherwise runs
+        // what follows `--`, logging its arguments.
+        fs::write(
+            &old_firejail,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  \
+                 [ \"$arg\" = --deterministic-exit-code ] && exit 1\ndone\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&old_firejail, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runner = HarnessRunner::direct(harness_path.clone())
+            .with_sandbox(SandboxConfig::firejail(old_firejail));
+        let testcase = b"bhf-old-firejail-marker\n".to_vec();
+
+        let signatures = signatures_for_input_with_runner(&runner, &testcase).unwrap();
+
+        assert_eq!(signatures, vec![canonical_signature()]);
+        assert_eq!(fs::read(capture_path).unwrap(), testcase);
+        let sandbox_argv = fs::read_to_string(log_path).unwrap();
+        assert!(sandbox_argv.contains("--net=none\n"), "{sandbox_argv}");
+        assert!(
+            !sandbox_argv.contains("--deterministic-exit-code"),
+            "{sandbox_argv}"
+        );
     }
 
     #[test]

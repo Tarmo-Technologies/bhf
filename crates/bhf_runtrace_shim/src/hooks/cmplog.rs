@@ -50,16 +50,26 @@ static REAL_MEMCMP: ResolvedFn = ResolvedFn::new(b"memcmp\0");
 
 pub fn env_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHED: AtomicU8 = AtomicU8::new(2);
-    let cached = CACHED.load(Ordering::Relaxed);
-    if cached != 2 {
-        return cached == 1;
+    const OFF: u8 = 0;
+    const ON: u8 = 1;
+    const UNKNOWN: u8 = 2;
+    const LOOKING: u8 = 3;
+    static CACHED: AtomicU8 = AtomicU8::new(UNKNOWN);
+    // The answer is looked up once. While it is, a comparison is not
+    // recorded: a program with a `getenv` of its own (bash has one) compares
+    // strings in it, and each of those comparisons came back here and asked
+    // again, without end.
+    if CACHED
+        .compare_exchange(UNKNOWN, LOOKING, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return CACHED.load(Ordering::Relaxed) == ON;
     }
     let value = unsafe { libc::getenv(ENV_VAR.as_ptr() as *const libc::c_char) };
     let enabled = !value.is_null()
         && crate::reentrancy::bytes_eq(unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes(), b"1")
         && process_is_target();
-    CACHED.store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
+    CACHED.store(if enabled { ON } else { OFF }, Ordering::Relaxed);
     enabled
 }
 

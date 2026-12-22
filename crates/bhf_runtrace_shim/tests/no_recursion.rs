@@ -40,6 +40,7 @@ fn fresh_shim(profile: &str) -> Option<PathBuf> {
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let newest_hook_mtime = [
                 "src/hooks/assertion.rs",
+                "src/hooks/cmplog.rs",
                 "src/hooks/env.rs",
                 "src/hooks/fs.rs",
                 "src/hooks/proc.rs",
@@ -161,6 +162,74 @@ fn at_syscall_hooks_do_not_hang_under_ld_preload() {
     };
     let _ = std::fs::remove_dir_all(&dir);
     assert!(status.success(), "probe exited abnormally: {status:?}");
+}
+
+/// A program with a `getenv` of its own, which compares strings to find the
+/// variable (bash has one), runs under the shim. The comparison hook asks
+/// once whether comparisons are recorded, by `getenv`; that call is the
+/// program's, whose comparisons came back to the hook, which asked again:
+/// the process ran out of stack before its `main`. Firejail starts what it
+/// runs through bash, so a harness with the shim preloaded never started
+/// under it.
+#[test]
+fn a_program_with_its_own_getenv_runs_under_ld_preload() {
+    let Some(shim) = shim_so() else {
+        eprintln!("skipping: shim cdylib not built yet");
+        return;
+    };
+    let Some(cc) = cc() else {
+        eprintln!("skipping: no C compiler");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("bhf-")
+        .tempdir()
+        .expect("create test dir");
+    let src = dir.path().join("own_getenv.c");
+    std::fs::write(
+        &src,
+        r#"
+        #include <string.h>
+        extern char **environ;
+        /* The program's own: the dynamic linker binds the shim's call here. */
+        char *getenv(const char *name) {
+            size_t len = strlen(name);
+            for (char **entry = environ; entry && *entry; entry++) {
+                if (strncmp(*entry, name, len) == 0 && (*entry)[len] == '=')
+                    return *entry + len + 1;
+            }
+            return 0;
+        }
+        int main(void) {
+            const char *home = getenv("BHF_PROBE_VALUE");
+            return home && strcmp(home, "set") == 0 ? 0 : 3;
+        }
+    "#,
+    )
+    .unwrap();
+    let bin = dir.path().join("own_getenv");
+    let built = Command::new(cc)
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(built.success(), "probe failed to compile");
+    for cmplog in ["0", "1"] {
+        let status = Command::new(&bin)
+            .env("LD_PRELOAD", &shim)
+            .env("BHF_RUNTRACE_LOG", dir.path().join("rt.jsonl"))
+            .env("BHF_CMPLOG", cmplog)
+            .env("BHF_PROBE_VALUE", "set")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run probe");
+        assert!(
+            status.success(),
+            "BHF_CMPLOG={cmplog}: the probe ended with {status:?}"
+        );
+    }
 }
 
 #[test]
