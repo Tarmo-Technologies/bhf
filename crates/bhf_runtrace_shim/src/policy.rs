@@ -80,6 +80,7 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
     if let Some(name) = path.rsplit(|&b| b == b'/').next() {
         if name == b"coverage.shm"
             || name == b"coverage_cnt.shm"
+            || name == b"coverage_extent.shm"
             || name == b"vp.shm"
             || name == b"cmp.shm"
             || name == b"cmp_progress.shm"
@@ -87,6 +88,11 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
         {
             return false;
         }
+    }
+    // The maps a standalone `bhf fuzz` makes for a harness are in
+    // `<work-dir>/fuzz_shm/`, under names of its own choosing.
+    if path_contains_segment(path, b"fuzz_shm") {
+        return false;
     }
     // Real-system filesystems — let the target read /proc/self/maps,
     // /sys/fs/cgroup/*, /dev/urandom, etc. without spamming the log.
@@ -264,6 +270,9 @@ mod tests {
         for f in [
             b"/tmp/fix_cjson/wd/auto/H-C0007/coverage.shm".as_slice(),
             b"/tmp/wd/auto/H-1/coverage_cnt.shm".as_slice(),
+            b"/tmp/wd/auto/H-1/coverage_extent.shm".as_slice(),
+            // A standalone `bhf fuzz` run's maps, named by the run.
+            b"/tmp/wd/fuzz_shm/4242-a1B2c3.shm".as_slice(),
             b"/var/tmp/run/vp.shm".as_slice(),
             b"/dev/shm/job/cmp.shm".as_slice(),
             b"/tmp/wd/auto/H-1/runtrace.jsonl".as_slice(),

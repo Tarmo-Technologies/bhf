@@ -963,6 +963,7 @@ pub fn is_bhf_owned_resource(path: &str) -> bool {
         "/fuzz_inputs/",
         "/fuzz_scratch/",
         "/fuzz_runs/",
+        "/fuzz_shm/",
         "/events/fuzz-events-",
         "/bhf/fake_env/",
     ];
@@ -974,6 +975,7 @@ pub fn is_bhf_owned_resource(path: &str) -> bool {
     const OWNED_SUFFIXES: &[&str] = &[
         "/coverage.shm",
         "/coverage_cnt.shm",
+        "/coverage_extent.shm",
         "/vp.shm",
         "/cmp_progress.shm",
     ];
@@ -2882,7 +2884,9 @@ mod tests {
             "/tmp/bhf-attempt-foo-3",
             "/home/u/work/build/H-1/coverage.shm",
             "/home/u/work/build/H-1/coverage_cnt.shm",
+            "/home/u/work/build/H-1/coverage_extent.shm",
             "/home/u/work/build/H-1/vp.shm",
+            "/home/u/work/fuzz_shm/4242-a1B2c3.shm",
             "/home/u/work/fuzz_scratch/cwd",
             "/home/u/work/fuzz_runs/fuzz-events-1-2.bin",
             // The event log bhf hands an Ada harness (`<work>/events/`), which

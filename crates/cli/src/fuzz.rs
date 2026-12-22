@@ -4498,15 +4498,36 @@ fn prepare_with_runner(
     // edges can write ([`CoverageTracker::rescan_bound`]). Not for a launcher
     // of an interpreted target: its interpreter's coverage is hashed over
     // the whole map.
-    let local_extent_map = if builtin_framed
-        && extra_env.iter().any(|(key, _)| key == "BHF_COV_SHM")
+    //
+    // The word goes where the edge map is: with this run's own maps, or,
+    // beside a map the caller named (`bhf auto` keeps a harness's maps in its
+    // directory), as `coverage_extent.shm`, a name the runtime oracles know
+    // for bhf's own. It starts at zero, so a count an earlier pass's harness
+    // left is not taken for this one's.
+    let caller_coverage_map = extra_env
+        .iter()
+        .find(|(key, _)| key == "BHF_COV_SHM")
+        .map(|(_, path)| PathBuf::from(path));
+    let wants_extent = builtin_framed
         && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV)
-        && !is_interpreter_launcher(&harness_path)
-    {
+        && !is_interpreter_launcher(&harness_path);
+    let local_extent_map = if !wants_extent {
+        None
+    } else if local_coverage_map.is_some() {
         let (path, value) = arm_shared_map(&work_dir, COV_EXTENT_BYTES)?;
         extra_env.push((COV_EXTENT_ENV.to_owned(), value));
         Some(path)
     } else {
+        let beside = caller_coverage_map
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join(COV_EXTENT_FILE));
+        if let Some(path) = beside {
+            // Without the word the maps are read whole, as before.
+            if fs::write(&path, [0u8; COV_EXTENT_BYTES]).is_ok() {
+                extra_env.push((COV_EXTENT_ENV.to_owned(), path.display().to_string()));
+            }
+        }
         None
     };
 
@@ -4920,6 +4941,8 @@ fn unmap_shared(ptr: *mut u8, _len: usize) {
 /// harness that does not know the variable leaves the word zero.
 const COV_EXTENT_ENV: &str = "BHF_COV_EXTENT_SHM";
 const COV_EXTENT_BYTES: usize = 8;
+/// The word's file beside an edge map the caller of `bhf fuzz` named.
+const COV_EXTENT_FILE: &str = "coverage_extent.shm";
 
 /// How many executions pass between two looks at the part of the maps the
 /// loop does not read ([`CoverageTracker::rescan_bound`]).
