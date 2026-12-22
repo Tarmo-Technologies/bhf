@@ -888,7 +888,13 @@ fn run_c_harness_once(
         ),
         CInput::ArgvFile => None,
     };
+    // Firejail takes the loader's variables out of the environment it starts
+    // the harness with, so they go to it as `--env=` arguments too, as when
+    // fuzzing: without them a replay under firejail ran without the runtrace
+    // shim the finding was recorded with.
     let mut cmd = runner
+        .clone()
+        .with_sandbox_env(crate::fuzz::sandbox_loader_env(env))
         .command_wrapped(testcase_path)
         .map_err(|error| format!("replay runner: {}", error_chain(&error)))?;
     if input == CInput::ArgvFile {

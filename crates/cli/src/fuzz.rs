@@ -11870,7 +11870,7 @@ fn runtrace_log_dir(extra_env: &[(String, String)]) -> Option<PathBuf> {
 /// Loader environment a setuid Firejail removes before launching the target.
 /// The runner carries it through Firejail's explicit `--env=` channel; direct
 /// and bubblewrap runs continue to inherit the ordinary `Command` environment.
-fn sandbox_loader_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn sandbox_loader_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
     extra_env
         .iter()
         .filter(|(key, _)| key == "LD_PRELOAD" || key == "LD_LIBRARY_PATH")

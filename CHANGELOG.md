@@ -16,6 +16,7 @@
 - A long campaign of a harness with the event runtime (an Ada harness) no longer fills the disk with its event log. The fork server's log grew for as long as the fork server ran, about 18 GB an hour for a small Ada harness; on Linux the part bhf has read is now released every 4 MiB.
 - A Python, Ruby, Perl, PHP or Lua campaign's `covered-lines.txt` lists the lines the campaign ran. The engine's re-run of a new queue entry, in a process of its own, wrote that one input's lines over the list, so the list ended as the lines of whichever process wrote last and could miss lines the campaign had run; a process that runs one input now adds its lines to the list.
 - Under firejail a harness that crashes is seen to crash: firejail is run with `--deterministic-exit-code`, without which it exited 0 when the crashed harness's symbolizer outlived it, and `bhf minimize` and replays took the crash for a clean run. This matters on hosts where bubblewrap cannot make a user namespace (Ubuntu 24.04 by default) and firejail is installed.
+- A replay under firejail runs with the runtrace shim, as the campaign that recorded the finding did: firejail takes `LD_PRELOAD` out of the environment it starts the harness with, and `bhf replay` did not pass it on as `bhf fuzz` does.
 - The runtime shim no longer recurses without end in a program that has a `getenv` of its own (bash has one). Firejail starts what it runs through bash, so with a debug build of the shim no harness started under it.
 
 ### Added
