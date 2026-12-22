@@ -194,3 +194,187 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
             .any(|c| c.as_u64() == Some(cwe))
     })
 }
+
+/// The interpreter the lane would use: `python3`, else `python`.
+fn python_command() -> &'static str {
+    let works = |python: &str| {
+        Command::new(python)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    if works("python3") {
+        "python3"
+    } else {
+        "python"
+    }
+}
+
+/// What the coverage agent is checked against: the lines of the traced files
+/// in the order they ran, taken by a tracer of the test's own, and the edge map
+/// those lines give by the hash the agent's header documents.
+const COVERAGE_AGENT_CHECK: &str = r#"
+import os, sys
+
+runtime, root, backend = sys.argv[1], sys.argv[2], sys.argv[3]
+traced = os.path.join(root, "traced")
+sys.path.insert(0, runtime)
+sys.path.insert(0, traced)
+sys.path.insert(0, os.path.join(root, "untraced"))
+import tgt
+
+INPUTS = [bytearray([i, (i * 7) % 256, 3, 4, 5, i % 5]) * (1 + i % 4) for i in range(40)]
+# One input long enough that its loop's edges pass 255 hits: a count stays there.
+INPUTS.append(bytearray(range(256)) * 2)
+
+MASK64 = 0xFFFFFFFFFFFFFFFF
+PRIME = 0x100000001B3
+
+
+def block_id(filename, lineno):
+    h = 0xCBF29CE484222325
+    for byte in bytearray(filename.encode("utf-8")):
+        h = ((h ^ byte) * PRIME) & MASK64
+    h = ((h ^ (lineno & 0xFF)) * PRIME) & MASK64
+    h = ((h ^ ((lineno >> 8) & 0xFF)) * PRIME) & MASK64
+    return h & 0xFFFF
+
+
+# The reference: every line of a traced file, in order, for each input.
+expected = bytearray(1 << 16)
+lines_run = set()
+prev = [0]
+
+
+def reference(frame, event, arg):
+    if event == "line":
+        filename = frame.f_code.co_filename
+        if filename.startswith(traced):
+            block = block_id(filename, frame.f_lineno)
+            index = (prev[0] ^ block) & 0xFFFF
+            if expected[index] != 0xFF:
+                expected[index] += 1
+            prev[0] = block >> 1
+            lines_run.add("{0}:{1}".format(filename, frame.f_lineno))
+    return reference
+
+
+for data in INPUTS:
+    prev[0] = 0
+    sys.settrace(reference)
+    tgt.work(data)
+    sys.settrace(None)
+
+import bhf_cov
+
+if backend == "settrace":
+    bhf_cov._map = bhf_cov._open()
+    bhf_cov._install_settrace(traced)
+else:
+    assert bhf_cov.install(traced)
+for data in INPUTS:
+    bhf_cov.reset_prev()
+    tgt.work(data)
+sys.settrace(None)
+bhf_cov.dump_covered_lines()
+
+with open(os.environ["BHF_COV_SHM"], "rb") as fh:
+    recorded = bytearray(fh.read())
+with open(os.environ["BHF_COVERED_LINES"]) as fh:
+    covered = set(fh.read().split("\n"))
+
+edges = sum(1 for count in expected if count)
+assert edges >= 8, edges
+assert max(expected) == 0xFF, max(expected)
+assert any(name.endswith("tgt.py:{0}".format(tgt.CALLED_BACK_LINE)) for name in lines_run), lines_run
+wrong = [i for i in range(1 << 16) if recorded[i] != expected[i]]
+assert not wrong, "map differs at {0}".format(wrong[:8])
+assert covered == lines_run, (sorted(covered), sorted(lines_run))
+print("edges={0} lines={1}".format(edges, len(lines_run)))
+"#;
+
+/// The agent's map and its covered-line list are those of the lines that ran:
+/// each traced line an edge from the line before it by the documented hash, a
+/// count that stays at 255, nothing from a file outside the traced prefix, and
+/// a traced function still recorded when a file outside the prefix calls it.
+/// Under the line tracer every interpreter has, and under `sys.monitoring`
+/// where the interpreter has it.
+#[test]
+fn the_coverage_agent_records_the_documented_edges_of_the_lines_that_ran() {
+    if !have_python() {
+        eprintln!("skipping: no python3");
+        return;
+    }
+    let dir = TestDir::new("python-coverage-agent");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("traced")).unwrap();
+    std::fs::create_dir_all(root.join("untraced")).unwrap();
+    std::fs::write(
+        root.join("traced/tgt.py"),
+        "import helper_other\n\
+         \n\
+         CALLED_BACK_LINE = 6\n\
+         \n\
+         def called_back(value):\n\
+         \x20   return value + 1\n\
+         \n\
+         def work(data):\n\
+         \x20   total = 0\n\
+         \x20   for byte in data:\n\
+         \x20       if byte % 3 == 0:\n\
+         \x20           total += helper_other.twice(byte, called_back)\n\
+         \x20       elif byte % 3 == 1:\n\
+         \x20           total -= 1\n\
+         \x20       else:\n\
+         \x20           total ^= byte\n\
+         \x20   return total\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("untraced/helper_other.py"),
+        "def twice(value, then):\n\
+         \x20   doubled = value * 2\n\
+         \x20   return then(doubled)\n",
+    )
+    .unwrap();
+    let script = root.join("check.py");
+    std::fs::write(&script, COVERAGE_AGENT_CHECK).unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python_runtime")
+        .canonicalize()
+        .expect("canonicalize python_runtime");
+
+    let python = python_command();
+    let has_monitoring = Command::new(python)
+        .args([
+            "-c",
+            "import sys; sys.exit(0 if hasattr(sys, 'monitoring') else 1)",
+        ])
+        .status()
+        .is_ok_and(|status| status.success());
+    let backends: &[&str] = if has_monitoring {
+        &["settrace", "monitoring"]
+    } else {
+        &["settrace"]
+    };
+    for backend in backends {
+        let map = root.join(format!("coverage-{backend}.shm"));
+        let covered = root.join(format!("covered-{backend}.txt"));
+        let output = Command::new(python)
+            .arg(&script)
+            .arg(&runtime)
+            .arg(root)
+            .arg(backend)
+            .env("BHF_COV_SHM", &map)
+            .env("BHF_COVERED_LINES", &covered)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("run the coverage agent check");
+        assert!(
+            output.status.success(),
+            "{backend}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

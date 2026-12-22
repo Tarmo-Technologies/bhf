@@ -141,19 +141,60 @@ def _block_id(filename, lineno):
     return h & COV_MASK
 
 
+# The block id of each line that has run, by file name: a line is hashed, and
+# noted as covered, the first time it runs, not on every line event. A loop
+# over the input's bytes is a line event or more for each byte, and hashing and
+# formatting the line each time was most of what an execution cost. `False`
+# for a file outside the traced prefix.
+_file_blocks = {}
+
+
+def _file_lines(filename, prefix):
+    """The line -> block table of `filename`, made at its first line event;
+    False for a file that is not traced."""
+    lines = _file_blocks.get(filename)
+    if lines is None:
+        lines = {} if (prefix is None or filename.startswith(prefix)) else False
+        _file_blocks[filename] = lines
+    return lines
+
+
+def _first_run(lines, filename, lineno):
+    """A traced line's block id, the first time the line runs."""
+    block = _block_id(filename, lineno)
+    lines[lineno] = block
+    note_line(filename, lineno)
+    return block
+
+
 # ---- sys.monitoring backend (3.12+) ----
 
 def _install_monitoring(prefix):
     mon = sys.monitoring
     mon.use_tool_id(_tool_id, "bhf")
     E = mon.events
+    disable = mon.DISABLE
+    m = _map
+    blocks = _file_blocks
 
     def on_line(code, line_number):
+        global _prev
         fn = code.co_filename
-        if prefix is None or fn.startswith(prefix):
-            _record(_block_id(fn, line_number))
-            note_line(fn, line_number)
-        return mon.DISABLE if False else None
+        lines = blocks.get(fn)
+        if lines is None:
+            lines = _file_lines(fn, prefix)
+        if lines is False:
+            # Not the target's: this line reports no more.
+            return disable
+        block = lines.get(line_number)
+        if block is None:
+            block = _first_run(lines, fn, line_number)
+        # `_record`, in place: a call for every line is a large part of it.
+        idx = (_prev ^ block) & COV_MASK
+        v = m[idx]
+        if v != 0xFF:
+            m[idx] = v + 1
+        _prev = block >> 1
 
     mon.register_callback(_tool_id, E.LINE, on_line)
     mon.set_events(_tool_id, E.LINE)
@@ -162,12 +203,28 @@ def _install_monitoring(prefix):
 # ---- settrace backend (fallback) ----
 
 def _install_settrace(prefix):
+    blocks = _file_blocks
+
     def tracer(frame, event, arg):
         if event == "line":
             fn = frame.f_code.co_filename
-            if prefix is None or fn.startswith(prefix):
-                _record(_block_id(fn, frame.f_lineno))
-                note_line(fn, frame.f_lineno)
+            lines = blocks.get(fn)
+            if lines is None:
+                lines = _file_lines(fn, prefix)
+            if lines is not False:
+                lineno = frame.f_lineno
+                block = lines.get(lineno)
+                if block is None:
+                    block = _first_run(lines, fn, lineno)
+                _record(block)
+        elif event == "call":
+            fn = frame.f_code.co_filename
+            lines = blocks.get(fn)
+            if lines is None:
+                lines = _file_lines(fn, prefix)
+            if lines is False:
+                # A frame of a file that is not traced has no line to report.
+                return None
         return tracer
     sys.settrace(tracer)
     # settrace only applies to frames entered after the call; threads need

@@ -27,6 +27,14 @@ An Ada harness runs on the same loop with an event log in place of the driver's 
 | A loop over the input's characters | 34,700 | 79,000 | 2.3x |
 | An index check that fails on half the inputs (a handler event every execution) | 25,200 | 90,200 | 3.6x |
 
+A Python harness spends its time in the interpreter, and there in the coverage agent (`python_runtime/bhf_cov.py`): bhf itself was 4% of the CPU. The agent hashed the file name and line, and formatted the line for the covered-line list, on every line event; it now does both the first time a line runs, and stops the events of files outside the traced prefix. A function that loops over the input's bytes, built by `bhf auto` (CPython 3.12, `sys.monitoring`), same command:
+
+| Python target | Before | After | Ratio |
+|---|---|---|---|
+| A loop over the input's bytes | 6,750 | 23,470 | 3.5x |
+
+The agent's map is the same byte for byte: 4,000 executions from one seed leave the same coverage map, covered-line list and queue with either agent, and so do both of its backends (`sys.monitoring`, `sys.settrace`) with and without a traced prefix.
+
 Each rate is the mean of two runs. Before, the rate fell as a campaign went on: the mutator's work grew with the length of the inputs in the corpus, which is why the 240-second run is slower than the 30-second one. zlib's base rate was spent on a corpus of four inputs that did not get past the stream header in 20 seconds.
 
 ## The same campaign
