@@ -26,6 +26,10 @@ fn fuzz_builtin_writes_replayable_finding() {
         OsString::from("1"),
         OsString::from("--seed-input"),
         OsString::from("crash"),
+        // The mode the records below are held to: without it the run takes
+        // the sandbox the host has, bubblewrap or firejail.
+        OsString::from("--sandbox"),
+        OsString::from("none"),
     ]);
 
     assert_eq!(fuzz_exit, 0);

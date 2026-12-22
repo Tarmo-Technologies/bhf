@@ -381,7 +381,9 @@ fn a_result_that_changes_from_process_to_process_is_not_a_divergence() {
         return;
     }
     let root = TestDir::new("fuzz-diff-nondeterministic");
-    let (work, output) = fuzz_against_a_copy(&root, 5, "Zed", &[]);
+    // Without a sandbox: firejail gives each harness process a PID namespace
+    // of its own, where every one has the same process id.
+    let (work, output) = fuzz_against_a_copy(&root, 5, "Zed", &["--sandbox", "none"]);
     assert!(output.status.success(), "{}", log(&output));
     assert_eq!(divergences(&work), Vec::new(), "{}", log(&output));
     let summary = summary(&output);
