@@ -3,7 +3,7 @@
 use ada_parser::ast::AdaStandard;
 use compiler_adapter::{probe_compiler, BuildMode, CompilerAdapter, ToolchainConfig};
 use project_synth::{write_project, ProjectSpec, SourceRoot, Switches};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -3385,7 +3385,27 @@ fn detect_libstdcxx_include_flags() -> Vec<String> {
 /// flags used by an independent probe. Header preflights call this too so a
 /// mixed GCC/Clang installation is judged under the same toolchain recovery as
 /// the eventual harness build.
+///
+/// The answer is remembered per compiler and base flags for the run: every
+/// `make` of a sweep asks, and each ask compiles a C++ translation unit.
 pub(crate) fn detect_cpp_stdlib_include_flags_for(cxx: &str, base_flags: &[String]) -> Vec<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (String, Vec<String>);
+    static KNOWN: OnceLock<Mutex<HashMap<Key, Vec<String>>>> = OnceLock::new();
+    let key = (cxx.to_owned(), base_flags.to_vec());
+    let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(flags) = known.lock().expect("stdlib include cache").get(&key) {
+        return flags.clone();
+    }
+    let flags = probe_cpp_stdlib_include_flags(cxx, base_flags);
+    known
+        .lock()
+        .expect("stdlib include cache")
+        .insert(key, flags.clone());
+    flags
+}
+
+fn probe_cpp_stdlib_include_flags(cxx: &str, base_flags: &[String]) -> Vec<String> {
     if cxx_accepts_cpp_standard_headers(cxx, base_flags) {
         return Vec::new();
     }
@@ -3507,12 +3527,30 @@ fn candidate_libstdcxx_include_sets_from_root(include_root: &Path) -> Vec<Vec<Pa
 /// pass it through `-L`. Returns `None` if libstdc++ is already on
 /// the default path or genuinely missing — both cases let the build
 /// proceed and the classifier surface the real diagnostic.
+///
+/// Remembered per compiler for the run, as every `make` of a sweep asks.
 pub(crate) fn detect_libstdcxx_search_path() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static KNOWN: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_owned());
+    let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(path) = known.lock().expect("libstdc++ path cache").get(&cc) {
+        return path.clone();
+    }
+    let path = probe_libstdcxx_search_path(&cc);
+    known
+        .lock()
+        .expect("libstdc++ path cache")
+        .insert(cc, path.clone());
+    path
+}
+
+fn probe_libstdcxx_search_path(cc: &str) -> Option<String> {
     use std::process::Command;
     // Ask clang where it would find libstdc++ by default. If
     // -print-file-name returns the bare filename (no absolute path),
     // it's not on the default path.
-    let out = Command::new(std::env::var("CC").unwrap_or_else(|_| "clang".to_owned()))
+    let out = Command::new(cc)
         .args(["-print-file-name=libstdc++.so"])
         .output()
         .ok()?;
