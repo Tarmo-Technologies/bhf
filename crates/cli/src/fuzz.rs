@@ -4761,18 +4761,26 @@ fn fold_new_classes(words: &[u64], seen: &mut [u8], class_bit: impl Fn(u8) -> u8
             }
             let first_byte = (block_index * MAP_BLOCK_WORDS + word_index) * 8;
             // In memory order, so a byte's place in the word is its place
-            // in the map on either byte order.
-            for (offset, byte) in word.to_ne_bytes().into_iter().enumerate() {
+            // in the map on either byte order. The eight bytes' classes are
+            // held against the classes seen in one comparison: nearly every
+            // execution shows none that is new.
+            let classes = u64::from_ne_bytes(word.to_ne_bytes().map(|byte| {
                 if byte == 0 {
-                    continue;
+                    0
+                } else {
+                    class_bit(byte)
                 }
-                let bit = class_bit(byte);
-                let seen = &mut seen[first_byte + offset];
-                if *seen & bit == 0 {
-                    *seen |= bit;
-                    novel += 1;
-                }
+            }));
+            let seen = &mut seen[first_byte..first_byte + 8];
+            let seen_before = u64::from_ne_bytes((&*seen).try_into().expect("eight bytes"));
+            let new = classes & !seen_before;
+            if new == 0 {
+                continue;
             }
+            // A byte has one class, so each byte of `new` that is not zero
+            // is one byte with a class new to it.
+            novel += nonzero_byte_flags(new).count_ones() as usize;
+            seen.copy_from_slice(&(seen_before | classes).to_ne_bytes());
         }
     }
     novel
@@ -4916,7 +4924,7 @@ const COV_EXTENT_BYTES: usize = 8;
 /// How many executions pass between two looks at the part of the maps the
 /// loop does not read ([`CoverageTracker::rescan_bound`]).
 #[cfg(any(unix, windows))]
-const COV_TAIL_CHECK_EVERY: u32 = 8;
+const COV_TAIL_CHECK_EVERY: u32 = 64;
 
 /// Whether `harness` is the launcher of an interpreted target (Python, Perl,
 /// Ruby, Lua, PHP), by the marker in it: such a harness's process is the
