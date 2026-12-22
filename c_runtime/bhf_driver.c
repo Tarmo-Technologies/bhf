@@ -905,6 +905,7 @@ BHF_NOCOV static void bhf_cmp_buf(const unsigned char *s1, const unsigned char *
 static unsigned char *bhf_vp_map = 0;
 static unsigned char bhf_vp_seen1[256];
 static uint64_t bhf_vp_seenN[4096];
+static unsigned char bhf_vp_seenL[4096];
 BHF_NOCOV static void bhf_vp_open(void) {
     if (bhf_vp_map) return;
     const char *p = getenv("BHF_VP_SHM");
@@ -914,23 +915,28 @@ BHF_NOCOV static void bhf_vp_open(void) {
 }
 BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
     if (!bhf_vp_map || len == 0 || len > 8) return;
-    unsigned z = 1;
-    for (unsigned i = 0; i < len; i++) if (data[i]) { z = 0; break; }
-    if (z) return;
+    uint32_t *cursor = (uint32_t *)bhf_vp_map;
+    uint32_t c = *cursor;
+    /* The log only grows, so a token it has no room for now never fits: it
+     * is not looked up either. Once the log is full, which pointer and
+     * counter comparisons soon make it, this is all a comparison costs. */
+    if ((size_t)c + 1u + len + 4u > BHF_VP_BYTES) return;
+    /* Skip all-zero operands (ubiquitous, useless) and dedup. */
+    uint64_t v = 0;
+    for (unsigned i = 0; i < len; i++) v |= (uint64_t)data[i] << (8 * i);
+    if (v == 0) return;
     if (len == 1) {
         if (bhf_vp_seen1[data[0]]) return;
         bhf_vp_seen1[data[0]] = 1;
     } else {
-        uint64_t h = 1469598103934665603ull;
-        for (unsigned i = 0; i < len; i++) { h ^= data[i]; h *= 1099511628211ull; }
-        h ^= len;
-        uint64_t slot = h & 4095u;
-        if (bhf_vp_seenN[slot] == h) return;
-        bhf_vp_seenN[slot] = h;
+        /* The last token seen in the slot its value and length hash to: one
+         * multiplication for a comparison, where a hash of every byte cost
+         * more than the rest of the hook. */
+        uint64_t slot = ((v ^ ((uint64_t)len << 60)) * 0x9e3779b97f4a7c15ull) >> 52;
+        if (bhf_vp_seenN[slot] == v && bhf_vp_seenL[slot] == len) return;
+        bhf_vp_seenN[slot] = v;
+        bhf_vp_seenL[slot] = (unsigned char)len;
     }
-    uint32_t *cursor = (uint32_t *)bhf_vp_map;
-    uint32_t c = *cursor;
-    if ((size_t)c + 1u + len + 4u > BHF_VP_BYTES) return;
     unsigned char *w = bhf_vp_map + 4 + c;
     w[0] = (unsigned char)len;
     for (unsigned i = 0; i < len; i++) w[1 + i] = data[i];
