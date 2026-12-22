@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+### Changed
+- The builtin engine runs several times as many executions a second ([record](docs/validation/2026-12-22-builtin-engine-throughput.md)): on one core, with ASan and UBSan, a cJSON harness went from about 7,400 to about 58,000 and a zlib harness from about 21,000 to about 81,000, and the rate no longer falls as the corpus's inputs grow. The mutators no longer build every candidate to pick one, the coverage maps are read a word at a time and only as far as the edges the driver has numbered (a new `BHF_COV_EXTENT_SHM` word; a harness built by an earlier bhf is read whole, as before), a base's CmpLog splice sites are counted once, the pool is picked from through a tree of its weights, and the loop no longer makes directories or opens its logs by path on every execution. The mutations a `--rng-seed` gives and the coverage feedback are unchanged.
+- The C/C++ driver's comparison hooks cost less on every comparison: the value-profile hook stops looking a token up once its log is full and hashes with one multiplication, and the RedQueen ring is checked for being armed in the hook itself. Harnesses pick this up when they are next built.
+- `bhf auto` asks the compiler where its C++ standard library is once a run, not before every `make` (a tenth of a sweep's CPU time on a C library).
+
+### Fixed
+- A long campaign holds on to less: a pool entry no longer keeps room for a whole CmpLog capture or a second copy of its bytes, the end-of-campaign merge of a `--workers` campaign keeps digests instead of every queue's inputs, the cmplog harvest and the worker-log copy no longer read a whole runtrace log into memory, and the in-loop symbolization cache is capped.
+- A `--workers` campaign that returns an error stops the workers it started; a per-spawn run removes its events file and stops its harness on every error return; and the loop no longer waits without limit on a stderr pipe a descendant of the harness still holds.
+- On Windows the section handle of each shared coverage map is closed once the map is mapped.
+
 ### Added
 - Offline update package (#471): `scripts/package-offline-update.sh` builds one package with the signed native distribution and the `bhf:<version>` image (`docker save` format) of a clean release commit, plus a signed `manifest.json`, `SHA256SUMS` and `install-offline-update.sh`. On the air-gapped host the installer verifies the package, installs the native distribution, loads the image, checks the image ID and `bhf --version` against the manifest, and passes the tag to the consumer's activation hook (`<hook> bhf:<version>`, exit 0 = activated). It prints the rollback steps if the hook fails. Reinstalling the same version keeps an identical content pack and refuses a changed one. `verify-offline-dist.sh --manifest` verifies the manifest signature, which uses its own signing domain.
 

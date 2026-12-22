@@ -1,0 +1,68 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Builtin engine throughput and memory (2026-12-22)
+
+A review of where `bhf fuzz --engine builtin` and `bhf auto` spend time and memory, and the changes that came out of it. This page records what was measured before and after. The mutators draw from the generator as they did and build the same bytes for a seed (`crates/fuzz_engine/builtin/tests/mutation_stream.rs` pins the stream, with digests taken before the first change), and the coverage feedback is what it was: the engine does the same work for an input, in less time.
+
+## Environment
+
+- Base `1a9df2b4` (main), measured against the commits `6424a38e` to `c7a2b815` on top of it.
+- 13th Gen Intel Core i9-13900H, 6 vCPUs, Linux 6.8, clang 18.1.3. The host ran other builds during the runs; rates for one binary vary by about 3% from run to run, so each pair below was run alternately.
+- Harness: `benchmarks/harnesses/libfuzzer.c` around `benchmarks/engine-comparison/adapters/cjson_adapter.c` (cJSON `fb16e5cf3587`) and `zlib_adapter.c` (zlib `e3dc0a85b703`), and around a loop that reads every input byte once ("byte loop"). `bhf generate-harness` and `bhf build` as `benchmarks/engine-comparison/trade_study.py` runs them for a provided harness: ASan and UBSan, `trace-pc-guard,trace-cmp`.
+- Campaign: `bhf fuzz --engine builtin --time 20s --rng-seed 1 --max-len 4096 --len-control 0 --timeout 1s --workers 1 --sandbox none`, one eight-byte zero seed, bhf and the harness pinned to one CPU with `taskset`.
+
+## Executions a second
+
+| Target | Before | After | Ratio | Edges in 20 s, before and after |
+|---|---|---|---|---|
+| cJSON | 7,450 | 58,240 | 7.8x | 346, 352 |
+| zlib | 20,990 | 80,860 | 3.9x | 94, 564 |
+| byte loop | 13,190 | 111,200 | 8.4x | 9, 9 |
+| cJSON, length control on (default), 30 s | 7,220 | 51,970 | 7.2x | 346, 348 |
+| cJSON, length control on, 240 s | 3,450 | 41,740 | 12.1x | not recorded |
+
+Each rate is the mean of two runs. Before, the rate fell as a campaign went on: the mutator's work grew with the length of the inputs in the corpus, which is why the 240-second run is slower than the 30-second one. zlib's base rate was spent on a corpus of four inputs that did not get past the stream header in 20 seconds.
+
+## Where the time went
+
+Measured with `perf` on the cJSON campaign, as shares of all CPU time of bhf and the harness together.
+
+| Before | Share | Change |
+|---|---|---|
+| The mutator asked every mutation kind whether it applied, and several built all their candidates to answer: `Interesting` allocated a vector for each placement (nine per input byte), the CmpLog splice copied an operand per candidate and compared at every offset | about half | The kinds answer without building anything; `Interesting` counts its placements and builds the one picked; the splice searches with `memchr` |
+| The hit-count and edge maps were read a byte at a time, 65,536 iterations each, after every execution | about 30% of what was left | Read a word at a time, skipping empty blocks, and only as far as the edges the driver has numbered (`BHF_COV_EXTENT_SHM`) |
+| A base's CmpLog splice sites were searched for on every mutation of it | about 15% of what was left | A pool entry keeps how many sites each operand has; a mutation searches for the one operand it picked |
+| The harness hashed both operands of every integer comparison a byte at a time for the value-profile log, long after the log was full | about 10% of what was left | The hook returns first when the log has no room, and looks a token up with one multiplication |
+| The pool was weighed again for every pick; the corpus directories were made again, and the event log, runtrace log and `/proc/<pid>/statm` opened by path, on every execution | a few percent each | A Fenwick tree of the weights; directories made once; files held open |
+
+After the changes the harness is about 70% of the time on cJSON (ASan's allocator and the coverage callbacks most of it), and bhf's own code about 15%; the rest is the two processes' system calls.
+
+## Memory
+
+bhf's own resident size on the 240-second cJSON campaign, sampled every 20 seconds: 28 to 29 MB throughout after the changes (10.0 million executions), 27 to 32 MB before (0.83 million). The harness's resident size is ASan's quarantine and grows to a few hundred megabytes in both.
+
+What a long campaign could hold on to, found by reading the code and fixed:
+
+- Each pool entry kept room for all 2,048 records of a CmpLog capture after dropping all but a handful (up to 128 KiB an entry), and a second whole copy of its bytes for colorization, which changes only the first 64. Neither was counted in the pool's byte budget.
+- The end-of-campaign queue merge of a `--workers` campaign held every input of every worker's queue in memory, twice.
+- The cmplog harvest after a pass, and the copy of a worker's log into its parent's, read a whole runtrace log into memory; the log has no size limit.
+- The in-loop symbolization cache had no limit; the sink-taint tracker kept an input for sinks that can no longer be confirmed.
+- On Windows a section handle stayed open for each shared map of each pass.
+- A `--workers` campaign that returned an error left its workers running; a per-spawn run left its events file, and on a failed wait its harness, behind; the loop could wait for good on a stderr pipe a descendant of the harness still held.
+
+## `bhf auto`
+
+A sweep's time is the compiler's: on a six-target sweep of libyaml (`--max-targets 6 --per-target-time 2 --jobs 2`) clang was 76% of all CPU time and bhf 4%; on re2, 96% and 2%. One thing bhf did add: every `make` ran `clang++ -fsyntax-only` and `clang -print-file-name=libstdc++.so` first, over a hundred times each in a three-target sweep. Remembered for the run, the libyaml sweep went from 131.6 s of CPU to 118.7 s, with the same seven targets fuzzed and the same fifteen findings.
+
+## Checks
+
+- `cargo nextest run -p bhf --lib`: 3,076 tests pass. `fuzz_engine_builtin`, `cmplog`, `corpus`, `multicore_fuzz`, `replay_min` and `harness_gen` pass.
+- The fuzz-loop integration tests (`redqueen_cmplog`, `auto_int_cmplog`, `fuzz_hit_count_buckets`, `auto_hitcount_buckets`, `driver_inline_counters`, `stack_depth_novelty`, `fuzz_stability`, `fuzz_frame_cli`, `fuzz_extension_stages`, `fuzz_live_corpus`, `fuzz_worker_sync`, `fuzz_multicore_flags`, `fuzz_libfuzzer_engine`, `fuzz_crash_throughput`, `fuzz_interrupt_cleanup`, `corpus_cli`) pass. Three tests fail on this host before and after the changes alike: `fuzz_cli::fuzz_builtin_writes_replayable_finding` (the host has firejail, and the test expects no sandbox), `fork_server::fork_server_finds_the_same_fault_as_per_spawn` and `fuzz_differential_in_loop::a_result_that_changes_from_process_to_process_is_not_a_divergence`.
+- The four gates of `benchmarks/engine-comparison/run.py` (`--case all --engines builtin --trials 5 --budget 8`): five of five solved for each, before and after, at a median of 0.25 to 0.28 s.
+- `cargo check --target x86_64-pc-windows-gnu -p bhf --lib` passes.
+
+## Measured and not changed
+
+- A third and more of a campaign's executions are of inputs it has already run (33% on cJSON, 40% on zlib, 42% on the byte loop). `MutatorSuite` remembers its recent outputs to avoid that (#219), but the fuzz loop builds a suite for each mutation, so the memory is never used there. With one suite for the pass the repeats fell to 26%, 23% and 28%, and the kinds picked moved toward the costlier generators: inputs not run before, per second, went from 40,000 to 46,900 on zlib and from 46,000 to 55,700 on the byte loop, and fell from 29,100 to 26,300 on cJSON, with coverage after 15 seconds the same within noise. That is a change in which mutations are made, not in how fast, and it needs a coverage study over many seeds before it is turned on.
+- A campaign whose target crashes on most inputs runs a few hundred executions a second: the harness process is started twice for each crash (the fork-server again, and a fresh process to take the report), and starting an ASan process is 88% of that campaign's time.
+- Thin LTO and one codegen unit for the release profile changed no rate measurably (the binary is 11% smaller and takes five times as long to build).
+- The per-source objects of a harness build are not kept from one repair round, or one target, to the next. That is where a sweep's compile time would come down.
