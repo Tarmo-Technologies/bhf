@@ -2200,10 +2200,13 @@ mod tests {
         };
         // J-000001's process is gone; J-000002's still runs, as its worker
         // started it: a process group of its own running `... fuzz <project>
-        // --harness <id>`.
+        // --harness <id>`. The `:` after the sleep keeps that command line: a
+        // shell given one command alone may replace itself with it (bash
+        // does), and the process is then `sleep 30` with none of these
+        // arguments.
         let mut orphan = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30")
+            .arg("sleep 30; :")
             .arg("fuzz")
             .arg(&dir)
             .arg("--harness")
@@ -2211,6 +2214,20 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
+        // `spawn` returns before the new program's command line is in place:
+        // a scheduler started in that moment reads an empty one. A job's
+        // process started long before the scheduler that finds it.
+        let cmdline = format!("/proc/{}/cmdline", orphan.id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read(&cmdline)
+            .is_ok_and(|bytes| bytes.split(|byte| *byte == 0).any(|arg| arg == b"H-live"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in process never showed its command line"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::create_dir_all(dir.join(RUNNING_DIR)).unwrap();
         std::fs::write(dir.join(RUNNING_DIR).join("J-000001.pid"), "999999999").unwrap();
         std::fs::write(
