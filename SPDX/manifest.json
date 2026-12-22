@@ -4019,6 +4019,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/fuzz_engine/builtin/tests/mutation_stream.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/fuzz_engine/libafl_adapter/Cargo.toml",
       "license": "Apache-2.0"
     },

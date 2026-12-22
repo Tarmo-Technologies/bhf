@@ -9,6 +9,24 @@ use ada_parser::lexer::{lex, ByteRange, Token, TokenKind};
 pub struct Dictionary {
     tokens: Vec<Vec<u8>>,
     entries: Vec<DictionaryEntry>,
+    /// The one-byte tokens that are nesting openers, each once, in token
+    /// order: the mutator asks for them on every mutation.
+    nesting_openers: Vec<u8>,
+}
+
+/// The bytes that open a nested construct in most text formats.
+pub(crate) const NESTING_OPENERS: &[u8] = b"[{(<";
+
+fn nesting_opener_tokens(tokens: &[Vec<u8>]) -> Vec<u8> {
+    let mut openers = Vec::new();
+    for token in tokens {
+        if let [byte] = token.as_slice() {
+            if NESTING_OPENERS.contains(byte) && !openers.contains(byte) {
+                openers.push(*byte);
+            }
+        }
+    }
+    openers
 }
 
 impl Dictionary {
@@ -17,16 +35,23 @@ impl Dictionary {
         I: IntoIterator<Item = T>,
         T: AsRef<[u8]>,
     {
-        let tokens = tokens
+        let tokens: Vec<Vec<u8>> = tokens
             .into_iter()
             .map(|token| token.as_ref().to_vec())
             .filter(|token| !token.is_empty())
             .collect();
 
         Self {
+            nesting_openers: nesting_opener_tokens(&tokens),
             tokens,
             entries: Vec::new(),
         }
+    }
+
+    /// The one-byte tokens among `[`, `{`, `(` and `<`, each once, in token
+    /// order.
+    pub(crate) fn nesting_openers(&self) -> &[u8] {
+        &self.nesting_openers
     }
 
     pub fn is_empty(&self) -> bool {
@@ -72,8 +97,12 @@ impl Dictionary {
     }
 
     fn from_entries(entries: Vec<DictionaryEntry>) -> Self {
-        let tokens = entries.iter().map(|entry| entry.token.clone()).collect();
-        Self { tokens, entries }
+        let tokens: Vec<Vec<u8>> = entries.iter().map(|entry| entry.token.clone()).collect();
+        Self {
+            nesting_openers: nesting_opener_tokens(&tokens),
+            tokens,
+            entries,
+        }
     }
 }
 

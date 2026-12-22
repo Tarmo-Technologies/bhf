@@ -162,3 +162,6 @@ tar = "0.4"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 lzma-rs = "0.3"
 ruzstd = "0.9"
+# Substring search for the CmpLog splice scan, which runs on every mutation of
+# a captured input. Pure Rust, already in the tree under regex. Unlicense OR MIT.
+memchr = "2"

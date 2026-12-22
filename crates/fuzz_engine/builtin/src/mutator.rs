@@ -2,7 +2,7 @@
 
 use std::{fmt, ops::Range};
 
-use crate::dictionary::Dictionary;
+use crate::dictionary::{Dictionary, NESTING_OPENERS};
 use crate::rng::MutationRng;
 use crate::typed::{decoded_arg_candidates, TypedSpan};
 
@@ -497,6 +497,9 @@ pub struct MutatorSuite {
     /// The inputs this suite produced last, so it does not hand the loop one
     /// it just ran (#219).
     recent: std::sync::Mutex<RecentOutputs>,
+    /// Whether `recent` is kept: not by a suite made with
+    /// [`MutatorSuite::without_memory`].
+    remembers: bool,
 }
 
 impl Clone for MutatorSuite {
@@ -505,7 +508,46 @@ impl Clone for MutatorSuite {
         Self {
             config: self.config,
             recent: std::sync::Mutex::new(RecentOutputs::default()),
+            remembers: self.remembers,
         }
+    }
+}
+
+/// The kinds one mutation picks among, held inline: `mutate` fills two of
+/// these on every call.
+struct KindList {
+    kinds: [MutationKind; KIND_LIST_CAPACITY],
+    len: usize,
+}
+
+/// Every kind once, and each boosted kind's extra entries.
+const KIND_LIST_CAPACITY: usize =
+    MutationKind::ALL.len() + CMPLOG_SPLICE_EXTRA_WEIGHT + 2 * GRAMMAR_TREE_EXTRA_WEIGHT;
+
+impl KindList {
+    fn new() -> Self {
+        Self {
+            kinds: [MutationKind::BitFlip; KIND_LIST_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, kind: MutationKind) {
+        self.kinds[self.len] = kind;
+        self.len += 1;
+    }
+
+    /// Take the kind at `index`, moving the last one into its place, as
+    /// `Vec::swap_remove` does.
+    fn swap_remove(&mut self, index: usize) -> MutationKind {
+        let kind = self.kinds[index];
+        self.len -= 1;
+        self.kinds[index] = self.kinds[self.len];
+        kind
     }
 }
 
@@ -568,6 +610,18 @@ impl MutatorSuite {
         Self {
             config,
             recent: std::sync::Mutex::new(RecentOutputs::default()),
+            remembers: true,
+        }
+    }
+
+    /// A suite that keeps no record of its outputs, for a caller that builds
+    /// one per mutation: a suite made by [`MutatorSuite::new`] that has
+    /// produced nothing yet gives the same mutations, and hashes each to
+    /// remember it for a next call that never comes.
+    pub fn without_memory(config: MutatorConfig) -> Self {
+        Self {
+            remembers: false,
+            ..Self::new(config)
         }
     }
 
@@ -576,46 +630,69 @@ impl MutatorSuite {
         input: &MutationInput<'_>,
         rng: &mut MutationRng,
     ) -> Option<MutationResult> {
-        let mut available: Vec<MutationKind> = MutationKind::ALL
-            .into_iter()
-            .filter(|kind| self.kind_available(input, *kind))
-            .collect();
-
+        // The dictionary generators share the pick in proportion to the
+        // dictionary's size (a `--grammar` derivation keeps its own slot).
+        let mut generators = KindList::new();
+        let mut edits = KindList::new();
+        let (mut cmplog_splice, mut grammar_subtree, mut grammar_splice) = (false, false, false);
+        for kind in MutationKind::ALL {
+            if !self.kind_available(input, kind) {
+                continue;
+            }
+            match kind {
+                MutationKind::CmpLogSplice => cmplog_splice = true,
+                MutationKind::GrammarSubtree => grammar_subtree = true,
+                MutationKind::GrammarSplice => grammar_splice = true,
+                _ => {}
+            }
+            if !kind.derives_from_base() && kind != MutationKind::StructuredGrammar {
+                generators.push(kind);
+            } else {
+                edits.push(kind);
+            }
+        }
         // #400: when the base carries per-input cmplog evidence, bias selection
         // heavily toward CmpLogSplice. `kind_available` only admits CmpLogSplice
         // when the captured operand actually occurs in this input, so the boost
-        // never wastes the schedule on an inapplicable splice.
-        if input.cmplog.is_some() && available.contains(&MutationKind::CmpLogSplice) {
-            for _ in 0..CMPLOG_SPLICE_EXTRA_WEIGHT {
-                available.push(MutationKind::CmpLogSplice);
+        // never wastes the schedule on an inapplicable splice. The extra
+        // entries follow every kind's own, the tree mutations' last.
+        for (boosted, kind, extra) in [
+            (
+                cmplog_splice,
+                MutationKind::CmpLogSplice,
+                CMPLOG_SPLICE_EXTRA_WEIGHT,
+            ),
+            (
+                grammar_subtree,
+                MutationKind::GrammarSubtree,
+                GRAMMAR_TREE_EXTRA_WEIGHT,
+            ),
+            (
+                grammar_splice,
+                MutationKind::GrammarSplice,
+                GRAMMAR_TREE_EXTRA_WEIGHT,
+            ),
+        ] {
+            if boosted {
+                for _ in 0..extra {
+                    edits.push(kind);
+                }
             }
         }
-        for kind in [MutationKind::GrammarSubtree, MutationKind::GrammarSplice] {
-            if available.contains(&kind) {
-                available.extend(std::iter::repeat_n(kind, GRAMMAR_TREE_EXTRA_WEIGHT));
-            }
-        }
-
-        // The dictionary generators share the pick in proportion to the
-        // dictionary's size (a `--grammar` derivation keeps its own slot).
-        let (mut generators, mut edits): (Vec<MutationKind>, Vec<MutationKind>) =
-            available.into_iter().partition(|kind| {
-                !kind.derives_from_base() && *kind != MutationKind::StructuredGrammar
-            });
         let generator_share = if edits.is_empty() {
             1000
         } else {
-            let natural =
-                (generators.len() as u64 * 1000) / (generators.len() + edits.len()) as u64;
+            let natural = (generators.len as u64 * 1000) / (generators.len + edits.len) as u64;
             let richness = input.dictionary.len().min(GENERATOR_TOKENS_FOR_FULL_SHARE) as u64;
             natural.min(MAX_GENERATOR_SHARE_PER_MILLE) * richness
                 / GENERATOR_TOKENS_FOR_FULL_SHARE as u64
         };
 
-        let mut recent = self
-            .recent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut recent = self.remembers.then(|| {
+            self.recent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
         let mut repeat = None;
         while !generators.is_empty() || !edits.is_empty() {
             let from_generators = edits.is_empty()
@@ -625,11 +702,15 @@ impl MutatorSuite {
             } else {
                 &mut edits
             };
-            let index = rng.choose_index(pool.len())?;
+            let index = rng.choose_index(pool.len)?;
             let kind = pool.swap_remove(index);
             for _ in 0..=RETRIES_ON_REPEAT {
                 let Some(result) = self.try_mutate_with_kind(input, kind, rng) else {
                     break;
+                };
+                // A suite that remembers nothing has no repeat to avoid.
+                let Some(recent) = recent.as_mut() else {
+                    return Some(result);
                 };
                 // An input one of the last ones repeats is handed back only
                 // when every kind gives one.
@@ -727,7 +808,9 @@ impl MutatorSuite {
             MutationKind::BitFlip | MutationKind::ByteFlip | MutationKind::Arithmetic => {
                 !input.bytes.is_empty()
             }
-            MutationKind::Interesting => !interesting_placements(input.bytes).is_empty(),
+            // A base of one byte or more has a placement: the one-byte
+            // values 0 and 1 cannot both be its first byte.
+            MutationKind::Interesting => !input.bytes.is_empty(),
             MutationKind::Splice => {
                 self.config.max_len > 0
                     && !input.bytes.is_empty()
@@ -816,9 +899,10 @@ impl MutatorSuite {
                     && input.peer_grammar_tree.is_some()
                     && self.config.max_len > 0
             }
-            MutationKind::TypedValue => !self
-                .typed_span_candidates(input.bytes, input.dictionary, input.typed_spans)
-                .is_empty(),
+            MutationKind::TypedValue => input
+                .typed_spans
+                .iter()
+                .any(|span| self.typed_span_has_candidate(input.bytes, input.dictionary, span)),
             MutationKind::OpSequence => input.operation_sequence.is_some_and(|layout| {
                 !self
                     .operation_sequence_actions(input.bytes, layout)
@@ -945,6 +1029,7 @@ impl MutatorSuite {
         rng: &mut MutationRng,
     ) -> Option<Vec<u8>> {
         let openers = nesting_openers(bytes, dictionary);
+        let openers = openers.as_slice();
         let opener = openers[rng.choose_index(openers.len())?];
         // The longest run of it, or where it is first, to grow in place.
         let (mut start, mut len) = (bytes.len(), 0usize);
@@ -1003,7 +1088,7 @@ impl MutatorSuite {
             }
             let mut output = Vec::with_capacity(new_len);
             output.extend_from_slice(&bytes[..candidate.offset]);
-            output.extend_from_slice(&candidate.replacement);
+            output.extend_from_slice(candidate.replacement);
             output.extend_from_slice(&bytes[end..]);
             return Some(output);
         }
@@ -1831,10 +1916,7 @@ impl MutatorSuite {
                 let candidates: Vec<Vec<u8>> =
                     decoded_arg_candidates(span.kind, current.len(), dictionary)
                         .into_iter()
-                        .filter(|candidate| candidate.as_slice() != current)
-                        .filter(|candidate| {
-                            bytes.len() - current.len() + candidate.len() <= self.config.max_len
-                        })
+                        .filter(|candidate| self.typed_candidate_fits(bytes, current, candidate))
                         .collect();
 
                 if candidates.is_empty() {
@@ -1844,6 +1926,29 @@ impl MutatorSuite {
                 }
             })
             .collect()
+    }
+
+    /// Whether `candidate` may replace the span holding `current`: it
+    /// changes the span, and the input stays within `max_len`.
+    fn typed_candidate_fits(&self, bytes: &[u8], current: &[u8], candidate: &[u8]) -> bool {
+        candidate != current && bytes.len() - current.len() + candidate.len() <= self.config.max_len
+    }
+
+    /// Whether [`Self::typed_span_candidates`] keeps `span`, without building
+    /// every span's candidates: the availability gate asks on every mutation.
+    fn typed_span_has_candidate(
+        &self,
+        bytes: &[u8],
+        dictionary: &Dictionary,
+        span: &TypedSpan,
+    ) -> bool {
+        if !span.valid_for(bytes.len()) {
+            return false;
+        }
+        let current = &bytes[span.range.clone()];
+        decoded_arg_candidates(span.kind, current.len(), dictionary)
+            .iter()
+            .any(|candidate| self.typed_candidate_fits(bytes, current, candidate))
     }
 }
 
@@ -2170,48 +2275,110 @@ fn arithmetic(bytes: &[u8], rng: &mut MutationRng) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// [`MutationKind::Interesting`]: write one of [`INTERESTING_VALUES`] over
+/// the bytes at an offset that does not hold it already. Every such placement
+/// is as likely as another; they are numbered value by value, each value's by
+/// ascending offset, and counted first so that none is built but the one
+/// picked.
 fn interesting(bytes: &[u8], rng: &mut MutationRng) -> Option<Vec<u8>> {
-    let placements = interesting_placements(bytes);
-    let (start, candidate) = placements.get(rng.choose_index(placements.len())?)?;
+    let counts = INTERESTING_VALUES.map(|value| interesting_placement_count(bytes, value));
+    let mut index = rng.choose_index(counts.iter().sum())?;
+    for (value, count) in INTERESTING_VALUES.into_iter().zip(counts) {
+        if index >= count {
+            index -= count;
+            continue;
+        }
+        let start = (0..=bytes.len() - value.len())
+            .filter(|start| !holds_value(&bytes[*start..], value))
+            .nth(index)?;
+        let mut output = bytes.to_vec();
+        output[start..start + value.len()].copy_from_slice(value);
+        return Some(output);
+    }
+    None
+}
 
-    let mut output = bytes.to_vec();
-    output[*start..*start + candidate.len()].copy_from_slice(candidate);
-    Some(output)
+/// The values [`MutationKind::Interesting`] writes: the one-byte boundaries,
+/// then the least and greatest 16-bit and 32-bit signed values,
+/// little-endian.
+const INTERESTING_VALUES: [&[u8]; 9] = [
+    &[0x00],
+    &[0x01],
+    &[0xff],
+    &[0x7f],
+    &[0x80],
+    &[0x00, 0x80],
+    &[0xff, 0x7f],
+    &[0x00, 0x00, 0x00, 0x80],
+    &[0xff, 0xff, 0xff, 0x7f],
+];
+
+/// How many placements `value` has in `bytes`: the offsets it fits at, less
+/// those that hold it already.
+fn interesting_placement_count(bytes: &[u8], value: &[u8]) -> usize {
+    if value.len() > bytes.len() {
+        return 0;
+    }
+    let holding = match *value {
+        [byte] => bytes.iter().filter(|held| **held == byte).count(),
+        _ => bytes
+            .windows(value.len())
+            .filter(|window| holds_value(window, value))
+            .count(),
+    };
+    bytes.len() - value.len() + 1 - holding
+}
+
+/// Whether `bytes` starts with `value`, one of [`INTERESTING_VALUES`]: byte
+/// by byte, which for values this short costs less than a `memcmp` call per
+/// offset.
+fn holds_value(bytes: &[u8], value: &[u8]) -> bool {
+    match *value {
+        [a] => bytes[0] == a,
+        [a, b] => bytes[0] == a && bytes[1] == b,
+        [a, b, c, d] => bytes[0] == a && bytes[1] == b && bytes[2] == c && bytes[3] == d,
+        _ => bytes.starts_with(value),
+    }
 }
 
 /// The nesting openers [`MutationKind::RepeatToken`] can grow: the bytes
 /// `[`, `{`, `(` and `<` the input holds, and the one-byte dictionary tokens
 /// that are among them.
-fn nesting_openers(bytes: &[u8], dictionary: &Dictionary) -> Vec<u8> {
-    const OPENERS: &[u8] = b"[{(<";
-    let mut found: Vec<u8> = OPENERS
-        .iter()
-        .copied()
-        .filter(|opener| bytes.contains(opener))
-        .collect();
-    for token in dictionary.tokens() {
-        if let [byte] = token {
-            if OPENERS.contains(byte) && !found.contains(byte) {
-                found.push(*byte);
-            }
+fn nesting_openers(bytes: &[u8], dictionary: &Dictionary) -> NestingOpeners {
+    let mut found = NestingOpeners::default();
+    for opener in NESTING_OPENERS {
+        if bytes.contains(opener) {
+            found.push(*opener);
+        }
+    }
+    for opener in dictionary.nesting_openers() {
+        if !found.as_slice().contains(opener) {
+            found.push(*opener);
         }
     }
     found
 }
 
-fn interesting_placements(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
-    interesting_candidates(bytes.len())
-        .into_iter()
-        .flat_map(|candidate| {
-            (0..=bytes.len() - candidate.len()).filter_map(move |start| {
-                if candidate.as_slice() == &bytes[start..start + candidate.len()] {
-                    None
-                } else {
-                    Some((start, candidate.clone()))
-                }
-            })
-        })
-        .collect()
+/// The openers [`nesting_openers`] found, each once, in the order found.
+#[derive(Default)]
+struct NestingOpeners {
+    openers: [u8; NESTING_OPENERS.len()],
+    len: usize,
+}
+
+impl NestingOpeners {
+    fn push(&mut self, opener: u8) {
+        self.openers[self.len] = opener;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.openers[..self.len]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// Filter the cmplog's splice candidates against the current input
@@ -2222,8 +2389,8 @@ fn interesting_placements(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
 fn cmplog_splice_candidates<'a>(
     log: &'a cmplog::CmpLog,
     bytes: &'a [u8],
-) -> impl Iterator<Item = cmplog::SpliceCandidate> + 'a {
-    log.splice_candidate_iter(bytes).filter(|candidate| {
+) -> impl Iterator<Item = cmplog::SpliceSite<'a>> + 'a {
+    log.splice_sites(bytes).filter(|candidate| {
         let Some(end) = candidate.offset.checked_add(candidate.original_len) else {
             return false;
         };
@@ -2235,23 +2402,35 @@ fn cmplog_splice_candidates<'a>(
 }
 
 fn json_escaped_fragment(token: &[u8], max_len: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut escaped = String::new();
     for byte in token {
-        let fragment = match *byte {
-            b'"' => "\\\"".to_owned(),
-            b'\\' => "\\\\".to_owned(),
-            b'\n' => "\\n".to_owned(),
-            b'\r' => "\\r".to_owned(),
-            b'\t' => "\\t".to_owned(),
-            0x08 => "\\b".to_owned(),
-            0x0c => "\\f".to_owned(),
-            0x20..=0x7e => (*byte as char).to_string(),
-            _ => format!("\\u00{byte:02x}"),
+        // The longest fragment is a `\u00xx` escape.
+        let mut buffer = [0u8; 6];
+        let fragment: &[u8] = match *byte {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            0x20..=0x7e => {
+                buffer[0] = *byte;
+                &buffer[..1]
+            }
+            _ => {
+                buffer[..4].copy_from_slice(b"\\u00");
+                buffer[4] = HEX[usize::from(byte >> 4)];
+                buffer[5] = HEX[usize::from(byte & 0x0f)];
+                &buffer
+            }
         };
         if escaped.len() + fragment.len() > max_len {
             break;
         }
-        escaped.push_str(&fragment);
+        // Every fragment is ASCII.
+        escaped.extend(fragment.iter().map(|byte| char::from(*byte)));
     }
     escaped
 }
@@ -2658,24 +2837,6 @@ fn push_percent_encoded(output: &mut Vec<u8>, byte: u8, max_len: usize) {
     output.push(HEX[(byte & 0x0f) as usize]);
 }
 
-fn interesting_candidates(max_len: usize) -> Vec<Vec<u8>> {
-    let mut candidates = vec![vec![0], vec![1], vec![0xff], vec![0x7f], vec![0x80]];
-    candidates.extend(
-        [
-            i16::MIN.to_le_bytes().to_vec(),
-            i16::MAX.to_le_bytes().to_vec(),
-            i32::MIN.to_le_bytes().to_vec(),
-            i32::MAX.to_le_bytes().to_vec(),
-        ]
-        .into_iter()
-        .filter(|candidate| candidate.len() <= max_len),
-    );
-    candidates
-        .into_iter()
-        .filter(|candidate| candidate.len() <= max_len)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2688,6 +2849,44 @@ mod tests {
             max_len: 64,
             ..MutatorConfig::default()
         })
+    }
+
+    /// The multi-byte interesting values are the signed 16- and 32-bit
+    /// extremes, little-endian, and a value is a placement only where the
+    /// bytes do not hold it already.
+    #[test]
+    fn interesting_values_are_the_signed_extremes_and_skip_offsets_that_hold_them() {
+        assert_eq!(INTERESTING_VALUES[5], i16::MIN.to_le_bytes());
+        assert_eq!(INTERESTING_VALUES[6], i16::MAX.to_le_bytes());
+        assert_eq!(INTERESTING_VALUES[7], i32::MIN.to_le_bytes());
+        assert_eq!(INTERESTING_VALUES[8], i32::MAX.to_le_bytes());
+
+        // Offsets 0..=3 fit a 16-bit value; offset 1 holds i16::MIN already.
+        let bytes = [0x41, 0x00, 0x80, 0x42, 0x43];
+        assert_eq!(interesting_placement_count(&bytes, &[0x00, 0x80]), 3);
+        assert_eq!(interesting_placement_count(&bytes, &[0x00]), 4);
+        assert_eq!(
+            interesting_placement_count(&bytes, &[0xff, 0xff, 0xff, 0x7f]),
+            2
+        );
+        assert_eq!(interesting_placement_count(&bytes[..1], &[0x00, 0x80]), 0);
+
+        // Every placement is reached, and none writes a value over itself.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rng = MutationRng::new(7);
+        for _ in 0..4000 {
+            let output = interesting(&bytes, &mut rng).expect("a placement");
+            assert_ne!(output, bytes);
+            seen.insert(output);
+        }
+        let placements: usize = INTERESTING_VALUES
+            .iter()
+            .map(|value| interesting_placement_count(&bytes, value))
+            .sum();
+        // Two placements can build the same bytes (0xff over a 0x00 that a
+        // wider value also covers), so the distinct outputs are at most that.
+        assert!(seen.len() <= placements && seen.len() > placements / 2);
+        assert_eq!(interesting(&[], &mut rng), None);
     }
 
     /// #220: the repeat-token mutator doubles the longest run of a nesting

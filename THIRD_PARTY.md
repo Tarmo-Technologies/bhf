@@ -64,6 +64,7 @@ Tiers used in the matrix:
 | sha2 | Hashing | MIT/Apache-2.0 | **Core** | Low | Allow. `blake3` (BSD/CC0/Apache-2.0) is license-reviewed and not linked. |
 | ring (Rust) | Ed25519 signing and verification for authenticated packs and release artifacts | Apache-2.0 AND ISC | **Core** | Low | Allow. Verify the resolved version and retain its license notices in distribution review. |
 | regex | Diagnostic parsing | MIT/Apache-2.0 | **Core** | Low | Allow. |
+| memchr (Rust) | Substring search for the mutator's CmpLog splice scan | Unlicense/MIT | **Core** | Low | Allow. Pure Rust; already in the tree under regex. |
 | num_cpus (Rust) | Detect host CPU count for `bhf auto` worker pool | MIT/Apache-2.0 | **Core** | Low | Allow. |
 | rayon (Rust) | Data-parallel static-scan file pipeline (10M-SLOC scale) | MIT/Apache-2.0 | **Core** | Low | Allow. Work-stealing pool bounded to cores-1; deterministic order-preserving collect. |
 | jiff (Rust) | RFC 3339 timestamps in findings and `bhf auto` reports | Unlicense OR MIT | **Core** | Low | `default-features = false` + `std` only: UTC timestamps, no time-zone database. Replaces chrono, which RUSTSEC-2026-0543 marks unmaintained. |

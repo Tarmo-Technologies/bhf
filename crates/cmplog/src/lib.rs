@@ -236,6 +236,21 @@ impl CmpLog {
         &'a self,
         input: &'a [u8],
     ) -> impl Iterator<Item = SpliceCandidate> + 'a {
+        self.splice_sites(input).map(|site| SpliceCandidate {
+            site_id: site.site_id,
+            offset: site.offset,
+            replacement: site.replacement.to_vec(),
+            original_len: site.original_len,
+        })
+    }
+
+    /// The candidates of [`Self::splice_candidate_iter`], in its order, each
+    /// borrowing its replacement from the log: a mutator that picks one of
+    /// them copies no operand it does not use.
+    pub fn splice_sites<'a>(
+        &'a self,
+        input: &'a [u8],
+    ) -> impl Iterator<Item = SpliceSite<'a>> + 'a {
         let stride = (input.len() / SPLICE_OFFSETS_PER_OPERAND).max(1);
         self.entries
             .iter()
@@ -248,15 +263,16 @@ impl CmpLog {
             })
             .filter(|(_, src, _)| !src.is_empty())
             .flat_map(move |(entry, src, dst)| {
+                let operand = OperandSearch::new(src);
                 let mut search_from = 0usize;
                 std::iter::from_fn(move || {
-                    let pos = find_subslice(input.get(search_from..)?, src)?;
+                    let pos = operand.find(input.get(search_from..)?)?;
                     let absolute = search_from + pos;
                     search_from = (absolute / stride + 1) * stride;
-                    Some(SpliceCandidate {
+                    Some(SpliceSite {
                         site_id: entry.site_id,
                         offset: absolute,
-                        replacement: dst.clone(),
+                        replacement: dst.as_slice(),
                         original_len: src.len(),
                     })
                 })
@@ -287,6 +303,15 @@ pub struct SpliceCandidate {
     pub site_id: u64,
     pub offset: usize,
     pub replacement: Vec<u8>,
+    pub original_len: usize,
+}
+
+/// A [`SpliceCandidate`] whose replacement is the log's own operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpliceSite<'a> {
+    pub site_id: u64,
+    pub offset: usize,
+    pub replacement: &'a [u8],
     pub original_len: usize,
 }
 
@@ -375,13 +400,41 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Where `needle` first occurs in `haystack`.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+    OperandSearch::new(needle).find(haystack)
+}
+
+/// A search for one operand, set up once for the offsets it is looked for
+/// from. The mutator looks for every operand of a log on every mutation of
+/// the input it was captured for, so the search is `memchr`'s, not a
+/// comparison per offset.
+// One lives on the stack for the length of a scan: boxing the searcher to
+// even the variants out would allocate for every operand.
+#[allow(clippy::large_enum_variant)]
+enum OperandSearch<'a> {
+    /// An empty operand occurs nowhere.
+    Empty,
+    Byte(u8),
+    Bytes(memchr::memmem::Finder<'a>),
+}
+
+impl<'a> OperandSearch<'a> {
+    fn new(operand: &'a [u8]) -> Self {
+        match operand {
+            [] => Self::Empty,
+            [byte] => Self::Byte(*byte),
+            _ => Self::Bytes(memchr::memmem::Finder::new(operand)),
+        }
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Byte(byte) => memchr::memchr(*byte, haystack),
+            Self::Bytes(finder) => finder.find(haystack),
+        }
+    }
 }
 
 #[cfg(test)]
