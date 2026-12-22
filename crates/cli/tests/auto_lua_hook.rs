@@ -271,3 +271,81 @@ fn a_single_input_process_adds_to_the_covered_line_list() {
         "sorted as before"
     );
 }
+
+/// Line events follow the target through what it calls: a C function called
+/// between two of its lines (`string.byte`, for each byte of an input), a
+/// function of another chunk, and a target function that other chunk calls
+/// back. What each function is, is asked of Lua once a function.
+#[test]
+fn line_events_follow_calls_through_c_functions_and_other_chunks() {
+    let Some(lua) = lua() else {
+        eprintln!("skipping: no Lua 5.4 on PATH");
+        return;
+    };
+    let root = TestDir::new("lua-hook-calls");
+    let target_dir = root.join("target");
+    let vendor = root.join("vendor");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::write(
+        vendor.join("helper.lua"),
+        "local H = {}\nfunction H.apply(f, n)\n  local r = f(n)\n  return r + 0\nend\nreturn H\n",
+    )
+    .unwrap();
+    std::fs::write(
+        target_dir.join("calc.lua"),
+        format!(
+            "local helper = dofile('{}')\n\
+             local M = {{}}\n\
+             local function inner(n)\n\
+             \x20 return n + 1\n\
+             end\n\
+             function M.run(data)\n\
+             \x20 local total = 0\n\
+             \x20 for i = 1, #data do\n\
+             \x20   local byte = data:byte(i)\n\
+             \x20   total = total + byte\n\
+             \x20 end\n\
+             \x20 total = helper.apply(inner, total)\n\
+             \x20 return total\n\
+             end\n\
+             return M\n",
+            vendor.join("helper.lua").display()
+        ),
+    )
+    .unwrap();
+    let harness = root.join("bhfgen.lua");
+    std::fs::write(
+        &harness,
+        format!(
+            "local mod = dofile('{}')\nreturn function(data)\n  return mod.run(data)\nend\n",
+            target_dir.join("calc.lua").display()
+        ),
+    )
+    .unwrap();
+    let covered = root.join("covered-lines.txt");
+    let out = run_driver(lua, &harness, &target_dir, &covered);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(&covered).unwrap();
+    let calc = target_dir.join("calc.lua").display().to_string();
+    // 9 and 10: around the C call. 4: called back from the other chunk. 13:
+    // after the other chunk returns.
+    for line in [7, 9, 10, 12, 4, 13] {
+        assert!(
+            lines
+                .lines()
+                .any(|listed| listed == format!("{calc}:{line}")),
+            "line {line} of the target: {lines}"
+        );
+    }
+    for line in lines.lines() {
+        assert!(
+            line.starts_with(&calc),
+            "only the target chunk is traced: {line}"
+        );
+    }
+}

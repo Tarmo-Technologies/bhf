@@ -62,6 +62,12 @@ local function chunk_of(source)
   return id
 end
 
+-- fn_chunk[f] is what `chunk_of` says of function f's chunk (an id, or false),
+-- or C_FUNCTION for a C function. Weak: a closure that is collected is
+-- forgotten.
+local fn_chunk = setmetatable({}, { __mode = "k" })
+local C_FUNCTION = 0                             -- chunk ids start at 1
+
 local cur_id, cur_hash, cur_fn, mask = false, 0, nil, ""
 local hook
 
@@ -127,9 +133,25 @@ hook = function(event, line)
   end
   -- On a return, the function that runs next is the caller (level 3). A C
   -- function has no lines: calling one changes nothing.
-  local info = getinfo(event == "return" and 3 or 2, "Sf")
-  if not info or (event ~= "return" and info.what == "C") then return end
-  switch_to(chunk_of(info.source), info.func)
+  --
+  -- A call or return event comes for every function, the C ones a target
+  -- calls for each byte of its input among them (`string.byte`), so only the
+  -- function is asked for here: what the function is ("S", which builds its
+  -- source and short source strings each time) is asked once a function.
+  local info = getinfo(event == "return" and 3 or 2, "f")
+  if not info then return end
+  local fn = info.func
+  local id = fn_chunk[fn]
+  if id == nil then
+    local what = getinfo(fn, "S")
+    id = what.what == "C" and C_FUNCTION or chunk_of(what.source)
+    fn_chunk[fn] = id
+  end
+  if id == C_FUNCTION then
+    if event ~= "return" then return end
+    id = false
+  end
+  switch_to(id, fn)
 end
 
 local function hook_on()
