@@ -818,6 +818,20 @@ fn replay_output(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// [`replay_output`] without a sandbox, for a test of what the harness's own
+/// end says. Without the option the replay takes the sandbox the host has,
+/// and a sandbox stands between bhf and the harness: firejail reports a
+/// harness that a signal killed as an exit status of 128 plus the signal.
+#[cfg(unix)]
+fn replay_output_unsandboxed(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cli"))
+        .arg("replay")
+        .args(args)
+        .args(["--sandbox", "none"])
+        .output()
+        .unwrap()
+}
+
 #[cfg(unix)]
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -835,7 +849,7 @@ fn replay_prints_a_crash_summary_under_the_match_line() {
     write_crashing_harness(&harness, &report);
     let finding = emit_finding(&work, &harness, &report);
 
-    let output = replay_output(&[finding.to_str().unwrap()]);
+    let output = replay_output_unsandboxed(&[finding.to_str().unwrap()]);
     let stdout = text(&output.stdout);
     assert_eq!(
         output.status.code(),
@@ -1071,7 +1085,7 @@ fn replay_json_and_show_output() {
     write_crashing_harness(&harness, &report);
     let finding = emit_finding(&work, &harness, &report);
 
-    let output = replay_output(&[finding.to_str().unwrap(), "--json"]);
+    let output = replay_output_unsandboxed(&[finding.to_str().unwrap(), "--json"]);
     assert_eq!(output.status.code(), Some(0));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(value["schema_version"], "bhf.replay.v1");
@@ -1086,7 +1100,7 @@ fn replay_json_and_show_output() {
         .iter()
         .any(|check| check["field"] == "sink" && check["outcome"] == "equal"));
 
-    let output = replay_output(&[finding.to_str().unwrap(), "--show-output"]);
+    let output = replay_output_unsandboxed(&[finding.to_str().unwrap(), "--show-output"]);
     assert_eq!(output.status.code(), Some(0));
     let stderr = text(&output.stderr);
     assert!(
@@ -1200,7 +1214,9 @@ fn an_interrupted_replay_kills_what_the_harness_started() {
     )
     .unwrap();
     let mut bhf = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(["replay", finding.to_str().unwrap()])
+        // Without a sandbox: the harness writes its child's process id, and
+        // under firejail that is an id in a namespace of the sandbox's own.
+        .args(["replay", finding.to_str().unwrap(), "--sandbox", "none"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -2001,7 +2017,7 @@ kill -ABRT $$
         read_finding_json(&finding)["exception"]["signal"],
         "SIGABRT"
     );
-    let output = replay_output(&[finding.to_str().unwrap()]);
+    let output = replay_output_unsandboxed(&[finding.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
 
     let illegal = root.join("illegal/main");
@@ -2018,7 +2034,7 @@ kill -ILL $$
     let mut record = read_finding_json(&finding);
     record.as_object_mut().unwrap().remove("last_seen");
     fs::write(finding.join("finding.json"), record.to_string()).unwrap();
-    let output = replay_output(&[
+    let output = replay_output_unsandboxed(&[
         finding.to_str().unwrap(),
         "--harness",
         illegal.to_str().unwrap(),
