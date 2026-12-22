@@ -431,9 +431,10 @@ pub struct MutationInput<'a> {
     pub typed_spans: &'a [TypedSpan],
     pub operation_sequence: Option<&'a OperationSequenceLayout>,
     pub cmplog: Option<&'a cmplog::CmpLog>,
-    /// [`cmplog_splice_sites`] of `cmplog` in `bytes`, when the caller keeps
-    /// them with the input ([`MutationInput::with_cmplog_sites`]).
-    pub cmplog_sites: Option<&'a [cmplog::SpliceSiteRef]>,
+    /// How many splice sites each operand of `cmplog` has in `bytes`, when
+    /// the caller keeps that with the input
+    /// ([`MutationInput::with_cmplog_sites`]).
+    pub cmplog_sites: Option<&'a SpliceSiteCounts>,
     pub grammar: Option<&'a crate::grammar::Grammar>,
     /// The base's `--grammar` derivation tree, when it has one.
     pub grammar_tree: Option<&'a crate::grammar::Derivation>,
@@ -478,12 +479,12 @@ impl<'a> MutationInput<'a> {
         self
     }
 
-    /// The splice sites of the CmpLog in these bytes, exactly as
-    /// [`cmplog_splice_sites`] gives them for the two: a caller that mutates
-    /// one input many times finds them once and hands them in, and the
-    /// mutator does not search the input for every operand again. Given
-    /// after [`MutationInput::with_cmplog`].
-    pub fn with_cmplog_sites(mut self, sites: &'a [cmplog::SpliceSiteRef]) -> Self {
+    /// The CmpLog's splice sites in these bytes, counted
+    /// ([`SpliceSiteCounts::of`] the two): a caller that mutates one input
+    /// many times counts them once and hands the counts in, and the mutator
+    /// searches the input for the one operand it picks a site of, not for
+    /// every operand of the log. Given after [`MutationInput::with_cmplog`].
+    pub fn with_cmplog_sites(mut self, sites: &'a SpliceSiteCounts) -> Self {
         self.cmplog_sites = Some(sites);
         self
     }
@@ -932,14 +933,12 @@ impl MutatorSuite {
             MutationKind::CmpLogSplice => {
                 input.cmplog.is_some_and(|log| match input.cmplog_sites {
                     Some(sites) => {
-                        debug_assert!(
-                            sites
-                                .iter()
-                                .copied()
-                                .eq(cmplog_splice_sites(log, input.bytes)),
-                            "the sites handed in are not this log's in these bytes"
+                        debug_assert_eq!(
+                            SpliceSiteCounts::of(log, input.bytes).as_ref(),
+                            Some(sites),
+                            "the counts handed in are not this log's in these bytes"
                         );
-                        !sites.is_empty()
+                        sites.total > 0
                     }
                     None => cmplog_splice_sites(log, input.bytes).next().is_some(),
                 })
@@ -1095,19 +1094,22 @@ impl MutatorSuite {
         &self,
         bytes: &[u8],
         log: &cmplog::CmpLog,
-        kept_sites: Option<&[cmplog::SpliceSiteRef]>,
+        kept_sites: Option<&SpliceSiteCounts>,
         rng: &mut MutationRng,
     ) -> Option<Vec<u8>> {
         // One site is picked, and another only when the pick does not fit:
-        // with the sites kept, the first pick copies none of them.
+        // with the sites counted, the first pick searches for one operand.
         let mut sites: Vec<cmplog::SpliceSiteRef> = match kept_sites {
             Some(kept) => {
-                let index = rng.choose_index(kept.len())?;
-                if let Some(output) = self.splice_at(bytes, log.splice_site(kept[index])?)? {
+                let index = rng.choose_index(kept.total)?;
+                let site = kept.site(log, bytes, index)?;
+                if let Some(output) = self.splice_at(bytes, log.splice_site(site)?)? {
                     return Some(output);
                 }
-                let mut rest = kept.to_vec();
-                rest.swap_remove(index);
+                let mut rest: Vec<_> = cmplog_splice_sites(log, bytes).collect();
+                if index < rest.len() {
+                    rest.swap_remove(index);
+                }
                 rest
             }
             None => cmplog_splice_sites(log, bytes).collect(),
@@ -2441,24 +2443,93 @@ impl NestingOpeners {
 /// to keep only those that (a) sit in-bounds, (b) actually change a
 /// byte, and (c) the operand was found in the input. Used both by
 /// `kind_available` and `cmplog_splice` so the availability gate and
-/// the mutation see the same set, and by a caller that keeps them with the
-/// input ([`MutationInput::with_cmplog_sites`]).
-pub fn cmplog_splice_sites<'a>(
+/// the mutation see the same set.
+fn cmplog_splice_sites<'a>(
     log: &'a cmplog::CmpLog,
     bytes: &'a [u8],
 ) -> impl Iterator<Item = cmplog::SpliceSiteRef> + 'a {
-    log.splice_site_refs(bytes).filter(|site| {
-        let Some(candidate) = log.splice_site(*site) else {
-            return false;
-        };
-        let Some(end) = candidate.offset.checked_add(candidate.original_len) else {
-            return false;
-        };
-        if end > bytes.len() {
-            return false;
+    log.splice_site_refs(bytes)
+        .filter(move |site| is_splice_site(log, bytes, *site))
+}
+
+/// Whether `site` is one [`MutationKind::CmpLogSplice`] may take: in bounds,
+/// and its replacement changes a byte.
+fn is_splice_site(log: &cmplog::CmpLog, bytes: &[u8], site: cmplog::SpliceSiteRef) -> bool {
+    let Some(candidate) = log.splice_site(site) else {
+        return false;
+    };
+    let Some(end) = candidate.offset.checked_add(candidate.original_len) else {
+        return false;
+    };
+    if end > bytes.len() {
+        return false;
+    }
+    bytes[candidate.offset..end] != candidate.replacement[..]
+}
+
+/// How many splice sites each operand of a CmpLog has in an input: what
+/// [`MutationKind::CmpLogSplice`] needs to pick one of them all, each as
+/// likely as another, without finding them all. A base is mutated many
+/// times, and searching it for every operand of its log each time was most
+/// of what a mutation of a captured base cost; with the counts, a mutation
+/// searches for the one operand whose site it picked. A byte an operand,
+/// where the sites themselves ran to thousands for a text input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpliceSiteCounts {
+    /// By entry of the log: its `operand_a`'s sites, then its `operand_b`'s.
+    per_operand: Box<[u8]>,
+    total: usize,
+}
+
+impl SpliceSiteCounts {
+    /// Count `log`'s splice sites in `bytes`. `None` if an operand has more
+    /// than a byte counts; a log takes an operand some 33 times at most.
+    pub fn of(log: &cmplog::CmpLog, bytes: &[u8]) -> Option<Self> {
+        let mut per_operand = Vec::with_capacity(log.entries.len() * 2);
+        let mut total = 0usize;
+        for entry in 0..log.entries.len() {
+            for swapped in [false, true] {
+                let count = Self::operand_sites(log, bytes, entry, swapped).count();
+                per_operand.push(u8::try_from(count).ok()?);
+                total += count;
+            }
         }
-        bytes[candidate.offset..end] != candidate.replacement[..]
-    })
+        Some(Self {
+            per_operand: per_operand.into_boxed_slice(),
+            total,
+        })
+    }
+
+    /// The sites of one operand, in the order [`cmplog_splice_sites`] gives
+    /// them among the others'.
+    fn operand_sites<'a>(
+        log: &'a cmplog::CmpLog,
+        bytes: &'a [u8],
+        entry: usize,
+        swapped: bool,
+    ) -> impl Iterator<Item = cmplog::SpliceSiteRef> + 'a {
+        log.operand_site_refs(bytes, entry, swapped)
+            .filter(move |site| is_splice_site(log, bytes, *site))
+    }
+
+    /// The site [`cmplog_splice_sites`] gives at `index`, found by searching
+    /// for its operand alone.
+    fn site(
+        &self,
+        log: &cmplog::CmpLog,
+        bytes: &[u8],
+        mut index: usize,
+    ) -> Option<cmplog::SpliceSiteRef> {
+        for (operand, count) in self.per_operand.iter().enumerate() {
+            let count = usize::from(*count);
+            if index >= count {
+                index -= count;
+                continue;
+            }
+            return Self::operand_sites(log, bytes, operand / 2, operand % 2 == 1).nth(index);
+        }
+        None
+    }
 }
 
 fn json_escaped_fragment(token: &[u8], max_len: usize) -> String {

@@ -260,35 +260,48 @@ impl CmpLog {
     }
 
     /// The candidates of [`Self::splice_sites`], in its order, each as its
-    /// place in the log: small enough to keep for an input that is mutated
-    /// many times, where finding them again each time is most of the cost of
-    /// a mutation. [`Self::splice_site`] gives the candidate back.
+    /// place in the log. [`Self::splice_site`] gives the candidate back.
     pub fn splice_site_refs<'a>(
         &'a self,
         input: &'a [u8],
     ) -> impl Iterator<Item = SpliceSiteRef> + 'a {
+        (0..self.entries.len()).flat_map(move |entry| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |swapped| self.operand_site_refs(input, entry, swapped))
+        })
+    }
+
+    /// The candidates of [`Self::splice_site_refs`] that one operand gives:
+    /// entry `entry`'s `operand_a`, or its `operand_b` when `swapped`. None
+    /// for an integer constant's entry or an empty operand. A caller that
+    /// knows how many candidates each operand has finds any one of them by
+    /// searching for that operand alone.
+    pub fn operand_site_refs<'a>(
+        &'a self,
+        input: &'a [u8],
+        entry: usize,
+        swapped: bool,
+    ) -> impl Iterator<Item = SpliceSiteRef> + 'a {
         let stride = (input.len() / SPLICE_OFFSETS_PER_OPERAND).max(1);
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.kind != CmpKind::IntegerConstant)
-            .flat_map(|(index, entry)| {
-                [
-                    (index, false, &entry.operand_a),
-                    (index, true, &entry.operand_b),
-                ]
-            })
-            .filter(|(_, _, src)| !src.is_empty())
-            .flat_map(move |(index, swapped, src)| {
-                let operand = OperandSearch::new(src);
-                let mut search_from = 0usize;
-                std::iter::from_fn(move || {
-                    let pos = operand.find(input.get(search_from..)?)?;
-                    let absolute = search_from + pos;
-                    search_from = (absolute / stride + 1) * stride;
-                    SpliceSiteRef::new(index, swapped, absolute)
-                })
-            })
+        let src: &[u8] = match self.entries.get(entry) {
+            Some(found) if found.kind != CmpKind::IntegerConstant => {
+                if swapped {
+                    &found.operand_b
+                } else {
+                    &found.operand_a
+                }
+            }
+            _ => &[],
+        };
+        let operand = OperandSearch::new(src);
+        let mut search_from = 0usize;
+        std::iter::from_fn(move || {
+            let pos = operand.find(input.get(search_from..)?)?;
+            let absolute = search_from + pos;
+            search_from = (absolute / stride + 1) * stride;
+            SpliceSiteRef::new(entry, swapped, absolute)
+        })
     }
 
     /// The candidate `site` names, when this is the log it was found in.
@@ -346,9 +359,6 @@ pub struct SpliceSite<'a> {
 /// A [`SpliceSite`] as its place in the log it was found in: the entry, the
 /// operand of it that the input holds (`operand_b` when `swapped`), and the
 /// offset it holds it at.
-///
-/// Eight bytes, so that the sites of an input mutated many times can be kept
-/// with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpliceSiteRef {
     /// The entry's index, shifted up one bit, and `swapped` in the low bit.

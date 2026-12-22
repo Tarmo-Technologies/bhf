@@ -8,8 +8,8 @@
 
 use cmplog::{CmpEntry, CmpKind, CmpLog};
 use fuzz_engine_builtin::{
-    cmplog_splice_sites, Dictionary, Grammar, MutationInput, MutationRng, MutatorConfig,
-    MutatorSuite, OperationSequenceLayout, OperationStepSpan, TypedSpan, TypedValueKind,
+    Dictionary, Grammar, MutationInput, MutationRng, MutatorConfig, MutatorSuite,
+    OperationSequenceLayout, OperationStepSpan, SpliceSiteCounts, TypedSpan, TypedValueKind,
 };
 
 /// FNV-1a over everything a scenario produced.
@@ -197,9 +197,9 @@ enum Suite {
     /// One that remembers nothing ([`MutatorSuite::without_memory`]), as the
     /// fuzz loop's `mutate_from_pool` builds.
     WithoutMemory,
-    /// The same, handed each base's CmpLog splice sites instead of finding
-    /// them on every mutation, as the fuzz loop keeps them with a pool
-    /// entry.
+    /// The same, handed the count of each base's CmpLog splice sites instead
+    /// of finding the sites on every mutation, as the fuzz loop keeps the
+    /// counts with a pool entry.
     WithKeptSites,
     /// One for every mutation, which remembers its recent outputs.
     Remembering,
@@ -248,13 +248,11 @@ fn stream_digest(seed: u64, rounds: usize, suite: Suite) -> u64 {
                         Extra::Everything => Some(&cmplogs[0]),
                         _ => None,
                     };
-                    let sites: Vec<_> = log
-                        .map(|log| cmplog_splice_sites(log, base).collect())
-                        .unwrap_or_default();
+                    let sites = log.and_then(|log| SpliceSiteCounts::of(log, base));
                     if let Some(log) = log {
                         input = input.with_cmplog(log);
-                        if suite == Suite::WithKeptSites {
-                            input = input.with_cmplog_sites(&sites);
+                        if let (Suite::WithKeptSites, Some(sites)) = (suite, sites.as_ref()) {
+                            input = input.with_cmplog_sites(sites);
                         }
                     }
                     if matches!(extra, Extra::TypedSpans | Extra::Everything) {
@@ -321,8 +319,8 @@ fn a_suite_without_memory_gives_the_fresh_suite_stream() {
     }
 }
 
-/// Splice sites found once and handed in give the mutations that finding
-/// them on every mutation gives.
+/// Splice sites counted once, and the counts handed in, give the mutations
+/// that finding the sites on every mutation gives.
 #[test]
 fn kept_cmplog_sites_give_the_fresh_suite_stream() {
     for (seed, digest) in FORGETFUL_STREAM {
