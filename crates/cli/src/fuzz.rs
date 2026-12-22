@@ -4629,7 +4629,7 @@ const BHF_CMPP_BITS: usize = 1 << 16;
 /// 16..=31->5, 32..=127->6, 128..->7. The argument is a saturating `u8` map byte,
 /// so 255 lands in the top bucket exactly like 128+.
 #[cfg(any(unix, windows))]
-fn count_to_bucket(count: u8) -> u8 {
+const fn count_to_bucket(count: u8) -> u8 {
     match count {
         0 | 1 => 0,
         2 => 1,
@@ -4640,6 +4640,66 @@ fn count_to_bucket(count: u8) -> u8 {
         32..=127 => 6,
         _ => 7,
     }
+}
+
+/// A hit count's bucket ([`count_to_bucket`]) as one bit, for every count an
+/// edge that ran can have.
+#[cfg(any(unix, windows))]
+const BUCKET_BITS: [u8; 256] = {
+    let mut bits = [0u8; 256];
+    let mut count = 1;
+    while count < bits.len() {
+        bits[count] = 1 << count_to_bucket(count as u8);
+        count += 1;
+    }
+    bits
+};
+
+/// How many of a word's eight bytes are not zero. A byte's high bit is set
+/// in the sum when any of its low seven bits is, and no sum carries into the
+/// next byte.
+#[cfg(any(unix, windows))]
+const fn nonzero_bytes(word: u64) -> u32 {
+    const LOW_SEVEN: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    ((((word & LOW_SEVEN) + LOW_SEVEN) | word) & !LOW_SEVEN).count_ones()
+}
+
+/// Fold one execution's map (`words`, a byte per edge or comparison site)
+/// into `seen`, the classes each of its bytes has ever had, where `class_bit`
+/// gives the class of a byte that is not zero as one bit. Returns how many
+/// bytes showed a class new to them.
+///
+/// An execution sets a few hundred of a map's 65,536 bytes, so the map is
+/// read a word at a time, and sixty-four bytes at once where none is set.
+#[cfg(any(unix, windows))]
+fn fold_new_classes(words: &[u64], seen: &mut [u8], class_bit: impl Fn(u8) -> u8) -> usize {
+    const WORDS_AT_ONCE: usize = 8;
+    let mut novel = 0usize;
+    for (chunk_index, chunk) in words.chunks(WORDS_AT_ONCE).enumerate() {
+        if chunk.iter().fold(0, |any, word| any | word) == 0 {
+            continue;
+        }
+        for (word_index, word) in chunk.iter().enumerate() {
+            if *word == 0 {
+                continue;
+            }
+            let first_byte = (chunk_index * WORDS_AT_ONCE + word_index) * 8;
+            // In memory order, so a byte's place in the word is its place
+            // in the map on either byte order.
+            for (offset, byte) in word.to_ne_bytes().into_iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                let bit = class_bit(byte);
+                let seen = &mut seen[first_byte + offset];
+                if *seen & bit == 0 {
+                    *seen |= bit;
+                    novel += 1;
+                }
+            }
+        }
+    }
+    novel
 }
 
 /// Reads the bhf driver's cumulative SanitizerCoverage edge bitmap so the
@@ -4892,19 +4952,14 @@ impl CoverageTracker {
         Some(tracker)
     }
 
-    /// Number of distinct edges hit so far (set bytes in the bitmap). Scanned as
-    /// u64 words so a mostly-empty map costs ~O(edges), not O(map size).
+    /// Number of distinct edges hit so far (set bytes in the bitmap). Counted
+    /// a u64 word at a time, without a branch, so the scan every execution
+    /// pays for vectorizes.
     fn count(&self) -> usize {
         // SAFETY: `self.map` is a valid `self.len`-byte read-only mapping for the
         // tracker's lifetime; `self.len` is a multiple of 8.
         let words = unsafe { std::slice::from_raw_parts(self.map as *const u64, self.len / 8) };
-        let mut count = 0usize;
-        for &w in words {
-            if w != 0 {
-                count += w.to_ne_bytes().iter().filter(|&&b| b != 0).count();
-            }
-        }
-        count
+        words.iter().map(|word| nonzero_bytes(*word) as usize).sum()
     }
 
     /// Number of edges the just-executed input added. Stateful: updates the
@@ -4929,6 +4984,13 @@ impl CoverageTracker {
     fn snapshot(&self) -> Vec<u8> {
         // SAFETY: `self.map` is a valid `self.len`-byte mapping.
         unsafe { std::slice::from_raw_parts(self.map as *const u8, self.len) }.to_vec()
+    }
+
+    /// Whether the edge bitmap is `snapshot`, compared where it is: a
+    /// colorization probe asks after every execution.
+    fn matches(&self, snapshot: &[u8]) -> bool {
+        // SAFETY: `self.map` is a valid `self.len`-byte mapping.
+        unsafe { std::slice::from_raw_parts(self.map as *const u8, self.len) == snapshot }
     }
 
     /// Zero the edge bitmap so the next exec records its footprint in isolation.
@@ -4967,23 +5029,15 @@ impl CoverageTracker {
         if self.cnt_map.is_null() {
             return 0;
         }
-        // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is a valid mapping
-        // for the tracker's lifetime; `virgin_buckets` is sized to `cnt_len`.
-        let counts = unsafe { std::slice::from_raw_parts(self.cnt_map as *const u8, self.cnt_len) };
-        let mut novel = 0usize;
-        for (edge, &count) in counts.iter().enumerate() {
-            // count 0 == edge not hit this exec; only bucket edges actually run.
-            if count == 0 {
-                continue;
-            }
-            let bit = 1u8 << count_to_bucket(count);
-            let seen = &mut self.virgin_buckets[edge];
-            if *seen & bit == 0 {
-                *seen |= bit;
-                novel += 1;
-            }
-        }
-        novel
+        // SAFETY: when non-null, `self.cnt_map`/`self.cnt_len` is a valid,
+        // page-aligned mapping for the tracker's lifetime, `self.cnt_len` a
+        // multiple of 8; `virgin_buckets` is sized to `cnt_len`.
+        let counts =
+            unsafe { std::slice::from_raw_parts(self.cnt_map as *const u64, self.cnt_len / 8) };
+        // count 0 == edge not hit this exec; only bucket edges actually run.
+        fold_new_classes(counts, &mut self.virgin_buckets, |count| {
+            BUCKET_BITS[usize::from(count)]
+        })
     }
 
     /// Zero the stack-depth word (#220) so the next exec records its own
@@ -5040,27 +5094,18 @@ impl CoverageTracker {
         if self.cmpp_map.is_null() {
             return 0;
         }
-        // SAFETY: when non-null, `self.cmpp_map`/`self.cmpp_len` is a valid mapping
-        // for the tracker's lifetime; `virgin_progress` is sized to `cmpp_len`.
+        // SAFETY: when non-null, `self.cmpp_map`/`self.cmpp_len` is a valid,
+        // page-aligned mapping for the tracker's lifetime, `self.cmpp_len` a
+        // multiple of 8; `virgin_progress` is sized to `cmpp_len`.
         let progress =
-            unsafe { std::slice::from_raw_parts(self.cmpp_map as *const u8, self.cmpp_len) };
-        let mut novel = 0usize;
-        for (site, &level) in progress.iter().enumerate() {
-            // level 0 == no leading-byte match (or site not hit this exec); only a
-            // positive leading-match is a gradient signal.
-            if level == 0 {
-                continue;
-            }
-            // Cap at 7 so `1 << level` fits a u8 (a full 8-byte match passes the
-            // gate and lights a real edge — the progress channel need not encode it).
-            let bit = 1u8 << level.min(7);
-            let seen = &mut self.virgin_progress[site];
-            if *seen & bit == 0 {
-                *seen |= bit;
-                novel += 1;
-            }
-        }
-        novel
+            unsafe { std::slice::from_raw_parts(self.cmpp_map as *const u64, self.cmpp_len / 8) };
+        // level 0 == no leading-byte match (or site not hit this exec); only a
+        // positive leading-match is a gradient signal.
+        // Cap at 7 so `1 << level` fits a u8 (a full 8-byte match passes the
+        // gate and lights a real edge — the progress channel need not encode it).
+        fold_new_classes(progress, &mut self.virgin_progress, |level| {
+            1u8 << level.min(7)
+        })
     }
 }
 
@@ -5091,6 +5136,9 @@ impl CoverageTracker {
     fn absorb_coverage(&mut self) {}
     fn snapshot(&self) -> Vec<u8> {
         Vec::new()
+    }
+    fn matches(&self, _snapshot: &[u8]) -> bool {
+        true
     }
     fn zero(&self) {}
     fn restore(&self, _snapshot: &[u8]) {}
@@ -5126,7 +5174,8 @@ struct PoolEntry {
     /// #400 colorization: a coverage-equivalent variant of `bytes` whose
     /// don't-care positions hold near-unique values, so `cmplog` operands splice
     /// at the offset they were compared instead of every occurrence of a common
-    /// byte. `None` until captured; mutation draws from it when present.
+    /// byte. `None` until captured, and where colorization changed no byte;
+    /// mutation draws from it when present.
     colored: Option<Vec<u8>>,
     /// The spans of the mutation base's decoded scalar arguments (#299),
     /// from the harness's `arg-layout.json`; `None` until first selected.
@@ -5512,14 +5561,116 @@ fn record_rss_limit(work_dir: &Path, id: &str, rss_limit_mb: usize) {
 #[cfg(target_os = "linux")]
 pub(crate) fn process_rss_mb(pid: u32) -> Option<usize> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let resident_pages: usize = statm.split_whitespace().nth(1)?.parse().ok()?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page_size = if page_size > 0 {
-        page_size as usize
-    } else {
-        4096
-    };
+    statm_resident_mb(statm.as_bytes())
+}
+
+/// The resident size, in MiB, a `/proc/<pid>/statm` line gives: its second
+/// field, in pages.
+#[cfg(target_os = "linux")]
+fn statm_resident_mb(statm: &[u8]) -> Option<usize> {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let page_size = *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf` reads a system constant.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size > 0 {
+            page_size as usize
+        } else {
+            4096
+        }
+    });
+    let resident_pages: usize = std::str::from_utf8(statm)
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
     Some(resident_pages.saturating_mul(page_size) / (1024 * 1024))
+}
+
+/// A process's `/proc/<pid>/statm`, held open: the persistent harness's
+/// resident size is asked for after every input it runs, and each ask is
+/// then one read at the start of the file, with nothing opened or allocated.
+/// procfs writes the file anew for every such read.
+#[cfg(target_os = "linux")]
+struct ResidentSize(fs::File);
+
+#[cfg(target_os = "linux")]
+impl ResidentSize {
+    fn of(pid: u32) -> Option<Self> {
+        fs::File::open(format!("/proc/{pid}/statm")).ok().map(Self)
+    }
+
+    /// The size now, in MiB; `None` once the process is gone, as
+    /// [`process_rss_mb`] gives for it.
+    fn mb(&self) -> Option<usize> {
+        use std::os::unix::fs::FileExt;
+        // Seven numbers of at most twenty digits each.
+        let mut statm = [0u8; 160];
+        let read = self.0.read_at(&mut statm, 0).ok()?;
+        statm_resident_mb(&statm[..read])
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct ResidentSize;
+
+#[cfg(not(target_os = "linux"))]
+impl ResidentSize {
+    fn of(_pid: u32) -> Option<Self> {
+        None
+    }
+
+    fn mb(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A log another process appends to, read from where the last read ended.
+/// Its file is opened once: a loop that asks after every execution whether
+/// the log grew then asks for the open file's size, and opens the path again
+/// only when the file it holds was unlinked or replaced.
+struct TailedLog {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl TailedLog {
+    fn new(path: PathBuf) -> Self {
+        Self { path, file: None }
+    }
+
+    /// The log's file and its size now; `None` while there is no file at the
+    /// path, or it cannot be read.
+    fn current(&mut self) -> Option<(&fs::File, u64)> {
+        let held = self.file.as_ref().and_then(|file| {
+            let metadata = file.metadata().ok()?;
+            Self::still_at_its_path(&metadata).then_some(metadata.len())
+        });
+        let size = match held {
+            Some(size) => size,
+            None => {
+                let file = fs::File::open(&self.path).ok()?;
+                let size = file.metadata().ok()?.len();
+                self.file = Some(file);
+                size
+            }
+        };
+        self.file.as_ref().map(|file| (file, size))
+    }
+
+    /// Whether the open file is still the one its path names: an unlinked or
+    /// renamed-over file has no link left. Where that cannot be told, the
+    /// path is opened for every read.
+    #[cfg(unix)]
+    fn still_at_its_path(metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() > 0
+    }
+
+    #[cfg(not(unix))]
+    fn still_at_its_path(_metadata: &fs::Metadata) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5642,6 +5793,7 @@ fn run_builtin_with_progress(
         .map(PoolEntry::seed)
         .collect();
     let mut pool_bytes: usize = pool.iter().map(|entry| entry.bytes.len()).sum();
+    let mut pool_weights = PoolWeights::of(&pool);
     // What each pool entry descends from, kept beside the queue.
     let mut lineage = crate::fuzz_lineage::QueueLineage::start(
         &prepared.work_dir,
@@ -6250,7 +6402,7 @@ fn run_builtin_with_progress(
                         if crashing_inputs.len() < finding_dedup_limit {
                             crashing_inputs.insert(key);
                         }
-                        retire_from_pool(&mut pool, &input);
+                        retire_from_pool(&mut pool, &mut pool_weights, &input);
                         forget_queued_input(&prepared.work_dir, &prepared.harness_id, &input);
                     }
                 }
@@ -6344,9 +6496,10 @@ fn run_builtin_with_progress(
             pool[iteration].bytes.clone()
         } else {
             // #382: pick a base weighted by coverage energy / under-exploration.
-            let base_index = choose_entropic_index_pool(&pool, &mut rng);
+            let base_index = pool_weights.choose(&mut rng);
             if let Some(entry) = pool.get_mut(base_index) {
                 entry.selections = entry.selections.saturating_add(1);
+                pool_weights.refresh(base_index, entry);
             }
             // #400 RedQueen: the first time a base is mutated, colorize it (so its
             // operands splice at the right offset), run it once with cmplog capture
@@ -6358,21 +6511,25 @@ fn run_builtin_with_progress(
                     .get(base_index)
                     .is_some_and(|e| e.cmplog.is_none() && !e.bytes.is_empty())
                 {
-                    let base_bytes = pool[base_index].bytes.clone();
-                    let colored = match cov_tracker.as_mut() {
-                        Some(cov) => colorize_base(cov, fork, &base_bytes, &mut rng, pass_deadline),
-                        None => base_bytes,
-                    };
+                    let base_bytes = pool[base_index].bytes.as_slice();
+                    // `None` where colorization left the base as it was (or
+                    // there is none to do): the base's own bytes are then
+                    // the ones to mutate, without a second copy of them.
+                    let colored = cov_tracker
+                        .as_mut()
+                        .map(|cov| colorize_base(cov, fork, base_bytes, &mut rng, pass_deadline))
+                        .filter(|colored| colored != base_bytes);
+                    let captured_for = colored.as_deref().unwrap_or(base_bytes);
                     let log = if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         cmplog::CmpLog::default()
                     } else {
-                        let mut log = capture_cmplog(reader, fork, &colored);
-                        log.retain_spliceable(&colored);
+                        let mut log = capture_cmplog(reader, fork, captured_for);
+                        log.retain_spliceable(captured_for);
                         log
                     };
                     if let Some(entry) = pool.get_mut(base_index) {
                         entry.cmplog = Some(log);
-                        entry.colored = Some(colored);
+                        entry.colored = colored;
                     }
                 }
             }
@@ -6999,7 +7156,7 @@ fn run_builtin_with_progress(
                     && pool_bytes.saturating_add(tree.footprint()) <= corpus_limits.bytes
             });
             pool_bytes = pool_bytes.saturating_add(tree.as_ref().map_or(0, |t| t.footprint()));
-            pool.push(PoolEntry {
+            let entry = PoolEntry {
                 bytes: input,
                 energy: input_energy,
                 selections: 0,
@@ -7008,7 +7165,9 @@ fn run_builtin_with_progress(
                 typed_spans: None,
                 retired: false,
                 tree,
-            });
+            };
+            pool_weights.push(pool_entry_weight(&entry));
+            pool.push(entry);
         }
 
         // The re-run results that came in during this iteration, after its own
@@ -7347,16 +7506,21 @@ fn run_builtin_with_progress(
 }
 
 struct RuntraceLogCursor {
-    path: Option<PathBuf>,
+    log: Option<TailedLog>,
     offset: u64,
+    /// The most log one execution may add ([`max_event_delta_bytes`]), taken
+    /// when the cursor is made: working it out reads the machine's memory
+    /// figures, which every execution that logged anything used to pay for.
+    delta_limit: u64,
 }
 
 impl RuntraceLogCursor {
     /// A cursor that reads no events.
     fn none() -> Self {
         Self {
-            path: None,
+            log: None,
             offset: 0,
+            delta_limit: 0,
         }
     }
 
@@ -7369,27 +7533,24 @@ impl RuntraceLogCursor {
             .and_then(|path| fs::metadata(path).ok())
             .map(|metadata| metadata.len())
             .unwrap_or(0);
-        Self { path, offset }
+        Self {
+            log: path.map(TailedLog::new),
+            offset,
+            delta_limit: max_event_delta_bytes(),
+        }
     }
 
     fn read_new_events(&mut self) -> Vec<crate::auto::runtrace::RuntraceEvent> {
-        let Some(path) = &self.path else {
+        let Some((mut file, len)) = self.log.as_mut().and_then(TailedLog::current) else {
             return Vec::new();
         };
-        let Ok(mut file) = fs::File::open(path) else {
-            return Vec::new();
-        };
-        let Ok(metadata) = file.metadata() else {
-            return Vec::new();
-        };
-        let len = metadata.len();
         if len < self.offset {
             self.offset = 0;
         }
         if len == self.offset {
             return Vec::new();
         }
-        if len.saturating_sub(self.offset) > max_event_delta_bytes() {
+        if len.saturating_sub(self.offset) > self.delta_limit {
             self.offset = len;
             return Vec::new();
         }
@@ -10206,23 +10367,28 @@ fn entropic_weight(energy: u32, selections: u64) -> u64 {
     (u64::from(energy) + 1).saturating_mul(1024) / (selections + 1)
 }
 
+/// A pool entry's selection weight: its [`entropic_weight`], or none once it
+/// is retired. A retired entry (a known crasher) is never picked while
+/// another is left.
+fn pool_entry_weight(entry: &PoolEntry) -> u64 {
+    if entry.retired {
+        0
+    } else {
+        entropic_weight(entry.energy, entry.selections)
+    }
+}
+
 /// Pick a pool index weighted by [`entropic_weight`] (#382). Falls back to
 /// uniform choice when all weights are zero, and 0 for an empty pool.
+///
+/// The pick as it is defined, over the whole pool: the loop picks through
+/// [`PoolWeights`], which the tests hold to this.
+#[cfg(test)]
 fn choose_entropic_index_pool(pool: &[PoolEntry], rng: &mut MutationRng) -> usize {
     if pool.is_empty() {
         return 0;
     }
-    // A retired entry (a known crasher) is never picked while another is left.
-    let weights: Vec<u64> = pool
-        .iter()
-        .map(|entry| {
-            if entry.retired {
-                0
-            } else {
-                entropic_weight(entry.energy, entry.selections)
-            }
-        })
-        .collect();
+    let weights: Vec<u64> = pool.iter().map(pool_entry_weight).collect();
     let total: u64 = weights.iter().sum();
     if total == 0 {
         return rng.choose_index(pool.len()).unwrap_or(0);
@@ -10235,6 +10401,97 @@ fn choose_entropic_index_pool(pool: &[PoolEntry], rng: &mut MutationRng) -> usiz
         r -= *weight;
     }
     pool.len() - 1
+}
+
+/// The pool's selection weights ([`pool_entry_weight`]) in a Fenwick tree.
+/// Every execution picks a base, and a pick that weighed the whole pool again
+/// cost a division per entry: with tens of thousands of entries, more than
+/// the execution itself. Here a pick, and the update after one, is O(log n),
+/// and draws from the generator exactly as [`choose_entropic_index_pool`]
+/// does, for the same index.
+///
+/// The pool only grows, and an entry's weight changes where its selections
+/// do or it is retired: each of those places updates its weight here.
+#[derive(Default)]
+struct PoolWeights {
+    /// Each entry's weight, by pool index.
+    weights: Vec<u64>,
+    /// `tree[i]` is the sum of the weights of the `lowest_set_bit(i + 1)`
+    /// entries that end at index `i`.
+    tree: Vec<u64>,
+    total: u64,
+}
+
+impl PoolWeights {
+    fn of(pool: &[PoolEntry]) -> Self {
+        let mut weights = Self::default();
+        for entry in pool {
+            weights.push(pool_entry_weight(entry));
+        }
+        weights
+    }
+
+    /// Add the weight of an entry pushed onto the pool.
+    fn push(&mut self, weight: u64) {
+        let node = self.weights.len() + 1;
+        let covered = node & node.wrapping_neg();
+        let mut sum = weight;
+        let mut child = node - 1;
+        while child > node - covered {
+            sum += self.tree[child - 1];
+            child -= child & child.wrapping_neg();
+        }
+        self.weights.push(weight);
+        self.tree.push(sum);
+        self.total += weight;
+    }
+
+    /// Set the weight of the entry at `index`.
+    fn set(&mut self, index: usize, weight: u64) {
+        let old = std::mem::replace(&mut self.weights[index], weight);
+        if old == weight {
+            return;
+        }
+        self.total = self.total - old + weight;
+        let mut node = index + 1;
+        while node <= self.tree.len() {
+            self.tree[node - 1] = self.tree[node - 1] - old + weight;
+            node += node & node.wrapping_neg();
+        }
+    }
+
+    /// Take the weight of the pool entry at `index` again, after its
+    /// selections changed or it was retired.
+    fn refresh(&mut self, index: usize, entry: &PoolEntry) {
+        self.set(index, pool_entry_weight(entry));
+    }
+
+    /// The first index whose weights, summed from the first entry's, exceed
+    /// `r`: an entry of no weight is never it. `r` is below the total.
+    fn index_at(&self, mut r: u64) -> usize {
+        let mut index = 0;
+        let mut step = self.tree.len().next_power_of_two();
+        while step > 0 {
+            let next = index + step;
+            if next <= self.tree.len() && self.tree[next - 1] <= r {
+                index = next;
+                r -= self.tree[next - 1];
+            }
+            step >>= 1;
+        }
+        index
+    }
+
+    /// Pick a pool index as [`choose_entropic_index_pool`] does.
+    fn choose(&self, rng: &mut MutationRng) -> usize {
+        if self.weights.is_empty() {
+            return 0;
+        }
+        if self.total == 0 {
+            return rng.choose_index(self.weights.len()).unwrap_or(0);
+        }
+        self.index_at(rng.next_u64() % self.total)
+    }
 }
 
 /// The pool entry a mutation of `base_index` splices from: the next one that
@@ -10303,7 +10560,7 @@ fn colorize_base(
                 break;
             }
             ForkOutcome::Ran(_) => {
-                if cov.snapshot() != base_cov {
+                if !cov.matches(&base_cov) {
                     // This byte affects control flow — keep the original value.
                     colored[i] = original;
                 }
@@ -10714,7 +10971,8 @@ fn mutate_from_pool(
     crate::fuzz_lineage::InputParents,
     Option<fuzz_engine_builtin::grammar::Derivation>,
 ) {
-    let suite = MutatorSuite::new(config);
+    // Built per mutation, so it has no earlier output to steer clear of.
+    let suite = MutatorSuite::without_memory(config);
     let full_base = pool
         .get(base_index)
         .map(PoolEntry::mutation_base)
@@ -11102,10 +11360,20 @@ pub(crate) const FRAMED_INPUT_CAP: usize = 1 << 20;
 /// engine never sends (fork-server deadlock until the 30 s run timeout). The
 /// harness only ever consumes the first `cap` bytes anyway, so clamping here
 /// keeps the stream aligned with no loss of tested input.
-fn write_input_frame(stdin: &mut impl std::io::Write, input: &[u8]) -> std::io::Result<()> {
+///
+/// The frame goes out in one write, built in `frame` (a buffer the caller
+/// keeps): written as its length and then its bytes, the harness could wake
+/// for the four length bytes and block again for the rest.
+fn write_input_frame(
+    stdin: &mut impl std::io::Write,
+    frame: &mut Vec<u8>,
+    input: &[u8],
+) -> std::io::Result<()> {
     let capped = input.len().min(FRAMED_INPUT_CAP);
-    stdin.write_all(&(capped as u32).to_le_bytes())?;
-    stdin.write_all(&input[..capped])
+    frame.clear();
+    frame.extend_from_slice(&(capped as u32).to_le_bytes());
+    frame.extend_from_slice(&input[..capped]);
+    stdin.write_all(frame)
 }
 
 /// The ready byte of a harness whose standard input stays in text mode
@@ -11118,16 +11386,23 @@ const TEXT_FRAMES_READY: u8 = b'H';
 /// ([`TEXT_FRAMES_READY`]): the length clamped as [`write_input_frame`]
 /// clamps it, in eight lowercase hex digits, then two per byte. No byte of
 /// it is one a text-mode reader translates.
-fn write_hex_frame(stdin: &mut impl std::io::Write, input: &[u8]) -> std::io::Result<()> {
+fn write_hex_frame(
+    stdin: &mut impl std::io::Write,
+    frame: &mut Vec<u8>,
+    input: &[u8],
+) -> std::io::Result<()> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let capped = input.len().min(FRAMED_INPUT_CAP);
-    let mut frame = Vec::with_capacity(8 + 2 * capped);
-    frame.extend(format!("{capped:08x}").into_bytes());
+    frame.clear();
+    frame.reserve(8 + 2 * capped);
+    for shift in (0..8).rev() {
+        frame.push(DIGITS[(capped >> (4 * shift)) & 0xf]);
+    }
     for byte in &input[..capped] {
         frame.push(DIGITS[usize::from(byte >> 4)]);
         frame.push(DIGITS[usize::from(byte & 0xf)]);
     }
-    stdin.write_all(&frame)
+    stdin.write_all(frame)
 }
 
 /// The variable naming the image the runtrace shim records comparisons in.
@@ -12419,8 +12694,18 @@ struct ForkServer {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
+    /// The frame of the input being sent, kept to build the next one in.
+    frame: Vec<u8>,
     events_path: PathBuf,
+    /// The event log at `events_path`, held open between inputs.
+    events: TailedLog,
     events_offset: u64,
+    /// The most event log one input may add ([`max_event_delta_bytes`]),
+    /// taken when the process starts.
+    event_delta_limit: u64,
+    /// The process's resident size, when the run has an RSS limit to hold
+    /// it to.
+    resident: Option<ResidentSize>,
     /// Per-input RSS ceiling (MB), mirrored from the run so the persistent
     /// process enforces `--rss-limit-mb` too. 0 disables. Without this the
     /// fork-server path (the common driver path since #399) silently ignored the
@@ -13511,9 +13796,12 @@ fn save_unchecked_inputs(dir: &Path, inputs: &[Vec<u8>]) -> std::io::Result<usiz
 
 /// A pool entry that crashed in a fresh process is a finding, not a mutation
 /// base or a queue entry: mark every copy of `input` in the pool so.
-fn retire_from_pool(pool: &mut [PoolEntry], input: &[u8]) {
-    for entry in pool.iter_mut().filter(|entry| entry.bytes == input) {
-        entry.retired = true;
+fn retire_from_pool(pool: &mut [PoolEntry], weights: &mut PoolWeights, input: &[u8]) {
+    for (index, entry) in pool.iter_mut().enumerate() {
+        if entry.bytes == input {
+            entry.retired = true;
+            weights.refresh(index, entry);
+        }
     }
 }
 
@@ -13665,12 +13953,19 @@ impl ForkServer {
                 });
             }
         };
+        let resident = (rss_limit_mb > 0)
+            .then(|| ResidentSize::of(child.id()))
+            .flatten();
         Ok(Self {
             child,
             stdin,
             stdout,
+            frame: Vec::new(),
+            events: TailedLog::new(events_path.clone()),
             events_path,
             events_offset: 0,
+            event_delta_limit: max_event_delta_bytes(),
+            resident,
             rss_limit_mb,
             run_timeout_ms: fork_run_timeout_ms(run_timeout),
             text_frames: ready == TEXT_FRAMES_READY,
@@ -13699,7 +13994,11 @@ impl ForkServer {
     /// limit is set or the stat is unavailable.
     fn rss_exceeded(&self) -> bool {
         self.rss_limit_mb > 0
-            && process_rss_mb(self.child.id()).is_some_and(|rss| rss > self.rss_limit_mb)
+            && self
+                .resident
+                .as_ref()
+                .and_then(ResidentSize::mb)
+                .is_some_and(|rss| rss > self.rss_limit_mb)
     }
 
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
@@ -13711,9 +14010,9 @@ impl ForkServer {
         // broken pipe / EOF means the process died; a timeout means this input
         // hung the persistent process — both isolate via the per-spawn path.
         let framed = if self.text_frames {
-            write_hex_frame(&mut self.stdin, input)
+            write_hex_frame(&mut self.stdin, &mut self.frame, input)
         } else {
-            write_input_frame(&mut self.stdin, input)
+            write_input_frame(&mut self.stdin, &mut self.frame, input)
         };
         if framed.and_then(|()| self.stdin.flush()).is_err() {
             return ForkOutcome::Died;
@@ -13763,9 +14062,10 @@ impl ForkServer {
 
     fn read_event_delta(&mut self) -> Result<HarnessRun, String> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = fs::File::open(&self.events_path)
-            .map_err(|error| format!("open fork-server event log: {error}"))?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let (mut file, size) = self
+            .events
+            .current()
+            .ok_or_else(|| "open fork-server event log: no readable file".to_owned())?;
         if size <= self.events_offset {
             return Ok(HarnessRun {
                 events: Vec::new(),
@@ -13776,7 +14076,7 @@ impl ForkServer {
                 hung: None,
             });
         }
-        let event_delta_limit = max_event_delta_bytes();
+        let event_delta_limit = self.event_delta_limit;
         if size.saturating_sub(self.events_offset) > event_delta_limit {
             self.events_offset = size;
             return Err(format!(
@@ -16017,10 +16317,69 @@ mod dedup_seed_tests {
 #[cfg(test)]
 mod entropic_tests {
     use super::{
-        choose_entropic_index_pool, entropic_weight, retire_from_pool, splice_peer,
-        CoverageNovelty, PoolEntry,
+        choose_entropic_index_pool, entropic_weight, pool_entry_weight, retire_from_pool,
+        splice_peer, CoverageNovelty, PoolEntry, PoolWeights,
     };
     use fuzz_engine_builtin::MutationRng;
+
+    /// The loop picks its bases through [`PoolWeights`]. Over a pool that
+    /// grows, is picked from and has entries retired, as the loop's does,
+    /// every pick is the index the pick over the whole pool gives, and the
+    /// two draw from the generator alike.
+    #[test]
+    fn the_weight_tree_picks_what_the_pick_over_the_whole_pool_picks() {
+        for seed in [1u64, 2, 0xC0FFEE] {
+            let mut ops = MutationRng::new(seed);
+            let mut tree_rng = MutationRng::new(seed ^ 0x5eed);
+            let mut pool_rng = tree_rng.clone();
+            let mut pool = vec![PoolEntry::seed(vec![0])];
+            let mut weights = PoolWeights::of(&pool);
+            for step in 0..6000usize {
+                match ops.next_u64() % 16 {
+                    // A new entry, of any energy the loop awards (some of none).
+                    0..=4 => {
+                        let mut entry = PoolEntry::seed(step.to_le_bytes().to_vec());
+                        entry.energy = match ops.next_u64() % 4 {
+                            0 => 0,
+                            1 => 1,
+                            2 => (ops.next_u64() % 64) as u32,
+                            _ => 4096,
+                        };
+                        weights.push(pool_entry_weight(&entry));
+                        pool.push(entry);
+                    }
+                    // An entry is retired (sometimes every one that is left).
+                    5 => {
+                        let index = (ops.next_u64() as usize) % pool.len();
+                        let input = pool[index].bytes.clone();
+                        retire_from_pool(&mut pool, &mut weights, &input);
+                    }
+                    6 if step % 1500 == 1499 => {
+                        for index in 0..pool.len() {
+                            let input = pool[index].bytes.clone();
+                            retire_from_pool(&mut pool, &mut weights, &input);
+                        }
+                    }
+                    _ => {}
+                }
+                let picked = weights.choose(&mut tree_rng);
+                assert_eq!(
+                    picked,
+                    choose_entropic_index_pool(&pool, &mut pool_rng),
+                    "seed {seed}, step {step}, pool of {}",
+                    pool.len()
+                );
+                assert_eq!(tree_rng.next_u64(), pool_rng.next_u64(), "same draws");
+                pool[picked].selections = pool[picked].selections.saturating_add(1);
+                weights.refresh(picked, &pool[picked]);
+            }
+            assert!(pool.len() > 1000, "the pool grew: {}", pool.len());
+        }
+        // An empty pool gives index 0, without a draw.
+        let mut rng = MutationRng::new(3);
+        assert_eq!(PoolWeights::default().choose(&mut rng), 0);
+        assert_eq!(rng.next_u64(), MutationRng::new(3).next_u64());
+    }
 
     #[test]
     fn entropic_weight_rises_with_energy_and_decays_with_selections() {
@@ -16047,10 +16406,12 @@ mod entropic_tests {
         ];
         pool[0].energy = 4096;
         assert_eq!(splice_peer(&pool, 2), 0, "before: the next entry");
-        retire_from_pool(&mut pool, b"crash");
+        let mut weights = PoolWeights::of(&pool);
+        retire_from_pool(&mut pool, &mut weights, b"crash");
         let mut rng = MutationRng::new(7);
         for _ in 0..500 {
             assert_ne!(choose_entropic_index_pool(&pool, &mut rng), 0);
+            assert_ne!(weights.choose(&mut rng), 0);
         }
         assert_eq!(splice_peer(&pool, 2), 1, "the retired entry is skipped");
         assert_eq!(splice_peer(&pool, 1), 2);
@@ -16066,9 +16427,10 @@ mod entropic_tests {
         pool[1].energy = 100;
         pool[1].selections = 0;
         let mut rng = MutationRng::new(0xC0FFEE);
+        let weights = PoolWeights::of(&pool);
         let mut counts = [0usize; 2];
         for _ in 0..2000 {
-            counts[choose_entropic_index_pool(&pool, &mut rng)] += 1;
+            counts[weights.choose(&mut rng)] += 1;
         }
         assert!(
             counts[1] > counts[0] * 10,
@@ -16711,14 +17073,14 @@ mod frame_tests {
     #[test]
     fn write_input_frame_prepends_little_endian_length() {
         let mut out = Vec::new();
-        write_input_frame(&mut out, b"abc").unwrap();
+        write_input_frame(&mut out, &mut Vec::new(), b"abc").unwrap();
         assert_eq!(out, vec![3, 0, 0, 0, b'a', b'b', b'c']);
     }
 
     #[test]
     fn write_input_frame_handles_empty() {
         let mut out = Vec::new();
-        write_input_frame(&mut out, b"").unwrap();
+        write_input_frame(&mut out, &mut Vec::new(), b"").unwrap();
         assert_eq!(out, vec![0, 0, 0, 0]);
     }
 }
@@ -16845,11 +17207,11 @@ mod framed_input_tests {
     #[test]
     fn a_hex_frame_spells_every_byte_in_digits() {
         let mut out: Vec<u8> = Vec::new();
-        write_hex_frame(&mut out, b"\r\n\x1a\x00\xffA").unwrap();
+        write_hex_frame(&mut out, &mut Vec::new(), b"\r\n\x1a\x00\xffA").unwrap();
         assert_eq!(out, b"000000060d0a1a00ff41");
         let big = vec![0x1au8; FRAMED_INPUT_CAP + 1];
         out.clear();
-        write_hex_frame(&mut out, &big).unwrap();
+        write_hex_frame(&mut out, &mut Vec::new(), &big).unwrap();
         assert_eq!(
             &out[..8],
             b"00100000",
@@ -16865,7 +17227,7 @@ mod framed_input_tests {
         // and the next frame's length prefix is not misread from a leftover tail.
         let big = vec![0xABu8; FRAMED_INPUT_CAP + 4096];
         let mut out: Vec<u8> = Vec::new();
-        write_input_frame(&mut out, &big).unwrap();
+        write_input_frame(&mut out, &mut Vec::new(), &big).unwrap();
         let declared = u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize;
         assert_eq!(
             declared, FRAMED_INPUT_CAP,
@@ -16882,7 +17244,7 @@ mod framed_input_tests {
     fn a_normal_input_is_framed_verbatim() {
         let input = b"hello world";
         let mut out: Vec<u8> = Vec::new();
-        write_input_frame(&mut out, input).unwrap();
+        write_input_frame(&mut out, &mut Vec::new(), input).unwrap();
         let declared = u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize;
         assert_eq!(declared, input.len());
         assert_eq!(&out[4..], input);

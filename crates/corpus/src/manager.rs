@@ -23,6 +23,10 @@ pub struct CorpusManager {
     retention: Option<RetentionLimits>,
     usage: HashMap<String, RetentionUsage>,
     seen_unpersisted: HashSet<(String, String)>,
+    /// The harnesses whose corpus directories [`Self::record`] has made: it
+    /// is called for every execution, and making them again each time cost
+    /// six system calls an execution.
+    record_dirs_made: HashSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +48,7 @@ impl CorpusManager {
             retention: None,
             usage: HashMap::new(),
             seen_unpersisted: HashSet::new(),
+            record_dirs_made: HashSet::new(),
         }
     }
 
@@ -65,13 +70,27 @@ impl CorpusManager {
         input: &[u8],
         events: &[Event],
     ) -> Result<Vec<SignatureRecord>, CorpusError> {
+        // The harness's directories are there from its first execution on,
+        // whether or not it logs an event. An execution that logged none
+        // (every one of a harness without the event runtime) has nothing
+        // more to do.
+        let first_record = !self.record_dirs_made.contains(harness_id);
+        if events.is_empty() && !first_record {
+            return Ok(Vec::new());
+        }
         let harness_root = self.root.join("corpus").join(harness_id);
         let sigs_dir = harness_root.join("sigs");
         let queue_dir = harness_root.join("queue");
         let swallowed_dir = harness_root.join("swallowed");
-        fs::create_dir_all(&sigs_dir)?;
-        fs::create_dir_all(&queue_dir)?;
-        fs::create_dir_all(&swallowed_dir)?;
+        let make_dirs = || -> std::io::Result<()> {
+            fs::create_dir_all(&sigs_dir)?;
+            fs::create_dir_all(&queue_dir)?;
+            fs::create_dir_all(&swallowed_dir)
+        };
+        if first_record {
+            make_dirs()?;
+            self.record_dirs_made.insert(harness_id.to_owned());
+        }
 
         let mut records = Vec::new();
         for testcase in group_events(events) {
@@ -94,6 +113,9 @@ impl CorpusManager {
                         vec![sig_hex.len(), input.len()]
                     };
                     if self.reserve(harness_id, 1, &lengths)? {
+                        // A new signature is rare: make sure of the
+                        // directories, which may have been removed since.
+                        make_dirs()?;
                         fs::write(&sig_path, &sig_hex)?;
                         fs::write(queue_dir.join(format!("{sig_hex}.bin")), input)?;
                         if swallowed {
