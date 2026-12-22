@@ -5,7 +5,7 @@ A review of where `bhf fuzz --engine builtin` and `bhf auto` spend time and memo
 
 ## Environment
 
-- Base `1a9df2b4` (main), measured against the commits `6424a38e` to `c7a2b815` on top of it.
+- Base `1a9df2b4` (main), measured against the commits `6424a38e` to `c7a2b815` on top of it (the Ada rates against the later commits named with them).
 - 13th Gen Intel Core i9-13900H, 6 vCPUs, Linux 6.8, clang 18.1.3. The host ran other builds during the runs; rates for one binary vary by about 3% from run to run, so each pair below was run alternately.
 - Harness: `benchmarks/harnesses/libfuzzer.c` around `benchmarks/engine-comparison/adapters/cjson_adapter.c` (cJSON `fb16e5cf3587`) and `zlib_adapter.c` (zlib `e3dc0a85b703`), and around a loop that reads every input byte once ("byte loop"). `bhf generate-harness` and `bhf build` as `benchmarks/engine-comparison/trade_study.py` runs them for a provided harness: ASan and UBSan, `trace-pc-guard,trace-cmp`.
 - Campaign: `bhf fuzz --engine builtin --time 20s --rng-seed 1 --max-len 4096 --len-control 0 --timeout 1s --workers 1 --sandbox none`, one eight-byte zero seed, bhf and the harness pinned to one CPU with `taskset`.
@@ -19,6 +19,13 @@ A review of where `bhf fuzz --engine builtin` and `bhf auto` spend time and memo
 | byte loop | 13,190 | 111,200 | 8.4x | 9, 9 |
 | cJSON, length control on (default), 30 s | 7,220 | 51,970 | 7.2x | 346, 348 |
 | cJSON, length control on, 240 s | 3,450 | 41,740 | 12.1x | not recorded |
+
+An Ada harness runs on the same loop with an event log in place of the driver's maps. Two small packages built by `bhf auto` (GNAT 13), then `bhf fuzz --time 8s --workers 1 --sandbox none` on one CPU, with the later commits `284fd831` and `1c07f97a`:
+
+| Ada target | Before | After | Ratio |
+|---|---|---|---|
+| A loop over the input's characters | 34,700 | 79,000 | 2.3x |
+| An index check that fails on half the inputs (a handler event every execution) | 25,200 | 90,200 | 3.6x |
 
 Each rate is the mean of two runs. Before, the rate fell as a campaign went on: the mutator's work grew with the length of the inputs in the corpus, which is why the 240-second run is slower than the 30-second one. zlib's base rate was spent on a corpus of four inputs that did not get past the stream header in 20 seconds.
 
