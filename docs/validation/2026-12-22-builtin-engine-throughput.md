@@ -76,6 +76,8 @@ After the changes the harness is about 70% of the time on cJSON (ASan's allocato
 
 bhf's own resident size on the 240-second cJSON campaign, sampled every 20 seconds: 28 to 29 MB throughout after the changes (10.0 million executions), 27 to 32 MB before (0.83 million). The harness's resident size is ASan's quarantine and grows to a few hundred megabytes in both.
 
+The interpreted lanes' harness processes, whose agents now keep a table of the lines that have run, sampled at 8, 20 and 36 seconds of a 40-second campaign on the byte loop: Python 13.1 MB, Ruby 20.6 MB, Perl 8.8 MB, PHP 18.6 MB and Lua 2.7 MB at each sample, with bhf at 17.5 to 18.0 MB.
+
 What a long campaign could hold on to, found by reading the code and fixed:
 
 - Each pool entry kept room for all 2,048 records of a CmpLog capture after dropping all but a handful (up to 128 KiB an entry), and a second whole copy of its bytes for colorization, which changes only the first 64. Neither was counted in the pool's byte budget.
