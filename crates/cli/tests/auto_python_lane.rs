@@ -284,8 +284,9 @@ kept = sorted(bhf_cov._file_blocks)
 assert kept and all(name.startswith(traced) for name in kept), kept
 bhf_cov.dump_covered_lines()
 
-with open(os.environ["BHF_COV_SHM"], "rb") as fh:
-    recorded = bytearray(fh.read())
+# The map as the agent's own mapping holds it: on Windows a read of the file
+# need not show what a mapped view of it has written.
+recorded = bytearray(bhf_cov._map[:])
 with open(os.environ["BHF_COVERED_LINES"]) as fh:
     covered = set(fh.read().split("\n"))
 

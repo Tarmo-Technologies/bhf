@@ -122,6 +122,7 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
 /// The harness the coverage agent is checked through: it runs the target, and
 /// from its first call takes the target's line events with a `TracePoint` of
 /// its own, which it writes out as the process ends.
+#[cfg(unix)]
 const AGENT_CHECK_HARNESS: &str = r##"
 require File.join(ENV['BHF_TEST_ROOT'], 'traced', 'tgt.rb')
 $reference_lines = []
@@ -154,6 +155,11 @@ end
 /// prefix, and a traced method still recorded when a file outside the prefix
 /// calls it. The process runs one input, so its lines join the list that was
 /// there.
+///
+/// On Unix: the check holds the agent's file names to the ones the test
+/// wrote, and on Windows Ruby spells a required file's path its own way
+/// (forward slashes, long names).
+#[cfg(unix)]
 #[test]
 fn the_coverage_agent_records_the_edges_of_the_lines_that_ran() {
     if !have_ruby() {

@@ -1214,6 +1214,9 @@ mod tests {
         let sandbox_argv = fs::read_to_string(sandbox_log_path).unwrap();
         assert!(sandbox_argv.contains("--net=none\n"));
         // The wrapper takes the option that keeps the harness's exit status.
+        // Whether it does is asked by running `true` under it, and a Windows
+        // host has no `true` (nor a firejail): there the option is left out.
+        #[cfg(unix)]
         assert!(sandbox_argv.contains("--deterministic-exit-code\n"));
         assert!(sandbox_argv.contains("--env=LD_PRELOAD=/opt/bhf/libbhf_runtrace.so\n"));
         assert!(sandbox_argv.contains("--\n"));
@@ -1221,7 +1224,9 @@ mod tests {
     }
 
     /// A firejail that does not know `--deterministic-exit-code` (before
-    /// 0.9.66) stops at it: the harness then runs without the option.
+    /// 0.9.66) stops at it: the harness then runs without the option. The
+    /// stand-in is a shell script, so the test is for hosts that run one.
+    #[cfg(unix)]
     #[test]
     fn a_firejail_without_the_exit_status_option_is_not_given_it() {
         let _guard = replay_event_file_lock();
@@ -1243,7 +1248,6 @@ mod tests {
             ),
         )
         .unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&old_firejail, fs::Permissions::from_mode(0o755)).unwrap();
