@@ -1323,14 +1323,21 @@ mod tests {
         stage.tick(t0, 1, entry, None);
         let calls = std::fs::read_to_string(&wrapper_log).unwrap_or_default();
         let input = work.join("fuzz_scratch/symcc-H-6/input.bin");
+        // The wrapper is first asked whether it takes the option that keeps
+        // the solver's exit status (it runs `true` with it), then runs the
+        // solver, once, with it.
+        let solver_runs: Vec<&str> = calls
+            .lines()
+            .filter(|call| !call.ends_with("/true"))
+            .collect();
         assert_eq!(
-            calls.trim(),
-            format!(
-                "--quiet --net=none -- {} {}",
+            solver_runs,
+            [format!(
+                "--quiet --net=none --deterministic-exit-code -- {} {}",
                 solver.display(),
                 input.display()
-            ),
-            "the solver did not run under the sandbox"
+            )],
+            "the solver did not run under the sandbox: {calls}"
         );
         assert_eq!(
             std::fs::read_to_string(&limit_log).unwrap().trim(),
