@@ -1953,9 +1953,18 @@ func bhfCovRecord() {
 			return
 		}
 		for c := uint64(0); c < nc; c++ {
-			v, ok4 := rd()
-			if !ok4 {
-				return
+			// Every counter of the program is read for every input, and most
+			// are one byte (a zero): those are read here, not through `rd`.
+			var v uint64
+			if flavor != 1 && p < len(b) && b[p] < 0x80 {
+				v = uint64(b[p])
+				p++
+			} else {
+				var ok4 bool
+				v, ok4 = rd()
+				if !ok4 {
+					return
+				}
 			}
 			if v != 0 {
 				idx := ((uint32(pkg) * 2654435761) ^ (uint32(fnc) * 40503) ^ uint32(c)) & (bhfCovBits - 1)
