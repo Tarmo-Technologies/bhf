@@ -1,13 +1,27 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# BHF v0.5.0
+# BHF v0.6.0
 
-2026-11-23
+2026-12-22
+
+- The builtin engine runs several times as many executions a second, with the same mutations and the same coverage feedback. On one core, with ASan and UBSan, a cJSON harness went from about 7,400 to about 58,000 and a zlib harness from about 21,000 to about 81,000, and the rate no longer falls as the corpus's inputs grow. A campaign of a set number of executions from one `--rng-seed` keeps the same queue as in 0.5.0.
+- Ada, Python, Ruby, Perl, PHP and Lua harnesses run two to nine times as many executions a second, a Java harness a fifth more and a Go harness a quarter more. Harnesses pick up the faster drivers and coverage agents when they are next built.
+- A long campaign holds on to less memory, and a campaign of an Ada harness no longer fills the disk with its event log.
+- The `covered-lines.txt` of a Python, Ruby, Perl, PHP or Lua campaign lists every line the campaign ran; a re-run of one input used to overwrite it.
+- Where the sandbox is firejail (bubblewrap cannot make a user namespace on Ubuntu 24.04 by default), a harness that crashes is seen to crash, a replay runs with the runtrace shim, and harnesses start under a debug build of the shim.
+- `scripts/package-offline-update.sh` builds one signed package with the native distribution and the `bhf:<version>` image for an air-gapped host, with an installer that verifies and activates it (#471).
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+See the [changelog](CHANGELOG.md#060---2026-12-22) for the full list of changes.
+
+## Previous release: v0.5.0
+
+Released 2026-11-23.
 
 - Native Windows clang C/C++ harnesses run ASan and UBSan together by default. Explicit ASan and UBSan selections work, while sanitizer runtimes unavailable on Windows are refused before a campaign starts and are reported as unmeasured.
 - Native Windows C/C++ harnesses no longer require a POSIX shell beside GNU make. The documented Chocolatey make setup now builds, fuzzes, packages, and reproduces ASan and UBSan findings from a regular PowerShell or cmd environment.
 
-See the [changelog](CHANGELOG.md#050---2026-11-23) for the full list of changes.
+See the [v0.5.0 changelog](CHANGELOG.md#050---2026-11-23) for the full list of changes.
 
 ## Previous release: v0.4.0
 

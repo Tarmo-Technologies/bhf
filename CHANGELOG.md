@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-22
+
 ### Changed
 - The builtin engine runs several times as many executions a second ([record](docs/validation/2026-12-22-builtin-engine-throughput.md)): on one core, with ASan and UBSan, a cJSON harness went from about 7,400 to about 58,000 and a zlib harness from about 21,000 to about 81,000, and the rate no longer falls as the corpus's inputs grow. The mutators no longer build every candidate to pick one, the coverage maps are read a word at a time and only as far as the edges the driver has numbered (a new `BHF_COV_EXTENT_SHM` word; a harness built by an earlier bhf is read whole, as before), a base's CmpLog splice sites are counted once, the pool is picked from through a tree of its weights, and the loop no longer makes directories or opens its logs by path on every execution. An Ada harness, on the same loop, runs two to three and a half times as many, and a Python, Ruby, Perl, PHP or Lua harness three and a half to nine times as many: its coverage agent hashes a line the first time the line runs, not on every line event, and the Lua hook asks what a function is once a function, not at every call and return. A Java harness runs a fifth more and a Go harness a quarter more: their agents say they write no hit-count map (a flag in the second half of the `BHF_COV_EXTENT_SHM` word), and the engine no longer clears and reads one for each input; the Go runtime also reads its own counters with less work. The mutations a `--rng-seed` gives and the coverage feedback are unchanged: a campaign of a set number of executions keeps the same queue as before.
 - The C/C++ driver's comparison hooks cost less on every comparison: the value-profile hook stops looking a token up once its log is full and hashes with one multiplication, and the RedQueen ring is checked for being armed in the hook itself. Harnesses pick this up when they are next built.
@@ -17,6 +19,7 @@
 - A Python, Ruby, Perl, PHP or Lua campaign's `covered-lines.txt` lists the lines the campaign ran. The engine's re-run of a new queue entry, in a process of its own, wrote that one input's lines over the list, so the list ended as the lines of whichever process wrote last and could miss lines the campaign had run; a process that runs one input now adds its lines to the list.
 - Under firejail a harness that crashes is seen to crash: firejail is run with `--deterministic-exit-code`, without which it exited 0 when the crashed harness's symbolizer outlived it, and `bhf minimize` and replays took the crash for a clean run. This matters on hosts where bubblewrap cannot make a user namespace (Ubuntu 24.04 by default) and firejail is installed.
 - A replay under firejail runs with the runtrace shim, as the campaign that recorded the finding did: firejail takes `LD_PRELOAD` out of the environment it starts the harness with, and `bhf replay` did not pass it on as `bhf fuzz` does.
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and `serde` to 1.0.230 (1.0.229 was yanked).
 - The runtime shim no longer recurses without end in a program that has a `getenv` of its own (bash has one). Firejail starts what it runs through bash, so with a debug build of the shim no harness started under it.
 
 ### Added
