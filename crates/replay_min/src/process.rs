@@ -437,13 +437,26 @@ fn poll_until_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Opti
 /// The result of `handle`, waiting at most `grace` for it; a thread still
 /// running after that (a descendant of a killed child holds its pipe) is left
 /// to finish on its own.
+///
+/// A thread draining the pipe of a child that just exited finishes within
+/// microseconds, so the wait starts by yielding and sleeps 50 µs at first
+/// (at most 5 ms): a caller that joins after every execution is not held up.
 pub fn join_bounded<T>(handle: JoinHandle<T>, grace: Duration) -> Option<T> {
     let deadline = Instant::now() + grace;
+    let mut yields = 0;
+    let mut nap = Duration::from_micros(50);
     while !handle.is_finished() {
-        if Instant::now() >= deadline {
+        if yields < 8 {
+            yields += 1;
+            std::thread::yield_now();
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(Duration::from_millis(5));
     }
     handle.join().ok()
 }

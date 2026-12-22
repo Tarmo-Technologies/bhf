@@ -8053,7 +8053,7 @@ fn replay_afl_input(
             Ok(None) if Instant::now() >= deadline => {
                 kill_process_group(&mut child);
                 let status = child.wait().map_err(wait_error)?;
-                let _ = stderr_reader.and_then(|reader| reader.join().ok());
+                let _ = stderr_reader.and_then(join_stderr_drain);
                 return Ok(std::process::Output {
                     status,
                     stdout: Vec::new(),
@@ -8064,7 +8064,7 @@ fn replay_afl_input(
             Err(error) => {
                 kill_process_group(&mut child);
                 let _ = child.wait();
-                let _ = stderr_reader.and_then(|reader| reader.join().ok());
+                let _ = stderr_reader.and_then(join_stderr_drain);
                 return Err(wait_error(error));
             }
         }
@@ -8470,7 +8470,7 @@ fn confirm_external_hang(
                 kill_process_group(&mut child);
                 let _ = child.wait();
                 let stderr = stderr_reader
-                    .and_then(|reader| reader.join().ok())
+                    .and_then(join_stderr_drain)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
                 let report = hang_report(&stderr, limit, confirm);
@@ -9537,6 +9537,15 @@ fn drain_child_stderr(
     stderr.map(|pipe| std::thread::spawn(move || read_bounded_head_tail(pipe, limit)))
 }
 
+/// What the thread draining a child's stderr collected, once the child has
+/// exited or been killed. The thread ends when the pipe closes, which a
+/// descendant that left the child's process group can keep from happening:
+/// it is waited for [`replay_min::process::DRAIN_GRACE`] and then left to
+/// finish on its own, where joining it without a limit hung the run.
+fn join_stderr_drain(reader: std::thread::JoinHandle<Vec<u8>>) -> Option<Vec<u8>> {
+    replay_min::process::join_bounded(reader, replay_min::process::DRAIN_GRACE)
+}
+
 fn collected_child_output(
     status: std::process::ExitStatus,
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
@@ -9544,9 +9553,7 @@ fn collected_child_output(
     std::process::Output {
         status,
         stdout: Vec::new(),
-        stderr: stderr
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default(),
+        stderr: stderr.and_then(join_stderr_drain).unwrap_or_default(),
     }
 }
 
@@ -9884,7 +9891,7 @@ fn run_with_timeout_once(
                     }
                     kill_process_group(&mut child);
                     let _ = child.wait();
-                    let _ = stderr_reader.and_then(|reader| reader.join().ok());
+                    let _ = stderr_reader.and_then(join_stderr_drain);
                     return Err(format!(
                         "the run of harness '{}' was cancelled",
                         harness_path.display()
@@ -9936,7 +9943,7 @@ fn run_with_timeout_once(
             Err(error) => {
                 kill_process_group(&mut child);
                 let _ = child.wait();
-                let _ = stderr_reader.and_then(|reader| reader.join().ok());
+                let _ = stderr_reader.and_then(join_stderr_drain);
                 return Err(format!(
                     "failed to poll harness '{}': {error}",
                     harness_path.display()
@@ -11977,6 +11984,8 @@ fn run_harness_with_protocol(
         );
     }
     let events_path = temp_event_path(work_dir)?;
+    // Gone however the run ends: an error return used to leave it behind.
+    let _events_file = RemovedOnDrop(&events_path);
     let scratch = ensure_harness_scratch(work_dir)?;
     // When a runtrace log is configured (the executable oracles read it), bind
     // its directory read-write into the sandbox so the harness can write events
@@ -12052,6 +12061,9 @@ fn run_harness_with_protocol(
             None
         }
         Err(error) => {
+            // The harness may still be running: stop it, as a timeout does.
+            kill_process_group(&mut child);
+            let _ = child.wait();
             return Err(format!(
                 "wait for harness '{}': {error}",
                 runner.harness_path().display()
@@ -12059,7 +12071,7 @@ fn run_harness_with_protocol(
         }
     };
     let stderr_bytes = stderr_reader
-        .and_then(|handle| handle.join().ok())
+        .and_then(join_stderr_drain)
         .unwrap_or_default();
     let Some(status) = exit_status else {
         // Timed out: a hung input produces no coverage. Discard any partial
@@ -14201,6 +14213,9 @@ impl ForkServer {
         // Fresh, empty events file; we read deltas from it per input.
         fs::File::create(&events_path)
             .map_err(|error| format!("create fork-server event log: {error}"))?;
+        // Until the process is up, a failure to start it removes the file;
+        // from then on the server owns it.
+        let unstarted = RemovedOnDrop(&events_path);
         let scratch = ensure_harness_scratch(work_dir)?;
         let mut runner_owned = runner
             .clone()
@@ -14227,6 +14242,7 @@ impl ForkServer {
         let mut child = command
             .spawn()
             .map_err(|error| format!("spawn fork-server harness: {error}"))?;
+        std::mem::forget(unstarted);
         let stdin = child
             .stdin
             .take()
@@ -15593,6 +15609,15 @@ fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), St
     let latest = runs_dir.join(format!("{}-latest.json", summary.harness_id));
     fs::write(&latest, format!("{json}\n"))
         .map_err(|error| format!("write fuzz run summary '{}': {error}", latest.display()))
+}
+
+/// A file removed when this goes out of scope, whichever return that is.
+struct RemovedOnDrop<'a>(&'a Path);
+
+impl Drop for RemovedOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
 }
 
 fn temp_event_path(work_dir: &Path) -> Result<PathBuf, String> {

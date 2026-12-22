@@ -273,6 +273,22 @@ impl WorkerReport {
     }
 }
 
+/// The workers a campaign started and has not reaped yet. Dropped while it
+/// still holds some (a later worker did not start, or waiting for one
+/// failed), it stops them: a campaign that returns an error leaves no worker
+/// fuzzing on in its work directory.
+#[derive(Default)]
+struct RunningWorkers(Vec<RunningWorker>);
+
+impl Drop for RunningWorkers {
+    fn drop(&mut self) {
+        for worker in &mut self.0 {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+        }
+    }
+}
+
 struct RunningWorker {
     worker_id: u32,
     work_dir: PathBuf,
@@ -353,7 +369,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
     }
     std::fs::create_dir_all(&sync_dir)?;
     let shared_seed_files = queue_seed_files(&shared_queue)?;
-    let mut children: Vec<RunningWorker> = Vec::new();
+    let mut children = RunningWorkers::default();
     let worker_namespace = sanitize_worker_namespace(&config.harness_id);
     // Namespace per harness so two campaigns sharing one work_dir (e.g.
     // fuzzing two harnesses at once) don't collide on `worker-N` dirs and
@@ -430,7 +446,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         }
         let child = spawn_worker(&mut cmd)
             .map_err(|source| MulticoreError::WorkerSpawn { worker_id, source })?;
-        children.push(RunningWorker {
+        children.0.push(RunningWorker {
             worker_id,
             work_dir: worker_dir,
             env_keys,
@@ -440,18 +456,24 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
             child,
         });
     }
-    let workers_started = children.len() as u32;
+    let workers_started = children.0.len() as u32;
     let mut workers_completed = 0u32;
     let mut per_worker: Vec<WorkerReport> = Vec::new();
     let start = Instant::now();
     let kill_grace = config.kill_grace.unwrap_or(DEFAULT_KILL_GRACE);
     let enforce_deadline = !config.time_budget.is_zero();
     let mut pending = children;
-    while !pending.is_empty() {
+    while !pending.0.is_empty() {
         let should_kill =
             enforce_deadline && start.elapsed() > config.time_budget.saturating_add(kill_grace);
-        let mut still_pending = Vec::with_capacity(pending.len());
-        for mut worker in pending.drain(..) {
+        let mut still_pending = RunningWorkers(Vec::with_capacity(pending.0.len()));
+        let mut wait_failed = None;
+        for mut worker in pending.0.drain(..) {
+            // Once a wait failed the rest are kept, to be stopped below.
+            if wait_failed.is_some() {
+                still_pending.0.push(worker);
+                continue;
+            }
             match worker.child.try_wait() {
                 Ok(Some(status)) => {
                     if status.success() {
@@ -465,14 +487,20 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
                         let _ = worker.child.wait();
                         per_worker.push(worker.report(None, true));
                     } else {
-                        still_pending.push(worker);
+                        still_pending.0.push(worker);
                     }
                 }
-                Err(error) => return Err(MulticoreError::Io(error)),
+                Err(error) => {
+                    wait_failed = Some(error);
+                    still_pending.0.push(worker);
+                }
             }
         }
+        if let Some(error) = wait_failed {
+            return Err(MulticoreError::Io(error));
+        }
         pending = still_pending;
-        if !pending.is_empty() {
+        if !pending.0.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -1219,6 +1247,34 @@ fn unique_finding_count(per_worker: &[WorkerReport]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// A campaign that returns early (a later worker did not start, a wait
+    /// failed) drops the workers it still holds, and dropping them stops
+    /// them: none is left fuzzing in the work directory.
+    #[test]
+    #[cfg(unix)]
+    fn workers_still_held_when_a_campaign_returns_are_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("start a stand-in worker");
+        let pid = child.id();
+        let running = std::path::PathBuf::from(format!("/proc/{pid}"));
+        assert!(running.exists());
+        let workers = super::RunningWorkers(vec![super::RunningWorker {
+            worker_id: 0,
+            work_dir: dir.path().to_path_buf(),
+            env_keys: Vec::new(),
+            stderr_log: dir.path().join("stderr.log"),
+            stdout_log: dir.path().join("stdout.log"),
+            findings_before: 0,
+            child,
+        }]);
+        drop(workers);
+        // Killed and reaped: the process is gone, not a zombie.
+        assert!(!running.exists(), "worker {pid} is still there");
+    }
+
     /// The builtin engine and AFL++ want OPPOSITE symbolization, and satisfying
     /// AFL globally is what broke the product's differentiator.
     ///
