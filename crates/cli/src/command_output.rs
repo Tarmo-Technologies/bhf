@@ -261,11 +261,31 @@ pub(crate) fn output_with_timeout_teed(
 ) -> io::Result<(Output, bool)> {
     capture_impl(
         command,
+        None,
         clamp_to_campaign(timeout),
         max_stream_bytes(),
         true,
     )
     .map(|captured| (captured.output, captured.timed_out))
+}
+
+/// Run a command that answers what it reads from its stdin, bounded like
+/// [`output_with_timeout`]. The answers are read while `questions` are written:
+/// a caller that writes them all first waits for the command to take the rest,
+/// and the command for its answers to be read.
+pub(crate) fn answers_with_timeout(
+    command: &mut Command,
+    questions: Vec<u8>,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> io::Result<BoundedOutput> {
+    capture_impl(
+        command,
+        Some(questions),
+        clamp_to_campaign(timeout),
+        max_stream_bytes,
+        false,
+    )
 }
 
 /// Variant for consumers (notably external analyzer JSON) that need to reject a
@@ -275,18 +295,27 @@ pub(crate) fn capture_with_timeout(
     timeout: Duration,
     max_stream_bytes: usize,
 ) -> io::Result<BoundedOutput> {
-    capture_impl(command, timeout, max_stream_bytes, false)
+    capture_impl(command, None, timeout, max_stream_bytes, false)
 }
 
+/// Run `command` with `input`, if any, on its stdin.
 fn capture_impl(
     command: &mut Command,
+    input: Option<Vec<u8>>,
     timeout: Duration,
     max_stream_bytes: usize,
     tee: bool,
 ) -> io::Result<BoundedOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     process::isolate_process_group(command);
-    let child = spawn_riding_out_transients(command)?;
+    let mut child = spawn_riding_out_transients(command)?;
+    if let Some(input) = input {
+        // The writer ends with the child, which closes the pipe.
+        drop(process::feed_stdin(&mut child, input));
+    }
     let mut ran = output_within(child, timeout, Keep::Ends(max_stream_bytes), tee)?;
     if ran.timed_out {
         ran.stderr
@@ -450,6 +479,37 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
+    }
+
+    /// The answers fill their pipe while the questions are still being written.
+    #[test]
+    #[cfg(unix)]
+    fn a_command_is_answered_while_it_is_asked() {
+        let questions = vec![b'?'; 1 << 20];
+        let answers = answers_with_timeout(
+            &mut Command::new("cat"),
+            questions.clone(),
+            Duration::from_secs(30),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(!answers.timed_out);
+        assert!(answers.output.stdout == questions);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_takes_no_question_is_killed_at_its_bound() {
+        let started = Instant::now();
+        let answers = answers_with_timeout(
+            Command::new("sleep").arg("30"),
+            vec![b'?'; 1 << 20],
+            Duration::from_millis(200),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(answers.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// Waiting blocks until the child exits: a sleep between looks adds its
