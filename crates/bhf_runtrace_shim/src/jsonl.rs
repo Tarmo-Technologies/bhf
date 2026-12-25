@@ -237,10 +237,10 @@ fn ensure_fd() -> i32 {
 }
 
 /// The calling thread's `errno`, put back when this is dropped.
-struct ErrnoKept(libc::c_int);
+pub(crate) struct ErrnoKept(libc::c_int);
 
 impl ErrnoKept {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         // SAFETY: `__errno_location` returns the calling thread's errno slot.
         Self(unsafe { *libc::__errno_location() })
     }

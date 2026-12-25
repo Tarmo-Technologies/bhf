@@ -204,7 +204,7 @@ const TAINT_MIN_LEN: usize = 4;
 /// path-controlled-open candidate (BHF-405) with a source→sink path.
 fn append_path_taint(b: &mut Builder, path: &[u8]) {
     b.field_taint(|| {
-        crate::fakes::fuzz_input::refresh_from_input_file();
+        crate::fakes::input_file::refresh();
         crate::fakes::fuzz_input::taint_span(path, TAINT_MIN_LEN)
     });
 }

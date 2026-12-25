@@ -6,7 +6,7 @@ The runtrace shim (`libbhf_runtrace_shim.so`, also shipped as `libbhf_runtrace.s
 
 The shim lives in `crates/bhf_runtrace_shim` and is Linux-only. On other hosts the library is built empty, and `bhf auto` sweeps without the runtime audit.
 
-**Where it runs.** The shim is armed for native C, C++, Ada, Rust, Go, COBOL and Fortran harnesses and for the Python, Perl, Ruby, Lua and PHP interpreters. In the interpreters, `BHF_RUNTRACE_AFTER_TARGET_ENTRY=1` holds every record until the process opens the file that `BHF_TARGET_ENTRY_SHM` names, which the harness does just before its first call into the target, so the interpreter's own start-up is not recorded. The driver writes each input to `<BHF_SHIM_INPUT_FILE>.<pid>`, and the shim reads it from there to match a sink's argument against the input; `bhf auto` sets both variables. For these interpreters the shim also hooks the 64-bit and fortified `open64`, `openat64`, `__open64_2` and `__openat64_2`, and the variadic `execl`, `execlp` and `execle` a shell command goes through, and it treats an `fopen` of the target-entry file (Lua's `io.open`) as the entry.
+**Where it runs.** The shim is armed for native C, C++, Ada, Rust, Go, COBOL and Fortran harnesses and for the Python, Perl, Ruby, Lua and PHP interpreters. In the interpreters, `BHF_RUNTRACE_AFTER_TARGET_ENTRY=1` holds every record until the process opens the file that `BHF_TARGET_ENTRY_SHM` names, which the harness does just before its first call into the target, so the interpreter's own start-up is not recorded. The driver writes each input to a file in memory, and the shim reads it from there to match a sink's argument against the input ([The Input of an Interpreter](#the-input-of-an-interpreter)). For these interpreters the shim also hooks the 64-bit and fortified `open64`, `openat64`, `__open64_2` and `__openat64_2`, and the variadic `execl`, `execlp` and `execle` a shell command goes through, and it treats an `fopen` of the target-entry file (Lua's `io.open`) as the entry.
 
 Java, C#, JavaScript and TypeScript use their own runtime's coverage and crash signals and run without the shim, as do cross-compiled and emulated runs (qemu-user, wine). For them, the runtime audit, the resource virtualisation and the shim-fed executable oracles described below are off.
 
@@ -110,6 +110,23 @@ Every hook formats its event into a stack buffer and writes it with `libc::write
 
 The copy of the current input that a harness publishes with `bhf_shim_set_fuzz_input` (bhf's driver and every generated harness do, once per input) is kept in a private anonymous mapping, never on the heap. In a sanitized target `malloc` is the sanitizer's, and the driver allocates each input with exactly its size just before publishing it, so a heap copy would sit in the next chunk: a read past the input beyond its redzone would be reported against the shim's allocation, as a heap-use-after-free of the copy the next publication freed, or not at all for the live copy. With the copy mapped, an AddressSanitizer report (kind, region, allocation stack) and the set of findings are the same with and without the shim. The mapping is reused while the input fits and replaced by a larger one when it does not.
 
+## The Input of an Interpreter
+
+A C or C++ harness hands each input to the shim before it runs it. An interpreter's driver cannot call the shim. So the shim makes a file in memory as it is loaded, maps it, and names its descriptor in `BHF_SHIM_INPUT_FD`, and the driver writes each input there. The shim then sees a new input with one load from memory, and nothing is written to disk.
+
+| Offset | Content |
+|---|---|
+| 0 | The number of the current input, counted from 1; 0 before the first |
+| 16 MiB | The last input with an even number: its length, then its bytes |
+| 32 MiB | The last input with an odd number: its length, then its bytes |
+
+Numbers and lengths have 64 bits, in the machine's byte order. The driver writes an input first and its number after it, so the number always names a whole input, and that one stays as it is until the one after the next: a thread or a child of the target that is still running when the next input comes never reads half of one. Of an input that does not fit into its 16 MiB the shim gets the start.
+
+The shim also reads inputs from a file on disk. It looks at the file's inode, size and time whenever a check needs the input, which costs a system call, and does not notice an input as long as the last one that comes within the same clock tick. That file is used in two cases:
+
+- A driver and a shim of different versions. A driver that finds no `BHF_SHIM_INPUT_FD`, and one that does not know it, write each input to `<BHF_SHIM_INPUT_FILE>.<pid>`.
+- A service that the session lane drives. bhf writes the session in flight to the file `BHF_SHIM_INPUT_FILE` names, for all processes of the service, and sets `BHF_SHIM_INPUT_FILE_SHARED=1`.
+
 ## Pass Modes
 
 The shim caches `BHF_RUNTRACE_MODE` on first use:
@@ -134,6 +151,10 @@ The shim consumes these env vars. The auto loop sets them via `Command::env` whe
 | `BHF_RUNTRACE_SEED` | auto (replay) | shim | Fuzz seed for the per-resource RNG; lets `bhf replay` reproduce a finding |
 | `BHF_FUZZ_INPUT_FD` | harness | shim | File descriptor of the shared memfd carrying the current fuzz input (pass `fuzz_driven`) |
 | `BHF_FUZZ_INPUT_LEN` | harness | shim | Length of the fuzz input in the shared memfd |
+| `BHF_SHIM_INPUT_FILE` | auto (interpreters), session lane | shim, interpreters' drivers | The inputs come from an interpreter's driver, or from bhf for a service, and where on disk they are when they are not in memory ([The Input of an Interpreter](#the-input-of-an-interpreter)) |
+| `BHF_SHIM_INPUT_FILE_SHARED` | session lane | shim | `1`: that file is one for all processes of the service |
+| `BHF_SHIM_INPUT_FD` | shim | interpreters' drivers | Descriptor of the file in memory that the driver writes its inputs to |
+| `BHF_RUNTRACE_AFTER_TARGET_ENTRY` | auto (interpreters) | shim | `1`: record nothing until the process opens the file `BHF_TARGET_ENTRY_SHM` names |
 | `BHF_DISABLE_DLOPEN_FAKE` | user | shim | Opt out of synthetic `dlopen` / `dlsym` handles when a target uses struct-return-by-value through `dlsym` |
 | `BHF_FAKE_IDENTITY` | auto (replay) | shim | Enable deterministic `getpid`/`getuid`/`getgid`/`getppid` constants |
 | `BHF_DESOCKET` | user | shim, C driver | `1` serves a TCP server's first accepted connection from the fuzz input and ends the run at a later `accept` once the server has closed it; the C driver then runs each framed input in a forked child (#312) |

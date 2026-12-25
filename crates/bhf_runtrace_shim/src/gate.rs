@@ -40,8 +40,8 @@ fn state() -> u8 {
     let gated = std::env::var_os("BHF_RUNTRACE_AFTER_TARGET_ENTRY")
         .is_some_and(|value| value == "1")
         && entry_path().is_some();
-    // Name the input file now, in the driver's process (see `input_file`).
-    let _ = crate::fakes::fuzz_input::input_file();
+    // Name the input's file now, in the driver's process (see `path`).
+    let _ = crate::fakes::input_file::path();
     let next = if gated { WAITING } else { RECORDING };
     let _ = STATE.compare_exchange(UNKNOWN, next, Ordering::AcqRel, Ordering::Acquire);
     STATE.load(Ordering::Acquire)
@@ -64,5 +64,5 @@ pub fn note_open(path: &[u8]) {
 /// event is recorded for it.
 pub fn is_bhf_file(path: &[u8]) -> bool {
     entry_path() == Some(path)
-        || crate::fakes::fuzz_input::input_file().is_some_and(|file| file.to_bytes() == path)
+        || crate::fakes::input_file::path().is_some_and(|file| file.to_bytes() == path)
 }

@@ -193,11 +193,22 @@ function bhf_arm_hang_report(): void {
     pcntl_alarm(max(1, intdiv((int)$after + 999, 1000)));
 }
 
-// The file the runtrace shim reads the current input from, when bhf preloads
-// it (#301): the shim cannot see this process's bytes otherwise, so a sink the
-// target reached could not be traced back to the input. One per process, since
-// bhf runs fresh processes beside this one; removed at exit.
-$BHF_SHIM_INPUT_FILE = (string)getenv('BHF_SHIM_INPUT_FILE') !== ''
+// When bhf preloads the runtrace shim (#301), the shim has to know the input
+// that runs: it cannot see this process's bytes otherwise, so a sink the target
+// reached could not be traced back to them. It makes a file in memory for them
+// and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+// of the current input. At 16 MiB it has the last input with an even number, at
+// 32 MiB the last one with an odd number, each after its length. The number is
+// written last, so that it never names an input that is only half there.
+const BHF_SHIM_INPUT_ROOM = 16 << 20;
+$BHF_SHIM_INPUT = getenv('BHF_SHIM_INPUT_FD') !== false
+    ? @fopen('php://fd/' . getenv('BHF_SHIM_INPUT_FD'), 'r+b')
+    : false;
+$bhf_shim_inputs = 0;
+
+// A shim that makes no such file reads the input from one on disk: one per
+// process, since bhf runs fresh processes beside this one; removed at exit.
+$BHF_SHIM_INPUT_FILE = !$BHF_SHIM_INPUT && (string)getenv('BHF_SHIM_INPUT_FILE') !== ''
     ? getenv('BHF_SHIM_INPUT_FILE') . '.' . getmypid()
     : null;
 if ($BHF_SHIM_INPUT_FILE !== null) {
@@ -209,9 +220,17 @@ if ($BHF_SHIM_INPUT_FILE !== null) {
 }
 
 function bhf_publish_input(string $data): void {
-    global $BHF_SHIM_INPUT_FILE;
-    if ($BHF_SHIM_INPUT_FILE === null) return;
-    @file_put_contents($BHF_SHIM_INPUT_FILE, $data);
+    global $BHF_SHIM_INPUT, $BHF_SHIM_INPUT_FILE, $bhf_shim_inputs;
+    if ($BHF_SHIM_INPUT) {
+        $bhf_shim_inputs++;
+        $data = substr($data, 0, BHF_SHIM_INPUT_ROOM - 8);
+        fseek($BHF_SHIM_INPUT, (1 + $bhf_shim_inputs % 2) * BHF_SHIM_INPUT_ROOM);
+        fwrite($BHF_SHIM_INPUT, pack('Q', strlen($data)) . $data);
+        fseek($BHF_SHIM_INPUT, 0);
+        fwrite($BHF_SHIM_INPUT, pack('Q', $bhf_shim_inputs));
+    } elseif ($BHF_SHIM_INPUT_FILE !== null) {
+        @file_put_contents($BHF_SHIM_INPUT_FILE, $data);
+    }
 }
 
 function bhf_run_input(string $data): void {

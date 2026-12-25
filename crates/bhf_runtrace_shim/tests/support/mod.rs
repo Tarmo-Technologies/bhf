@@ -36,19 +36,29 @@ fn newest_source(dir: &Path) -> Option<SystemTime> {
         .max()
 }
 
-/// The shim cdylib that was built last. Cargo does not build it for these
-/// tests, so one older than its sources is used all the same, with a note that
-/// a failing test shows.
-fn shim_so() -> Option<PathBuf> {
-    let shim = ["debug", "release"]
+/// The shim cdylib that was built last; `None`, with a note on stderr, where
+/// none is. Cargo does not build it for these tests, so one older than its
+/// sources is used all the same, with a note that a failing test shows.
+pub fn shim_so() -> Option<PathBuf> {
+    let built = ["debug", "release"]
         .map(|profile| target_dir().join(profile).join("libbhf_runtrace_shim.so"))
         .into_iter()
         .filter(|shim| shim.is_file())
-        .max_by_key(|shim| changed(shim))?;
+        .max_by_key(|shim| changed(shim));
+    let Some(shim) = built else {
+        eprintln!("skipping: the shim is not built (cargo build -p bhf_runtrace_shim)");
+        return None;
+    };
     if changed(&shim) < newest_source(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
         eprintln!("note: {} is older than its sources", shim.display());
     }
     Some(shim)
+}
+
+/// A directory of a test's own, which goes when this is dropped.
+pub fn test_dir() -> tempfile::TempDir {
+    let mut named = tempfile::Builder::new();
+    named.prefix("bhf-shim-").tempdir().expect("a directory")
 }
 
 fn cc() -> Option<&'static str> {
@@ -74,18 +84,12 @@ impl Probe {
     /// Compile `source`; `None`, with the reason on stderr, where no shim is
     /// built or no C compiler is at hand.
     pub fn compile(source: &str) -> Option<Self> {
-        let Some(shim) = shim_so() else {
-            eprintln!("skipping: the shim is not built (cargo build -p bhf_runtrace_shim)");
-            return None;
-        };
+        let shim = shim_so()?;
         let Some(cc) = cc() else {
             eprintln!("skipping: no C compiler");
             return None;
         };
-        let dir = tempfile::Builder::new()
-            .prefix("bhf-shim-")
-            .tempdir()
-            .expect("create test dir");
+        let dir = test_dir();
         let file = dir.path().join("probe.c");
         std::fs::write(&file, source).unwrap();
         let program = dir.path().join("probe");

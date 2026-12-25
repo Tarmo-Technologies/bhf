@@ -24,6 +24,7 @@ and the exceptions Python 2 lacks or splits (StopAsyncIteration, IOError
 beside OSError) are named through what it has.
 """
 import importlib
+import mmap
 import os
 import struct
 import sys
@@ -139,18 +140,34 @@ def _load_run_one():
     return getattr(mod, "bhf_run_one")
 
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#300): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
-_SHIM_INPUT_FILE = (
-    "{0}.{1}".format(os.environ["BHF_SHIM_INPUT_FILE"], os.getpid())
-    if os.environ.get("BHF_SHIM_INPUT_FILE")
-    else None
-)
+# When bhf preloads the runtrace shim (#300), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+_SHIM_INPUT_ROOM = 16 << 20
 
 
-def _remove_published_input():
+def _map_shim_input():
+    try:
+        return mmap.mmap(int(os.environ["BHF_SHIM_INPUT_FD"]), 3 * _SHIM_INPUT_ROOM)
+    except (KeyError, ValueError, EnvironmentError):
+        return None
+
+
+_SHIM_INPUT = _map_shim_input()
+_shim_inputs = 0
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
+_SHIM_INPUT_FILE = None
+if _SHIM_INPUT is None and os.environ.get("BHF_SHIM_INPUT_FILE"):
+    _SHIM_INPUT_FILE = "{0}.{1}".format(os.environ["BHF_SHIM_INPUT_FILE"], os.getpid())
+
+
+def _remove_input_file():
     try:
         os.unlink(_SHIM_INPUT_FILE)
     except OSError:
@@ -160,12 +177,22 @@ def _remove_published_input():
 if _SHIM_INPUT_FILE is not None:
     import atexit
 
-    atexit.register(_remove_published_input)
+    atexit.register(_remove_input_file)
 
 
 def _publish_input(data):
-    if _SHIM_INPUT_FILE is None:
-        return
+    global _shim_inputs
+    if _SHIM_INPUT is not None:
+        _shim_inputs += 1
+        data = data[: _SHIM_INPUT_ROOM - 8]
+        place = (1 + _shim_inputs % 2) * _SHIM_INPUT_ROOM
+        _SHIM_INPUT[place : place + 8 + len(data)] = struct.pack("Q", len(data)) + data
+        _SHIM_INPUT[:8] = struct.pack("Q", _shim_inputs)
+    elif _SHIM_INPUT_FILE is not None:
+        _write_input_file(data)
+
+
+def _write_input_file(data):
     try:
         fd = os.open(_SHIM_INPUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     except OSError:
