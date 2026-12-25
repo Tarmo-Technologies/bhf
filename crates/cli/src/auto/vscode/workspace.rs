@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The folders VS Code would open in a tree, and the settings of each.
+//!
+//! A folder is a directory with a `.vscode` directory, or one that a
+//! `*.code-workspace` file lists. The settings of the workspace file apply to
+//! all of its folders; a folder's own `.vscode/settings.json` overrides them.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use super::tree::Tree;
+use crate::auto::jsonc;
+use crate::auto::msbuild_import::resolve_path;
+
+/// How many folders, and how many workspace files, one tree may have.
+const MAX_FOLDERS: usize = 200;
+
+/// One folder of the workspace.
+#[derive(Debug, Default)]
+pub(super) struct Folder {
+    pub root: PathBuf,
+    /// The name `${workspaceFolder:NAME}` calls it by.
+    pub name: String,
+    pub settings: Map<String, Value>,
+    /// The files `settings` came from.
+    pub settings_files: Vec<PathBuf>,
+}
+
+/// The folders of `tree`, by path, with a note on each file that could not be
+/// used.
+pub(super) fn folders(tree: &Tree) -> (Vec<Folder>, Vec<String>) {
+    let mut opened = Vec::new();
+    let mut workspace_files = Vec::new();
+    tree.walk(tree.root(), &mut |path, is_dir| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if is_dir && name == ".vscode" {
+            opened.extend(path.parent().map(Path::to_path_buf));
+        } else if !is_dir && name.ends_with(".code-workspace") {
+            workspace_files.push(path.to_path_buf());
+        }
+    });
+    let mut notes = Vec::new();
+    let mut folders = BTreeMap::new();
+    for file in workspace_files.iter().take(MAX_FOLDERS) {
+        add_workspace_file(tree, file, &mut folders, &mut notes);
+    }
+    for root in opened {
+        folders
+            .entry(root.clone())
+            .or_insert_with(|| Folder::at(root, None));
+    }
+    if folders.len() > MAX_FOLDERS {
+        notes.push(format!(
+            "{} folders have VS Code settings; the first {MAX_FOLDERS} are read",
+            folders.len()
+        ));
+    }
+    let folders = folders
+        .into_values()
+        .take(MAX_FOLDERS)
+        .map(|folder| folder.with_own_settings(tree, &mut notes))
+        .collect();
+    (folders, notes)
+}
+
+/// Add the folders the workspace `file` lists. A folder that an earlier file
+/// lists too keeps the settings of that one.
+fn add_workspace_file(
+    tree: &Tree,
+    file: &Path,
+    folders: &mut BTreeMap<PathBuf, Folder>,
+    notes: &mut Vec<String>,
+) {
+    let Some(workspace) = read(tree, file, "folders", notes) else {
+        return;
+    };
+    let base = file.parent().unwrap_or(tree.root());
+    let settings = workspace.get("settings").and_then(Value::as_object);
+    let listed = workspace.get("folders").and_then(Value::as_array);
+    for entry in listed.into_iter().flatten() {
+        // A folder on another machine has a `uri` and no `path`.
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let root = resolve_path(base, path);
+        if !root.is_dir() || !tree.holds(&root) {
+            notes.push(format!(
+                "{}: folder {path} is not a directory of the scanned tree; not read",
+                tree.display(file)
+            ));
+            continue;
+        }
+        folders.entry(root.clone()).or_insert_with(|| {
+            let mut folder = Folder::at(root, entry.get("name").and_then(Value::as_str));
+            if let Some(settings) = settings {
+                folder.settings = settings.clone();
+                folder.settings_files.push(file.to_path_buf());
+            }
+            folder
+        });
+    }
+}
+
+impl Folder {
+    fn at(root: PathBuf, name: Option<&str>) -> Self {
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        Self {
+            root,
+            name,
+            ..Self::default()
+        }
+    }
+
+    /// The path of `name` in the folder's `.vscode` directory.
+    pub(super) fn file(&self, name: &str) -> PathBuf {
+        self.root.join(".vscode").join(name)
+    }
+
+    fn with_own_settings(mut self, tree: &Tree, notes: &mut Vec<String>) -> Self {
+        let file = self.file("settings.json");
+        if let Some(Value::Object(own)) = read(tree, &file, "C_Cpp.", notes) {
+            self.settings.extend(own);
+            self.settings_files.push(file);
+        }
+        self
+    }
+}
+
+/// The document in `file`, if it is there. A file that cannot be read earns a
+/// note when it mentions `subject`: the settings of a tree in another language
+/// are not this import's business.
+pub(super) fn read(
+    tree: &Tree,
+    file: &Path,
+    subject: &str,
+    notes: &mut Vec<String>,
+) -> Option<Value> {
+    if !file.is_file() {
+        return None;
+    }
+    if !tree.holds(file) {
+        notes.push(format!(
+            "{}: a link out of the scanned tree; not read",
+            tree.display(file)
+        ));
+        return None;
+    }
+    match jsonc::read(file) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let text = std::fs::read(file).unwrap_or_default();
+            if String::from_utf8_lossy(&text).contains(subject) {
+                notes.push(format!("{}: not read: {error}", tree.display(file)));
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn summary(tree: &Tree, folders: &[Folder]) -> Vec<(String, String, Option<String>)> {
+        folders
+            .iter()
+            .map(|folder| {
+                (
+                    tree.display(&folder.root).replace('\\', "/"),
+                    folder.name.clone(),
+                    folder
+                        .settings
+                        .get("C_Cpp.default.cStandard")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_come_from_workspace_files_and_vscode_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        write(
+            &root,
+            "all.code-workspace",
+            r#"{
+                // folders relative to this file
+                "folders": [
+                    {"path": "app", "name": "The App"},
+                    {"path": "libs\\core"},
+                    {"path": "../outside"},
+                    {"uri": "vscode-remote://box/x"},
+                ],
+                "settings": {"C_Cpp.default.cStandard": "c11"},
+            }"#,
+        );
+        write(&root, "app/main.c", "");
+        write(
+            &root,
+            "libs/core/.vscode/settings.json",
+            r#"{"C_Cpp.default.cStandard": "c99"}"#,
+        );
+        write(&root, "tools/gen/.vscode/tasks.json", "{}");
+        write(temp.path(), "outside/x.c", "");
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        let (folders, notes) = folders(&tree);
+        let row = |path: &str, name: &str, standard: Option<&str>| {
+            (
+                path.to_owned(),
+                name.to_owned(),
+                standard.map(str::to_owned),
+            )
+        };
+        assert_eq!(
+            summary(&tree, &folders),
+            [
+                row("app", "The App", Some("c11")),
+                row("libs/core", "core", Some("c99")),
+                row("tools/gen", "gen", None),
+            ]
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("../outside"), "{notes:?}");
+        assert_eq!(folders[1].settings_files.len(), 2);
+    }
+
+    /// A broken file is named when it concerns C and C++, and a link out of
+    /// the tree is not read.
+    #[test]
+    fn unreadable_settings_are_named_when_they_matter() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        write(&root, "a/.vscode/settings.json", "{\"C_Cpp.x\": oops}");
+        write(&root, "b/.vscode/settings.json", "{\"python.x\": oops}");
+        write(&root, "c/.vscode/keep", "");
+        write(temp.path(), "settings.json", "{\"C_Cpp.x\": 1}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            temp.path().join("settings.json"),
+            root.join("c/.vscode/settings.json"),
+        )
+        .unwrap();
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        let (folders, notes) = folders(&tree);
+        assert_eq!(folders.len(), 3);
+        assert!(folders.iter().all(|folder| folder.settings.is_empty()));
+        assert!(notes[0].contains("line 1 column"), "{notes:?}");
+        assert_eq!(notes.len(), if cfg!(unix) { 2 } else { 1 }, "{notes:?}");
+    }
+}

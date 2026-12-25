@@ -822,15 +822,62 @@ pub(crate) fn harness_link_libraries(
     (kept, skipped)
 }
 
-/// A compile-database row of the Visual Studio import: the compile command, and
-/// the import libraries the row's project links (`bhf_link_libraries`, honoured
-/// only in this database).
+/// A compile-database row of a project import: the compile command, and the
+/// import libraries the row's project links (`bhf_link_libraries`, honoured
+/// only in a database bhf wrote).
 #[derive(Debug, Clone, Serialize)]
-struct ImportedEntry {
+pub(crate) struct ImportedEntry {
     #[serde(flatten)]
     entry: ProbeEntry,
     #[serde(rename = "bhf_link_libraries", skip_serializing_if = "Vec::is_empty")]
     link_libraries: Vec<String>,
+}
+
+impl ImportedEntry {
+    pub(crate) fn of_source(
+        source: &crate::auto::msbuild_import::ImportedSource,
+        link_libraries: Vec<String>,
+    ) -> Self {
+        Self {
+            entry: probe_entry_for_imported_source(source),
+            link_libraries,
+        }
+    }
+
+    pub(crate) fn of_command(directory: PathBuf, file: PathBuf, arguments: Vec<String>) -> Self {
+        Self {
+            entry: ProbeEntry {
+                directory,
+                file,
+                arguments,
+            },
+            link_libraries: Vec::new(),
+        }
+    }
+
+    /// How many bytes the arguments take.
+    pub(crate) fn size(&self) -> usize {
+        let arguments = self.entry.arguments.iter();
+        arguments.map(|word| word.len() + size_of::<String>()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file(&self) -> &Path {
+        &self.entry.file
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arguments(&self) -> &[String] {
+        &self.entry.arguments
+    }
+}
+
+/// Write the compile database of a project import.
+pub(crate) fn write_imported_entries(db: &Path, entries: &[ImportedEntry]) -> std::io::Result<()> {
+    if let Some(parent) = db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(db, serde_json::to_vec_pretty(entries)?)
 }
 
 /// [`import_msbuild_projects`] with the `LIB` directories to look for import
@@ -932,10 +979,7 @@ pub(crate) fn import_msbuild_projects_with(
             if !source.file.is_file() {
                 continue;
             }
-            entries.push(ImportedEntry {
-                entry: probe_entry_for_imported_source(source),
-                link_libraries: link_libraries.clone(),
-            });
+            entries.push(ImportedEntry::of_source(source, link_libraries.clone()));
         }
         let unresolved: Vec<&str> = project
             .unresolved
@@ -961,11 +1005,7 @@ pub(crate) fn import_msbuild_projects_with(
         );
         return None;
     }
-    let json = serde_json::to_vec_pretty(&entries).ok()?;
-    if let Some(parent) = db.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    std::fs::write(db, json).ok()?;
+    write_imported_entries(db, &entries).ok()?;
     bhfeprintln!(
         "bhf auto: read {} ClCompile entr{} from {} (config {}|{}, {} evaluation)",
         entries.len(),

@@ -1826,6 +1826,8 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             default_msbuild_import(&path, &work, &msbuild_request, args.msbuild_evaluate)
         {
             std::env::set_var(crate::generate_harness::PROJECT_COMPILE_DB_ENV, &db);
+        } else if let Some(db) = default_vscode_import(&path, &work)? {
+            std::env::set_var(crate::generate_harness::EDITOR_COMPILE_DB_ENV, &db);
         }
     }
 
@@ -2616,6 +2618,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     }
     if args.msbuild_evaluate {
         build_knobs.push_str("|msbuild_evaluate");
+    }
+    // The settings of an editor change for many reasons, so their effect on
+    // the compile commands counts and not the files.
+    let imported = imported_databases_digest();
+    if !imported.is_empty() {
+        build_knobs.push_str(&format!("|imported={imported}"));
     }
     let current_build_fp = crate::auto::discovery::build_context_fingerprint(&path, &build_knobs);
     let build_ctx_file = crate::auto::layout::reports_dir(&work).join("build-context.fingerprint");
@@ -3952,13 +3960,33 @@ fn emit_campaign_sbom(root: &Path, work: &Path) {
 /// in-crate flag all match. The flag is folded in because `discovery` changes the
 /// candidate set according to it (#83): a cache built with the flag OFF must not
 /// be reused once it is ON (it would suppress the new private targets), nor the
-/// reverse. The flag is read once per run and reflected here.
+/// reverse. The flag is read once per run and reflected here. So is `imported`,
+/// the digest of the compile databases bhf's project imports wrote: their macros
+/// decide which preprocessor branches discovery reads, and they come from files
+/// the tree digest leaves out.
 fn discovery_cache_fingerprint(
     tree_digest: &str,
     preprocess: crate::auto::discovery::PreprocessMode,
     incrate_private: bool,
+    imported: &str,
 ) -> String {
-    format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}")
+    let mut fingerprint = format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}");
+    if !imported.is_empty() {
+        fingerprint.push_str(&format!("-db:{imported}"));
+    }
+    fingerprint
+}
+
+/// A digest of the compile databases this run's project imports wrote; empty
+/// without one.
+fn imported_databases_digest() -> String {
+    use crate::generate_harness::{EDITOR_COMPILE_DB_ENV, PROJECT_COMPILE_DB_ENV};
+    [PROJECT_COMPILE_DB_ENV, EDITOR_COMPILE_DB_ENV]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|db| crate::replay::sha256_file(Path::new(&db)))
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn discover_or_reuse(
@@ -3989,7 +4017,12 @@ fn discover_or_reuse(
     // discovery excludes). The flag is read once here and reflected in the cache
     // key — a warm cache is only reused when the flag matches.
     let incrate_private = crate::auto::rust_build::incrate_private_enabled();
-    let fingerprint = discovery_cache_fingerprint(&tree_digest, preprocess, incrate_private);
+    let fingerprint = discovery_cache_fingerprint(
+        &tree_digest,
+        preprocess,
+        incrate_private,
+        &imported_databases_digest(),
+    );
     crate::auto::discovery::bhfprof("auto:fingerprint", _tf);
     // Persist the source identity SEPARATELY from the ranked-list cache, and do it
     // before discovery runs.
@@ -6263,6 +6296,22 @@ fn default_msbuild_import(
     Some(db)
 }
 
+/// Read the settings VS Code compiles `tree` with into
+/// `<work>/auto/vscode/compile_commands.json`, when the tree has no compile
+/// database and no CMake or Meson build. Nothing is run and nothing is written
+/// into the tree.
+fn default_vscode_import(tree: &Path, work: &Path) -> Result<Option<PathBuf>> {
+    if crate::auto::build_probe::existing_compile_database(tree).is_some()
+        || tree.join("CMakeLists.txt").is_file()
+        || tree.join("meson.build").is_file()
+    {
+        return Ok(None);
+    }
+    let db = work.join("auto/vscode/compile_commands.json");
+    let imported = crate::auto::vscode::import_workspace(tree, work, &db, None)?;
+    Ok(imported.then_some(db))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8161,22 +8210,27 @@ mod tests {
         // once it is ON (which would suppress the new private targets) and vice
         // versa. Same inputs → stable key.
         use crate::auto::discovery::PreprocessMode;
-        let off = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false);
-        let on = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, true);
+        let off = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, "");
+        let on = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, true, "");
         assert_ne!(off, on, "the flag must be part of the cache identity");
         assert_eq!(
             off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false),
+            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, ""),
             "the fingerprint is stable for identical inputs"
         );
         // The preprocess mode and tree digest still participate.
         assert_ne!(
             off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Never, false)
+            discovery_cache_fingerprint("treedigest", PreprocessMode::Never, false, "")
         );
         assert_ne!(
             off,
-            discovery_cache_fingerprint("other", PreprocessMode::Auto, false)
+            discovery_cache_fingerprint("other", PreprocessMode::Auto, false, "")
+        );
+        // So does what the project imports found.
+        assert_ne!(
+            off,
+            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, "1f")
         );
     }
 }

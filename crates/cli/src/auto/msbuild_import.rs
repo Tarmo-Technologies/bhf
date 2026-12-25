@@ -1437,13 +1437,13 @@ fn slashes(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-fn slash_text(path: &Path) -> String {
+pub(crate) fn slash_text(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
 /// `value` (a project path, `/` separators) against `base`: absolute paths
 /// (`C:/x`, `/x`) as given, the rest joined, then `.`/`..` folded.
-fn resolve_path(base: &Path, value: &str) -> PathBuf {
+pub(crate) fn resolve_path(base: &Path, value: &str) -> PathBuf {
     let value = slashes(value.trim().trim_matches('"'));
     let is_drive = value.len() >= 2
         && value.as_bytes()[1] == b':'
@@ -1543,10 +1543,17 @@ fn expand_wildcard(base: &Path, include: &str) -> Vec<String> {
     out
 }
 
-/// `*`/`?` file-name glob, ASCII case-insensitive, in O(pattern x name): on a
-/// mismatch the last `*` takes one more byte of the name and matching resumes
-/// after it, instead of retrying every split (exponential on `*a*a*a...`).
+/// Whether `name` matches a file-name wildcard of a project file, in any case.
 fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    glob_matches(pattern, name, true)
+}
+
+/// `*`/`?` file-name glob, ASCII case-insensitive with `fold_case`, in
+/// O(pattern x name): on a mismatch the last `*` takes one more byte of the
+/// name and matching resumes after it, instead of retrying every split
+/// (exponential on `*a*a*a...`).
+pub(crate) fn glob_matches(pattern: &str, name: &str, fold_case: bool) -> bool {
+    let same = |a: u8, b: u8| a == b || (fold_case && a.eq_ignore_ascii_case(&b));
     let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
     let (mut p, mut n) = (0usize, 0usize);
     let mut last_star: Option<(usize, usize)> = None;
@@ -1556,7 +1563,7 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
                 last_star = Some((p, n));
                 p += 1;
             }
-            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&name[n]) => {
+            Some(&c) if c == b'?' || same(c, name[n]) => {
                 p += 1;
                 n += 1;
             }

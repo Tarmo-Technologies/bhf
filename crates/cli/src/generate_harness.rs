@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod compile_db;
+
+use compile_db::CompileDatabase;
+
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";
 const BUILD_CONTEXT_DROPPED_PREFIX: &str = "@bhf-build-context-dropped=";
 const BUILD_CONTEXT_CONFIDENCE_PREFIX: &str = "@bhf-build-context-confidence=";
@@ -2607,7 +2611,7 @@ fn header_looks_like_cpp(source: &str) -> bool {
     .any(|marker| source.contains(marker))
 }
 
-fn is_c_family_header(path: &Path) -> bool {
+pub(crate) fn is_c_family_header(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -8431,12 +8435,14 @@ fn cmake_config_template_host_capability_flags(source_path: &Path) -> Vec<String
 }
 
 fn try_compile_database_flags_for_source(source_path: &Path) -> Result<Vec<String>> {
-    let import_db = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
-    for db_path in compile_database_candidates(source_path) {
+    let project_db = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
+    let editor_db = std::env::var_os(EDITOR_COMPILE_DB_ENV).map(PathBuf::from);
+    let candidates = compile_database_candidates(source_path);
+    for db_path in candidates.into_iter().chain(editor_db.clone()) {
         if !db_path.is_file() {
             continue;
         }
-        let from_import = import_db.as_deref() == Some(db_path.as_path());
+        let from_import = [&project_db, &editor_db].contains(&&Some(db_path.clone()));
         if let Some(flags) = compile_database_flags_in(&db_path, source_path, from_import)? {
             return Ok(flags);
         }
@@ -8444,8 +8450,8 @@ fn try_compile_database_flags_for_source(source_path: &Path) -> Result<Vec<Strin
     Ok(Vec::new())
 }
 
-/// The `bhf_link_libraries` of a row in the database `bhf auto`'s Visual
-/// Studio import writes: the import libraries the row's project links.
+/// The `bhf_link_libraries` of a row in a database one of `bhf auto`'s project
+/// imports writes: the import libraries the row's project links.
 #[derive(Debug, Default, serde::Deserialize)]
 struct ImportLinkRow {
     #[serde(default)]
@@ -8453,57 +8459,37 @@ struct ImportLinkRow {
 }
 
 /// The flags the database at `db_path` gives `source_path`, or `None` when it
-/// has no row for it. Only the project-import database (`from_import`) may add
-/// link inputs; a tree's own database cannot.
+/// has no row for it. Only a database bhf's project imports wrote
+/// (`from_import`) may add link inputs; a tree's own database cannot.
 fn compile_database_flags_in(
     db_path: &Path,
     source_path: &Path,
     from_import: bool,
 ) -> Result<Option<Vec<String>>> {
-    let bytes = fs::read(db_path)
-        .with_context(|| format!("read compile database {}", db_path.display()))?;
-    let entries: Vec<CompileCommandEntry> = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse compile database {}", db_path.display()))?;
-    let link_rows: Vec<ImportLinkRow> = if from_import {
-        serde_json::from_slice(&bytes).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let link_flags = |index: usize| -> Vec<String> {
-        link_rows
-            .get(index)
-            .map(|row| {
-                // `-lws2_32`: clang's MSVC driver and bhf-cl both pass it to
-                // the linker as `ws2_32.lib`, found through `LIB`; a bare
-                // `ws2_32.lib` would be read as a file in the harness dir.
-                row.bhf_link_libraries
-                    .iter()
-                    .filter(|name| crate::auto::build_probe::is_plain_library_name(name))
-                    .map(|name| {
-                        format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-l{}", &name[..name.len() - 4])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        if compile_command_matches_source(entry, source_path) {
-            let mut flags = extract_compile_database_flags(entry, source_path);
-            flags.extend(link_flags(index));
-            return Ok(Some(flags));
+    let database = CompileDatabase::open(db_path)?;
+    let (row, owner) = match database.row_of(source_path) {
+        Some(row) => (row, source_path.to_path_buf()),
+        None if is_c_family_header(source_path) => {
+            let Some(row) = database.row_including(source_path) else {
+                return Ok(None);
+            };
+            (row, compile_command_source_path(&database.entries[row]))
         }
-    }
-    if is_c_family_header(source_path) {
-        if let Some(entry) = compile_database_entry_for_header(&entries, source_path) {
-            let owner = compile_command_source_path(entry);
-            let mut flags = extract_compile_database_flags(entry, &owner);
-            if let Some(index) = entries.iter().position(|row| std::ptr::eq(row, entry)) {
-                flags.extend(link_flags(index));
-            }
-            return Ok(Some(flags));
-        }
-    }
-    Ok(None)
+        None => return Ok(None),
+    };
+    let mut flags = extract_compile_database_flags(&database.entries[row], &owner);
+    let libraries = database.link_rows.get(row).filter(|_| from_import);
+    // `-lws2_32`: clang's MSVC driver and bhf-cl both pass it to the linker as
+    // `ws2_32.lib`, found through `LIB`; a bare `ws2_32.lib` would be read as a
+    // file in the harness dir.
+    flags.extend(
+        libraries
+            .into_iter()
+            .flat_map(|row| &row.bhf_link_libraries)
+            .filter(|name| crate::auto::build_probe::is_plain_library_name(name))
+            .map(|name| format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-l{}", &name[..name.len() - 4])),
+    );
+    Ok(Some(flags))
 }
 
 #[derive(Debug, Clone)]
@@ -8841,6 +8827,11 @@ const COMPILE_DB_BUILD_SUBDIRS: &[&str] = &[
 /// its Visual Studio project import wrote into the work directory.
 pub(crate) const PROJECT_COMPILE_DB_ENV: &str = "BHF_PROJECT_COMPILE_DB";
 
+/// Environment variable naming the compile database `bhf auto` wrote from the
+/// editor's settings, consulted last and for compile flags only: it lists every
+/// source of a workspace, which says nothing on which of them make one library.
+pub(crate) const EDITOR_COMPILE_DB_ENV: &str = "BHF_EDITOR_COMPILE_DB";
+
 fn compile_database_candidates(source_path: &Path) -> Vec<PathBuf> {
     let mut candidates = compile_database_candidates_in_tree(source_path);
     if let Some(db) = std::env::var_os(PROJECT_COMPILE_DB_ENV) {
@@ -8896,7 +8887,7 @@ const SIBLING_TU_MAX_DEPTH: u32 = 6;
 
 /// Whether `path` names a C/C++ translation unit (`.c`/`.cc`/`.cpp`/`.cxx`/
 /// `.c++`/`.C`) — the files eligible for the §26.1 secondary whole-library link.
-fn is_c_or_cpp_translation_unit(path: &Path) -> bool {
+pub(crate) fn is_c_or_cpp_translation_unit(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("c" | "cc" | "cpp" | "cxx" | "c++" | "C")
@@ -9353,19 +9344,11 @@ fn library_translation_units_from_compile_db(
         if !db_path.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&db_path) else {
+        let Ok(database) = CompileDatabase::open(&db_path) else {
             continue;
         };
-        let Ok(entries) = serde_json::from_slice::<Vec<CompileCommandEntry>>(&bytes) else {
-            continue;
-        };
-        for entry in entries {
-            let file = if entry.file.is_absolute() {
-                entry.file.clone()
-            } else {
-                entry.directory.join(&entry.file)
-            };
-            let file = normalize_path(&file);
+        for entry in &database.entries {
+            let file = normalize_path(&compile_command_source_path(entry));
             if !is_c_or_cpp_translation_unit(&file)
                 || normalized_path_key(&file) == target_key
                 || !file.is_file()
@@ -9556,67 +9539,12 @@ fn probe_generated_header_dirs(source_path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn compile_command_matches_source(entry: &CompileCommandEntry, source_path: &Path) -> bool {
-    let entry_file = compile_command_source_path(entry);
-    normalized_path_key(&entry_file) == normalized_path_key(source_path)
-}
-
 fn compile_command_source_path(entry: &CompileCommandEntry) -> PathBuf {
     if entry.file.is_absolute() {
         entry.file.clone()
     } else {
         entry.directory.join(&entry.file)
     }
-}
-
-/// Select the translation-unit compile command that directly includes a header.
-/// Compile databases almost never contain header rows, so exact-only lookup
-/// discarded precisely the flags non-self-contained legacy headers need. Keep
-/// the association conservative (direct include evidence only), then choose the
-/// nearest TU deterministically when several entries include the same header.
-fn compile_database_entry_for_header<'a>(
-    entries: &'a [CompileCommandEntry],
-    header: &Path,
-) -> Option<&'a CompileCommandEntry> {
-    let header_key = normalized_path_key(header);
-    let mut matches = Vec::new();
-    for entry in entries {
-        let owner = compile_command_source_path(entry);
-        if !is_c_or_cpp_translation_unit(&owner) {
-            continue;
-        }
-        let Ok(source) = crate::source_text::read_source_text(&owner) else {
-            continue;
-        };
-        let flags = extract_compile_database_flags(entry, &owner);
-        let mut include_dirs = owner
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect::<Vec<_>>();
-        for directory in include_dirs_from_compile_flags(&flags) {
-            if !include_dirs.contains(&directory) {
-                include_dirs.push(directory);
-            }
-        }
-        let directly_includes_header =
-            direct_project_includes(&source, &include_dirs)
-                .iter()
-                .any(|spelling| {
-                    include_dirs.iter().any(|directory| {
-                        normalized_path_key(&directory.join(spelling)) == header_key
-                    })
-                });
-        if directly_includes_header {
-            matches.push((
-                path_distance(&owner, header),
-                normalized_path_key(&owner),
-                entry,
-            ));
-        }
-    }
-    matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    matches.into_iter().next().map(|(_, _, entry)| entry)
 }
 
 fn path_distance(left: &Path, right: &Path) -> usize {
@@ -10384,13 +10312,38 @@ fn compile_command_arguments(entry: &CompileCommandEntry) -> Option<Vec<String>>
     // it: with the Windows C runtime's rules on a Windows host, where a
     // CMake-written `-c C:\src\x.c` keeps its backslashes, and for a cl-style
     // command line anywhere.
-    entry.command.as_deref().map(|command| {
-        if cfg!(windows) || is_msvc_command_line(command) {
-            split_windows_command_line(command)
-        } else {
-            split_compile_command(command)
-        }
-    })
+    entry.command.as_deref().map(split_command_line)
+}
+
+/// Split a compiler command line into its arguments: with the Windows C
+/// runtime's rules on a Windows host and for a cl-style command line anywhere,
+/// else with those of a POSIX shell.
+pub(crate) fn split_command_line(command: &str) -> Vec<String> {
+    if cfg!(windows) || is_msvc_command_line(command) {
+        split_windows_command_line(command)
+    } else {
+        split_compile_command(command)
+    }
+}
+
+/// The commands of the compile database at `path`: the working directory, the
+/// source file and the arguments of each.
+pub(crate) fn compile_database_commands(
+    path: &Path,
+) -> Result<Vec<(PathBuf, PathBuf, Vec<String>)>> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let text = crate::auto::jsonc::read_bounded(path, MAX_BYTES).map_err(anyhow::Error::msg)?;
+    let entries: Vec<CompileCommandEntry> = serde_json::from_str(&text)?;
+    let base = path.parent().unwrap_or(Path::new(""));
+    Ok(entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            entry.directory = base.join(&entry.directory);
+            let file = compile_command_source_path(&entry);
+            let arguments = compile_command_arguments(&entry)?;
+            Some((entry.directory, file, arguments))
+        })
+        .collect())
 }
 
 /// The operand of `-include FILE` / `-imacros FILE` from a compile database.

@@ -85,6 +85,20 @@ fn should_preprocess(mode: PreprocessMode, source: &str, has_project_context: bo
     }
 }
 
+/// The macros every compiler of this system defines, which no compile command
+/// names.
+const SYSTEM_MACROS: &[&str] = if cfg!(all(windows, target_pointer_width = "64")) {
+    &["_WIN32", "_WIN64"]
+} else if cfg!(windows) {
+    &["_WIN32"]
+} else if cfg!(target_os = "macos") {
+    &["__APPLE__", "__MACH__"]
+} else {
+    &["__linux__", "__linux", "__unix__", "__unix"]
+};
+
+/// The macros `path` is compiled with, or none when no compile command gives
+/// it any.
 fn compile_database_preprocessor_defines(path: &Path) -> Vec<(String, String)> {
     let flags = crate::generate_harness::compile_database_flags_for_source(path);
     let mut defines = Vec::new();
@@ -106,6 +120,13 @@ fn compile_database_preprocessor_defines(path: &Path) -> Vec<(String, String)> {
             }
         }
         index += 1;
+    }
+    if !defines.is_empty() {
+        defines.extend(
+            SYSTEM_MACROS
+                .iter()
+                .map(|name| ((*name).to_owned(), "1".to_owned())),
+        );
     }
     defines.sort();
     defines.dedup();
@@ -5852,6 +5873,47 @@ mod tests {
                 "{dropped} compiled out under Auto preprocessing: {cands:?}"
             );
         }
+    }
+
+    /// The compiler defines the macros of its system, and no compile command
+    /// names them: what is compiled only here is a target, and what is compiled
+    /// only elsewhere is none.
+    #[test]
+    fn a_function_for_this_system_is_a_target_under_project_macros() {
+        let root = tmpdir();
+        fs::write(
+            root.join("port.c"),
+            "#if defined(_WIN32)\nint win_parse(const char *p, int n){return p[0]+n;}\n#endif\n\
+             #ifdef __linux__\nint linux_parse(const char *p, int n){return p[1]+n;}\n#endif\n\
+             #ifdef __APPLE__\nint mac_parse(const char *p, int n){return p[2]+n;}\n#endif\n\
+             #ifdef HAVE_X\nint x_parse(const char *p, int n){return p[3]+n;}\n#endif\n\
+             #if 0\nint dead_parse(const char *p, int n){return p[4]+n;}\n#endif\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("compile_commands.json"),
+            serde_json::json!([{
+                "directory": root.path(),
+                "file": "port.c",
+                "arguments": ["clang", "-DHAVE_X", "-c", "port.c"],
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let mut names: Vec<String> = discover(&root)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        names.sort();
+        let here = if cfg!(windows) {
+            "win_parse"
+        } else if cfg!(target_os = "macos") {
+            "mac_parse"
+        } else {
+            "linux_parse"
+        };
+        assert_eq!(names, [here, "x_parse"]);
     }
 
     #[test]
