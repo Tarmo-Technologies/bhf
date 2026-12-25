@@ -1727,7 +1727,15 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/vscode/builds.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/vscode/cmake.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/database.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1996,6 +2004,10 @@
     },
     {
       "path": "crates/cli/src/generate_harness/compile_db.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/editor_flags.rs",
       "license": "Apache-2.0"
     },
     {

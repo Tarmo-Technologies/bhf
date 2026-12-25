@@ -562,18 +562,16 @@ pub(crate) fn other_build_description(tree: &Path, msbuild_files: &[PathBuf]) ->
             cursor = dir.parent();
         }
     }
-    dirs.iter().find_map(|dir| {
-        OTHER_BUILD_MARKERS
-            .iter()
-            .flat_map(|group| group.iter())
-            .map(|marker| dir.join(marker))
-            .find(|path| path.is_file())
-            .map(|path| {
-                path.strip_prefix(tree)
-                    .map(Path::to_path_buf)
-                    .unwrap_or(path)
-            })
-    })
+    let found = dirs.iter().find_map(|dir| build_file_in(dir))?;
+    let relative = found.strip_prefix(tree).map(Path::to_path_buf);
+    Some(relative.unwrap_or(found))
+}
+
+/// The build description in `dir`, other than Visual Studio files.
+pub(crate) fn build_file_in(dir: &Path) -> Option<PathBuf> {
+    let markers = OTHER_BUILD_MARKERS.iter().copied().flatten();
+    let mut files = markers.map(|marker| dir.join(marker));
+    files.find(|path| path.is_file())
 }
 
 /// Every Visual Studio solution and project under `tree`.
@@ -839,15 +837,19 @@ pub(crate) fn harness_link_libraries(
     (kept, skipped)
 }
 
-/// A compile-database row of a project import: the compile command, and the
-/// import libraries the row's project links (`bhf_link_libraries`, honoured
-/// only in a database bhf wrote).
+/// A compile-database row of a project import: the compile command, and what
+/// is honoured only in a database bhf wrote.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ImportedEntry {
     #[serde(flatten)]
     entry: ProbeEntry,
+    /// The import libraries the row's project links.
     #[serde(rename = "bhf_link_libraries", skip_serializing_if = "Vec::is_empty")]
     link_libraries: Vec<String>,
+    /// The build file that describes the source too, when the row only has
+    /// what that may lack.
+    #[serde(rename = "bhf_adds_to", skip_serializing_if = "Option::is_none")]
+    adds_to: Option<String>,
 }
 
 impl ImportedEntry {
@@ -866,7 +868,14 @@ impl ImportedEntry {
                 arguments,
             },
             link_libraries,
+            adds_to: None,
         }
+    }
+
+    /// The same entry, for a source the `build` file describes.
+    pub(crate) fn adding_to(mut self, build: Option<&str>) -> Self {
+        self.adds_to = build.map(str::to_owned);
+        self
     }
 
     /// How many bytes the arguments take.
@@ -1001,6 +1010,7 @@ pub(crate) fn import_msbuild_projects_with(
             entries.push(ImportedEntry {
                 entry: probe_entry_for_imported_source(source),
                 link_libraries: link_libraries.clone(),
+                adds_to: None,
             });
         }
         let unresolved: Vec<&str> = project

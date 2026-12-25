@@ -49,6 +49,8 @@ pub(super) struct Properties {
     pub origin: String,
     /// The names of all configurations of the folder.
     pub configurations: Vec<String>,
+    /// Whether they are made for another system, and were not asked for.
+    pub is_foreign: bool,
     pub include_dirs: Vec<PathBuf>,
     /// Directories that count with all those below them (`/**`).
     pub recursive_dirs: Vec<PathBuf>,
@@ -60,6 +62,8 @@ pub(super) struct Properties {
     pub compiler_args: Vec<String>,
     /// Compile databases, whose rows go before the other fields.
     pub compile_commands: Vec<PathBuf>,
+    /// What of them could not be used.
+    pub notes: Vec<String>,
 }
 
 impl Properties {
@@ -91,12 +95,6 @@ impl Properties {
             _ => format!("{} (configuration {name})", tree.display(&file)),
         };
         let made_for = chosen.and_then(platform_of).unwrap_or(host.platform);
-        if made_for != host.platform && requested != Some(name) {
-            notes.push(format!(
-                "{origin}: made for another system; there is no configuration for {}",
-                host.platform.configuration_name()
-            ));
-        }
         let mut variables = Variables::new(host, &folder.root, folders, &folder.settings);
         variables.define(&document["env"]);
         let mut properties = Self {
@@ -105,19 +103,37 @@ impl Properties {
                 .iter()
                 .map(|configuration| name_of(configuration).to_owned())
                 .collect(),
+            is_foreign: made_for != host.platform && requested != Some(name),
             ..Self::default()
         };
-        properties.fill(host, tree, &folder.root, &fields, &variables, notes);
+        if properties.is_foreign {
+            properties.note(&format!(
+                "made for another system; there is no configuration for {}",
+                host.platform.configuration_name()
+            ));
+        }
+        properties.fill(host, tree, &folder.root, &fields, &variables);
+        let sdk = fields.text("windowsSdkVersion").unwrap_or_default();
+        if let Some(used) = other_sdk(host, sdk) {
+            properties.note(&format!(
+                "is for Windows SDK {sdk}, and this run builds with {used} (it takes the other \
+                 when bhf starts in a shell that `vcvarsall.bat x64 {sdk}` has set up)"
+            ));
+        }
         let unresolved = variables.unresolved();
         if !unresolved.is_empty() {
-            notes.push(format!(
-                "{}: left out what is built on names with no value here: {} (${{env:NAME}} is \
-                 an environment variable: set it, or add the paths with --extra-include)",
-                properties.origin,
+            properties.note(&format!(
+                "left out what is built on names with no value here: {} (${{env:NAME}} is an \
+                 environment variable: set it, or add the paths with --extra-include)",
                 listed(unresolved.iter().map(String::as_str))
             ));
         }
         Some(properties)
+    }
+
+    /// Say that something could not be used as it is written.
+    fn note(&mut self, text: &str) {
+        self.notes.push(format!("{}: {text}", self.origin));
     }
 
     /// The language standard for `source`; none for a `.h`, which may be of
@@ -136,7 +152,6 @@ impl Properties {
         root: &Path,
         fields: &Fields,
         variables: &Variables,
-        notes: &mut Vec<String>,
     ) {
         let list = |key: &str| variables.expand_list(&fields.list(key));
         let text = |key: &str| fields.text(key).and_then(|text| variables.expand(text));
@@ -146,7 +161,7 @@ impl Properties {
             Some(_) => list("includePath"),
             None => vec!["**".to_owned()],
         };
-        self.set_include_path(&entries, host, tree, root, notes);
+        self.set_include_path(&entries, host, tree, root);
         let paths = |key: &str| -> Vec<String> {
             let entries = list(key);
             let entries = entries.iter();
@@ -154,16 +169,7 @@ impl Properties {
                 .flat_map(|entry| split_path_list(entry, host.platform))
                 .collect()
         };
-        let origin = self.origin.clone();
-        let mut cut = |list: &mut Vec<String>, limit: usize, what: &str| {
-            keep_first(list, limit, what, &origin, notes);
-        };
         self.forced_includes = paths("forcedInclude");
-        cut(
-            &mut self.forced_includes,
-            MAX_FORCED_INCLUDES,
-            "forced includes",
-        );
         self.c_standard = text("cStandard").as_deref().and_then(c_dialect);
         self.cpp_standard = text("cppStandard").as_deref().and_then(cpp_dialect);
         let (compiler, mut args) = split_compiler_path(&text("compilerPath").unwrap_or_default());
@@ -175,20 +181,29 @@ impl Properties {
         };
         let args = Arguments::read(tree, args, root, speaks_cl);
         self.defines = list("defines");
-        cut(&mut self.defines, MAX_FLAGS, "macros");
         self.compiler_args = args.options;
-        cut(&mut self.compiler_args, MAX_FLAGS, "compiler arguments");
         let mut databases = paths("compileCommands");
-        cut(&mut databases, MAX_DATABASES, "compile databases");
-        self.drop_unusable_defines(args.left_out, notes);
+        let cut = [
+            keep_first(
+                &mut self.forced_includes,
+                MAX_FORCED_INCLUDES,
+                "forced includes",
+            ),
+            keep_first(&mut self.defines, MAX_FLAGS, "macros"),
+            keep_first(&mut self.compiler_args, MAX_FLAGS, "compiler arguments"),
+            keep_first(&mut databases, MAX_DATABASES, "compile databases"),
+        ];
+        for text in cut.iter().flatten() {
+            self.note(text);
+        }
+        self.drop_unusable_defines(args.left_out);
         for path in databases {
             let path = resolve_path(root, &path);
             if path.is_file() && tree.holds(&path) {
                 self.compile_commands.push(path);
             } else {
-                notes.push(format!(
-                    "{}: compileCommands names {}, which is not a file of the scanned tree",
-                    self.origin,
+                self.note(&format!(
+                    "compileCommands names {}, which is not a file of the scanned tree",
                     tree.display(&path)
                 ));
             }
@@ -197,7 +212,7 @@ impl Properties {
 
     /// Leave out the macros no Makefile can hold, and say so of them and of
     /// the compiler arguments that were `left_out`.
-    fn drop_unusable_defines(&mut self, left_out: Vec<String>, notes: &mut Vec<String>) {
+    fn drop_unusable_defines(&mut self, left_out: Vec<String>) {
         let mut dropped = Vec::new();
         self.defines.retain(|define| {
             let is_usable = is_compile_flag_usable(&format!("-D{define}"));
@@ -208,23 +223,14 @@ impl Properties {
         });
         dropped.extend(left_out);
         if !dropped.is_empty() {
-            notes.push(format!(
-                "{}: left out what a harness Makefile cannot hold, or no file of the tree gives: \
-                 {}",
-                self.origin,
+            self.note(&format!(
+                "left out what a harness Makefile cannot hold, or no file of the tree gives: {}",
                 listed(dropped.iter().map(String::as_str))
             ));
         }
     }
 
-    fn set_include_path(
-        &mut self,
-        entries: &[String],
-        host: &Host,
-        tree: &Tree,
-        root: &Path,
-        notes: &mut Vec<String>,
-    ) {
+    fn set_include_path(&mut self, entries: &[String], host: &Host, tree: &Tree, root: &Path) {
         let system = system_dirs(host);
         let mut missing = Vec::new();
         for entry in entries
@@ -251,9 +257,8 @@ impl Properties {
                         push_new(&mut self.include_dirs, dir);
                     }
                 } else if tree.root().starts_with(&dir) && tree.root() != dir {
-                    notes.push(format!(
-                        "{}: {entry} holds more than the scanned tree; only the tree is searched",
-                        self.origin
+                    self.note(&format!(
+                        "{entry} holds more than the scanned tree; only the tree is searched"
                     ));
                     push_new(&mut self.recursive_dirs, tree.root().to_path_buf());
                 } else {
@@ -262,37 +267,39 @@ impl Properties {
             }
         }
         if !missing.is_empty() {
-            notes.push(format!(
-                "{}: no such include directory here: {}",
-                self.origin,
+            self.note(&format!(
+                "no such include directory here: {}",
                 listed(missing.iter().map(String::as_str))
             ));
         }
-        keep_first(
+        let cut = keep_first(
             &mut self.include_dirs,
             MAX_INCLUDE_DIRS,
             "include directories",
-            &self.origin,
-            notes,
         );
+        if let Some(text) = cut {
+            self.note(&text);
+        }
     }
 }
 
-/// Cut `list` to its first `limit` items, with a note when it was longer.
-fn keep_first<T>(
-    list: &mut Vec<T>,
-    limit: usize,
-    what: &str,
-    origin: &str,
-    notes: &mut Vec<String>,
-) {
-    if list.len() > limit {
-        notes.push(format!(
-            "{origin}: names {} {what}; the first {limit} are taken",
-            list.len()
-        ));
-        list.truncate(limit);
+/// The Windows SDK of the environment, which the harnesses are built with, when
+/// it is another than `wanted`.
+fn other_sdk(host: &Host, wanted: &str) -> Option<String> {
+    if host.platform != Platform::Windows || wanted.is_empty() {
+        return None;
     }
+    let used = (host.env)("WindowsSDKVersion")?;
+    let used = used.trim_end_matches('\\');
+    (used != wanted).then(|| used.to_owned())
+}
+
+/// Cut `list` to its first `limit` items. Returns what there is to say of it
+/// when it was longer.
+fn keep_first<T>(list: &mut Vec<T>, limit: usize, what: &str) -> Option<String> {
+    let count = list.len();
+    list.truncate(limit);
+    (count > limit).then(|| format!("names {count} {what}; the first {limit} are taken"))
 }
 
 fn push_new(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
@@ -456,7 +463,13 @@ mod tests {
     use serde_json::json;
 
     fn env(name: &str) -> Option<String> {
-        (name == "SDK_ROOT").then(|| "sdk".to_owned())
+        let value = match name {
+            "SDK_ROOT" => "sdk",
+            // As the scripts of Visual Studio set it.
+            "WindowsSDKVersion" => "10.0.22621.0\\",
+            _ => return None,
+        };
+        Some(value.to_owned())
     }
 
     /// The settings a folder with these files has on `platform`, and the notes.
@@ -485,6 +498,11 @@ mod tests {
         let tree = Tree::new(root, Path::new("/nowhere"));
         let mut notes = Vec::new();
         let properties = Properties::read(&host, &tree, &folder, &[], requested, &mut notes);
+        notes.extend(
+            properties
+                .iter()
+                .flat_map(|properties| properties.notes.clone()),
+        );
         (properties, notes)
     }
 
@@ -627,6 +645,27 @@ mod tests {
             assert!(args.contains(&"-DWIDE".to_owned()), "{args:?}");
             assert!(args.contains(&"-std=c++17".to_owned()), "{args:?}");
             assert!(!args.iter().any(|arg| arg.starts_with('/')), "{args:?}");
+        }
+    }
+
+    /// The harnesses are built with the SDK of the environment, so one that the
+    /// settings name is only spoken of.
+    #[test]
+    fn another_windows_sdk_than_the_one_in_use_is_named() {
+        let temp = tempfile::tempdir().unwrap();
+        for (platform, wanted, is_named) in [
+            (Platform::Windows, "10.0.17134.0", true),
+            (Platform::Windows, "10.0.22621.0", false),
+            (Platform::Windows, "", false),
+            (Platform::Linux, "10.0.17134.0", false),
+        ] {
+            let settings = json!({
+                "C_Cpp.default.windowsSdkVersion": wanted, "C_Cpp.default.defines": ["D"]
+            });
+            let (_, notes) = read(temp.path(), platform, None, settings, None);
+            let names_both = |note: &String| note.contains(wanted) && note.contains("10.0.22621.0");
+            assert_eq!(notes.len(), usize::from(is_named), "{notes:?}");
+            assert!(notes.iter().all(names_both), "{notes:?}");
         }
     }
 

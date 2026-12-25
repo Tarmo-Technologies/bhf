@@ -181,6 +181,13 @@ impl<'a> Presets<'a> {
         }
     }
 
+    /// The names of the presets that can be asked for.
+    pub(super) fn names(&self) -> impl Iterator<Item = String> + '_ {
+        let presets = (0..self.order.len()).map(|at| self.at(at).0);
+        let shown = presets.filter(|preset| preset["hidden"].as_bool() != Some(true));
+        shown.filter_map(|preset| Some(preset["name"].as_str()?.to_owned()))
+    }
+
     /// The preset called `name`, or why it cannot be used here; `None` when
     /// there is no such preset.
     pub(super) fn named(&self, name: &str) -> Option<Result<Preset, String>> {

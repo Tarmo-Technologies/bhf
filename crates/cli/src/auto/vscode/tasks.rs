@@ -38,6 +38,7 @@ const COMMAND_WORK: usize = 1_000;
 const MAX_ENVIRONMENT: usize = 1 << 20;
 
 /// The commands that compile the sources of a workspace.
+#[derive(Default)]
 pub(super) struct Commands {
     folds_case: bool,
     by_source: BTreeMap<String, (PathBuf, Rc<Compile>)>,
@@ -52,6 +53,8 @@ pub(super) struct Compile {
     /// Whether it names its sources and nothing of it had to be left out, so
     /// that it says all there is to say of them.
     pub is_complete: bool,
+    /// Whether the task is written for another system.
+    pub is_foreign: bool,
     /// The task, as reports name it.
     pub origin: String,
     options: Vec<String>,
@@ -310,6 +313,7 @@ struct Task {
     is_default: bool,
     /// Whether its command names the file that is open in the editor.
     takes_open_file: bool,
+    is_foreign: bool,
     /// The shell the command line is written for; none when the command is
     /// started without one.
     shell: Option<Shell>,
@@ -415,6 +419,7 @@ impl Task {
                 pattern => pattern.is_string(),
             },
             takes_open_file: command.names_open_file() || args.iter().any(Text::names_open_file),
+            is_foreign: false,
             shell: None,
             command,
             args,
@@ -428,8 +433,13 @@ impl Task {
             _ if is_shell_command => Some(Shell::Cmd),
             _ => None,
         };
-        if read.shell.is_some() && platform != Platform::Windows && !read.is_for_windows() {
-            read.shell = Some(Shell::Posix);
+        if platform == Platform::Windows {
+            read.is_foreign = read.command.value.starts_with('/');
+        } else {
+            read.is_foreign = read.is_for_windows();
+            if read.shell.is_some() && !read.is_foreign {
+                read.shell = Some(Shell::Posix);
+            }
         }
         Some(read)
     }
@@ -524,6 +534,7 @@ impl Task {
             directory: directory.to_path_buf(),
             libraries: arguments.libraries,
             is_complete: !self.takes_open_file && left_out.is_empty(),
+            is_foreign: self.is_foreign,
             origin: self.origin.clone(),
             options: arguments.options,
             files: arguments.files,
@@ -585,7 +596,8 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::super::testing::{arguments, import_on, write};
-    use super::super::{normalize_lexically, Platform};
+    use super::super::Platform;
+    use crate::auto::msbuild_import::normalize_lexically;
     use harness_gen::build_safety::make_path;
 
     fn write_sources(root: &std::path::Path, files: &[&str]) {

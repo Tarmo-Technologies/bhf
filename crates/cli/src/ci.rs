@@ -306,6 +306,8 @@ fn auto_args_from_ci(args: &CiArgs, scoped_files: &[PathBuf]) -> AutoArgs {
         msbuild_config: None,
         no_msbuild_import: false,
         msbuild_evaluate: false,
+        vscode_config: None,
+        no_vscode_import: false,
         deps_only: false,
         list_targets: false,
         exclude_dir: Vec::new(),

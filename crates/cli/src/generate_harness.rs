@@ -11,9 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod compile_db;
+mod editor_flags;
 
 use crate::auto::vscode::cmake::{configuration_of, Configuration};
+pub(crate) use compile_db::has_compile_command;
 use compile_db::CompileDatabase;
+pub(crate) use editor_flags::EDITOR_COMPILE_DB_ENV;
+use editor_flags::{add_missing_flags, all_flags, EDITOR_SETTINGS};
 use harness_gen::build_safety::{is_build_path_usable, is_compile_flag_usable};
 
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";
@@ -8131,7 +8135,8 @@ pub(crate) fn compile_database_flags_for_source(source_path: &Path) -> Vec<Strin
 /// turns on (`add_compile_definitions(ENABLE_TLV=1)`, `CFLAGS += -DENABLE_TLV`)
 /// is compiled in, not fabricated or left out. CMake target-scoped defines
 /// apply only when the target owning the source is known, so mutually
-/// exclusive targets' defines are never combined.
+/// exclusive targets' defines are never combined. What such a scan leaves out,
+/// the settings of an editor may add.
 fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
     let mut flags = compile_database_flags_for_source(source_path);
     if !flags.is_empty() {
@@ -8145,6 +8150,17 @@ fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
         ));
         return flags;
     }
+    let (mut flags, mut provenance) = statically_recovered_c_flags(source_path);
+    if add_missing_flags(source_path, &mut flags) && provenance == "none" {
+        provenance = EDITOR_SETTINGS;
+    }
+    flags.push(format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{provenance}"));
+    flags
+}
+
+/// What a scan of the nearest `CMakeLists.txt`, else Makefile, gives a C
+/// source, and the provenance of that.
+fn statically_recovered_c_flags(source_path: &Path) -> (Vec<String>, &'static str) {
     if let Some(cmake) = find_upward_build_file(source_path, &["CMakeLists.txt"]) {
         let mut flags = infer_cmake_c_build_context(source_path, &cmake).compile_flags;
         flags.retain(|flag| is_define_flag(flag));
@@ -8154,21 +8170,12 @@ fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
         for flag in cmake_config_template_host_capability_flags(source_path) {
             push_unique_string(&mut flags, flag);
         }
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_CMAKE}"
-        ));
-        return flags;
+        return (flags, STATICALLY_RECOVERED_CMAKE);
     }
-    if let Some(makefile) =
-        find_upward_build_file(source_path, &["GNUmakefile", "makefile", "Makefile"])
-    {
-        let mut flags = make_c_defines(&makefile);
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_MAKEFILE}"
-        ));
-        return flags;
+    match find_upward_build_file(source_path, &["GNUmakefile", "makefile", "Makefile"]) {
+        Some(makefile) => (make_c_defines(&makefile), STATICALLY_RECOVERED_MAKEFILE),
+        None => (Vec::new(), "none"),
     }
-    vec![format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}none")]
 }
 
 /// The build-context provenance of defines a C harness took from a static
@@ -8438,26 +8445,13 @@ fn cmake_config_template_host_capability_flags(source_path: &Path) -> Vec<String
 
 fn try_compile_database_flags_for_source(source_path: &Path) -> Result<Vec<String>> {
     let project_db = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
-    let editor_db = std::env::var_os(EDITOR_COMPILE_DB_ENV).map(PathBuf::from);
-    let candidates = compile_database_candidates(source_path);
-    for db_path in candidates.into_iter().chain(editor_db.clone()) {
-        if !db_path.is_file() {
-            continue;
-        }
-        let from_import = [&project_db, &editor_db].contains(&&Some(db_path.clone()));
+    for db_path in compile_databases_for(source_path) {
+        let from_import = project_db.as_ref() == Some(&db_path);
         if let Some(flags) = compile_database_flags_in(&db_path, source_path, from_import)? {
             return Ok(flags);
         }
     }
-    Ok(Vec::new())
-}
-
-/// The `bhf_link_libraries` of a row in a database one of `bhf auto`'s project
-/// imports writes: the import libraries the row's project links.
-#[derive(Debug, Default, serde::Deserialize)]
-struct ImportLinkRow {
-    #[serde(default)]
-    bhf_link_libraries: Vec<String>,
+    all_flags(source_path)
 }
 
 /// The flags the database at `db_path` gives `source_path`, or `None` when it
@@ -8469,29 +8463,8 @@ pub(crate) fn compile_database_flags_in(
     from_import: bool,
 ) -> Result<Option<Vec<String>>> {
     let database = CompileDatabase::open(db_path)?;
-    let (row, owner) = match database.row_of(source_path) {
-        Some(row) => (row, source_path.to_path_buf()),
-        None if is_c_family_header(source_path) => {
-            let Some(row) = database.row_including(source_path) else {
-                return Ok(None);
-            };
-            (row, compile_command_source_path(&database.entries[row]))
-        }
-        None => return Ok(None),
-    };
-    let mut flags = extract_compile_database_flags(&database.entries[row], &owner);
-    let libraries = database.link_rows.get(row).filter(|_| from_import);
-    // `-lws2_32`: clang's MSVC driver and bhf-cl both pass it to the linker as
-    // `ws2_32.lib`, found through `LIB`; a bare `ws2_32.lib` would be read as a
-    // file in the harness dir.
-    flags.extend(
-        libraries
-            .into_iter()
-            .flat_map(|row| &row.bhf_link_libraries)
-            .filter(|name| crate::auto::build_probe::is_plain_library_name(name))
-            .map(|name| format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-l{}", &name[..name.len() - 4])),
-    );
-    Ok(Some(flags))
+    let row = database.row_for(source_path);
+    Ok(row.map(|row| database.flags_of(row, from_import)))
 }
 
 #[derive(Debug, Clone)]
@@ -8829,10 +8802,12 @@ const COMPILE_DB_BUILD_SUBDIRS: &[&str] = &[
 /// its Visual Studio project import wrote into the work directory.
 pub(crate) const PROJECT_COMPILE_DB_ENV: &str = "BHF_PROJECT_COMPILE_DB";
 
-/// Environment variable naming the compile database `bhf auto` wrote from the
-/// editor's settings, consulted last and for compile flags only: it lists every
-/// source of a workspace, which says nothing on which of them make one library.
-pub(crate) const EDITOR_COMPILE_DB_ENV: &str = "BHF_EDITOR_COMPILE_DB";
+/// The compile databases of the builds around `source_path`, the first to ask
+/// first.
+pub(crate) fn compile_databases_for(source_path: &Path) -> impl Iterator<Item = PathBuf> {
+    let candidates = compile_database_candidates(source_path).into_iter();
+    candidates.filter(|path| path.is_file())
+}
 
 fn compile_database_candidates(source_path: &Path) -> Vec<PathBuf> {
     let mut candidates = compile_database_candidates_in_tree(source_path);
@@ -9342,10 +9317,7 @@ fn library_translation_units_from_compile_db(
     cpp_target: bool,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for db_path in compile_database_candidates(target_source) {
-        if !db_path.is_file() {
-            continue;
-        }
+    for db_path in compile_databases_for(target_source) {
         let Ok(database) = CompileDatabase::open(&db_path) else {
             continue;
         };
@@ -13982,15 +13954,25 @@ fn cpp_build_context_for_source(source_path: &Path) -> CppBuildContext {
         ),
     }
 
+    let mut context = statically_recovered_cpp_context(source_path);
+    let is_new = add_missing_flags(source_path, &mut context.compile_flags);
+    if is_new && context.provenance == "none" {
+        context.provenance = EDITOR_SETTINGS.to_owned();
+        context.confidence = "low".to_owned();
+    }
+    context
+}
+
+/// What a scan of the nearest `CMakeLists.txt`, else Makefile, gives a C++
+/// source.
+fn statically_recovered_cpp_context(source_path: &Path) -> CppBuildContext {
     if let Some(cmake) = find_upward_build_file(source_path, &["CMakeLists.txt"]) {
         return infer_cmake_build_context(source_path, &cmake);
     }
-    if let Some(makefile) =
-        find_upward_build_file(source_path, &["Makefile", "makefile", "GNUmakefile"])
-    {
-        return infer_make_build_context(source_path, &makefile);
+    match find_upward_build_file(source_path, &["Makefile", "makefile", "GNUmakefile"]) {
+        Some(makefile) => infer_make_build_context(source_path, &makefile),
+        None => CppBuildContext::none(),
     }
-    CppBuildContext::none()
 }
 
 fn find_upward_build_file(source_path: &Path, names: &[&str]) -> Option<PathBuf> {

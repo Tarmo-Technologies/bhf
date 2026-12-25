@@ -16,18 +16,30 @@ use anyhow::{Context, Result};
 
 use super::{
     compile_command_source_path, direct_project_includes, extract_compile_database_flags,
-    include_dirs_from_compile_flags, is_c_or_cpp_translation_unit, normalized_path_key,
-    path_distance, CompileCommandEntry, ImportLinkRow,
+    include_dirs_from_compile_flags, is_c_family_header, is_c_or_cpp_translation_unit,
+    normalized_path_key, path_distance, CompileCommandEntry, BUILD_CONTEXT_LDFLAG_PREFIX,
 };
 
 pub(super) struct CompileDatabase {
     pub entries: Vec<CompileCommandEntry>,
-    /// The libraries of each row, for a database bhf's own imports wrote.
-    pub link_rows: Vec<ImportLinkRow>,
+    /// What bhf's own imports add to each row.
+    imported: Vec<ImportedRow>,
     /// The first row of each source file.
     by_source: HashMap<String, usize>,
     /// The rows of the sources that include a header themselves.
     by_header: OnceLock<HashMap<String, Vec<usize>>>,
+}
+
+/// What a row has beside its compile command in a database that one of `bhf
+/// auto`'s imports writes.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ImportedRow {
+    /// The import libraries the row's project links.
+    #[serde(default)]
+    bhf_link_libraries: Vec<String>,
+    /// The build file that describes the source too, when the row only has
+    /// what that may lack.
+    bhf_adds_to: Option<String>,
 }
 
 /// What tells one state of a file from the next.
@@ -72,14 +84,46 @@ impl CompileDatabase {
         }
         Ok(Self {
             entries,
-            link_rows: serde_json::from_slice(bytes).unwrap_or_default(),
+            imported: serde_json::from_slice(bytes).unwrap_or_default(),
             by_source,
             by_header: OnceLock::new(),
         })
     }
 
+    /// The row that says how `source` is compiled: its own, or for a header
+    /// that of a translation unit.
+    pub fn row_for(&self, source: &Path) -> Option<usize> {
+        let including = || is_c_family_header(source).then(|| self.row_including(source));
+        self.row_of(source).or_else(|| including().flatten())
+    }
+
+    /// The compile flags of `row`, with the libraries it links in a database
+    /// that is bhf's own import.
+    pub fn flags_of(&self, row: usize, is_import: bool) -> Vec<String> {
+        let entry = &self.entries[row];
+        let mut flags = extract_compile_database_flags(entry, &compile_command_source_path(entry));
+        let libraries = self.imported.get(row).filter(|_| is_import);
+        // `-lws2_32`: clang's MSVC driver and bhf-cl both pass it to the linker
+        // as `ws2_32.lib`, found through `LIB`; a bare `ws2_32.lib` would be
+        // read as a file in the harness dir.
+        flags.extend(
+            libraries
+                .into_iter()
+                .flat_map(|row| &row.bhf_link_libraries)
+                .filter(|name| crate::auto::build_probe::is_plain_library_name(name))
+                .map(|name| format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-l{}", &name[..name.len() - 4])),
+        );
+        flags
+    }
+
+    /// Whether `row`, of bhf's own import, only adds to what a build file says.
+    pub fn is_addition(&self, row: usize) -> bool {
+        let imported = self.imported.get(row);
+        imported.is_some_and(|row| row.bhf_adds_to.is_some())
+    }
+
     /// The row that compiles `source`.
-    pub fn row_of(&self, source: &Path) -> Option<usize> {
+    fn row_of(&self, source: &Path) -> Option<usize> {
         self.by_source.get(&normalized_path_key(source)).copied()
     }
 
@@ -88,7 +132,7 @@ impl CompileDatabase {
     /// discarded precisely the flags non-self-contained legacy headers need.
     /// The association stays conservative (direct include evidence only), and
     /// of several units the nearest is taken.
-    pub fn row_including(&self, header: &Path) -> Option<usize> {
+    fn row_including(&self, header: &Path) -> Option<usize> {
         let by_header = self.by_header.get_or_init(|| self.rows_by_header());
         let rows = by_header.get(&normalized_path_key(header))?;
         rows.iter().copied().min_by_key(|row| {
@@ -109,6 +153,13 @@ impl CompileDatabase {
         }
         rows
     }
+}
+
+/// Whether one of the compile `databases` says how `source` is compiled.
+pub(crate) fn has_compile_command(databases: &[PathBuf], source: &Path) -> bool {
+    databases.iter().any(|path| {
+        CompileDatabase::open(path).is_ok_and(|database| database.row_for(source).is_some())
+    })
 }
 
 /// The project headers the source of `entry` includes itself, by path key.

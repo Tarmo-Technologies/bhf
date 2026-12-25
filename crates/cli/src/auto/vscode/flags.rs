@@ -17,6 +17,7 @@ const EDITOR_MACROS: [&str; 3] = ["_DEBUG", "UNICODE", "_UNICODE"];
 
 /// What the settings of a folder give each of its sources.
 pub(super) struct FolderFlags<'a> {
+    pub root: &'a Path,
     pub properties: &'a Properties,
     pub forced_includes: Vec<PathBuf>,
 }
@@ -58,23 +59,48 @@ impl FolderFlags<'_> {
             flags.extend(self.standard(source));
         }
         if !command.is_complete {
-            let named: Vec<String> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
-            let missing = self.properties.defines.iter().filter(|define| {
-                let name = define.split('=').next().unwrap_or_default();
-                !EDITOR_MACROS.contains(&name) && !named.iter().any(|named| named == name)
-            });
-            flags.extend(missing.map(|define| format!("-D{define}")));
-            add_paths(&mut flags, "-include", &self.forced_includes);
+            self.add_macros(&mut flags);
             flags.extend(self.arguments(source));
         }
-        for dirs in [
-            &self.properties.include_dirs,
-            &needed.quoted,
-            &needed.angled,
-        ] {
-            add_paths(&mut flags, "-idirafter", dirs);
-        }
+        self.add_last_dirs(&mut flags, needed);
         flags
+    }
+
+    /// What the build file that describes a `source`, which `command` may
+    /// compile too, can lack: macros and include directories. A language
+    /// standard is none of it: a build without one takes the compiler's own.
+    pub(super) fn beside_build(
+        &self,
+        command: Option<&Compile>,
+        source: &Path,
+        needed: &NeededDirs,
+    ) -> Vec<String> {
+        let mut flags = command.map_or(Vec::new(), |command| command.flags_for(source));
+        if command.is_none_or(|command| !command.is_complete) {
+            self.add_macros(&mut flags);
+        }
+        self.add_last_dirs(&mut flags, needed);
+        flags
+    }
+
+    /// Add the macros that `flags` do not name and that the editor did not
+    /// make up, and the headers that go before every source.
+    fn add_macros(&self, flags: &mut Vec<String>) {
+        let named: Vec<String> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
+        let missing = self.properties.defines.iter().filter(|define| {
+            let name = define.split('=').next().unwrap_or_default();
+            !EDITOR_MACROS.contains(&name) && !named.iter().any(|named| named == name)
+        });
+        flags.extend(missing.map(|define| format!("-D{define}")));
+        add_paths(flags, "-include", &self.forced_includes);
+    }
+
+    /// Add the include directories, to be searched after all others.
+    fn add_last_dirs(&self, flags: &mut Vec<String>, needed: &NeededDirs) {
+        let own = &self.properties.include_dirs;
+        for dirs in [own, &needed.quoted, &needed.angled] {
+            add_paths(flags, "-idirafter", dirs);
+        }
     }
 
     fn standard(&self, source: &Path) -> Option<String> {

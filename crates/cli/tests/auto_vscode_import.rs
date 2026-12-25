@@ -53,18 +53,27 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-/// A copy of the workspace fixture, so that no run writes into the repository.
+/// A copy of a fixture, so that no run writes into the repository.
 struct Workspace {
     temp: tempfile::TempDir,
 }
 
 impl Workspace {
     fn new() -> Self {
+        Self::copy_of("vscode_workspace")
+    }
+
+    fn copy_of(fixture: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vscode_workspace");
-        copy_tree(&fixture, &temp.path().join("tree"));
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        copy_tree(&fixtures.join(fixture), &temp.path().join("tree"));
         Self { temp }
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.tree().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     fn tree(&self) -> PathBuf {
@@ -85,6 +94,13 @@ impl Workspace {
             .args(extra)
             .output()
             .expect("spawn bhf auto")
+    }
+
+    /// List the targets and return the messages, and whether the run succeeded.
+    fn list(&self, extra: &[&str]) -> (String, bool) {
+        let output = self.auto(&[&["--list-targets"], extra].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (stderr, output.status.success())
     }
 
     /// Fuzz `read_frame` and return the messages, the run report, and the
@@ -221,6 +237,87 @@ fn a_task_describes_the_build_of_the_sources_it_names() {
         target.get("build_fidelity").is_none(),
         "nothing was made up for the build, `frame_checksum` included: {target}"
     );
+}
+
+/// The project has a build of its own, which knows the macro. It keeps its
+/// value, and the settings add the directories, which bhf does not read from a
+/// `CMakeLists.txt` for a C source.
+#[test]
+fn the_settings_add_to_a_cmake_build_what_its_reading_leaves_out() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let workspace = Workspace::new();
+    workspace.write(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.16)\nproject(frames C)\n\
+         add_library(frames STATIC src/frame.c src/checksum.c)\n\
+         target_include_directories(frames PRIVATE wire/defs wire/profiles/v3)\n\
+         target_compile_definitions(frames PRIVATE FRAME_PROFILE=7)\n",
+    );
+    let (stderr, run, makefile) = workspace.fuzz(&[]);
+    let read = format!(
+        "read 3 entries from .vscode/c_cpp_properties.json (configuration {CONFIGURATION}) \
+         to add to CMakeLists.txt"
+    );
+    assert!(stderr.contains(&read), "{stderr}");
+    assert_eq!(run["summary"]["built_and_fuzzed"], 1, "{stderr}");
+    let flags = variable(&makefile, "COMPILE_DB_FLAGS");
+    for expected in ["-DFRAME_PROFILE=7", "wire/defs", "wire/profiles/v3"] {
+        assert!(flags.contains(expected), "missing {expected}: {flags}");
+    }
+    assert!(!flags.contains("FRAME_PROFILE=3"), "{flags}");
+}
+
+#[test]
+fn a_configuration_is_chosen_by_name_and_the_import_can_be_turned_off() {
+    let workspace = Workspace::new();
+    let (stderr, _) = workspace.list(&["--vscode-config", "Embedded"]);
+    assert!(stderr.contains("(configuration Embedded)"), "{stderr}");
+    let (stderr, succeeded) = workspace.list(&["--no-vscode-import"]);
+    assert!(succeeded && !stderr.contains(".vscode"), "{stderr}");
+    let (stderr, succeeded) = workspace.list(&["--vscode-config", "embedded"]);
+    assert!(!succeeded, "{stderr}");
+    assert!(
+        stderr.contains("(found: Embedded, Linux, Mac, Win32)"),
+        "{stderr}"
+    );
+}
+
+/// A Visual Studio solution, and a compile database, are the build itself: the
+/// settings of the editor have nothing to say of the sources they have. Here
+/// that leaves a source the solution excludes, and in each tree a header that
+/// only another header includes.
+#[test]
+fn the_real_build_goes_before_the_settings() {
+    let workspace = Workspace::copy_of("windows/vs_solution");
+    let settings = r#"{"C_Cpp.default.defines": ["WIDGET_MODE=9"]}"#;
+    workspace.write(".vscode/settings.json", settings);
+    let (stderr, _) = workspace.list(&[]);
+    assert!(stderr.contains("read 2 ClCompile entries"), "{stderr}");
+    let added = "read 1 entry from .vscode/settings.json";
+    assert_eq!(stderr.matches(added).count(), 2, "{stderr}");
+    assert!(!stderr.contains("read 3"), "{stderr}");
+    let (stderr, _) = workspace.list(&["--no-msbuild-import"]);
+    let read = "read 4 entries from .vscode/settings.json";
+    assert!(stderr.contains(read), "{stderr}");
+
+    let workspace = Workspace::new();
+    let row = |file: &str| {
+        serde_json::json!({
+            "directory": workspace.tree(), "file": file,
+            "arguments": ["cc", "-DFRAME_PROFILE=7", "-Iwire/defs", "-Iwire/profiles/v3", "-c", file]
+        })
+    };
+    let rows = serde_json::json!([row("src/frame.c"), row("src/checksum.c")]);
+    workspace.write("build/compile_commands.json", &rows.to_string());
+    let (stderr, _) = workspace.list(&[]);
+    let read = format!(
+        "read 1 entry from .vscode/c_cpp_properties.json (configuration {CONFIGURATION}) \
+         to add to build/compile_commands.json"
+    );
+    assert!(stderr.contains(&read), "{stderr}");
 }
 
 /// The macros of the settings decide which branches of a source are compiled,

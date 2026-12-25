@@ -9,7 +9,7 @@
 //! the developers' own build can use is left out: their compiler and other
 //! tools, and a toolchain file that is not here or is for another system.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -101,12 +101,14 @@ pub(super) fn save(file: &Path, configurations: &[Configuration]) -> anyhow::Res
 }
 
 /// How each CMake project in the tree is configured, for those that say.
-/// `requested` names the preset to take in a project that has it.
+/// `requested` names the preset to take in a project that has it; the names
+/// of all presets are added to `known`.
 pub(super) fn read(
     host: &Host,
     tree: &Tree,
     workspace: &Workspace,
     requested: Option<&str>,
+    known: &mut BTreeSet<String>,
     notes: &mut Vec<String>,
 ) -> anyhow::Result<Vec<Configuration>> {
     let names = workspace.names();
@@ -130,7 +132,10 @@ pub(super) fn read(
             _ => Presets::read(host, tree, &dir, notes),
         };
         let preset = match presets {
-            Some(presets) => choose(tree, &dir, &presets, requested)?,
+            Some(presets) => {
+                known.extend(presets.names());
+                choose(tree, &dir, &presets, requested)?
+            }
             None => None,
         };
         let (mut configuration, build_dir) = match (preset, folder) {
@@ -489,7 +494,8 @@ mod tests {
         let tree = Tree::new(root, &root.join("work"));
         let mut notes = Vec::new();
         let workspace = workspace::open(&tree, &mut notes);
-        let configurations = read(&host, &tree, &workspace, requested, &mut notes)?;
+        let known = &mut BTreeSet::new();
+        let configurations = read(&host, &tree, &workspace, requested, known, &mut notes)?;
         Ok(Read {
             configurations,
             notes,
