@@ -1347,7 +1347,7 @@ fn probe_coverage_hooks_flag(
     let (dir, stem) = if plain(probe_dir) {
         (probe_dir.to_path_buf(), "bhf-coverage-hooks".to_owned())
     } else {
-        let shared = std::env::temp_dir().join("bhf-coverage-hooks");
+        let shared = shared_hooks_dir();
         if !plain(&shared) {
             bhfeprintln!(
                 "bhf auto: --probe-build: note: GCC's coverage hooks need a directory whose \
@@ -1385,6 +1385,11 @@ fn probe_coverage_hooks_flag(
         return None;
     }
     Some(format!("-Wl,{}", object.display()))
+}
+
+/// Where the hooks go that cannot be in the probe directory.
+fn shared_hooks_dir() -> PathBuf {
+    std::env::temp_dir().join("bhf-coverage-hooks")
 }
 
 fn request_cmake_file_api(probe_dir: &Path) {
@@ -4165,16 +4170,23 @@ fn writable_probe_home(cwd: &Path) -> Option<PathBuf> {
 /// filesystem is read-only. Network is unshared (offline). Stdio is left at the
 /// default (inherited) — callers that need stdout (`ninja -t compdb`) override it
 /// before spawning.
+///
+/// The sandbox has a temporary directory of its own, in which only the shared
+/// coverage hooks are shown, read-only.
 fn build_command(
     cwd: &Path,
     args: &[String],
     env: &[(String, String)],
     sandbox_program: Option<&Path>,
 ) -> Command {
+    let hooks = Some(shared_hooks_dir()).filter(|hooks| hooks.is_dir());
     match sandbox_program {
         Some(program) if program.file_name().and_then(|n| n.to_str()) == Some("bwrap") => {
             let mut c = Command::new(program);
             c.args(bwrap_fs_args());
+            if let Some(hooks) = &hooks {
+                c.arg("--ro-bind").arg(hooks).arg(hooks);
+            }
             // The probe home in the work dir is the one read-write area
             // (objects, generated headers, the probe dir, a build's copy of
             // the tree), and the tree is read-only. Without a probe home the
@@ -4203,6 +4215,10 @@ fn build_command(
             let mut c = Command::new(program);
             c.args(["--quiet", "--net=none", "--private-tmp"]);
             c.arg(format!("--whitelist={}", cwd.display()));
+            if let Some(hooks) = &hooks {
+                c.arg(format!("--whitelist={}", hooks.display()));
+                c.arg(format!("--read-only={}", hooks.display()));
+            }
             if let Some(home) = writable_probe_home(cwd) {
                 c.arg(format!("--whitelist={}", home.display()));
             }
@@ -4504,6 +4520,31 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    /// A sandboxed build links the coverage hooks that are not in its probe
+    /// directory, and cannot change them for another one.
+    #[test]
+    fn a_sandboxed_build_sees_the_shared_coverage_hooks() {
+        let hooks = shared_hooks_dir();
+        fs::create_dir_all(&hooks).unwrap();
+        let hooks = hooks.display();
+        let tree = tmpdir();
+        let args = |sandbox: &str| {
+            let command = build_command(&tree, &["true".to_owned()], &[], Some(Path::new(sandbox)));
+            let args = command.get_args().map(|arg| arg.to_string_lossy());
+            args.collect::<Vec<_>>().join(" ")
+        };
+        let bwrap = args("bwrap");
+        assert!(
+            bwrap.contains(&format!("--ro-bind {hooks} {hooks} ")),
+            "{bwrap}"
+        );
+        let firejail = args("firejail");
+        assert!(
+            firejail.contains(&format!("--whitelist={hooks} --read-only={hooks} ")),
+            "{firejail}"
+        );
     }
 
     /// A GCC toolchain's probe archives are built by that GCC with its own
