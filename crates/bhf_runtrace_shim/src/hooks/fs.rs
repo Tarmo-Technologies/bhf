@@ -193,11 +193,6 @@ unsafe fn path_bytes_from_ptr(p: *const libc::c_char) -> &'static [u8] {
     std::mem::transmute::<&[u8], &'static [u8]>(slice)
 }
 
-/// Minimum run of fuzz-input-derived bytes a path must contain before it
-/// is treated as taint (#422). Short runs match almost any input by
-/// chance; 4 bytes is the floor the shim uses for byte-origin taint.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Append byte-origin taint fields to a path event when the path was
 /// derived from the current fuzz input: `u`=1 (controlled) and `o`=the
 /// input offset where the path bytes originate. Mirrors the printf
@@ -206,7 +201,7 @@ const TAINT_MIN_LEN: usize = 4;
 fn append_path_taint(b: &mut Builder, path: &[u8]) {
     b.field_taint(|| {
         crate::fakes::input_file::refresh_from_disk();
-        crate::fakes::fuzz_input::taint_span(path, TAINT_MIN_LEN)
+        crate::fakes::fuzz_input::taint_span(path)
     });
 }
 
@@ -282,7 +277,7 @@ fn emit_fs_destroy(api: &[u8], path: &[u8]) {
     let mut b = Builder::new(b"fs_destroy");
     b.field_api(api);
     b.field_str(b"p", path);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(path, TAINT_MIN_LEN));
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(path));
     b.emit();
 }
 

@@ -37,6 +37,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 libc = "0.2"
+memchr.workspace = true
 runtrace_manifest = { path = "../runtrace_manifest" }
 
 [build-dependencies]

@@ -275,6 +275,7 @@ version = "0.6.1"
 dependencies = [
  "cc",
  "libc",
+ "memchr",
  "runtrace_manifest",
  "serde_json",
  "tempfile",

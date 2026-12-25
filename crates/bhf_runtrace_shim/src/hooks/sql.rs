@@ -33,10 +33,6 @@ static REAL_PQEXECPARAMS: ResolvedFn = ResolvedFn::new(b"PQexecParams\0");
 static REAL_MYSQL_QUERY: ResolvedFn = ResolvedFn::new(b"mysql_query\0");
 static REAL_MYSQL_REAL_QUERY: ResolvedFn = ResolvedFn::new(b"mysql_real_query\0");
 
-/// Minimum run of fuzz-input-derived bytes the SQL text must contain before it
-/// is treated as taint (#422). Matches the floor the other sink hooks use.
-const TAINT_MIN_LEN: usize = 4;
-
 const SQLITE_ERROR: libc::c_int = 1;
 
 fn save_errno() -> i32 {
@@ -83,7 +79,7 @@ unsafe fn emit_sql_bytes(api: &[u8], sql: *const libc::c_char, count: Option<usi
         let mut b = Builder::new(b"sql");
         b.field_api(api);
         b.field_str(b"q", text);
-        b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(text, TAINT_MIN_LEN));
+        b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(text));
         b.emit();
     }
     restore_errno(saved_errno);

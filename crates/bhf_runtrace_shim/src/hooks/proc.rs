@@ -58,18 +58,13 @@ unsafe fn bytes_from_ptr(p: *const libc::c_char) -> &'static [u8] {
     std::mem::transmute::<&[u8], &'static [u8]>(slice)
 }
 
-/// Minimum run of fuzz-input-derived bytes a command must contain before it
-/// is treated as taint (#422). Matches the floor the filesystem-path hooks
-/// use for byte-origin taint; short runs match almost any input by chance.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Append byte-origin taint fields to a command event when a contiguous run
 /// of the command was derived from the current fuzz input: `u`=1 (controlled)
 /// and `o`=the input offset the controlled run originates from. Mirrors the
 /// filesystem-path hooks' taint flag so the CLI can confirm a fuzz-controlled
 /// command reaching `system`/`popen` (BHF-431) with a source→sink path.
 fn append_command_taint(b: &mut Builder, command: &[u8]) {
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(command, TAINT_MIN_LEN));
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(command));
 }
 
 fn log_command(event: &[u8], command: &[u8]) {

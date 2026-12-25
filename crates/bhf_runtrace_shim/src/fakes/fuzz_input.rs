@@ -30,6 +30,7 @@ use std::sync::OnceLock;
 
 use crate::fakes::data::repeat_into;
 use crate::own_lock::OwnLock;
+use crate::search;
 
 struct Shared {
     ptr: *const u8,
@@ -350,11 +351,8 @@ pub unsafe extern "C" fn bhf_shim_fuzz_stub_value(symbol: *const libc::c_char) -
     u64::from_le_bytes(buf)
 }
 
-/// The shortest format string that can count as fuzz-controlled.
-pub const FORMAT_TAINT_MIN_LEN: usize = 4;
-
 /// Whether a printf-family `format` came from the fuzz input: the whole
-/// format, at least [`FORMAT_TAINT_MIN_LEN`] bytes long, occurs verbatim in
+/// format, at least [`search::MIN_RUN`] bytes long, occurs verbatim in
 /// the current input ([`taint_span`]), and it does not lie in a loaded
 /// object's read-only data. A format only part of which matches the input is
 /// not controlled. `format` must be the program's own format bytes (not a
@@ -367,8 +365,7 @@ pub const FORMAT_TAINT_MIN_LEN: usize = 4;
 /// runs first, so the program-header walk runs only for a format that
 /// matched.
 pub fn format_is_input_controlled(format: &[u8]) -> bool {
-    taint_span(format, FORMAT_TAINT_MIN_LEN).is_some()
-        && !points_into_read_only_image(format.as_ptr())
+    taint_span(format).is_some() && !points_into_read_only_image(format.as_ptr())
 }
 
 /// Whether `addr` lies in read-only memory of an object the process has
@@ -423,10 +420,10 @@ pub fn points_into_read_only_image(addr: *const u8) -> bool {
     probe.found
 }
 
-/// Byte-origin taint check (#422): does the whole of `needle`, at least
-/// `min_len` bytes long, occur verbatim in the current fuzz input? Returns the
-/// `(offset, len)` of the first such occurrence, which is the *source*
-/// end of a fuzz-input→sink taint path the oracles confirm.
+/// Byte-origin taint check (#422): does the whole of `text`, at least
+/// [`search::MIN_RUN`] bytes long, occur verbatim in the current fuzz input?
+/// Returns the `(offset, len)` of the first such occurrence, which is the
+/// *source* end of a fuzz-input→sink taint path the oracles confirm.
 ///
 /// Used by the sink hooks (printf-family format strings, open/openat
 /// path arguments) to decide whether the value reaching the sink was
@@ -434,28 +431,19 @@ pub fn points_into_read_only_image(addr: *const u8) -> bool {
 /// consulted — the same buffer the harness publishes via
 /// [`bhf_shim_set_fuzz_input`] — so the answer reflects the exact
 /// bytes libFuzzer fed this iteration, never a stale or wrapped view.
-///
-/// `min_len` guards against coincidental short matches: a 1–3 byte run
-/// appears in almost any input by chance, so callers pass a floor (the
-/// shim uses 4) below which a match is not treated as taint. A
-/// `needle` shorter than `min_len`, an empty needle, or a needle longer
-/// than the input all return `None`. A format string is checked through
-/// [`format_is_input_controlled`], which also excludes literals in the
-/// program's read-only data.
-pub fn taint_span(needle: &[u8], min_len: usize) -> Option<(usize, usize)> {
+/// A format string is checked through [`format_is_input_controlled`], which
+/// also excludes literals in the program's read-only data.
+pub fn taint_span(text: &[u8]) -> Option<(usize, usize)> {
     let _own = crate::reentrancy::OwnWork::enter();
-    if needle.is_empty() || needle.len() < min_len {
+    if text.len() < search::MIN_RUN {
         return None;
     }
-    let offset = with_published(|input| {
-        let mut windows = input.windows(needle.len());
-        windows.position(|window| window == needle)
-    });
-    Some((offset.flatten()?, needle.len()))
+    let offset = with_published(|input| memchr::memmem::find(input, text));
+    Some((offset.flatten()?, text.len()))
 }
 
-/// Does `haystack` contain a contiguous run of at least `min_len` bytes that
-/// also appears contiguously in the current fuzz input? Returns the
+/// Does `text` contain a contiguous run of at least [`search::MIN_RUN`] bytes
+/// that also appears contiguously in the current fuzz input? Returns the
 /// `(input_offset, run_len)` of the first such run, extended as far forward
 /// as the two byte sequences agree — the *source* end of a fuzz-input→sink
 /// taint path.
@@ -463,44 +451,18 @@ pub fn taint_span(needle: &[u8], min_len: usize) -> Option<(usize, usize)> {
 /// Unlike [`taint_span`], which requires the *whole* value to be copied from
 /// the input, this finds a fuzz-derived *span embedded in a larger value* —
 /// the common command-injection shape `system("tool " + input)`, where only
-/// part of the executed command comes from the attacker. `min_len` guards
-/// against coincidental short runs the same way (the shim uses 4); an
-/// occasional coincidental run on one input is harmless because the CLI-side
-/// correlator suppresses any command also executed *without* taint.
-pub fn input_derived_run(haystack: &[u8], min_len: usize) -> Option<(usize, usize)> {
+/// part of the executed command comes from the attacker. An occasional
+/// coincidental run on one input is harmless because the CLI-side correlator
+/// suppresses any command also executed *without* taint.
+pub fn input_derived_run(text: &[u8]) -> Option<(usize, usize)> {
     let _own = crate::reentrancy::OwnWork::enter();
-    if min_len == 0 || haystack.len() < min_len {
+    if text.len() < search::MIN_RUN {
         return None;
     }
     super::input_file::refresh_from_disk();
     // The shared memfd counts too: a black-box target that never calls
     // `bhf_shim_set_fuzz_input` (`bhf binary fuzz`) has its input only there.
-    with_current(|input| input_run_in(haystack, input, min_len)).flatten()
-}
-
-/// Find the first `>= min_len` contiguous run of `haystack` that also appears in
-/// `input`, extended forward while the two agree; `(input_offset, run_len)`.
-fn input_run_in(haystack: &[u8], input: &[u8], min_len: usize) -> Option<(usize, usize)> {
-    if input.len() < min_len {
-        return None;
-    }
-    let mut i = 0usize;
-    while i + min_len <= haystack.len() {
-        let probe = &haystack[i..i + min_len];
-        if let Some(pos) = input.windows(min_len).position(|w| w == probe) {
-            // Extend the match forward while both sequences agree.
-            let mut len = min_len;
-            while i + len < haystack.len()
-                && pos + len < input.len()
-                && haystack[i + len] == input[pos + len]
-            {
-                len += 1;
-            }
-            return Some((pos, len));
-        }
-        i += 1;
-    }
-    None
+    with_current(|input| search::first_run(text, input)).flatten()
 }
 
 #[cfg(test)]
@@ -549,7 +511,7 @@ mod tests {
         let mut out = vec![0u8; long.len()];
         assert_eq!(read_into(&mut out), long.len());
         assert_eq!(out, long);
-        assert_eq!(taint_span(b"OLDTOKENOLDTOKEN", 4), Some((0, 16)));
+        assert_eq!(taint_span(b"OLDTOKENOLDTOKEN"), Some((0, 16)));
 
         // The caller's buffer can go away once the call returns.
         let mut short = b"new-record".to_vec();
@@ -565,10 +527,10 @@ mod tests {
         read_keyed(4, &mut keyed);
         assert_eq!(&keyed, b"recordnew-re");
         // Nothing of the earlier, longer input is visible.
-        assert_eq!(taint_span(b"OLDTOKEN", 4), None);
-        assert_eq!(taint_span(b"TAIL", 4), None);
-        assert_eq!(input_derived_run(b"cat OLDTOKEN", 4), None);
-        assert_eq!(input_derived_run(b"cat new-record;", 4), Some((0, 10)));
+        assert_eq!(taint_span(b"OLDTOKEN"), None);
+        assert_eq!(taint_span(b"TAIL"), None);
+        assert_eq!(input_derived_run(b"cat OLDTOKEN"), None);
+        assert_eq!(input_derived_run(b"cat new-record;"), Some((0, 10)));
 
         // A larger input than the mapping holds gets a larger mapping.
         let large: Vec<u8> = (0..3 * 4096 + 7).map(|i| (i % 251) as u8).collect();
@@ -629,7 +591,7 @@ mod tests {
         let mut keyed = [0u8; 8];
         assert_eq!(read_into(&mut sequential), 0);
         assert_eq!(read_keyed(7, &mut keyed), 0);
-        assert!(taint_span(b"previous", 4).is_none());
+        assert!(taint_span(b"previous").is_none());
         reset();
     }
 
@@ -714,7 +676,7 @@ mod tests {
         }
         // The path substring is derived from the input at a known offset.
         let needle = b"/../../etc/passwd";
-        let (offset, len) = taint_span(needle, 4).expect("path is tainted");
+        let (offset, len) = taint_span(needle).expect("path is tainted");
         assert_eq!(len, needle.len());
         assert_eq!(&payload[offset..offset + len], needle);
         reset();
@@ -729,9 +691,9 @@ mod tests {
             bhf_shim_set_fuzz_input(payload.as_ptr(), payload.len());
         }
         // "fox" is present but only 3 bytes — below the floor, so not taint.
-        assert!(taint_span(b"fox", 4).is_none());
+        assert!(taint_span(b"fox").is_none());
         // A 4-byte run that is present is taint.
-        assert!(taint_span(b"quick", 4).is_some());
+        assert!(taint_span(b"quick").is_some());
         reset();
     }
 
@@ -740,12 +702,12 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         reset();
         // No live input published yet.
-        assert!(taint_span(b"anything", 4).is_none());
+        assert!(taint_span(b"anything").is_none());
         let payload = b"hello world";
         unsafe {
             bhf_shim_set_fuzz_input(payload.as_ptr(), payload.len());
         }
-        assert!(taint_span(b"absent-token", 4).is_none());
+        assert!(taint_span(b"absent-token").is_none());
         reset();
     }
 
@@ -761,8 +723,8 @@ mod tests {
         // The executed command embeds that run inside a larger string that is
         // NOT wholly present in the input — taint_span misses it, the run does.
         let command = b"cat /etc/shadow > /tmp/x";
-        assert!(taint_span(command, 4).is_none());
-        let (offset, len) = input_derived_run(command, 4).expect("embedded run is taint");
+        assert!(taint_span(command).is_none());
+        let (offset, len) = input_derived_run(command).expect("embedded run is taint");
         assert_eq!(&payload[offset..offset + len], b"/etc/shadow");
         reset();
     }
@@ -777,11 +739,11 @@ mod tests {
         }
         // "cat" is shared but flanked differently in the command (spaces vs
         // dashes), so only 3 contiguous bytes overlap — below the floor.
-        assert!(input_derived_run(b"the cat sat", 4).is_none());
+        assert!(input_derived_run(b"the cat sat").is_none());
         // No shared run at all.
-        assert!(input_derived_run(b"echo hello", 4).is_none());
+        assert!(input_derived_run(b"echo hello").is_none());
         // A >=4-byte embedded run ("prefix-cat") is taint.
-        assert!(input_derived_run(b"run prefix-cat now", 4).is_some());
+        assert!(input_derived_run(b"run prefix-cat now").is_some());
         reset();
     }
 }

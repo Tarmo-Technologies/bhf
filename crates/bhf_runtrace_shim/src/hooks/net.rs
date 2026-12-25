@@ -36,10 +36,6 @@ fn restore_errno(saved: i32) {
     unsafe { *libc::__errno_location() = saved };
 }
 
-/// Minimum run of fuzz-input-derived bytes a destination must contain before it
-/// is treated as taint (#422). Matches the floor the other sink hooks use.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Emit a `net_egress` sink event for a network destination reached during a
 /// fuzz execution, tagged with byte-origin taint when a contiguous run of the
 /// destination came from the current fuzz input. Emitted on every egress to a
@@ -53,7 +49,7 @@ fn emit_egress(api: &[u8], dest: &[u8]) {
     let mut b = Builder::new(b"net_egress");
     b.field_api(api);
     b.field_str(b"d", dest);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(dest, TAINT_MIN_LEN));
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(dest));
     b.emit();
 }
 

@@ -21,10 +21,6 @@ static REAL_DLOPEN: ResolvedFn = ResolvedFn::new(b"dlopen\0");
 static REAL_DLMOPEN: ResolvedFn = ResolvedFn::new(b"dlmopen\0");
 static REAL_DLCLOSE: ResolvedFn = ResolvedFn::new(b"dlclose\0");
 
-/// Minimum run of fuzz-input-derived bytes a library path must contain before it
-/// is treated as taint (#422). Matches the floor the other sink hooks use.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Emit a `lib_load` sink event for a dynamic-library path reached during a fuzz
 /// execution, tagged with byte-origin taint when a contiguous run of the path
 /// came from the current fuzz input. Emitted on every load (tainted or not, and
@@ -42,7 +38,7 @@ unsafe fn emit_lib_load(api: &[u8], filename: *const libc::c_char) {
     let mut b = Builder::new(b"lib_load");
     b.field_api(api);
     b.field_str(b"l", name);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(name, TAINT_MIN_LEN));
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(name));
     b.emit();
 }
 

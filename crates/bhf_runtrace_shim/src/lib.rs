@@ -51,6 +51,8 @@ pub mod reentrancy;
 pub mod registry;
 pub mod sdk;
 #[cfg(target_os = "linux")]
+pub mod search;
+#[cfg(target_os = "linux")]
 pub mod seen;
 #[cfg(target_os = "linux")]
 pub mod symbolizer;
