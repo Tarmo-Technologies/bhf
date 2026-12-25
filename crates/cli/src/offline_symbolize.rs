@@ -7,10 +7,11 @@
 //! rewritten the way a symbolized run prints it, so its crash location can be
 //! compared.
 
+use replay_min::capture::{Capture, Keep};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one symbolizer run may take.
 const SYMBOLIZER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -261,13 +262,12 @@ fn resolve(
     let stdout = child
         .stdout
         .take()
-        .map(|pipe| replay_min::process::drain(pipe, 4 * 1024 * 1024));
+        .map(|pipe| Capture::start(pipe, Keep::Head(4 * 1024 * 1024)));
     let (status, timed_out) =
         replay_min::process::wait_with_timeout(&mut child, SYMBOLIZER_TIMEOUT).ok()?;
+    let exited = Instant::now();
     let output = stdout
-        .and_then(|handle| {
-            replay_min::process::join_bounded(handle, replay_min::process::DRAIN_GRACE)
-        })
+        .map(|capture| capture.finish(exited).bytes)
         .unwrap_or_default();
     if timed_out || !status.is_some_and(|status| status.success()) {
         return None;

@@ -29,13 +29,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
+use replay_min::capture::{output_within, Keep};
+use replay_min::process::{feed_stdin, join_bounded, DRAIN_GRACE};
 use serde_json::json;
 
 use relational::redact::{self, SecretResolution};
@@ -918,6 +920,9 @@ fn build_command(profile: &Profile) -> Option<Command> {
     }
 }
 
+/// How much of a case's output is kept. The rest is read and dropped.
+const MAX_CASE_OUTPUT: usize = 16 * 1024 * 1024;
+
 struct RunOutcome {
     exit_code: Option<i32>,
     stdout: Vec<u8>,
@@ -928,68 +933,28 @@ struct RunOutcome {
 /// setup failure). A timeout yields `exit_code: None`.
 ///
 /// stdin is fed and stdout/stderr are drained on dedicated threads that run
-/// concurrently with the wait loop, so the child can never deadlock the parent
+/// concurrently with the wait, so the child can never deadlock the parent
 /// against a full pipe: a target that streams more than a pipe buffer of output,
 /// or that never reads its stdin, keeps making progress instead of blocking until
-/// `timeout`. On timeout (or a wait error) the child is killed; closing its pipe
-/// ends unblocks the feed/drain threads, which are then joined so no per-case
-/// thread lingers. Per-(profile, case) isolation is unchanged — each call owns its
-/// own child and its own pipes.
+/// `timeout`. On timeout (or a wait error) the child is killed. Per-(profile,
+/// case) isolation is unchanged — each call owns its own child and its own pipes.
 fn spawn_capture(mut cmd: Command, input: &[u8], timeout: Duration) -> Option<RunOutcome> {
     let mut child = cmd.spawn().ok()?;
-
-    // Hand each stdio end to its own thread *before* the wait loop, so writing a
-    // large stdin and draining a large stdout/stderr happen in parallel with the
-    // child's own progress — the sequential "write all stdin, then poll, then read
-    // stdout" shape deadlocked whenever either pipe filled.
-    let stdin_feeder = child.stdin.take().map(|mut stdin| {
-        let payload = input.to_vec();
-        std::thread::spawn(move || {
-            // A target that ignores or short-circuits stdin makes this fail with
-            // EPIPE once its read end closes; that is expected, not an error.
-            let _ = stdin.write_all(&payload);
-            // Dropping `stdin` here closes it so the child sees EOF.
-        })
-    });
-    let stdout_drain = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_drain = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = err.read_to_end(&mut sink);
-        })
-    });
-
-    // `None` for a case that timed out or could not be waited for.
-    let exit_status = replay_min::process::wait_exit_within(&mut child, timeout)
-        .ok()
-        .flatten();
-    if exit_status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
+    // Fed before the wait, so writing a large stdin happens in parallel with the
+    // child's own progress. A target that ignores or short-circuits stdin makes
+    // the write fail; that is expected, not an error.
+    let feeder = feed_stdin(&mut child, input.to_vec());
+    let ran = output_within(child, timeout, Keep::Head(MAX_CASE_OUTPUT), false).ok();
+    if let Some(feeder) = feeder {
+        let _ = join_bounded(feeder, DRAIN_GRACE);
     }
-
-    // The child has exited or been killed, so every pipe end is now closed: the
-    // feed/drain threads observe EOF/EPIPE and finish. Join them to collect the
-    // captured stdout and to guarantee no per-case thread outlives the run.
-    if let Some(feeder) = stdin_feeder {
-        let _ = feeder.join();
-    }
-    let stdout = stdout_drain
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    if let Some(drain) = stderr_drain {
-        let _ = drain.join();
-    }
-
     Some(RunOutcome {
-        exit_code: exit_status.and_then(|status| status.code()),
-        stdout,
+        // `None` for a case that timed out or could not be waited for.
+        exit_code: ran
+            .as_ref()
+            .filter(|ran| !ran.timed_out)
+            .and_then(|ran| ran.status.code()),
+        stdout: ran.map(|ran| ran.stdout.bytes).unwrap_or_default(),
     })
 }
 

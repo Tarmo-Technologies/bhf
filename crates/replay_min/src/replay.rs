@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::capture::{Capture, Keep};
 use crate::raised::{closest_to, raised_exceptions, RaisedException};
 use corpus::{classify, compute_signature, resolve_handler, Signature, SourceLineMaps};
 use event_log::{group_into_testcases, EventReader};
@@ -9,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long one harness run may take before it is killed, with every process
 /// it started.
@@ -868,7 +869,7 @@ fn testcases_for_input_with_runner(
     let stderr = child
         .stderr
         .take()
-        .map(|pipe| crate::process::drain(pipe, MAX_HARNESS_STDERR));
+        .map(|pipe| Capture::start(pipe, Keep::Head(MAX_HARNESS_STDERR)));
 
     // The input is written on a thread so the timeout runs while it is: a
     // harness that never reads an input larger than the pipe buffer would
@@ -886,10 +887,11 @@ fn testcases_for_input_with_runner(
                 path: harness.clone(),
                 source,
             })?;
+    let exited = Instant::now();
     let written =
         writer.and_then(|handle| crate::process::join_bounded(handle, crate::process::DRAIN_GRACE));
     let stderr = stderr
-        .and_then(|handle| crate::process::join_bounded(handle, crate::process::DRAIN_GRACE))
+        .map(|capture| capture.finish(exited).bytes)
         .unwrap_or_default();
     if timed_out {
         return Err(ReplayError::HarnessTimedOut {

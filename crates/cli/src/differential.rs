@@ -13,10 +13,11 @@
 
 use finding_rules::oracle_registry::ORACLE_REGISTRY;
 use finding_rules::oracle_sdk::{OracleHit, OracleRuntimeEvent};
+use replay_min::capture::{output_within, Keep};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Error, ErrorKind, Read};
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -624,6 +625,10 @@ fn run_inner(args: DifferentialArgs) -> Result<i32, std::io::Error> {
     Ok(if divergences > 0 { 1 } else { 0 })
 }
 
+/// How much of each stream of a harness is compared. The rest is read and
+/// dropped.
+const MAX_COMPARED_OUTPUT: usize = 16 * 1024 * 1024;
+
 fn run_harness(bin: &Path, input: &Path, timeout: Duration) -> HarnessOutput {
     let mut command = Command::new(bin);
     command
@@ -632,51 +637,28 @@ fn run_harness(bin: &Path, input: &Path, timeout: Duration) -> HarnessOutput {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::command_output::run_target_beside_binary(&mut command, bin);
-    let child = command.spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(error) => {
-            return HarnessOutput {
-                stdout: Vec::new(),
-                stderr: format!("spawn failed: {error}").into_bytes(),
-                exit_code: -1,
-                timed_out: false,
-            };
-        }
+    let failed = |what: &str, error: Error| HarnessOutput {
+        stdout: Vec::new(),
+        stderr: format!("{what} failed: {error}").into_bytes(),
+        exit_code: -1,
+        timed_out: false,
     };
-    let timed_out = match replay_min::process::wait_exit_within(&mut child, timeout) {
-        Ok(status) => status.is_none(),
-        Err(error) => {
-            return HarnessOutput {
-                stdout: Vec::new(),
-                stderr: format!("wait failed: {error}").into_bytes(),
-                exit_code: -1,
-                timed_out: false,
-            };
-        }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return failed("spawn", error),
     };
-    if timed_out {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_end(&mut stdout);
-    }
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_end(&mut stderr);
-    }
-    let exit_code = if timed_out {
-        -1
-    } else {
-        child.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
-    };
-    HarnessOutput {
-        stdout,
-        stderr,
-        exit_code,
-        timed_out,
+    match output_within(child, timeout, Keep::Head(MAX_COMPARED_OUTPUT), false) {
+        Ok(ran) => HarnessOutput {
+            exit_code: if ran.timed_out {
+                -1
+            } else {
+                ran.status.code().unwrap_or(-1)
+            },
+            stdout: ran.stdout.bytes,
+            stderr: ran.stderr.bytes,
+            timed_out: ran.timed_out,
+        },
+        Err(error) => failed("wait", error),
     }
 }
 
@@ -1539,6 +1521,34 @@ mod tests {
             );
         });
         assert!(waits <= 8, "a 400 ms run took {waits} waits");
+    }
+
+    /// Output that does not fit in a pipe is read while the harness runs, and a
+    /// process the harness leaves behind does not hold up the comparison.
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_run_reads_all_the_output_and_does_not_wait_for_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.sh");
+        std::fs::write(
+            &input,
+            "sleep 20 & echo $! >&2; head -c 200000 /dev/zero; exit 3\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let output = super::run_harness(
+            Path::new("/bin/sh"),
+            &input,
+            std::time::Duration::from_secs(8),
+        );
+        let took = started.elapsed();
+        let helper = String::from_utf8(output.stderr).unwrap();
+        let _ = std::process::Command::new("kill")
+            .arg(helper.trim())
+            .status();
+        assert_eq!((output.exit_code, output.timed_out), (3, false));
+        assert_eq!(output.stdout.len(), 200_000);
+        assert!(took < std::time::Duration::from_secs(6), "{took:?}");
     }
 
     #[test]

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use replay_min::capture::{output_within, ChildOutput, Keep};
+use replay_min::process::isolate_process_group;
 
 use crate::CompilerError;
 
@@ -266,15 +269,15 @@ impl CompilerAdapter {
         }
         command.args(extra);
 
-        let output = run_bounded(&mut command)?;
+        let output = run_within(&mut command, subprocess_timeout())?;
         let duration_ms = millis_u64(start.elapsed().as_millis());
         let exit_code = output.status.code().unwrap_or(-1);
 
         Ok(BuildResult {
             mode,
             exit_code,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&output.stdout.bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr.bytes).into_owned(),
             duration_ms,
         })
     }
@@ -360,81 +363,18 @@ fn subprocess_timeout() -> Option<Duration> {
 ///
 /// The group kill is what reaches gprbuild's own children; `PR_SET_PDEATHSIG`
 /// only covers the direct child, and only while bhf's spawning thread lives.
-fn run_bounded(command: &mut Command) -> std::io::Result<std::process::Output> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-        #[cfg(target_os = "linux")]
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-                Ok(())
-            });
-        }
-    }
-    let Some(timeout) = subprocess_timeout() else {
-        return command.output();
-    };
+fn run_within(command: &mut Command, limit: Option<Duration>) -> std::io::Result<ChildOutput> {
     command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    // Drain both pipes concurrently so a chatty compiler cannot deadlock on a
-    // full pipe while we are waiting on the deadline.
-    let stdout_reader = stdout.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            buf
-        })
-    });
-    let stderr_reader = stderr.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    kill_group(&mut child);
-                    let status = child.wait()?;
-                    break status;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: stdout_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default(),
-        stderr: stderr_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default(),
-    })
-}
-
-#[cfg(unix)]
-fn kill_group(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_group(child: &mut std::process::Child) {
-    let _ = child.kill();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_process_group(command);
+    output_within(
+        command.spawn()?,
+        limit.unwrap_or(Duration::MAX),
+        Keep::Head(usize::MAX),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -473,6 +413,35 @@ mod tests {
         let result = adapter.check(Path::new("proj.gpr")).expect("check runs");
 
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    }
+
+    /// A build that leaves a compiler server running, which keeps the build's
+    /// stdout and stderr, ends when the build does, and what it said is kept.
+    /// With a time limit and without.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_keeps_the_pipes_does_not_hold_up_a_build() {
+        for limit in [None, Some(std::time::Duration::from_secs(60))] {
+            let started = std::time::Instant::now();
+            let output = super::run_within(
+                std::process::Command::new("sh").args([
+                    "-c",
+                    "sleep 20 & echo $!; echo 'main.adb:1: error' >&2; exit 4",
+                ]),
+                limit,
+            )
+            .expect("the build runs");
+            let took = started.elapsed();
+            let helper = String::from_utf8(output.stdout.bytes).unwrap();
+            let ended = std::process::Command::new("kill")
+                .arg(helper.trim())
+                .status()
+                .unwrap();
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+            assert!(ended.success(), "the helper was left alone");
+            assert_eq!(output.status.code(), Some(4));
+            assert_eq!(output.stderr.bytes, b"main.adb:1: error\n");
+        }
     }
 
     /// A check (`-gnatc`) recompiles a changed unit into the full build's

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded runs of a harness (or a launcher in front of one): the child gets
-//! its own process group, so a timeout kills every process it started, and
-//! the threads draining its pipes are waited for a bounded time, so a
-//! descendant that still holds a pipe cannot hang the caller.
+//! its own process group, so a timeout kills every process it started. What it
+//! writes is read by [`crate::capture`].
 
 use std::process::{Child, Command, ExitStatus};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long the pipe-draining threads of a killed child are waited for.
+/// How long the threads that serve an exited child's pipes are waited for when
+/// a process it started still holds them.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Start `command` in its own process group and, on Linux, have the kernel
@@ -198,7 +198,7 @@ impl ProcessGroupGuard {
         every: Duration,
         mut stop: impl FnMut(u32) -> bool,
     ) -> std::io::Result<(Option<ExitStatus>, Ended)> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_in(timeout);
         while !leader_exits_within(child, every.min(time_left(deadline)))? {
             if stop(child.id()) {
                 let (status, _) = self.wait_then_kill(child, Duration::ZERO)?;
@@ -422,11 +422,19 @@ fn wait_until<T>(
     if timeout.is_zero() {
         return Ok(None);
     }
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_in(timeout);
     match block_until_exit(child, deadline) {
         Some(_) => ended(child),
         None => poll_until(child, deadline, ended),
     }
+}
+
+/// `timeout` from now. One too long for the clock ([`Duration::MAX`] stands for
+/// no timeout) is a year.
+fn deadline_in(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
 }
 
 fn time_left(deadline: Instant) -> Duration {
@@ -545,22 +553,6 @@ pub fn join_bounded<T>(handle: JoinHandle<T>, grace: Duration) -> Option<T> {
     handle.join().ok()
 }
 
-/// Read `pipe` to its end on a thread, keeping at most `limit` bytes.
-pub fn drain(mut pipe: impl std::io::Read + Send + 'static, limit: usize) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        while let Ok(read) = pipe.read(&mut chunk) {
-            if read == 0 {
-                break;
-            }
-            let room = limit.saturating_sub(kept.len());
-            kept.extend_from_slice(&chunk[..read.min(room)]);
-        }
-        kept
-    })
-}
-
 /// Write `bytes` to `child`'s stdin on a thread, then close the pipe so the
 /// child sees end of input. Returns `None` when the child has no piped stdin.
 ///
@@ -571,8 +563,7 @@ pub fn drain(mut pipe: impl std::io::Read + Send + 'static, limit: usize) -> Joi
 /// result). Rust ignores SIGPIPE, so such a write fails instead of killing the
 /// caller. A descendant that left the child's process group and still holds
 /// the pipe's read end can keep the write blocked; join the handle with
-/// [`join_bounded`], which leaves such a thread to finish on its own, as it
-/// does for the drain threads.
+/// [`join_bounded`], which leaves such a thread to finish on its own.
 pub fn feed_stdin(child: &mut Child, bytes: Vec<u8>) -> Option<JoinHandle<std::io::Result<()>>> {
     use std::io::Write;
     let mut stdin = child.stdin.take()?;
@@ -643,8 +634,18 @@ mod tests {
         usage.ru_nvcsw
     }
 
-    /// A launcher whose own child keeps running: the timeout kills both, and
-    /// the drain of the pipe they share returns once the grace has passed.
+    /// Reads `pipe` to its end, which comes when every process holding it is
+    /// gone.
+    fn read_to_end(mut pipe: impl std::io::Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+
+    /// A launcher whose own child keeps running: the timeout kills both, so
+    /// the pipe they share ends.
     #[test]
     fn a_timeout_kills_the_whole_process_group() {
         let started = Instant::now();
@@ -655,7 +656,7 @@ mod tests {
             .stderr(Stdio::null());
         isolate_process_group(&mut command);
         let mut child = command.spawn().unwrap();
-        let stdout = drain(child.stdout.take().unwrap(), 1024);
+        let stdout = read_to_end(child.stdout.take().unwrap());
         let (status, timed_out) =
             wait_with_timeout(&mut child, Duration::from_millis(300)).unwrap();
         assert!(timed_out);
@@ -991,7 +992,7 @@ mod tests {
             .stderr(Stdio::null());
         isolate_process_group(&mut command);
         let mut child = command.spawn().unwrap();
-        let stdout = drain(child.stdout.take().unwrap(), 1024);
+        let stdout = read_to_end(child.stdout.take().unwrap());
         let mut guard = guard_process_group(&child);
         let (status, timed_out) = guard
             .wait_then_kill(&mut child, Duration::from_millis(300))

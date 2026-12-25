@@ -4,6 +4,7 @@ use crate::crash_identity;
 use crate::finding_arg::resolve_finding_arg;
 use crate::protocol_detect::{Detection, HarnessProtocol, ProtocolBasis};
 use crate::runner::{engine_for, harness_runner_for, HarnessEngine, SandboxModeArg};
+use replay_min::capture::{Capture, Keep};
 use replay_min::HarnessRunner;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -921,11 +922,11 @@ fn run_c_harness_once(
     let stdout = child
         .stdout
         .take()
-        .map(|pipe| replay_min::process::drain(pipe, MAX_CAPTURED_OUTPUT));
+        .map(|pipe| Capture::start(pipe, Keep::Head(MAX_CAPTURED_OUTPUT)));
     let stderr = child
         .stderr
         .take()
-        .map(|pipe| replay_min::process::drain(pipe, MAX_CAPTURED_OUTPUT));
+        .map(|pipe| Capture::start(pipe, Keep::Head(MAX_CAPTURED_OUTPUT)));
     // Written on a thread, so a harness that never reads an input larger than
     // the pipe buffer cannot block the timeout below.
     let writer = bytes.and_then(|bytes| replay_min::process::feed_stdin(&mut child, bytes));
@@ -946,19 +947,17 @@ fn run_c_harness_once(
     if let Some(writer) = writer {
         let _ = replay_min::process::join_bounded(writer, replay_min::process::DRAIN_GRACE);
     }
-    let join = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
-        handle
-            .and_then(|handle| {
-                replay_min::process::join_bounded(handle, replay_min::process::DRAIN_GRACE)
-            })
+    let written = |capture: Option<Capture>| {
+        capture
+            .map(|capture| capture.finish(started + duration).bytes)
             .unwrap_or_default()
     };
     Ok(CRun {
         status,
         timed_out,
         duration,
-        stdout: join(stdout),
-        stderr: join(stderr),
+        stdout: written(stdout),
+        stderr: written(stderr),
         env: env.to_vec(),
         rss_exceeded,
     })

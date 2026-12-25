@@ -324,6 +324,25 @@ fn spawn_capture_blocks_until_the_child_exits() {
     assert!(waits <= 8, "a 400 ms child took {waits} waits");
 }
 
+/// A process that a case leaves behind with its pipes does not hold up the next.
+#[cfg(unix)]
+#[test]
+fn spawn_capture_does_not_wait_for_helpers() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 20 & echo $!; exit 3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let started = std::time::Instant::now();
+    let outcome = spawn_capture(cmd, b"case", Duration::from_secs(60)).expect("child spawns");
+    let took = started.elapsed();
+    let helper = String::from_utf8(outcome.stdout).unwrap();
+    let ended = Command::new("kill").arg(helper.trim()).status().unwrap();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(ended.success(), "the helper was left alone");
+    assert_eq!(outcome.exit_code, Some(3));
+}
+
 /// Finding #1 (stdio deadlock): a child that streams far more than a pipe buffer
 /// to stdout while ignoring a large stdin must NOT deadlock — the concurrent
 /// drain/feed completes in milliseconds and captures the full output. The pre-fix

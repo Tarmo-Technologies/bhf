@@ -4819,6 +4819,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/capture.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/differential.rs",
       "license": "Apache-2.0"
     },

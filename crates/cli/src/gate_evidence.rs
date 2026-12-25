@@ -1773,10 +1773,10 @@ impl<'a> Runner<'a> {
             ),
             None => format!("cannot run {}: {error}", self.replay.harness.display()),
         })?;
-        let report_reader = child
-            .stderr
-            .take()
-            .map(|pipe| replay_min::process::drain(pipe, MAX_REPORT_BYTES));
+        let report_reader = child.stderr.take().map(|pipe| {
+            let keep = replay_min::capture::Keep::Head(MAX_REPORT_BYTES);
+            replay_min::capture::Capture::start(pipe, keep)
+        });
         let limit = RUN_TIMEOUT.min(
             self.replay
                 .deadline
@@ -1790,12 +1790,10 @@ impl<'a> Runner<'a> {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let exited = Instant::now();
         let _ = std::fs::remove_file(&input_path);
-        // A descendant of the harness may still hold the pipe open.
         let report = report_reader
-            .and_then(|reader| {
-                replay_min::process::join_bounded(reader, replay_min::process::DRAIN_GRACE)
-            })
+            .map(|reader| reader.finish(exited).bytes)
             .unwrap_or_default();
         // The shim writes a marker when it first opens its log: no marker, no
         // shim, whatever LD_PRELOAD said.

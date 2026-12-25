@@ -13,8 +13,8 @@ path = "src/lib.rs"
 
 [dependencies]
 ada_parser = { path = "../ada_parser" }
-libc = "0.2"
 regex.workspace = true
+replay_min = { path = "../replay_min" }
 serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
