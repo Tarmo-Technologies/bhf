@@ -188,6 +188,13 @@ impl Pool {
         index
     }
 
+    /// The child that the entry at `index` was picked for does not run.
+    pub(super) fn put_back(&mut self, index: usize) {
+        let standing = &mut self.entries[index].standing;
+        standing.selections = standing.selections.saturating_sub(1);
+        self.weigh(index);
+    }
+
     /// The entry at `index`, one the run started from, was run: what it showed
     /// that was new, how long it took, and which `edges` it hit (a byte for
     /// each, 0 for one it did not) where that is known.
@@ -513,6 +520,20 @@ mod tests {
             counts[pool.pick(&mut rng)] += 1;
         }
         counts
+    }
+
+    /// An entry that was picked for a child that did not run is as it was.
+    #[test]
+    fn a_pick_that_came_to_nothing_does_not_count() {
+        let mut pool = Pool::of_seeds(vec![vec![0], vec![1]], ROOMY, Budget::Executions);
+        let weights = pool.weights.weights.clone();
+        let index = pool.pick(&mut MutationRng::new(1));
+        assert_ne!(pool.weights.weights, weights);
+        pool.put_back(index);
+        assert_eq!(pool.weights.weights, weights);
+        assert_eq!(pool[index].standing.selections, 0);
+        pool.put_back(index);
+        assert_eq!(pool.weights.weights, weights);
     }
 
     /// Over a pool that grows, fills, is picked from and has entries retired,

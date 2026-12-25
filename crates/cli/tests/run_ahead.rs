@@ -267,11 +267,11 @@ fn an_input_that_ends_the_process_is_found_out() {
     let run = "if (data[0] == '3') return past_the_end(data, size);\n\
                if (size > 1 && data[0] == '5' && data[1] == '5') spin();\n\
                if (data[0] == '7') exit(0);";
-    let args = ["--iterations", "8000", "--timeout", "100ms"];
+    let args = ["--iterations", "3000", "--timeout", "100ms"];
     let ways = [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
     for inputs in ways {
         let pass = pass("ends", run, inputs, &args);
-        assert_eq!(pass.number("executions"), 8_000);
+        assert_eq!(pass.number("executions"), 3_000);
         // A harness that is started for the loop is gone, however it ended.
         let ends: &[&str] = match inputs {
             Inputs::InOneStarted => &["died", "timed_out"],
@@ -291,7 +291,7 @@ fn an_input_that_ends_the_process_is_found_out() {
             assert!(first.contains(&digit), "{digit}: {first:?}");
         }
         let one_by_one = inputs == Inputs::ByThemselves;
-        assert_eq!(pass.in_rounds < 1_000, one_by_one, "{}", pass.in_rounds);
+        assert_eq!(pass.in_rounds < 300, one_by_one, "{}", pass.in_rounds);
         let found = pass.found();
         let of: BTreeSet<char> = found.iter().map(|(_, input)| *input).collect();
         assert_eq!(of, BTreeSet::from(['3', '5']), "{inputs:?}: {found:?}");

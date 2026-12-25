@@ -12,8 +12,9 @@
 //! the rest run.
 //!
 //! What an input shows changes what the loop makes next, and the inputs made
-//! ahead know nothing of it. So their number follows what the run finds: as many
-//! as have shown nothing since the last one that did.
+//! ahead know nothing of it. So their number follows what the run finds, as many
+//! as have shown nothing since the last one that did, and once the pool has a new
+//! entry they are dropped for others: the children of a new entry find the most.
 //!
 //! `BHF_RUN_AHEAD=0` turns it off.
 
@@ -112,6 +113,23 @@ impl Ahead {
         } else {
             0
         };
+    }
+
+    /// The pool has a new entry: drop those made at random before it, each of which
+    /// had an entry picked for it that `put_back` is told of. A replacement that
+    /// the comparisons of an entry suggest is made once, so those stay.
+    pub(super) fn begin_anew(&mut self, mut put_back: impl FnMut(usize)) {
+        let bytes = &mut self.bytes;
+        self.made.retain(|made| {
+            let random = matches!(made.making, Some(Making::Edit | Making::Shape));
+            if random {
+                *bytes -= made.bytes.len();
+                if let InputParents::Mutated { base, .. } = made.parents {
+                    put_back(base);
+                }
+            }
+            !random
+        });
     }
 
     /// Another entry has the place in the pool of the one at `index`: what was
@@ -365,6 +383,35 @@ mod tests {
             .flat_map(|word| word.to_ne_bytes())
             .collect();
         assert_eq!(bytes, b"onethree");
+    }
+
+    #[test]
+    fn a_new_entry_is_not_kept_waiting_by_random_children() {
+        let mut ahead = quiet_for(1000);
+        let of = |base| InputParents::Mutated { base, donor: None };
+        for (parents, making, bytes) in [
+            (of(1), Some(Making::Edit), &b"edit"[..]),
+            (of(2), Some(Making::Likely), b"likely"),
+            (of(1), Some(Making::Shape), b"shape"),
+            (InputParents::Generated, Some(Making::Shape), b"another"),
+            (of(4), Some(Making::Unlikely), b"unlikely"),
+            (InputParents::Queued(3), None, b"itself"),
+        ] {
+            ahead.push(Made {
+                parents,
+                making,
+                ..made(bytes)
+            });
+        }
+        let mut put_back = Vec::new();
+        ahead.begin_anew(|base| put_back.push(base));
+        assert_eq!(put_back, [1, 1]);
+        assert_eq!(ahead.bytes, "likelyunlikelyitself".len());
+        let left: Vec<Vec<u8>> = std::iter::from_fn(|| ahead.next())
+            .map(|made| made.bytes)
+            .collect();
+        assert_eq!(left, [&b"likely"[..], b"unlikely", b"itself"]);
+        assert_eq!(ahead.bytes, 0);
     }
 
     #[test]

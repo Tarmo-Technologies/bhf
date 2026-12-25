@@ -8071,6 +8071,7 @@ fn run_builtin_with_progress(
             }
             let entries = pool.len();
             if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
+                ahead.begin_anew(|base| pool.put_back(base));
                 if index < entries {
                     ahead.replaced(index);
                 }
