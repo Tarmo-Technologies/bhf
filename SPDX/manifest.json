@@ -1915,6 +1915,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/resident.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/shared_map.rs",
       "license": "Apache-2.0"
     },

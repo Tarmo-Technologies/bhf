@@ -35,12 +35,15 @@ mod honggfuzz;
 mod libafl;
 mod libfuzzer;
 mod peer_sync;
+mod resident;
 pub(crate) mod shared_map;
 pub(crate) mod typed_spans;
 mod winafl;
 use calibration::{Calibration, StabilitySummary};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
+pub(crate) use resident::process_rss_mb;
+use resident::ResidentSize;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
 
 /// Belt-and-suspenders kernel rails on every fuzz harness spawn.
@@ -5889,73 +5892,6 @@ fn record_rss_limit(work_dir: &Path, id: &str, rss_limit_mb: usize) {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn process_rss_mb(pid: u32) -> Option<usize> {
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    statm_resident_mb(statm.as_bytes())
-}
-
-/// The resident size, in MiB, a `/proc/<pid>/statm` line gives: its second
-/// field, in pages.
-#[cfg(target_os = "linux")]
-fn statm_resident_mb(statm: &[u8]) -> Option<usize> {
-    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let page_size = *PAGE_SIZE.get_or_init(|| {
-        // SAFETY: `sysconf` reads a system constant.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size > 0 {
-            page_size as usize
-        } else {
-            4096
-        }
-    });
-    let resident_pages: usize = std::str::from_utf8(statm)
-        .ok()?
-        .split_ascii_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
-    Some(resident_pages.saturating_mul(page_size) / (1024 * 1024))
-}
-
-/// A process's `/proc/<pid>/statm`, held open: the persistent harness's
-/// resident size is asked for after every input it runs, and each ask is
-/// then one read at the start of the file, with nothing opened or allocated.
-/// procfs writes the file anew for every such read.
-#[cfg(target_os = "linux")]
-struct ResidentSize(fs::File);
-
-#[cfg(target_os = "linux")]
-impl ResidentSize {
-    fn of(pid: u32) -> Option<Self> {
-        fs::File::open(format!("/proc/{pid}/statm")).ok().map(Self)
-    }
-
-    /// The size now, in MiB; `None` once the process is gone, as
-    /// [`process_rss_mb`] gives for it.
-    fn mb(&self) -> Option<usize> {
-        use std::os::unix::fs::FileExt;
-        // Seven numbers of at most twenty digits each.
-        let mut statm = [0u8; 160];
-        let read = self.0.read_at(&mut statm, 0).ok()?;
-        statm_resident_mb(&statm[..read])
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct ResidentSize;
-
-#[cfg(not(target_os = "linux"))]
-impl ResidentSize {
-    fn of(_pid: u32) -> Option<Self> {
-        None
-    }
-
-    fn mb(&self) -> Option<usize> {
-        None
-    }
-}
-
 /// How much of a fork-server event log is read before its disk blocks are
 /// given back. A harness with the event runtime appends to the log for every
 /// execution, megabytes a second at the rate the loop runs one, and the log is
@@ -6073,11 +6009,6 @@ impl TailedLog {
     fn still_at_its_path(_metadata: &fs::Metadata) -> bool {
         false
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn process_rss_mb(_pid: u32) -> Option<usize> {
-    None
 }
 
 /// One-line end-of-run summary for `--print-final-stats` (libFuzzer parity).
@@ -6695,7 +6626,11 @@ fn run_builtin_with_progress(
                             input,
                             TraceInput::ArgvFile,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
+                            TraceLimits::of(
+                                report,
+                                prepared.per_input_timeout,
+                                prepared.rss_limit_mb,
+                            ),
                             prepared.runner.qemu_prefix(),
                         );
                         finding_ids.push(id.0);
@@ -8955,7 +8890,7 @@ impl<'a> ExternalIngest<'a> {
             input,
             self.feed,
             &prepared.extra_env,
-            AFL_REPLAY_TRACE_TIMEOUT,
+            TraceLimits::of(report, AFL_REPLAY_TRACE_TIMEOUT, prepared.rss_limit_mb),
             None,
         );
         self.finding_ids.push(id.0);
@@ -12859,11 +12794,42 @@ pub(crate) fn run_crash_scope(harness: &Path, work_dir: &Path, harness_id: &str)
     corpus::cluster::crash_scope(harness_id, target.as_deref())
 }
 
-/// Bounds on the argument-trace re-run of a new finding: the run's per-input
-/// timeout, but never less than a sanitized harness needs to start and never
-/// more than a single replay is allowed.
-const ARG_TRACE_TIMEOUT_MIN: Duration = Duration::from_secs(5);
-const ARG_TRACE_TIMEOUT_MAX: Duration = Duration::from_secs(30);
+/// The limits of the argument-trace re-run of a new finding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TraceLimits {
+    timeout: Duration,
+    /// 0 for none.
+    rss_limit_mb: usize,
+}
+
+impl TraceLimits {
+    /// The run's per-input timeout, but never less than a sanitized harness
+    /// needs to start and report, and never more than a single replay is
+    /// allowed.
+    const TIMEOUT_MIN: Duration = Duration::from_secs(5);
+    const TIMEOUT_MAX: Duration = Duration::from_secs(30);
+
+    /// For a finding with `report`. The run is held to the memory limit of the
+    /// run that found it, which one that ran past it does again; and one that
+    /// hangs, which it does after its arguments were printed, is given the time
+    /// that confirmed it.
+    fn of(
+        report: &corpus::SanitizerReport,
+        per_input_timeout: Duration,
+        rss_limit_mb: usize,
+    ) -> Self {
+        let timeout = if report.rule_id == HANG_RULE {
+            per_input_timeout.saturating_mul(2).min(Self::TIMEOUT_MAX)
+        } else {
+            per_input_timeout.clamp(Self::TIMEOUT_MIN, Self::TIMEOUT_MAX)
+        };
+        Self {
+            timeout,
+            rss_limit_mb,
+        }
+    }
+}
+
 /// The AFL++ lane has no per-input timeout of its own here.
 const AFL_REPLAY_TRACE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -12899,7 +12865,7 @@ pub(crate) fn trace_arguments(
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
-    timeout: Duration,
+    limits: TraceLimits,
     qemu_prefix: Option<(&Path, &[String])>,
 ) -> (
     corpus::decoded_args::TraceOutcome,
@@ -12944,9 +12910,9 @@ pub(crate) fn trace_arguments(
     ));
     let stderr = match mode {
         TraceInput::ArgvFile => {
-            run_traced_argv(harness, work_dir, input, &env, timeout, qemu_prefix)
+            run_traced_argv(harness, work_dir, input, &env, limits, qemu_prefix)
         }
-        TraceInput::Stdin => run_traced_stdin(harness, work_dir, input, &env, timeout),
+        TraceInput::Stdin => run_traced_stdin(harness, work_dir, input, &env, limits),
     };
     match stderr {
         Ok(stderr) => {
@@ -12978,7 +12944,7 @@ fn run_traced_argv(
     work_dir: &Path,
     input: &[u8],
     env: &[(String, String)],
-    timeout: Duration,
+    limits: TraceLimits,
     qemu_prefix: Option<(&Path, &[String])>,
 ) -> Result<Vec<u8>, String> {
     let dir = work_dir.join("fuzz_inputs");
@@ -12994,10 +12960,10 @@ fn run_traced_argv(
     let output = run_with_timeout(
         harness,
         &path,
-        timeout,
+        limits.timeout,
         env,
         &ensure_harness_scratch(work_dir)?,
-        0,
+        limits.rss_limit_mb,
         qemu_prefix,
         SpawnTweaks::default(),
     );
@@ -13010,7 +12976,7 @@ fn run_traced_stdin(
     work_dir: &Path,
     input: &[u8],
     env: &[(String, String)],
-    timeout: Duration,
+    limits: TraceLimits,
 ) -> Result<Vec<u8>, String> {
     let mut command = std::process::Command::new(harness);
     command
@@ -13029,21 +12995,15 @@ fn run_traced_stdin(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
-    match replay_min::process::wait_exit_within(&mut child, timeout) {
-        Ok(Some(status)) => Ok(collected_child_output(status, stderr_reader).stderr),
-        Ok(None) => {
-            kill_process_group(&mut child);
-            let status = child
-                .wait()
-                .map_err(|error| format!("reap '{}': {error}", harness.display()))?;
-            Ok(collected_child_output(status, stderr_reader).stderr)
-        }
-        Err(error) => {
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            Err(format!("poll '{}': {error}", harness.display()))
-        }
-    }
+    let too_big = |pid| {
+        limits.rss_limit_mb > 0 && process_rss_mb(pid).is_some_and(|rss| rss > limits.rss_limit_mb)
+    };
+    replay_min::process::guard_process_group(&child)
+        .wait_then_kill_unless(&mut child, limits.timeout, too_big)
+        .map_err(|error| format!("poll '{}': {error}", harness.display()))?;
+    Ok(stderr_reader
+        .and_then(join_stderr_drain)
+        .unwrap_or_default())
 }
 
 /// Record the decoded arguments of a new C/C++ finding: re-run its testcase
@@ -13058,17 +13018,16 @@ fn record_finding_arguments(
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
-    per_input_timeout: Duration,
+    limits: TraceLimits,
     qemu_prefix: Option<(&Path, &[String])>,
 ) {
-    let timeout = per_input_timeout.clamp(ARG_TRACE_TIMEOUT_MIN, ARG_TRACE_TIMEOUT_MAX);
     let (outcome, run_report) = trace_arguments(
         harness,
         work_dir,
         input,
         mode,
         extra_env,
-        timeout,
+        limits,
         qemu_prefix,
     );
     let finding_dir = corpus::layout::finding_dir(work_dir, finding_id);
@@ -19969,7 +19928,10 @@ exit 0
             &[42],
             TraceInput::Stdin,
             &[],
-            Duration::from_secs(10),
+            TraceLimits {
+                timeout: Duration::from_secs(10),
+                rss_limit_mb: 0,
+            },
             None,
         );
         let corpus::decoded_args::TraceOutcome::Traced(args) = outcome else {

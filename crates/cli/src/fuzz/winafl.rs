@@ -1386,7 +1386,7 @@ pub(crate) fn ingest(
             input,
             TraceInput::ArgvFile,
             &prepared.extra_env,
-            replay_timeout,
+            TraceLimits::of(&report, replay_timeout, prepared.rss_limit_mb),
             None,
         );
         stamp_discovery(
