@@ -178,7 +178,7 @@ fn main() {
                 );
             }
             "slow-mutator" if capability == "mutator.mutate" => {
-                std::thread::sleep(Duration::from_secs(30));
+                std::thread::sleep(Duration::from_secs(600));
             }
             "failing-setup" if capability == "lifecycle.setup" => {
                 reply(
