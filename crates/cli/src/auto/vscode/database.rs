@@ -4,6 +4,7 @@
 //! each source, and each header no source includes, that no other compile
 //! database of the tree has.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -311,10 +312,12 @@ impl Import {
         }
     }
 
-    /// Where the entries come from, a line each.
+    /// Where the entries come from, a line each, most entries first.
     pub(super) fn read(&self) -> Vec<String> {
-        let origins = self.origins.iter();
+        let mut origins: Vec<(&String, &usize)> = self.origins.iter().collect();
+        origins.sort_by_key(|(_, count)| Reverse(**count));
         origins
+            .into_iter()
             .map(|(origin, count)| {
                 let plural = if *count == 1 { "y" } else { "ies" };
                 format!("read {count} entr{plural} from {origin}")
@@ -672,6 +675,45 @@ mod tests {
         let native = import_on(Platform::Windows, root);
         let from_task = |line: &String| line.contains("(task cl) and ");
         assert!(native.read().iter().any(from_task), "{:?}", native.read());
+    }
+
+    /// The example of `docs/site/windows.md`: its files give what it shows.
+    #[test]
+    fn the_example_for_windows_is_read_as_its_page_says() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/windows.md");
+        let page = std::fs::read_to_string(page).unwrap();
+        let mut sections = page.split("\n## ");
+        let section = sections.find(|section| section.starts_with("VS Code projects"));
+        let blocks = |language: &str| -> Vec<&str> {
+            let blocks = section.unwrap().split("```").skip(1).step_by(2);
+            blocks
+                .filter_map(|block| block.strip_prefix(language)?.strip_prefix('\n'))
+                .collect()
+        };
+        let [properties, tasks] = blocks("json")[..] else {
+            panic!("the example has two files");
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for (file, text) in [
+            (".vscode/c_cpp_properties.json", properties),
+            (".vscode/tasks.json", tasks),
+            ("src/frame.c", "#include \"frame.h\"\n"),
+            ("src/checksum.c", "#include \"frame.h\"\n"),
+            ("wire/defs/frame.h", "#include \"limits_v3.h\"\n"),
+            ("wire/profiles/v3/limits_v3.h", ""),
+        ] {
+            write(root, file, text);
+        }
+        let import = import_on(Platform::Windows, root);
+        let shown = blocks("text").concat();
+        let shown = shown
+            .lines()
+            .map(|line| line.trim_start_matches("bhf auto: "));
+        assert_eq!(import.read(), shown.collect::<Vec<_>>());
+        let arguments = arguments(root, &import, "src/frame.c").unwrap();
+        let flags = "clang -DFRAME_PROFILE=3 -IROOT/wire/defs -IROOT/wire/profiles/v3 -std=gnu11 ";
+        assert!(arguments.starts_with(flags), "{arguments}");
     }
 
     /// The editor starts every folder with settings like these.

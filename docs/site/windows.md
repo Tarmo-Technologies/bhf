@@ -2,7 +2,7 @@
 
 # Running bhf on Windows
 
-bhf runs natively on 64-bit Windows. This page covers installing and running it, the WinAFL engine, Visual Studio solutions, Windows-only (MSVC/Win32) code, and how each language lane behaves on Windows. To fuzz Windows targets from Linux without a Windows host, see the wine cross-fuzzing path in [cross-compilation.md](cross-compilation.md).
+bhf runs natively on 64-bit Windows. This page covers installing and running it, the WinAFL engine, Visual Studio solutions, VS Code projects, Windows-only (MSVC/Win32) code, and how each language lane behaves on Windows. To fuzz Windows targets from Linux without a Windows host, see the wine cross-fuzzing path in [cross-compilation.md](cross-compilation.md).
 
 ## Supported Windows versions
 
@@ -274,6 +274,72 @@ Notes:
 - The import does not run a custom pre-build or code-generation step, so the headers it produces do not exist yet. Run that step first, use `--build-command` (below), or use the CMake probe if the project also ships CMake.
 - bhf compiles the target's sources with its own harness compiler, rather than linking the project's cl-built objects, so findings carry edge coverage.
 - A target whose signature bhf cannot harness is reported as a failed build and skipped; the rest of the solution is still fuzzed.
+
+## VS Code projects (.vscode)
+
+A project that is built from VS Code often has no build description but its `.vscode` folder: the settings of the C/C++ extension, and the tasks that run `cl`. `bhf auto` reads both by default, with no flag, and runs nothing: no task, and not the compiler they name.
+
+Take a library that compiles only with `FRAME_PROFILE` defined and has its headers in `wire\defs` and `wire\profiles\v3`. This is its `.vscode\c_cpp_properties.json`, which IntelliSense works with:
+
+```json
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": ["${workspaceFolder}/src", "${workspaceFolder}/wire/**"],
+            "defines": ["_DEBUG", "UNICODE", "_UNICODE", "FRAME_PROFILE=3"],
+            "compilerPath": "cl.exe",
+            "cStandard": "c11",
+            "intelliSenseMode": "windows-msvc-x64"
+        }
+    ],
+    "version": 4
+}
+```
+
+And this is its `.vscode\tasks.json`, with the build that Ctrl+Shift+B starts:
+
+```json
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "type": "cppbuild",
+            "label": "build frames.dll",
+            "command": "cl.exe",
+            "args": [
+                "/nologo", "/Zi", "/LD", "/DFRAME_PROFILE=3",
+                "/I", "${workspaceFolder}\\wire\\defs",
+                "/I", "${workspaceFolder}\\wire\\profiles\\v3",
+                "/Fe:frames.dll", "src\\*.c",
+                "/link", "ws2_32.lib"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$msCompile"],
+            "group": { "kind": "build", "isDefault": true }
+        }
+    ]
+}
+```
+
+```powershell
+bhf.exe auto C:\src\frames --per-target-time 30
+```
+```text
+bhf auto: read 2 entries from .vscode/tasks.json (task build frames.dll) and .vscode/c_cpp_properties.json (configuration Win32)
+bhf auto: read 1 entry from .vscode/c_cpp_properties.json (configuration Win32)
+```
+
+The harnesses of `src\frame.c` and `src\checksum.c` are built with the macro and the include directories of the task, in the C standard of the settings, and link `ws2_32.lib`. The third entry is for a header that only another header includes, which no task mentions. The entries go to `<work>\auto\vscode\compile_commands.json`, never into the tree.
+
+- **Without tasks** the settings are enough: a source that no task compiles takes the include directories, macros and standard of its folder's settings. `wire/**` gives it the directories its `#include` lines need. The macros the extension writes into every new configuration (`_DEBUG`, `UNICODE`, `_UNICODE`) count only there, as the command of a task shows what the build defines.
+- **One-file programs:** the task VS Code writes for the open file (`cl.exe /Zi /EHsc /nologo /Fe${fileDirname}\${fileBasenameNoExtension}.exe ${file}`) counts for every source below the folder.
+- **Another configuration** than `Win32` (else the last in the file) is chosen with `--vscode-config NAME`, or the config key `vscode-config`. `--no-vscode-import` leaves the files unread.
+- **`cl` options** are given to the harness compiler in its own spelling. Those that only concern the output (`/Zi`, `/LD`, `/Fe:`) are left out. A command line is split as its shell splits it: `cmd.exe` for a `cppbuild` task, PowerShell for a `shell` task whose options name no other. Response files in the tree (`@build\cl.rsp`) are read. The flags of a task that runs MinGW's `gcc` are taken too; the harness is still built with clang or cl.
+- **Libraries** a task links are linked when they are in a `LIB` directory, as `ws2_32.lib` is; the run names the others. A library the project builds itself goes in `AUTO_EXTRA_LDFLAGS` (see [below](#software-that-only-builds-on-windows-msvc--win32)).
+- **Windows SDK:** bhf builds with the SDK of its [environment](#the-visual-studio-environment), the newest one when it sets that up itself. When `windowsSdkVersion` asks for another, the run says so. To build with that one, start bhf in a Command Prompt that `vcvarsall.bat x64 10.0.22621.0` has set up.
+
+A compile database or a Visual Studio solution goes before all of this, and beside a CMake, Make or other build file the settings only add what bhf's reading of that file leaves out. [C and C++: VS Code workspaces](c-cpp.md#vs-code-workspaces) has the rules, every field that is read, workspaces with several folders, and the presets and settings of a CMake project.
 
 ## Software that only builds on Windows (MSVC / Win32)
 

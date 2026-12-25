@@ -208,6 +208,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     WINDOWS_INTEGRATION_SUITES = (
         "auto_msbuild_import",
+        "auto_vscode_import",
         "auto_force_win32",
         "auto_makefile_injection",
         "auto_spaced_paths",

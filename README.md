@@ -11,7 +11,7 @@ bhf is a fuzzer that writes its own harnesses. Point it at a source tree and it 
 ## What bhf does
 
 - **Harnesses.** `bhf auto` discovers candidate functions, ranks them, and generates a typed harness and the stubs it needs for each one.
-- **Build recovery.** bhf takes compiler settings from `compile_commands.json`, the tree's own build system, or a `--build-command` you give it, and supplies missing headers, types and symbols. A target that still does not build is analyzed statically instead.
+- **Build recovery.** bhf takes compiler settings from `compile_commands.json`, the tree's own build system, a Visual Studio solution, the settings and tasks of VS Code, or a `--build-command` you give it, and supplies missing headers, types and symbols. A target that still does not build is analyzed statically instead.
 - **One engine for sixteen languages.** Every language lane feeds bhf's built-in coverage-guided engine. AFL++ (`--engine afl++`) is an optional second engine for C, C++, COBOL, Fortran, Rust and Ada targets, and WinAFL for C and C++ on native Windows.
 - **Bugs that do not crash.** Sink oracles report a fuzz input that reaches a command, a file path, a library load, an SQL query or another dangerous sink with bytes from the input. They run through the Linux runtrace shim in native C, C++, Ada, Rust, Go, COBOL and Fortran harnesses and in the Python, Perl, Ruby, Lua and PHP interpreters; the Java and Node.js drivers check their own sinks. `auto/run.md` and `auto/run.json` say for each target whether its sink oracles ran.
 - **Static analysis.** `bhf static-scan`, or `bhf auto --static`, runs an offline rule set over Ada, C, C++, Rust, Java, Python, Perl, Go, JavaScript/TypeScript, QML and configuration/IaC files, with taint traces and SARIF code flows. A static finding that fuzzing reaches at the same site is marked fuzz-confirmed.
@@ -109,7 +109,7 @@ irm "$Base/bhf-installer.ps1" | iex
 irm "$Base/bhf-daemon-installer.ps1" | iex       # optional: RPC/MCP service
 ```
 
-Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
+Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, VS Code projects, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
 
 ### Docker
 
@@ -292,7 +292,7 @@ bhf auto path/to/src \
   --resume
 ```
 
-Completed targets are skipped and included in the new report; findings and corpora are kept, and interrupted targets start again. bhf reuses a completed result while the build context is unchanged: `compile_commands.json`, GNAT projects (`.gpr`), IDL files, Visual Studio solutions and projects, and the harness options, including project selection, decoder limits, stubbing, engines, passes and sanitizers. A change to the build context retries every target. A changed source file retries only the targets in that file, with or without `--no-discovery-cache`, so edits to documentation or other files keep the results. In a work directory written by a different bhf build, the targets that fuzzed are kept and the rest run again.
+Completed targets are skipped and included in the new report; findings and corpora are kept, and interrupted targets start again. bhf reuses a completed result while the build context is unchanged: `compile_commands.json`, GNAT projects (`.gpr`), IDL files, Visual Studio solutions and projects, the settings of VS Code, and the harness options, including project selection, decoder limits, stubbing, engines, passes and sanitizers. A change to the build context retries every target. A changed source file retries only the targets in that file, with or without `--no-discovery-cache`, so edits to documentation or other files keep the results. In a work directory written by a different bhf build, the targets that fuzzed are kept and the rest run again.
 
 ## Resource Requirements
 

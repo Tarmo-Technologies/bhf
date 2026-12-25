@@ -737,10 +737,10 @@ mod tests {
         assert_eq!(
             import.read(),
             [
+                format!("read 2 entries from .vscode/tasks.json (task open) and {settings}"),
                 // For `pre.h`.
                 format!("read 1 entry from {settings}"),
                 format!("read 1 entry from .vscode/tasks.json (task all) and {settings}"),
-                format!("read 2 entries from .vscode/tasks.json (task open) and {settings}"),
             ]
         );
     }

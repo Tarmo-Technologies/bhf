@@ -178,6 +178,22 @@ fn a_vscode_workspace_is_built_with_its_settings() {
     assert_eq!(snapshot(&workspace.tree()), before, "the tree is only read");
 }
 
+/// Nothing but the settings makes that library compile: both directories are
+/// found by the names of the headers, but no macro is made up that an `#error`
+/// asks for.
+#[test]
+fn the_library_does_not_compile_without_its_settings() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let (stderr, run, _) = Workspace::new().fuzz(&["--no-vscode-import"]);
+    let outcome = &run["targets"][0]["outcome"];
+    assert_eq!(outcome["outcome"], "failed_build", "{stderr}");
+    let error = &outcome["last_errors"][0]["kind"];
+    assert_eq!(error, "config_guard_error", "{outcome}");
+}
+
 /// The same library, described by the task that compiles it and nothing else.
 /// The task names the sources of two directories, takes a macro and an include
 /// directory from a response file, and on Windows starts `cl`.
