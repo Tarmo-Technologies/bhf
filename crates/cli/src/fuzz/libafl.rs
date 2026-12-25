@@ -85,6 +85,8 @@ pub(super) fn run(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String> {
         corpus_new: result.crashes.len(),
         corpus_duplicates: 0,
         corpus_persisted: result.corpus,
+        saved_corpus: None,
+        rng_seed: Some(prepared.rng_seed),
         execution: ExecutionRunSummary {
             harness_protocol: "libafl_process_per_input".to_owned(),
             forkserver: false,

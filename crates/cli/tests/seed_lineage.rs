@@ -360,22 +360,23 @@ fn a_queue_entry_with_no_record_is_a_corpus_root_whatever_its_file_is_named() {
 }
 
 /// With a queue limit of 2 (so a record cap of 4) and ten records on file,
-/// the chain the shared queue's entry needs survives however the file
-/// sorts: in the workers, which read every record before trimming, and in
-/// what the merge writes back.
+/// the chain the shared queue's entries need survives however the file
+/// sorts: in the workers, which read every record before trimming, so that the
+/// finding on one entry has it, and in what the merge writes back, for the
+/// entry that stays in the queue.
 #[test]
 fn a_small_record_cap_keeps_the_chain_the_shared_queue_needs() {
     let temp = scratch("record-cap");
     let root = temp.path();
     let work = root.join("work");
-    // The entry and its seed sort last of the ten.
+    // The entries and their seed sort last of the ten.
     let mut inputs: Vec<Vec<u8>> = (0..10)
         .map(|n| format!("record-{n}").into_bytes())
         .collect();
     inputs.sort_by_key(|input| sha256_hex(input));
-    let (entry, seed) = (inputs[8].clone(), inputs[9].clone());
+    let (stays, entry, seed) = (inputs[7].clone(), inputs[8].clone(), inputs[9].clone());
     let seed_path = root.join("seeds").join("first.bin").display().to_string();
-    let mut lines: Vec<serde_json::Value> = inputs[..8]
+    let mut lines: Vec<serde_json::Value> = inputs[..7]
         .iter()
         .map(|other| serde_json::json!({"sha256": sha256_hex(other), "origin": "generated"}))
         .collect();
@@ -383,8 +384,10 @@ fn a_small_record_cap_keeps_the_chain_the_shared_queue_needs() {
         serde_json::json!({"sha256": sha256_hex(&seed), "origin": "seed",
                                   "source": "user", "path": seed_path}),
     );
-    lines.push(serde_json::json!({"sha256": sha256_hex(&entry), "parent": sha256_hex(&seed)}));
-    write_queue(&work, "H-CAP", &[&entry], &lines);
+    for child in [&stays, &entry] {
+        lines.push(serde_json::json!({"sha256": sha256_hex(child), "parent": sha256_hex(&seed)}));
+    }
+    write_queue(&work, "H-CAP", &[&stays, &entry], &lines);
     let entry_file = root.join("entry.bin");
     std::fs::write(&entry_file, &entry).unwrap();
     write_exact_crash_harness(&work, "H-CAP", &entry_file);
@@ -402,7 +405,7 @@ fn a_small_record_cap_keeps_the_chain_the_shared_queue_needs() {
     assert_eq!(lineage["depth"], 1, "{lineage}");
     let index = lineage_index(&work, "H-CAP");
     assert!(index.len() <= 4, "the merge keeps the cap: {index:?}");
-    for kept in [&entry, &seed] {
+    for kept in [&stays, &seed] {
         assert!(
             index.iter().any(|line| line["sha256"] == sha256_hex(kept)),
             "{index:?}"

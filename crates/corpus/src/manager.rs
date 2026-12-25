@@ -5,7 +5,7 @@ use event_log::{EndEvent, Event, HandlerEvent, MockEvent, RaiseEvent, Testcase, 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The directory beside a harness's corpus queue (`corpus/<harness>/`) that
 /// holds inputs a fuzz pass kept for their coverage but could not re-run in a
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 pub const UNCHECKED_DIR: &str = "unchecked";
 
 /// `corpus/<harness>/unchecked/` under `work_dir` (see [`UNCHECKED_DIR`]).
-pub fn unchecked_dir(work_dir: &std::path::Path, harness_id: &str) -> PathBuf {
+pub fn unchecked_dir(work_dir: &Path, harness_id: &str) -> PathBuf {
     work_dir.join("corpus").join(harness_id).join(UNCHECKED_DIR)
 }
 
@@ -34,6 +34,8 @@ pub struct CorpusManager {
     record_dirs_made: HashSet<String>,
     /// How many inputs [`Self::persist_coverage_corpus`] had no room for.
     left_out: usize,
+    /// See [`Self::with_shared_queue`].
+    shared_queue: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +59,18 @@ impl CorpusManager {
             known_signatures: HashMap::new(),
             record_dirs_made: HashSet::new(),
             left_out: 0,
+            shared_queue: None,
         }
+    }
+
+    /// `queue` is the `corpus/<harness>/queue/` that this corpus is merged
+    /// into, a campaign's when this is one of its workers': an input that is
+    /// there is not written a second time, and what the campaign holds counts
+    /// against the retention limits, so that its workers together do not
+    /// outgrow them by more than each finds.
+    pub fn with_shared_queue(mut self, queue: PathBuf) -> Self {
+        self.shared_queue = Some(queue);
+        self
     }
 
     /// How many inputs [`Self::persist_coverage_corpus`] has not written since
@@ -191,11 +204,10 @@ impl CorpusManager {
             if bytes.is_empty() {
                 continue;
             }
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            let name = content_hex(&hasher.finalize());
-            let path = queue_dir.join(format!("{name}.bin"));
-            if path.exists() {
+            let name = format!("{}.bin", content_hex(&Sha256::digest(bytes)));
+            let path = queue_dir.join(&name);
+            let shared = self.shared_queue.as_ref();
+            if path.exists() || shared.is_some_and(|queue| queue.join(&name).exists()) {
                 continue;
             }
             if !self.reserve(harness_id, 1, &[bytes.len()])? {
@@ -206,6 +218,20 @@ impl CorpusManager {
             written += 1;
         }
         Ok(written)
+    }
+
+    /// Take `input` out of the harness's queue, and out of the one that is
+    /// merged into ([`Self::with_shared_queue`]), if it is in there under the
+    /// name [`Self::persist_coverage_corpus`] gives it.
+    pub fn forget(&self, harness_id: &str, input: &[u8]) {
+        let name = format!("{}.bin", content_hex(&Sha256::digest(input)));
+        let own = self.root.join("corpus").join(harness_id).join("queue");
+        for queue in [Some(&own), self.shared_queue.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = fs::remove_file(queue.join(&name));
+        }
     }
 
     fn reserve(
@@ -219,8 +245,13 @@ impl CorpusManager {
         };
         if !self.usage.contains_key(harness_id) {
             let root = self.root.join("corpus").join(harness_id);
-            self.usage
-                .insert(harness_id.to_owned(), retention_usage(&root)?);
+            let mut usage = retention_usage(&root)?;
+            if let Some(campaign) = self.shared_queue.as_deref().and_then(Path::parent) {
+                let held = retention_usage(campaign)?;
+                usage.queue_entries += held.queue_entries;
+                usage.bytes = usage.bytes.saturating_add(held.bytes);
+            }
+            self.usage.insert(harness_id.to_owned(), usage);
         }
         let usage = self.usage.get_mut(harness_id).expect("inserted above");
         let added_bytes = file_lengths.iter().fold(0_u64, |total, length| {
@@ -237,7 +268,7 @@ impl CorpusManager {
     }
 }
 
-fn retention_usage(root: &std::path::Path) -> Result<RetentionUsage, CorpusError> {
+fn retention_usage(root: &Path) -> Result<RetentionUsage, CorpusError> {
     let mut usage = RetentionUsage::default();
     if !root.exists() {
         return Ok(usage);
@@ -630,6 +661,49 @@ mod tests {
             .record("harness", b"second-event", &swallowed_events(2))
             .unwrap();
         assert_eq!(duplicate[0].class, SignatureClass::Duplicate);
+    }
+
+    /// A worker of a campaign saves what the campaign's queue has not, and
+    /// what is in that counts against its limits.
+    #[test]
+    fn a_worker_adds_to_its_campaigns_queue_and_shares_its_limits() {
+        let (_root_guard, root) = temp_dir("shared-queue");
+        let large = vec![b'2'; 60 * 1024];
+        CorpusManager::new(root.clone())
+            .persist_coverage_corpus("harness", [b"one".as_slice(), &large])
+            .unwrap();
+        let shared = root.join("corpus/harness/queue");
+        let worker = |entries: usize, bytes: usize| {
+            let (guard, tree) = temp_dir("shared-queue-worker");
+            let manager = CorpusManager::new(tree.clone())
+                .with_retention_limits(entries, bytes)
+                .with_shared_queue(shared.clone());
+            (guard, tree.join("corpus/harness/queue"), manager)
+        };
+
+        let (_guard, queue, mut manager) = worker(3, 1 << 20);
+        let written = manager
+            .persist_coverage_corpus("harness", [b"one".as_slice(), b"three", b"four"])
+            .unwrap();
+        assert_eq!((written, manager.left_out()), (1, 1), "room for one more");
+        let files: Vec<_> = fs::read_dir(&queue).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(files[0].path()).unwrap(), b"three");
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 2, "left as it was");
+
+        // An input that turns out to crash is in neither afterwards.
+        manager.forget("harness", b"one");
+        manager.forget("harness", b"three");
+        manager.forget("harness", b"four");
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+
+        // What the campaign holds takes nearly all of these.
+        let (_guard, _, mut manager) = worker(100, 64 * 1024);
+        let written = manager
+            .persist_coverage_corpus("harness", [b"three"])
+            .unwrap();
+        assert_eq!((written, manager.left_out()), (0, 1));
     }
 
     #[test]

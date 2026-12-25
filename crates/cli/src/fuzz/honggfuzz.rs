@@ -343,6 +343,8 @@ fn run_with(prepared: PreparedFuzzRun, honggfuzz: &Path) -> Result<FuzzRunSummar
         corpus_persisted: fs::read_dir(&corpus)
             .map(|entries| entries.count())
             .unwrap_or(0),
+        saved_corpus: None,
+        rng_seed: None,
         execution: ExecutionRunSummary {
             harness_protocol: "honggfuzz_persistent".to_owned(),
             forkserver: false,

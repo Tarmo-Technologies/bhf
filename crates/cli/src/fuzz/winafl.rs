@@ -2416,6 +2416,8 @@ pub(crate) fn run_on_host(
         corpus_new: queue.len(),
         corpus_duplicates: 0,
         corpus_persisted: queue_persisted,
+        saved_corpus: None,
+        rng_seed: None,
         execution: ExecutionRunSummary {
             harness_protocol: "winafl_persistent_file".to_owned(),
             forkserver: false,

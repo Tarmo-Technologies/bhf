@@ -7,12 +7,12 @@
 //! own slice of the corpus + findings; the orchestrator collates
 //! findings across workers and reports an aggregate `MulticoreSummary`.
 //!
-//! The orchestrator seeds every worker from a central
-//! `corpus/<harness>/queue`, gives each worker a private work tree,
-//! then imports newly discovered queue entries back into the central
-//! queue and writes a sync manifest. That is still lighter than an
-//! AFL master/slave protocol, but it gives offline campaigns a real
-//! shared-corpus handoff between worker runs and CI invocations.
+//! Every worker starts from the central `corpus/<harness>/queue` and has a
+//! private work tree, whose own queue gets what it finds; the orchestrator
+//! moves that into the central queue and writes a sync manifest. That is
+//! still lighter than an AFL master/slave protocol, but it gives offline
+//! campaigns a real shared-corpus handoff between worker runs and CI
+//! invocations.
 //!
 //! Tracks issue #292.
 
@@ -28,6 +28,11 @@ use std::time::{Duration, Instant};
 
 /// The campaign directory's live sync directory (#277).
 pub const SYNC_DIR: &str = "sync";
+
+/// The variable that gives each worker the campaign's queue,
+/// `corpus/<harness>/queue` in the campaign's work dir: the builtin engine
+/// starts from it, and leaves what it holds out of the worker's own.
+pub const SHARED_QUEUE_ENV: &str = "BHF_SHARED_CORPUS_DIR";
 
 /// The variable that gives each worker the sync directory.
 pub const SYNC_DIR_ENV: &str = "BHF_SYNC_DIR";
@@ -78,6 +83,12 @@ pub struct MulticoreConfig {
     /// Extra argv passed through to every `bhf fuzz` worker after
     /// the orchestrator-owned worker budget, seed, and harness args.
     pub extra_worker_args: Vec<String>,
+    /// Seed of the workers' mutation RNGs: each gets it with its id mixed in.
+    pub rng_seed: u64,
+    /// Name the shared queue to each worker as seeds
+    /// (`--campaign-seed-file`), for an engine that does not start from
+    /// [`SHARED_QUEUE_ENV`] by itself.
+    pub queue_as_seeds: bool,
     /// Grace period beyond `time_budget` before the orchestrator
     /// SIGKILLs workers that haven't exited. Only enforced when
     /// `time_budget` is non-zero — the worker is supposed to honour
@@ -235,6 +246,9 @@ pub struct MulticoreSummary {
     pub sync_manifest_path: PathBuf,
     pub sync: CorpusSyncReport,
     pub per_worker: Vec<WorkerReport>,
+    /// [`MulticoreConfig::rng_seed`].
+    #[serde(default)]
+    pub rng_seed: u64,
     /// Duplicates earlier campaigns left in the worker trees whose parent
     /// finding has since been removed, dropped before the workers started.
     #[serde(default)]
@@ -252,6 +266,10 @@ pub struct WorkerReport {
     /// Findings the worker recorded during this campaign.
     #[serde(default)]
     pub new_findings: usize,
+    /// Inputs in the worker's own queue when it ended: what it saved for the
+    /// campaign's.
+    #[serde(default)]
+    pub queue_entries: usize,
     pub env_keys: Vec<String>,
     /// The worker was still running at the time limit (plus the kill grace) and
     /// was stopped. Its `exit_code` is `None`, as for a worker killed by a
@@ -310,6 +328,8 @@ struct RunningWorker {
     stdout_log: PathBuf,
     /// Findings already in the worker tree when it started.
     findings_before: usize,
+    /// The worker's own queue.
+    queue: PathBuf,
     child: std::process::Child,
 }
 
@@ -339,6 +359,7 @@ impl RunningWorker {
             worker_id: self.worker_id,
             findings_count,
             new_findings: findings_count.saturating_sub(self.findings_before),
+            queue_entries: files_in(&self.queue).map_or(0, |files| files.len()),
             work_dir: self.work_dir,
             exit_code,
             env_keys: self.env_keys,
@@ -380,11 +401,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         .work_dir
         .join("fuzz_campaigns")
         .join(&config.harness_id);
-    let shared_queue = config
-        .work_dir
-        .join("corpus")
-        .join(&config.harness_id)
-        .join("queue");
+    let shared_queue = queue_dir(&config.work_dir, &config.harness_id);
     std::fs::create_dir_all(&campaign_dir)?;
     std::fs::create_dir_all(&shared_queue)?;
     // The workers' live corpus exchange (#277): each writes the entries it
@@ -395,17 +412,18 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         std::fs::remove_dir_all(&sync_dir)?;
     }
     std::fs::create_dir_all(&sync_dir)?;
-    let shared_seed_files = queue_seed_files(&shared_queue)?;
+    take_in_leftovers(config, &shared_queue)?;
+    let shared_inputs = files_in(&shared_queue)?.len();
     let mut children = RunningWorkers::default();
-    let worker_namespace = sanitize_worker_namespace(&config.harness_id);
     // Namespace per harness so two campaigns sharing one work_dir (e.g.
     // fuzzing two harnesses at once) don't collide on `worker-N` dirs and
     // cross-contaminate each other's corpus/findings.
     let worker_dirs: Vec<PathBuf> = (0..workers)
         .map(|worker_id| {
-            config
-                .work_dir
-                .join(format!("worker-{worker_namespace}-{worker_id}"))
+            config.work_dir.join(format!(
+                "{}{worker_id}",
+                worker_dir_prefix(&config.harness_id)
+            ))
         })
         .collect();
     let dropped_duplicates = merge::drop_orphaned_duplicates(&config.work_dir, &worker_dirs)?;
@@ -414,7 +432,6 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         std::fs::create_dir_all(&worker_dir)?;
         mirror_harness_layout(config, &worker_dir)?;
         let findings_before = count_findings(&worker_dir);
-        copy_shared_queue_to_worker(&shared_queue, &worker_dir, &config.harness_id)?;
         mirror_campaign_records(&config.work_dir, &worker_dir, &config.harness_id)?;
         // A file, not a pipe: nothing drains a pipe while the workers run, so a
         // worker writing more than the pipe buffer would block until killed.
@@ -433,9 +450,9 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
             .arg("--harness")
             .arg(&config.harness_id)
             .arg("--rng-seed")
-            .arg(format!("{}", 0x4756_4655_5a5a_u64 ^ (worker_id as u64)))
+            .arg((config.rng_seed ^ u64::from(worker_id)).to_string())
             .env("BHF_WORKER_ID", worker_id.to_string())
-            .env("BHF_SHARED_CORPUS_DIR", &shared_queue)
+            .env(SHARED_QUEUE_ENV, &shared_queue)
             .env("BHF_CAMPAIGN_DIR", &campaign_dir)
             .env(SYNC_DIR_ENV, &sync_dir)
             .env(SYNC_INTERVAL_ENV, sync_interval().as_millis().to_string())
@@ -462,7 +479,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         // The queue goes as its directory, which stands for every file in
         // it: one argument however many entries it holds, where one per
         // entry outgrows a command line (32,767 characters on Windows).
-        if !shared_seed_files.is_empty() {
+        if config.queue_as_seeds && shared_inputs > 0 {
             cmd.arg("--campaign-seed-file").arg(&shared_queue);
         }
         for arg in &config.extra_worker_args {
@@ -475,6 +492,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
             .map_err(|source| MulticoreError::WorkerSpawn { worker_id, source })?;
         children.0.push(RunningWorker {
             worker_id,
+            queue: queue_dir(&worker_dir, &config.harness_id),
             work_dir: worker_dir,
             env_keys,
             stderr_log,
@@ -549,14 +567,14 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
 
     let total_findings: usize = per_worker.iter().map(|r| r.findings_count).sum();
     let unique_findings = unique_finding_count(&per_worker);
-    let sync = sync_worker_corpora(
-        &config.work_dir,
-        &config.harness_id,
-        &per_worker,
-        shared_seed_files.len(),
-        &shared_queue,
-        config.lineage_record_cap,
-    )?;
+    let trees: Vec<(u32, PathBuf)> = per_worker
+        .iter()
+        .map(|worker| (worker.worker_id, worker.work_dir.clone()))
+        .collect();
+    let sync = CorpusSyncReport {
+        seed_inputs_loaded: shared_inputs,
+        ..merge_worker_corpora(config, &trees, &shared_queue)?
+    };
     let sync_manifest_path = config
         .work_dir
         .join("fuzz_campaigns")
@@ -572,6 +590,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         sync_manifest_path,
         sync,
         per_worker,
+        rng_seed: config.rng_seed,
         dropped_duplicates,
     };
     write_campaign_artifacts(&config.work_dir, &summary)?;
@@ -586,37 +605,42 @@ fn env_for_worker(envs: &[Vec<(String, String)>], worker_id: u32) -> Vec<(String
     }
 }
 
-fn queue_seed_files(shared_queue: &Path) -> Result<Vec<PathBuf>, MulticoreError> {
-    let mut files = Vec::new();
-    if !shared_queue.is_dir() {
-        return Ok(files);
-    }
-    for entry in std::fs::read_dir(shared_queue)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_file() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
+fn queue_dir(work_dir: &Path, harness_id: &str) -> PathBuf {
+    work_dir.join("corpus").join(harness_id).join("queue")
 }
 
-fn copy_shared_queue_to_worker(
-    shared_queue: &Path,
-    worker_dir: &Path,
-    harness_id: &str,
-) -> Result<(), MulticoreError> {
-    if !shared_queue.is_dir() {
-        return Ok(());
-    }
-    let worker_queue = worker_dir.join("corpus").join(harness_id).join("queue");
-    std::fs::create_dir_all(&worker_queue)?;
-    for seed_file in queue_seed_files(shared_queue)? {
-        let Some(name) = seed_file.file_name() else {
+/// What the name of each worker tree of this harness starts with; the
+/// worker's id follows.
+fn worker_dir_prefix(harness_id: &str) -> String {
+    format!("worker-{}-", sanitize_worker_namespace(harness_id))
+}
+
+/// Take in what the worker trees of a campaign that was killed still hold,
+/// however many workers it had. A campaign that ends takes everything out of
+/// them, so what is there was never merged.
+fn take_in_leftovers(config: &MulticoreConfig, shared_queue: &Path) -> Result<(), MulticoreError> {
+    let prefix = worker_dir_prefix(&config.harness_id);
+    let mut left = Vec::new();
+    for entry in std::fs::read_dir(&config.work_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(worker_id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix)?.parse::<u32>().ok())
+        else {
             continue;
         };
-        std::fs::copy(&seed_file, worker_queue.join(name))?;
+        let tree = entry.path();
+        let unchecked = corpus::manager::unchecked_dir(&tree, &config.harness_id);
+        if !files_in(&queue_dir(&tree, &config.harness_id))?.is_empty()
+            || !files_in(&unchecked)?.is_empty()
+        {
+            left.push((worker_id, tree));
+        }
+    }
+    if !left.is_empty() {
+        left.sort();
+        merge_worker_corpora(config, &left, shared_queue)?;
     }
     Ok(())
 }
@@ -657,14 +681,15 @@ fn mirror_campaign_records(
     Ok(())
 }
 
-fn sync_worker_corpora(
-    work_dir: &Path,
-    harness_id: &str,
-    per_worker: &[WorkerReport],
-    seed_inputs_loaded: usize,
+/// Move what the worker trees `workers` (by worker id) hold of the corpus into
+/// the campaign's: each queue into the shared one, what is unchecked into
+/// `unchecked/`, and the lineage of both. The trees keep none of it.
+fn merge_worker_corpora(
+    config: &MulticoreConfig,
+    workers: &[(u32, PathBuf)],
     shared_queue: &Path,
-    lineage_record_cap: usize,
 ) -> Result<CorpusSyncReport, MulticoreError> {
+    let (work_dir, harness_id) = (config.work_dir.as_path(), config.harness_id.as_str());
     std::fs::create_dir_all(shared_queue)?;
     // The inputs met so far, by sha256: the bytes of every queue of the
     // campaign would be the whole corpus in memory, once per worker.
@@ -672,8 +697,8 @@ fn sync_worker_corpora(
     // What the shared queue holds once merged, by sha256: the lineage the
     // merge keeps first.
     let mut queued = Vec::new();
-    for seed_file in queue_seed_files(shared_queue)? {
-        if let Ok(bytes) = std::fs::read(seed_file) {
+    for file in files_in(shared_queue)? {
+        if let Ok(bytes) = std::fs::read(file) {
             let digest = corpus::lineage::digest(&bytes);
             queued.push(digest);
             seen.insert(digest);
@@ -682,41 +707,35 @@ fn sync_worker_corpora(
 
     let mut imported_inputs = 0_usize;
     let mut duplicate_inputs = 0_usize;
-    for worker in per_worker {
-        let worker_queue = worker
-            .work_dir
-            .join("corpus")
-            .join(harness_id)
-            .join("queue");
-        for queue_file in queue_seed_files(&worker_queue)? {
-            let bytes = std::fs::read(&queue_file)?;
-            let digest = corpus::lineage::digest(&bytes);
+    for (worker_id, tree) in workers {
+        let worker_queue = queue_dir(tree, harness_id);
+        for file in files_in(&worker_queue)? {
+            let digest = corpus::lineage::digest(&std::fs::read(&file)?);
             if !seen.insert(digest) {
+                std::fs::remove_file(&file)?;
                 duplicate_inputs += 1;
                 continue;
             }
-            let Some(name) = queue_file.file_name() else {
+            let Some(name) = file.file_name() else {
                 continue;
             };
             let mut destination = shared_queue.join(name);
             if destination.exists() {
-                destination = shared_queue.join(format!(
-                    "worker-{}-{}",
-                    worker.worker_id,
-                    name.to_string_lossy()
-                ));
+                destination =
+                    shared_queue.join(format!("worker-{worker_id}-{}", name.to_string_lossy()));
             }
-            std::fs::write(destination, &bytes)?;
+            move_file(&file, &destination)?;
             queued.push(digest);
             imported_inputs += 1;
         }
+        let _ = std::fs::remove_dir(&worker_queue);
     }
     // What a worker kept unchecked comes back unchecked, not queued; one a
     // worker queued as clean is settled.
     let held = corpus::manager::unchecked_dir(work_dir, harness_id);
     let mut unchecked_inputs = 0_usize;
-    for worker in per_worker {
-        let left = corpus::manager::unchecked_dir(&worker.work_dir, harness_id);
+    for (_, tree) in workers {
+        let left = corpus::manager::unchecked_dir(tree, harness_id);
         for file in files_in(&left)? {
             let bytes = std::fs::read(&file)?;
             let Some(name) = file.file_name() else {
@@ -733,17 +752,11 @@ fn sync_worker_corpora(
         }
         let _ = std::fs::remove_dir(&left);
     }
-    merge_worker_lineage(
-        work_dir,
-        harness_id,
-        per_worker,
-        &queued,
-        lineage_record_cap,
-    );
+    merge_worker_lineage(config, workers, &queued);
 
     Ok(CorpusSyncReport {
-        shared_queue: work_dir.join("corpus").join(harness_id).join("queue"),
-        seed_inputs_loaded,
+        shared_queue: shared_queue.to_path_buf(),
+        seed_inputs_loaded: 0,
         imported_inputs,
         duplicate_inputs,
         unchecked_inputs,
@@ -806,30 +819,29 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Merge each worker's seed lineage (`corpus/<harness>/lineage.jsonl`, see
 /// [`corpus::lineage`]) into the campaign's own, so the queue entries just
 /// imported keep what they descend from. A record the campaign already holds
-/// stays. Every record is read, and at most `cap`, or twice the shared
-/// queue's files when that is more (within the hard cap), are written back,
+/// stays. Every record is read, and at most
+/// [`MulticoreConfig::lineage_record_cap`], or twice the shared queue's files
+/// when that is more (within the hard cap), are written back,
 /// those the shared queue's entries (`queued`, by sha256) need first, as a
 /// pass does with its pool. Best-effort, like the lineage itself: an
 /// unreadable worker index adds nothing, and the merge never fails the
 /// campaign.
 fn merge_worker_lineage(
-    work_dir: &Path,
-    harness_id: &str,
-    per_worker: &[WorkerReport],
+    config: &MulticoreConfig,
+    workers: &[(u32, PathBuf)],
     queued: &[corpus::lineage::Digest],
-    cap: usize,
 ) {
     use corpus::lineage::{index_path, record_cap, LineageIndex, MAX_LINEAGE_RECORDS};
-    // Each worker's queue holds up to the entry limit, so the shared queue,
-    // their union, can hold more than `cap` records cover.
-    let cap = cap.max(record_cap(queued.len()));
-    let path = index_path(work_dir, harness_id);
+    // The workers' queues together can hold more than the entry limit, so the
+    // shared queue, their union, can hold more than the cap covers.
+    let cap = config.lineage_record_cap.max(record_cap(queued.len()));
+    let path = index_path(&config.work_dir, &config.harness_id);
     let Ok(mut index) = LineageIndex::load(&path, MAX_LINEAGE_RECORDS) else {
         return;
     };
     let before = index.len();
-    for worker in per_worker {
-        let worker_index = index_path(&worker.work_dir, harness_id);
+    for (_, tree) in workers {
+        let worker_index = index_path(tree, &config.harness_id);
         if let Ok(records) = LineageIndex::load(&worker_index, MAX_LINEAGE_RECORDS) {
             index.absorb(records);
         }
@@ -1303,6 +1315,7 @@ mod tests {
             stderr_log: dir.path().join("stderr.log"),
             stdout_log: dir.path().join("stdout.log"),
             findings_before: 0,
+            queue: dir.path().join("queue"),
             child,
         }]);
         drop(workers);
@@ -1508,6 +1521,8 @@ mod tests {
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1550,6 +1565,8 @@ mod tests {
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1571,6 +1588,8 @@ mod tests {
             bhf_bin: PathBuf::from("/bin/true"),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1594,6 +1613,8 @@ mod tests {
             bhf_bin: PathBuf::from("/nonexistent/bin/bhf"),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1618,6 +1639,8 @@ mod tests {
             bhf_bin: std::env::current_exe().unwrap(),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1886,6 +1909,8 @@ mod tests {
             bhf_bin: PathBuf::from("/bin/true"),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -1938,6 +1963,8 @@ printf "worker-%s" "$BHF_WORKER_ID" > "$worker_dir/corpus/$harness/queue/worker-
             bhf_bin: script,
             per_worker_env: sanitizer_envs(&[Sanitizer::Asan, Sanitizer::Ubsan]),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2024,6 +2051,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2122,6 +2151,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2147,14 +2178,15 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
     }
 
     /// A worker starts from the campaign's lineage and seed list, so what
-    /// it reseeds from the shared queue keeps its chain and a listed seed
-    /// its source; it is handed the shared queue's entries as campaign
+    /// it takes from the shared queue keeps its chain and a listed seed
+    /// its source. The queue is named to it, not copied; one of an engine that
+    /// does not start from it by itself is handed the entries as campaign
     /// seeds, not as seeds given to `bhf fuzz`, in one argument naming the
     /// queue however many entries it holds. A worker tree whose parent has
     /// neither file loses the copy an earlier campaign left there.
     #[cfg(unix)]
     #[test]
-    fn workers_start_from_the_campaign_lineage_and_take_the_queue_as_campaign_seeds() {
+    fn workers_start_from_the_campaign_lineage_and_its_queue() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().to_path_buf();
         std::fs::create_dir_all(work.join("build").join("H-CPY")).unwrap();
@@ -2180,6 +2212,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             &script,
             "#!/bin/sh\nset -eu\nworker_dir=\"$2\"\n\
              printf '%s\\n' \"$@\" > \"$worker_dir/argv.txt\"\n\
+             printf '%s' \"$BHF_SHARED_CORPUS_DIR\" > \"$worker_dir/queue.txt\"\n\
+             ls \"$worker_dir/corpus/H-CPY\" > \"$worker_dir/held.txt\" || true\n\
              cp \"$worker_dir/corpus/H-CPY/lineage.jsonl\" \"$worker_dir/seen-lineage\" 2>/dev/null || true\n\
              cp \"$worker_dir/auto/seeds.json\" \"$worker_dir/seen-seeds\" 2>/dev/null || true\n",
         );
@@ -2192,12 +2226,28 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 40,
+            queue_as_seeds: true,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
             lineage_record_cap: corpus::lineage::MAX_LINEAGE_RECORDS,
         };
-        run_multicore(&config).expect("run ok");
+        let summary = run_multicore(&config).expect("run ok");
+        assert_eq!(summary.rng_seed, 40);
+        assert_eq!(summary.sync.seed_inputs_loaded, 301);
+        assert_eq!(
+            (summary.sync.imported_inputs, summary.sync.duplicate_inputs),
+            (0, 0)
+        );
+        let queue_arg = queue.display().to_string();
+        let argv_of = |worker: u32| -> Vec<String> {
+            std::fs::read_to_string(work.join(format!("worker-H-CPY-{worker}/argv.txt")))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
         for worker in 0..2 {
             let dir = work.join(format!("worker-H-CPY-{worker}"));
             assert_eq!(
@@ -2208,9 +2258,16 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
                 std::fs::read(dir.join("seen-seeds")).unwrap(),
                 b"{\"seeds\":[]}"
             );
-            let argv = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
-            let argv: Vec<&str> = argv.lines().collect();
-            let queue_arg = queue.display().to_string();
+            assert_eq!(
+                std::fs::read_to_string(dir.join("queue.txt")).unwrap(),
+                queue_arg
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("held.txt")).unwrap(),
+                "lineage.jsonl\n",
+                "the queue is not copied"
+            );
+            let argv = argv_of(worker);
             assert!(
                 argv.windows(2)
                     .any(|pair| pair[0] == "--campaign-seed-file" && pair[1] == queue_arg),
@@ -2218,22 +2275,154 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             );
             assert_eq!(
                 argv.iter()
-                    .filter(|arg| **arg == "--campaign-seed-file")
+                    .filter(|arg| *arg == "--campaign-seed-file")
                     .count(),
                 1,
                 "{argv:?}"
             );
-            assert!(!argv.contains(&"--seed-file"), "{argv:?}");
+            assert!(!argv.iter().any(|arg| arg == "--seed-file"), "{argv:?}");
+            let seed = (40 ^ worker).to_string();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--rng-seed" && pair[1] == seed),
+                "{argv:?}"
+            );
         }
 
         // The parent drops both: the workers lose their copies.
         std::fs::remove_file(&lineage).unwrap();
         std::fs::remove_file(work.join("auto/seeds.json")).unwrap();
         config.workers = WorkerCount::Fixed(1);
+        config.queue_as_seeds = false;
         run_multicore(&config).expect("run ok");
         let dir = work.join("worker-H-CPY-0");
+        assert!(!argv_of(0).iter().any(|arg| arg == "--campaign-seed-file"));
         assert!(!dir.join("corpus/H-CPY/lineage.jsonl").exists());
         assert!(!dir.join("auto/seeds.json").exists());
+    }
+
+    /// The names of the files in `dir`, sorted.
+    #[cfg(unix)]
+    fn names(dir: &Path) -> Vec<String> {
+        super::files_in(dir)
+            .unwrap()
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Each worker of this harness saves `found-<id>` once it has listed what
+    /// it was handed unchecked.
+    #[cfg(unix)]
+    fn one_find_each(work: &Path, harness: &str, workers: u32) -> MulticoreConfig {
+        std::fs::create_dir_all(work.join("build").join(harness)).unwrap();
+        let script = work.join("fake-bhf.sh");
+        executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nset -eu\ncd \"$2\"\nmkdir -p corpus/{harness}/queue\n\
+                 ls corpus/{harness}/unchecked > handed.txt 2>/dev/null || true\n\
+                 printf 'found-%s' \"$BHF_WORKER_ID\" > corpus/{harness}/queue/found-$BHF_WORKER_ID.bin\n"
+            ),
+        );
+        MulticoreConfig {
+            work_dir: work.to_path_buf(),
+            harness_id: harness.to_owned(),
+            workers: WorkerCount::Fixed(workers),
+            per_worker_iterations: Some(1),
+            time_budget: Duration::ZERO,
+            bhf_bin: script,
+            per_worker_env: Vec::new(),
+            extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
+            kill_grace: None,
+            harness_dirs: Vec::new(),
+            harness_executable: None,
+            lineage_record_cap: corpus::lineage::MAX_LINEAGE_RECORDS,
+        }
+    }
+
+    /// The workers' trees outlive a campaign, but what they found does not
+    /// stay in them: an input taken out of the campaign's queue since
+    /// (`bhf corpus minimize`) used to come back with the next campaign.
+    #[cfg(unix)]
+    #[test]
+    fn a_campaign_leaves_no_input_in_its_workers_trees() {
+        let (_work_guard, work) = tempdir("pruned");
+        let config = one_find_each(&work, "H-PRUNED", 2);
+        let queue = work.join("corpus/H-PRUNED/queue");
+        let summary = run_multicore(&config).expect("run ok");
+        assert_eq!(names(&queue), ["found-0.bin", "found-1.bin"]);
+        for worker in &summary.per_worker {
+            assert_eq!(worker.queue_entries, 1, "{worker:?}");
+            assert!(!worker.work_dir.join("corpus/H-PRUNED/queue").exists());
+        }
+
+        std::fs::remove_file(queue.join("found-1.bin")).unwrap();
+        let one = MulticoreConfig {
+            workers: WorkerCount::Fixed(1),
+            ..config
+        };
+        let summary = run_multicore(&one).expect("run ok");
+        assert_eq!(names(&queue), ["found-0.bin"]);
+        assert_eq!(
+            (summary.sync.imported_inputs, summary.sync.duplicate_inputs),
+            (0, 1)
+        );
+    }
+
+    /// What the workers of a campaign that was killed had found is taken in by
+    /// the next one, before its workers start and however few they are: their
+    /// queues, with the lineage, and what they had not checked. Another
+    /// harness's worker trees are left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_campaign_takes_in_what_a_killed_one_left() {
+        use corpus::lineage::{digest, index_path, Entry, LineageIndex, Origin};
+
+        let (_work_guard, work) = tempdir("killed");
+        let config = one_find_each(&work, "H-LEFT", 1);
+        let write = |tree: &str, dir: &str, name: &str| {
+            let dir = work.join(tree).join("corpus").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.bin")), name).unwrap();
+        };
+        write("worker-H-LEFT-0", "H-LEFT/queue", "from-0");
+        write("worker-H-LEFT-3", "H-LEFT/queue", "from-3");
+        write("worker-H-LEFT-3", "H-LEFT/unchecked", "held-3");
+        write("worker-H-LEFT-1-0", "H-LEFT-1/queue", "of-another");
+        let mut index = LineageIndex::new();
+        index.insert(digest(b"from-3"), Entry::Root(Origin::Generated));
+        index
+            .save(
+                &index_path(&work.join("worker-H-LEFT-3"), "H-LEFT"),
+                &[],
+                16,
+            )
+            .unwrap();
+
+        let summary = run_multicore(&config).expect("run ok");
+        assert_eq!(
+            names(&work.join("corpus/H-LEFT/queue")),
+            ["found-0.bin", "from-0.bin", "from-3.bin"]
+        );
+        assert_eq!(summary.sync.seed_inputs_loaded, 2, "there from the start");
+        assert_eq!(summary.sync.imported_inputs, 1);
+        assert_eq!(
+            std::fs::read_to_string(work.join("worker-H-LEFT-0/handed.txt")).unwrap(),
+            "held-3.bin\n",
+            "a worker of this campaign checks it"
+        );
+        let index = LineageIndex::load(&index_path(&work, "H-LEFT"), 16).unwrap();
+        assert_eq!(
+            index.get(&digest(b"from-3")),
+            Some(&Entry::Root(Origin::Generated))
+        );
+        assert_eq!(
+            names(&work.join("worker-H-LEFT-1-0/corpus/H-LEFT-1/queue")),
+            ["of-another.bin"]
+        );
     }
 
     /// The merge writes no more records than a pass may keep, and the ones
@@ -2291,6 +2480,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2355,6 +2546,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2413,6 +2606,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2449,6 +2644,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: vec![PathBuf::from("harnesses/H-AUTO")],
             harness_executable: Some(PathBuf::from("harnesses/H-AUTO/main")),
@@ -2486,6 +2683,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: vec![PathBuf::from("harnesses/H-REBUILT")],
             harness_executable: Some(PathBuf::from("harnesses/H-REBUILT/main")),
@@ -2523,6 +2722,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: lookup_worker(work, id),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: vec![
                 Path::new("build").join(id),
@@ -2635,6 +2836,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: std::env::current_exe().unwrap(),
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: vec![PathBuf::from("build/../../outside")],
             harness_executable: None,
@@ -2712,6 +2915,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2747,6 +2952,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: None,
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2789,6 +2996,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: Some(Duration::from_secs(2)),
             harness_dirs: Vec::new(),
             harness_executable: None,
@@ -2821,6 +3030,8 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
+            rng_seed: 1,
+            queue_as_seeds: false,
             kill_grace: Some(Duration::from_millis(300)),
             harness_dirs: Vec::new(),
             harness_executable: None,

@@ -399,6 +399,8 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         corpus_persisted: fs::read_dir(&dirs.corpus)
             .map(|entries| entries.count())
             .unwrap_or(0),
+        saved_corpus: None,
+        rng_seed: Some(prepared.rng_seed),
         execution: ExecutionRunSummary {
             harness_protocol: "libfuzzer_in_process".to_owned(),
             forkserver: false,

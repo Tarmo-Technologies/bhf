@@ -388,3 +388,71 @@ pub fn covered_lines(path: &Path) -> std::collections::BTreeSet<String> {
         .map(str::to_owned)
         .collect()
 }
+
+/// A target for [`build_driver_harness`] that a run gets into byte by byte:
+/// each further one of `path` is a new edge, and `path!` an overflow.
+pub const PATH_TARGET: &str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static volatile unsigned reached;
+int bhf_run_one(const uint8_t *data, size_t size) {
+    if (size > 0 && data[0] == 'p') { reached = 1;
+        if (size > 1 && data[1] == 'a') { reached = 2;
+            if (size > 2 && data[2] == 't') { reached = 3;
+                if (size > 3 && data[3] == 'h') { reached = 4;
+                    if (size > 4 && data[4] == '!') {
+                        volatile char *heap = malloc(4);
+                        heap[size] = 1;
+                        free((void *)heap);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+"#;
+
+/// Build the C file `target`, which defines `bhf_run_one`, with bhf's driver,
+/// ASan and coverage as the harness `id` of `work`. False when there is no
+/// clang.
+pub fn build_driver_harness(work: &Path, id: &str, target: &str) -> bool {
+    let present = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !require_tool(present, "clang") {
+        eprintln!("skipping: clang unavailable");
+        return false;
+    }
+    let dir = work.join("harnesses").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("target.c"), target).unwrap();
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
+    let built = Command::new("clang")
+        .current_dir(&dir)
+        .args(["-O1", "-g", "-fsanitize=address"])
+        .arg("-fsanitize-coverage=trace-pc-guard,trace-cmp")
+        .args(["-o", "main", "target.c"])
+        .arg(&driver)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    true
+}
+
+/// The inputs in the saved queue of harness `id` in `work`, sorted.
+pub fn saved_queue(work: &Path, id: &str) -> Vec<Vec<u8>> {
+    let mut inputs: Vec<Vec<u8>> = fs::read_dir(work.join("corpus").join(id).join("queue"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| fs::read(entry.path()).unwrap())
+        .collect();
+    inputs.sort();
+    inputs
+}

@@ -145,6 +145,7 @@ const UNSUPPORTED_FLAGS: &[&str] = &[
     "--runtime-oracles",
     "--structured-inputs",
     "--print-final-stats",
+    "--no-saved-corpus",
     "--collector",
     "--collector-window-ms",
     "--protocol-profile",
@@ -2560,7 +2561,7 @@ fn run_inner(mut args: FuzzArgs) -> Result<TransportFuzzSummary, i32> {
         input_contract,
         firmware_identity,
         cycle_counter,
-        rng_seed: args.rng_seed,
+        rng_seed: args.rng_seed.unwrap_or(crate::fuzz::FIRST_RNG_SEED),
         stop_after_findings: args.stop_after_findings,
         mode: args.mode,
         dictionary,
@@ -2691,8 +2692,9 @@ fn load_seeds(args: &FuzzArgs, grammar: Option<&Grammar>) -> Result<Vec<Vec<u8>>
         seeds.push(bytes);
     }
     if seeds.is_empty() {
+        let seed = args.rng_seed.unwrap_or(crate::fuzz::FIRST_RNG_SEED);
         let derived =
-            grammar.and_then(|grammar| grammar.generate(cap, &mut MutationRng::new(args.rng_seed)));
+            grammar.and_then(|grammar| grammar.generate(cap, &mut MutationRng::new(seed)));
         seeds.push(derived.unwrap_or_else(|| truncate(DEFAULT_SEED.to_vec(), cap)));
     }
     Ok(seeds)

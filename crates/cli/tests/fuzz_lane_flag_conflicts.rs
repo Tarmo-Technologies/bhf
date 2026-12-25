@@ -39,6 +39,7 @@ const HOST_ONLY: &[(&str, &[&str])] = &[
     ("--runtime-oracles", &["--runtime-oracles", "auto"]),
     ("--structured-inputs", &["--structured-inputs", "json"]),
     ("--print-final-stats", &["--print-final-stats"]),
+    ("--no-saved-corpus", &["--no-saved-corpus"]),
     ("--collector", &["--collector", "auto"]),
     ("--collector-window-ms", &["--collector-window-ms", "10"]),
 ];

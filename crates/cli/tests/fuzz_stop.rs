@@ -14,68 +14,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod support;
+use support::{build_driver_harness, saved_queue as queue, PATH_TARGET};
 
 #[path = "../src/test_support.rs"]
 mod test_support;
 use test_support::TestDir;
-
-/// Each further byte of `path` is a new edge, and "path!" an overflow.
-const TARGET: &str = r#"#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-static volatile unsigned reached;
-int bhf_run_one(const uint8_t *data, size_t size) {
-    if (size > 0 && data[0] == 'p') { reached = 1;
-        if (size > 1 && data[1] == 'a') { reached = 2;
-            if (size > 2 && data[2] == 't') { reached = 3;
-                if (size > 3 && data[3] == 'h') { reached = 4;
-                    if (size > 4 && data[4] == '!') {
-                        volatile char *heap = malloc(4);
-                        heap[size] = 1;
-                        free((void *)heap);
-                    }
-                }
-            }
-        }
-    }
-    return 0;
-}
-"#;
-
-fn build_harness(work: &Path, id: &str) -> bool {
-    let present = Command::new("clang")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !support::require_tool(present, "clang") {
-        eprintln!("skipping: clang unavailable");
-        return false;
-    }
-    let dir = work.join("harnesses").join(id);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("target.c"), TARGET).unwrap();
-    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
-    let built = Command::new("clang")
-        .current_dir(&dir)
-        .args([
-            "-O1",
-            "-g",
-            "-fsanitize=address",
-            "-fsanitize-coverage=trace-pc-guard,trace-cmp",
-            "-o",
-            "main",
-            "target.c",
-        ])
-        .arg(&driver)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    true
-}
 
 fn start(work: &Path, id: &str, more: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_bhf"))
@@ -88,17 +31,6 @@ fn start(work: &Path, id: &str, more: &[&str]) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
-}
-
-fn queue(work: &Path, id: &str) -> Vec<Vec<u8>> {
-    let mut inputs: Vec<Vec<u8>> = fs::read_dir(work.join("corpus").join(id).join("queue"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| fs::read(entry.path()).unwrap())
-        .collect();
-    inputs.sort();
-    inputs
 }
 
 fn has_path(queue: &[Vec<u8>]) -> bool {
@@ -151,7 +83,7 @@ fn processes_of(work: &Path) -> Vec<i32> {
 fn a_run_that_is_told_to_stop_saves_what_it_found() {
     let root = TestDir::new("fuzz-stop");
     let work = root.join("work");
-    if !build_harness(&work, "H-STOP") {
+    if !build_driver_harness(&work, "H-STOP", PATH_TARGET) {
         return;
     }
     let child = start(&work, "H-STOP", &[]);
@@ -187,7 +119,7 @@ fn a_run_that_is_told_to_stop_saves_what_it_found() {
 fn a_killed_run_leaves_the_inputs_it_had_checked() {
     let root = TestDir::new("fuzz-killed");
     let work = root.join("work");
-    if !build_harness(&work, "H-KILLED") {
+    if !build_driver_harness(&work, "H-KILLED", PATH_TARGET) {
         return;
     }
     let mut child = start(&work, "H-KILLED", &[]);
@@ -210,7 +142,7 @@ fn a_killed_run_leaves_the_inputs_it_had_checked() {
 fn a_campaign_that_is_told_to_stop_merges_what_its_workers_found() {
     let root = TestDir::new("fuzz-stop-workers");
     let work = root.join("work");
-    if !build_harness(&work, "H-MANY") {
+    if !build_driver_harness(&work, "H-MANY", PATH_TARGET) {
         return;
     }
     let child = start(&work, "H-MANY", &["--workers", "2"]);
@@ -239,7 +171,7 @@ fn a_campaign_that_is_told_to_stop_merges_what_its_workers_found() {
 fn the_workers_of_a_killed_campaign_stop() {
     let root = TestDir::new("fuzz-killed-workers");
     let work = root.join("work");
-    if !build_harness(&work, "H-GONE") {
+    if !build_driver_harness(&work, "H-GONE", PATH_TARGET) {
         return;
     }
     let mut child = start(&work, "H-GONE", &["--workers", "2"]);
@@ -255,4 +187,24 @@ fn the_workers_of_a_killed_campaign_stop() {
     for worker in &workers {
         assert!(worker.join("fuzz_runs/H-GONE-latest.json").is_file());
     }
+
+    // Which takes it in, and its workers start from it.
+    assert!(!has_path(&queue(&work, "H-GONE")));
+    let next = start(
+        &work,
+        "H-GONE",
+        &[
+            "--workers",
+            "2",
+            "--iterations",
+            "1000",
+            "--no-saved-corpus",
+        ],
+    );
+    let output = next.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let taken_in = summary["sync"]["seed_inputs_loaded"].as_u64().unwrap();
+    assert!(taken_in >= 4, "p, pa, pat and path: {summary}");
+    assert!(has_path(&queue(&work, "H-GONE")), "{summary}");
 }

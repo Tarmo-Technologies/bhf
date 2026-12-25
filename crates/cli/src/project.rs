@@ -710,13 +710,14 @@ fn plan_to_fuzz_args(
         seed_inputs: Vec::new(),
         seed_files,
         campaign_seed_files: Vec::new(),
+        no_saved_corpus: false,
         qemu_user: None,
         qemu_args: Vec::new(),
         seed_bytes: Vec::new(),
         seeds_layout_prefixed: false,
         sanitizers: Vec::new(),
         symbolic_seed_sources: Vec::new(),
-        rng_seed: 0x4756_4655_5a5a,
+        rng_seed: None,
         // A manifest `sandbox = true` opts into the best available sandbox;
         // unset / `false` runs direct (`None`), not clap's `Auto`, so an
         // explicit opt-out is honored.

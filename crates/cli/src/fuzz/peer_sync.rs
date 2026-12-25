@@ -141,6 +141,12 @@ impl PeerSync {
         }
     }
 
+    /// The peers have `input` from elsewhere: it is neither written for them
+    /// nor taken from one of them.
+    pub(crate) fn knows(&mut self, input: &[u8]) {
+        self.known.insert(hash(input));
+    }
+
     /// When the interval has passed: queue the peers' entries not seen yet,
     /// and export what was [shared](Self::share) that no peer has.
     pub(crate) fn tick(&mut self) {
@@ -255,7 +261,8 @@ mod tests {
     }
 
     /// A new pool entry of one worker reaches the other at its next sync,
-    /// and is logged there; the seeds both started from are not exported.
+    /// and is logged there; the seeds and the saved inputs both started from
+    /// are not exported.
     #[test]
     fn a_new_entry_of_one_worker_is_imported_by_the_other() {
         let dir = crate::test_support::TestDir::new("peer-sync");
@@ -280,7 +287,8 @@ mod tests {
             seeds.iter().copied(),
             64,
         );
-        sync(&mut a, &[b"seed", b"found-by-a"]);
+        a.knows(b"saved");
+        sync(&mut a, &[b"seed", b"saved", b"found-by-a"]);
         assert_eq!(
             names(&root.join("worker-0")),
             [format!("{}.bin", hash(b"found-by-a"))]

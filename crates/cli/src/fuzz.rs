@@ -50,7 +50,7 @@ use fork_server::{ForkOutcome, ForkServer, ServerPlan};
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
-use saved_queue::SavedQueue;
+use saved_queue::{EarlierInputs, SavedCorpusSummary, SavedQueue};
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
 
 /// Belt-and-suspenders kernel rails on every fuzz harness spawn.
@@ -363,8 +363,9 @@ pub struct FuzzArgs {
     #[arg(long, value_parser = parse_worker_count)]
     pub workers: Option<FuzzWorkerCount>,
 
-    /// Most harness executions. Default 256 when `--time` is not given; with
-    /// `--time` and no `--iterations`, only the time budget ends the run.
+    /// Most harness executions, those of saved inputs included. Default 256
+    /// when `--time` is not given; with `--time` and no `--iterations`, only
+    /// the time budget ends the run.
     #[arg(long)]
     pub iterations: Option<usize>,
 
@@ -487,6 +488,12 @@ pub struct FuzzArgs {
     #[arg(long = "campaign-seed-file", hide = true)]
     pub campaign_seed_files: Vec<PathBuf>,
 
+    /// Start from the seeds alone. Without this, the builtin engine also runs
+    /// what earlier runs saved in `corpus/<harness>/queue/` and goes on from
+    /// there. The queue stays, and gets what this run finds.
+    #[arg(long = "no-saved-corpus")]
+    pub no_saved_corpus: bool,
+
     /// qemu-user executable to run a cross-built harness under. Default: the
     /// emulator recorded beside the harness (`bhf_runner.json`, written by a
     /// cross build); a harness built for another architecture with neither is
@@ -538,9 +545,11 @@ pub struct FuzzArgs {
     #[arg(long = "symbolic-seed-source")]
     pub symbolic_seed_sources: Vec<PathBuf>,
 
-    /// Seed of the builtin engine's mutation RNG, so a run repeats exactly.
-    #[arg(long, default_value_t = 0x4756_4655_5a5a)]
-    pub rng_seed: u64,
+    /// Seed of the mutation RNG, so that a run can be repeated. Without it the
+    /// first run in a work dir always has the same one, and each later run
+    /// another: the summary's `rng_seed`.
+    #[arg(long)]
+    pub rng_seed: Option<u64>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
     /// runs without one when neither works on this host.
@@ -761,6 +770,34 @@ impl FuzzArgs {
 }
 
 const DEFAULT_ITERATIONS: usize = 256;
+
+/// The `--rng-seed` of the first run in a work dir that is given none.
+pub(crate) const FIRST_RNG_SEED: u64 = 0x4756_4655_5a5a;
+
+/// The `--rng-seed` of a run that is given none, after the one whose summary is
+/// `last_summary`: another one than that had, which follows from it, so that a
+/// run that starts from the same corpus as the last does not make the same
+/// inputs. It fits in 48 bits, which every reader of JSON holds exactly.
+fn next_rng_seed(last_summary: &Path) -> u64 {
+    let Ok(last) = fs::read(last_summary) else {
+        return FIRST_RNG_SEED;
+    };
+    let last_seed = serde_json::from_slice::<serde_json::Value>(&last)
+        .ok()
+        .and_then(|summary| summary["rng_seed"].as_u64())
+        // A run of an engine that takes none, or of an older bhf.
+        .unwrap_or_else(|| crash_input_key(&last));
+    MutationRng::new(last_seed).next_u64() >> 16
+}
+
+/// The seed of a campaign, from which each of its workers has its own.
+fn campaign_rng_seed(args: &FuzzArgs) -> u64 {
+    args.rng_seed.unwrap_or_else(|| {
+        let last = format!("fuzz_campaigns/{}-latest.json", args.harness);
+        next_rng_seed(&args.work_dir.join(last))
+    })
+}
+
 const PORTFOLIO_FEEDBACK_FILE: &str = "portfolio-feedback.json";
 
 /// Default maximum generated input length, matching the built-in mutator's
@@ -1196,6 +1233,15 @@ pub(crate) struct FuzzRunSummary {
     /// neutral coverage measurement / `corpus minimize` instead of lost on exit.
     #[serde(default)]
     pub(crate) corpus_persisted: usize,
+    /// What the run started from of what earlier ones saved in that queue; not
+    /// counted in `corpus_new`. Omitted when there was nothing, for the other
+    /// engines, and for a campaign, each of whose workers says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_corpus: Option<SavedCorpusSummary>,
+    /// The run's `--rng-seed`, given or not. Omitted for an engine that takes
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rng_seed: Option<u64>,
     pub(crate) execution: ExecutionRunSummary,
     pub(crate) cmplog: CmpLogRunSummary,
     pub(crate) sanitizers: SanitizerRunSummary,
@@ -1669,6 +1715,10 @@ struct PreparedFuzzRun {
     /// sha256 (and path, for a file) of each seed this `bhf fuzz` was given
     /// (`--seed-input`, `--seed-file`), which its lineage names as user seeds.
     operator_seeds: Vec<(corpus::lineage::Digest, Option<String>)>,
+    /// What earlier runs saved, for the builtin engine to start from.
+    earlier_inputs: EarlierInputs,
+    /// The campaign's queue, when this is one of its workers.
+    shared_queue: Option<PathBuf>,
     iterations: usize,
     time: Option<Duration>,
     /// Stop the in-process loop once this many distinct findings are emitted
@@ -1915,6 +1965,10 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         bhfeprintln!("{error}");
         return 2;
     }
+    if let Some(error) = saved_corpus_conflict(&args) {
+        bhfeprintln!("{error}");
+        return 2;
+    }
     // A `--frame` profile the loop cannot apply fails here, once, before a
     // harness or worker starts.
     if let Err(error) = load_frame_for_run(args.frame_file.as_deref()) {
@@ -2011,6 +2065,14 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         prepared.per_input_timeout,
     );
 
+    if !quiet && prepared.earlier_inputs.len() > 0 {
+        bhfeprintln!(
+            "bhf fuzz: starting from the {} input(s) that earlier runs saved in \
+             corpus/{}/queue (--no-saved-corpus leaves them out)",
+            prepared.earlier_inputs.len(),
+            prepared.harness_id
+        );
+    }
     let progress_lines = (!quiet).then(ProgressLines::new);
     let print_progress = |tick: &FuzzTick| {
         if let Some(line) = progress_lines.as_ref().and_then(|lines| lines.line(tick)) {
@@ -2543,6 +2605,7 @@ pub(crate) fn run_one_target_programmatic_with_runner(
         seed_inputs: Vec::new(),
         seed_files: Vec::new(),
         campaign_seed_files: Vec::new(),
+        no_saved_corpus: false,
         qemu_user: None,
         qemu_args: Vec::new(),
         seed_bytes: seeds,
@@ -2552,7 +2615,7 @@ pub(crate) fn run_one_target_programmatic_with_runner(
             .map(|s| sanitizer_name(*s).to_owned())
             .collect(),
         symbolic_seed_sources: Vec::new(),
-        rng_seed: 0x4756_4655_5a5a,
+        rng_seed: None,
         sandbox: crate::runner::SandboxModeArg::Auto,
         mode,
         sandbox_tool: None,
@@ -2632,7 +2695,8 @@ pub(crate) struct CampaignWorkerRun {
     pub(crate) elapsed_secs: f64,
     /// Findings the worker recorded (merged into the parent's).
     pub(crate) findings: usize,
-    /// Entries of the worker's own queue when it finished.
+    /// Entries of the worker's own queue when it finished: what it saved for
+    /// the target's.
     pub(crate) queue_entries: usize,
     /// Entries of the other workers it ran as they found them (#277).
     pub(crate) peer_imports: usize,
@@ -2702,6 +2766,8 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         bhf_bin,
         per_worker_env: Vec::new(),
         extra_worker_args: worker_args(&args),
+        rng_seed: campaign_rng_seed(&args),
+        queue_as_seeds: args.engine != FuzzEngine::Builtin,
         kill_grace: Some(campaign_kill_grace(args.timeout)),
         harness_dirs,
         harness_executable,
@@ -2728,11 +2794,6 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         })
         .collect();
-    let queue_of = |dir: &Path| {
-        fs::read_dir(dir.join("corpus").join(&args.harness).join("queue"))
-            .map(|entries| entries.flatten().count())
-            .unwrap_or(0)
-    };
     let per_worker: Vec<CampaignWorkerRun> = campaign
         .per_worker
         .iter()
@@ -2747,7 +2808,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.0),
             findings: worker.new_findings,
-            queue_entries: queue_of(&worker.work_dir),
+            queue_entries: worker.queue_entries,
             peer_imports: fs::read_to_string(worker.work_dir.join(peer_sync::IMPORT_LOG))
                 .map(|log| log.lines().count())
                 .unwrap_or(0),
@@ -2787,7 +2848,9 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         .as_ref()
         .map(|merge| merge.merged.clone())
         .unwrap_or_default();
-    let queue_entries = queue_of(&work_dir);
+    let queue_entries = fs::read_dir(&campaign.sync.shared_queue)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
     // The workers' trees hold nothing the merge did not bring back once it
     // merged every finding; the next pass makes them again.
     if merge.as_ref().is_some_and(|merge| merge.failed == 0) {
@@ -2831,6 +2894,8 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             .map(|summary| summary_usize(summary.as_ref(), "/corpus_duplicates"))
             .sum(),
         corpus_persisted: queue_entries,
+        saved_corpus: None,
+        rng_seed: Some(campaign.rng_seed),
         execution: ExecutionRunSummary {
             harness_protocol: text("/execution/harness_protocol", "unknown"),
             forkserver: flag("/execution/forkserver"),
@@ -3262,6 +3327,7 @@ fn afl_programmatic_args(
         seed_inputs: Vec::new(),
         seed_files: Vec::new(),
         campaign_seed_files: Vec::new(),
+        no_saved_corpus: false,
         qemu_user: None,
         qemu_args: Vec::new(),
         seed_bytes: seeds,
@@ -3271,7 +3337,7 @@ fn afl_programmatic_args(
             .map(|s| sanitizer_name(*s).to_owned())
             .collect(),
         symbolic_seed_sources: Vec::new(),
-        rng_seed: 0x4756_4655_5a5a,
+        rng_seed: None,
         sandbox: crate::runner::SandboxModeArg::Auto,
         mode,
         sandbox_tool: None,
@@ -3350,6 +3416,7 @@ pub(crate) fn given_flags(args: &FuzzArgs) -> Vec<&'static str> {
         ),
         ("--seed-input", !args.seed_inputs.is_empty()),
         ("--seed-file", !args.seed_files.is_empty()),
+        ("--no-saved-corpus", args.no_saved_corpus),
         ("--max-len", args.max_len != DEFAULT_MAX_LEN),
         ("--timeout", args.timeout.is_some()),
         ("--deadline", args.deadline.is_some()),
@@ -3449,6 +3516,19 @@ fn differential_conflict(args: &FuzzArgs) -> Option<String> {
     ))
 }
 
+/// Why `--no-saved-corpus` cannot apply to this run: the other engines do not
+/// start from the harness's saved queue.
+fn saved_corpus_conflict(args: &FuzzArgs) -> Option<String> {
+    let engine = engine_arg_name(args.engine);
+    (args.no_saved_corpus && args.engine != FuzzEngine::Builtin).then(|| {
+        format!(
+            "bhf fuzz --no-saved-corpus: only the builtin engine starts from what earlier runs \
+             saved in the harness's queue, and --engine {engine} goes on from a corpus of its \
+             own; remove --no-saved-corpus or --engine {engine}"
+        )
+    })
+}
+
 /// Why `--engine` cannot run with `--target-transport` or
 /// `--protocol-profile`, which drive the builtin engine's transport and
 /// session lanes.
@@ -3495,6 +3575,7 @@ const MULTICORE_FLAGS: &[&str] = &[
     "--structured-inputs",
     "--seed-input",
     "--seed-file",
+    "--no-saved-corpus",
     "--max-len",
     "--timeout",
     "--deadline",
@@ -3603,6 +3684,8 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
         bhf_bin,
         per_worker_env: multicore_fuzz::sanitizer_envs(sanitizers.runtime_set()),
         extra_worker_args: worker_args(&args),
+        rng_seed: campaign_rng_seed(&args),
+        queue_as_seeds: args.engine != FuzzEngine::Builtin,
         kill_grace: Some(campaign_kill_grace(args.timeout)),
         harness_dirs,
         harness_executable,
@@ -4170,6 +4253,9 @@ fn worker_passthrough_args(args: &FuzzArgs) -> Vec<String> {
     if args.seeds_layout_prefixed {
         out.push("--seeds-layout-prefixed".to_owned());
     }
+    if args.no_saved_corpus {
+        out.push("--no-saved-corpus".to_owned());
+    }
     for source in &args.symbolic_seed_sources {
         out.push("--symbolic-seed-source".to_owned());
         out.push(source.display().to_string());
@@ -4693,6 +4779,16 @@ fn prepare_with_runner(
         None => None,
     };
 
+    let shared_queue = std::env::var_os(multicore_fuzz::SHARED_QUEUE_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let saved_queue = shared_queue
+        .clone()
+        .unwrap_or_else(|| work_dir.join("corpus").join(&args.harness).join("queue"));
+    let from_saved = args.engine == FuzzEngine::Builtin && !args.no_saved_corpus;
+    let rng_seed = args
+        .rng_seed
+        .unwrap_or_else(|| next_rng_seed(&run_summary_path(&work_dir, &args.harness)));
     let afl_workers = afl_worker_count(args.engine, args.workers);
     let symcc = if args.engine == FuzzEngine::Builtin {
         crate::symcc::SymccConfig::for_run(
@@ -4713,10 +4809,12 @@ fn prepare_with_runner(
         runtrace_oracles,
         seeds,
         operator_seeds,
+        earlier_inputs: EarlierInputs::in_queue(from_saved.then_some(saved_queue)),
+        shared_queue,
         iterations,
         time: args.time,
         stop_after_findings: args.stop_after_findings,
-        rng_seed: args.rng_seed,
+        rng_seed,
         engine: args.engine,
         afl_mode: args.afl_mode,
         afl_path: args.afl_path,
@@ -6049,11 +6147,12 @@ fn run_builtin_with_progress(
     let start = Instant::now();
     let pass_deadline = prepared.time.map(|budget| start + budget);
     let mut last_tick = Instant::now();
-    let mut saved_queue = SavedQueue::new(
-        CorpusManager::new(prepared.work_dir.clone())
-            .with_retention_limits(corpus_limits.entries, corpus_limits.bytes),
-        &prepared.harness_id,
-    );
+    let mut corpus = CorpusManager::new(prepared.work_dir.clone())
+        .with_retention_limits(corpus_limits.entries, corpus_limits.bytes);
+    if let Some(queue) = prepared.shared_queue.take() {
+        corpus = corpus.with_shared_queue(queue);
+    }
+    let mut saved_queue = SavedQueue::new(corpus, &prepared.harness_id);
     // Interpreted lanes (Python/Perl) run the target under an interpreter whose OWN
     // file activity the shim traces; there the resource-leak oracle is taint-gated
     // to avoid flagging the interpreter's fixed env/stdlib opens as target leaks.
@@ -6769,7 +6868,7 @@ fn run_builtin_with_progress(
                                 crashing_inputs.insert(key);
                             }
                             pool.retire(&input, &mut suggestions);
-                            forget_queued_input(&prepared.work_dir, &prepared.harness_id, &input);
+                            saved_queue.forget(&input);
                         } else if saved_queue.checked(&input) {
                             save!(&input);
                         }
@@ -6822,6 +6921,13 @@ fn run_builtin_with_progress(
         }
         None => None,
     };
+    let mut earlier =
+        std::mem::replace(&mut prepared.earlier_inputs, EarlierInputs::in_queue(None));
+    earlier.begin(
+        pool.iter().map(|entry| entry.bytes.as_slice()),
+        prepared.iterations,
+        prepared.time,
+    );
     for iteration in 0..prepared.iterations {
         if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || interrupt::requested()
@@ -6856,9 +6962,13 @@ fn run_builtin_with_progress(
         let mut input_tree = None;
         // `--frame`: whether the codec made this input, as a frame.
         let mut codec_made = false;
+        // Once the seeds have run, an input that an earlier run saved.
+        let mut saved_input = (iteration >= initial_seed_count)
+            .then(|| earlier.next_due(iteration, prepared.max_len))
+            .flatten();
         // A peer's entry runs as it is, once the seeds have run.
         let imported = match peer_sync.as_mut() {
-            Some(sync) if iteration >= initial_seed_count => {
+            Some(sync) if iteration >= initial_seed_count && saved_input.is_none() => {
                 sync.tick();
                 sync.next_import()
             }
@@ -6866,7 +6976,7 @@ fn run_builtin_with_progress(
         };
         // Then an input SymCC solved, once the seeds have run.
         let imported = imported.or_else(|| match symcc_stage.as_mut() {
-            Some(stage) if iteration >= initial_seed_count => {
+            Some(stage) if iteration >= initial_seed_count && saved_input.is_none() => {
                 stage.tick(
                     Instant::now(),
                     pool.len(),
@@ -6877,7 +6987,14 @@ fn run_builtin_with_progress(
             }
             _ => None,
         });
-        let input = if let Some(imported) = imported {
+        let input = if let Some(saved) = saved_input.as_mut() {
+            parents = crate::fuzz_lineage::InputParents::Saved;
+            // Every other worker has it too.
+            if let Some(sync) = peer_sync.as_mut() {
+                sync.knows(&saved.bytes);
+            }
+            std::mem::take(&mut saved.bytes)
+        } else if let Some(imported) = imported {
             parents = crate::fuzz_lineage::InputParents::Generated;
             imported
         } else if iteration < initial_seed_count {
@@ -7094,8 +7211,9 @@ fn run_builtin_with_progress(
                     }
                     let counted = match &ended {
                         // A seed is left out of the saved queue once it crashed,
-                        // so whether it does on its own is always asked.
-                        ForkOutcome::Crashed(output) if !is_seed => {
+                        // and a saved input taken out, so whether it does on
+                        // its own is always asked.
+                        ForkOutcome::Crashed(output) if !is_seed && saved_input.is_none() => {
                             in_loop_symbolization.counted(output, &sanitizer_dedup)
                         }
                         _ => None,
@@ -7303,7 +7421,7 @@ fn run_builtin_with_progress(
         for record in records {
             match record.class {
                 SignatureClass::New => {
-                    corpus_new += 1;
+                    corpus_new += usize::from(saved_input.is_none());
                     new_signatures.insert(record.signature);
                 }
                 SignatureClass::Duplicate => corpus_duplicates += 1,
@@ -7313,8 +7431,9 @@ fn run_builtin_with_progress(
         // as a new corpus entry. The C/C++ driver path produces no event
         // signatures, but an instrumented Ada harness produces both, so only count
         // coverage growth when it wasn't already counted as a new signature — one
-        // retained pool entry, one increment.
-        if input_new_coverage && new_signatures.is_empty() {
+        // retained pool entry, one increment. What a saved input shows was new
+        // to an earlier run.
+        if input_new_coverage && new_signatures.is_empty() && saved_input.is_none() {
             corpus_new += 1;
         }
         let made_progress = !new_signatures.is_empty() || input_new_coverage;
@@ -7344,24 +7463,29 @@ fn run_builtin_with_progress(
 
         // New coverage found while fuzzing in the EXTENDED zone (past the default cap)
         // proves this target is length-sensitive, so the last ceiling raise paid off.
-        if made_progress && effective_max_len > DEFAULT_MAX_LEN {
+        // What a saved input shows says nothing about the inputs this run makes.
+        let of_this_run = saved_input.is_none();
+        if of_this_run && made_progress && effective_max_len > DEFAULT_MAX_LEN {
             productive_since_ceiling_raise = true;
         }
         // Length control: progress (a new signature or new edge coverage) resets the
         // plateau; otherwise, after `len_control` flat executions, double the effective
         // length toward the current ceiling.
-        (effective_max_len, execs_since_new_signature) = len_control_step(
-            effective_max_len,
-            current_ceiling,
-            prepared.len_control,
-            execs_since_new_signature,
-            made_progress,
-        );
+        if of_this_run {
+            (effective_max_len, execs_since_new_signature) = len_control_step(
+                effective_max_len,
+                current_ceiling,
+                prepared.len_control,
+                execs_since_new_signature,
+                made_progress,
+            );
+        }
         // Adaptive ceiling: stuck at the current ceiling with room below the hard cap.
         // Raise it when still in the free zone (below AUTO_SOFT_CEILING) or when the
         // last raise produced new coverage; otherwise stay capped — the target does not
         // benefit from longer inputs.
-        if prepared.len_control != 0
+        if of_this_run
+            && prepared.len_control != 0
             && effective_max_len >= current_ceiling
             && current_ceiling < prepared.max_len
             && execs_since_new_signature >= prepared.len_control
@@ -7505,6 +7629,12 @@ fn run_builtin_with_progress(
         {
             crashing_inputs.insert(crash_input_key(&input));
         }
+        if let Some(file) = saved_input.as_ref().and_then(|saved| saved.file.as_ref()) {
+            // The target is another now than when it was saved.
+            if run.sanitizer.as_ref().is_some_and(stops_the_harness) {
+                let _ = fs::remove_file(file);
+            }
+        }
         if stopped {
             if let crate::fuzz_lineage::InputParents::Mutated { base, .. } = parents {
                 pool.child_stopped(base);
@@ -7513,7 +7643,10 @@ fn run_builtin_with_progress(
                 pool.retire(&input, &mut suggestions);
             }
         }
-        let mut keep = made_progress && !stopped;
+        // Without feedback nothing tells one saved input from another, and this
+        // run mutates them all.
+        let no_feedback = cov_tracker.as_ref().is_none_or(|cov| cov.reached() == 0);
+        let mut keep = (made_progress || (saved_input.is_some() && no_feedback)) && !stopped;
         let mut suggested = Suggested::Unknown;
         // #232: run an input the persistent process would enqueue again, and leave
         // it out when what it showed that was new does not come back: that was
@@ -7545,7 +7678,7 @@ fn run_builtin_with_progress(
                 calibration.kept_all_the_same();
             } else if !rechecked.holds {
                 keep = false;
-                corpus_new = corpus_new.saturating_sub(1);
+                corpus_new = corpus_new.saturating_sub(usize::from(saved_input.is_none()));
             }
             if let Some(splices) = rechecked.suggested.filter(|_| keep) {
                 suggested = suggestions.admit(splices);
@@ -7652,6 +7785,12 @@ fn run_builtin_with_progress(
             }
             if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
                 lineage.retain(index, &pool[index].bytes, parents);
+                if saved_input.is_some() {
+                    earlier.kept();
+                    // This run's inputs may be as long as the earlier one's.
+                    effective_max_len = effective_max_len.max(pool[index].bytes.len());
+                    current_ceiling = current_ceiling.max(effective_max_len);
+                }
             }
         }
 
@@ -7708,6 +7847,9 @@ fn run_builtin_with_progress(
     }
     let mut unchecked_keys = HashSet::new();
     unchecked_inputs.retain(|input| unchecked_keys.insert(crash_input_key(input)));
+    // One that an earlier run saved was checked then, and the next run has it
+    // from the queue.
+    unchecked_inputs.retain(|input| !earlier.has_run(input));
     if let Some(reruns) = fresh_reruns.take() {
         fresh_rerun_summary.submitted = reruns.submitted();
         fresh_rerun_summary.forked = fresh_rerun_job.as_ref().map_or(0, |job| job.forked());
@@ -7976,6 +8118,8 @@ fn run_builtin_with_progress(
         corpus_new,
         corpus_duplicates,
         corpus_persisted,
+        saved_corpus: earlier.summary(),
+        rng_seed: Some(prepared.rng_seed),
         execution: builtin_execution_summary(
             protocol,
             forkserver_started.then(|| prepared.process_ends.so_far()),
@@ -9541,6 +9685,8 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
         corpus_duplicates: 0,
         // AFL++'s queue, taken into the bhf corpus (#275).
         corpus_persisted,
+        saved_corpus: None,
+        rng_seed: None,
         execution: afl_execution_summary(),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
@@ -14290,13 +14436,6 @@ fn save_unchecked_inputs(dir: &Path, inputs: &[Vec<u8>]) -> std::io::Result<usiz
     Ok(left_out)
 }
 
-/// Remove `input` from the harness's saved queue, where an earlier pass (or an
-/// older bhf) may have put it before a fresh run showed that it crashes.
-fn forget_queued_input(work_dir: &Path, harness_id: &str, input: &[u8]) {
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let _ = fs::remove_file(unchecked_input_path(&queue, input));
-}
-
 /// Have a process that has run nothing in place of the one of the run's fork
 /// `server`, `followed` by a second build's when the run has one (#345), and
 /// never waiting past the end of the pass (`pass_deadline`) for a start of the
@@ -15854,6 +15993,13 @@ pub(crate) fn find_harness_executable(
     ))
 }
 
+/// The summary of the last run of `harness_id` in `work_dir`.
+fn run_summary_path(work_dir: &Path, harness_id: &str) -> PathBuf {
+    work_dir
+        .join("fuzz_runs")
+        .join(format!("{harness_id}-latest.json"))
+}
+
 fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), String> {
     let runs_dir = work_dir.join("fuzz_runs");
     fs::create_dir_all(&runs_dir).map_err(|error| {
@@ -15864,7 +16010,7 @@ fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), St
     })?;
     let json = serde_json::to_string_pretty(summary)
         .map_err(|error| format!("render fuzz run summary: {error}"))?;
-    let latest = runs_dir.join(format!("{}-latest.json", summary.harness_id));
+    let latest = run_summary_path(work_dir, &summary.harness_id);
     fs::write(&latest, format!("{json}\n"))
         .map_err(|error| format!("write fuzz run summary '{}': {error}", latest.display()))
 }
@@ -20901,6 +21047,7 @@ exit 0
         args.runtime_oracles = RuntimeOracleMode::On;
         args.seed_inputs = vec!["A".to_owned()];
         args.seed_files = vec![args_dir.join("seed.bin")];
+        args.no_saved_corpus = true;
         args.max_len = DEFAULT_MAX_LEN + 1;
         args.timeout = Some(Duration::from_secs(1));
         args.deadline = Some(Duration::from_secs(2));
@@ -21047,6 +21194,7 @@ exit 0
                 },
                 per_worker,
                 dropped_duplicates: 0,
+                rng_seed: 0,
             };
         let exit = |per_worker| no_worker_completed(&summary(per_worker));
         // Every worker failed the same way: keep its exit code.
@@ -23391,13 +23539,14 @@ computed = "crc16(op, len, seq, body, opt)"
             seed_inputs: Vec::new(),
             seed_files: Vec::new(),
             campaign_seed_files: Vec::new(),
+            no_saved_corpus: false,
             qemu_user: None,
             qemu_args: Vec::new(),
             seed_bytes: Vec::new(),
             seeds_layout_prefixed: false,
             sanitizers: Vec::new(),
             symbolic_seed_sources: Vec::new(),
-            rng_seed: 1,
+            rng_seed: Some(1),
             sandbox: SandboxModeArg::None,
             mode: actionability::RunMode::Reporting,
             sandbox_tool: None,

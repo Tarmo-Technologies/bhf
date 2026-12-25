@@ -13,13 +13,14 @@
 //! the record cap; an entry by its bytes, whatever its file is named), or
 //! else a start input no seed list names. A worker of a
 //! multi-worker campaign starts from the campaign's `lineage.jsonl` and
-//! `auto/seeds.json`, and the copies the campaign hands it (the shared
-//! queue's entries, the seeds it wrote behind the layout prefix) are not
-//! seeds given to it, so they are named like the rest.
+//! `auto/seeds.json`, and the files the campaign hands it (the seeds it wrote
+//! behind the layout prefix) are not seeds given to it, so they are named like
+//! the rest.
 //!
 //! A mutated input records the pool entry it was mutated from and, for a
 //! splice, the entry it took bytes from; an input a generator built records
-//! none.
+//! none. One that an earlier run saved in the queue keeps the record that run
+//! made of it.
 
 use corpus::lineage::{
     digest, Digest, Entry, FindingLineage, LineageIndex, Origin, SeedOrigin, SeedSource,
@@ -41,6 +42,9 @@ pub(crate) enum InputParents {
     Mutated { base: usize, donor: Option<usize> },
     /// Built without reading any pool entry.
     Generated,
+    /// Saved in the harness's queue by an earlier run, whose record of it, if
+    /// there is one, stands.
+    Saved,
 }
 
 impl InputParents {
@@ -214,6 +218,7 @@ impl QueueLineage {
                 donor: donor.and_then(|donor| self.ids.get(donor).copied()),
             }),
             InputParents::Generated => Some(Entry::Root(Origin::Generated)),
+            InputParents::Saved => Some(Entry::Root(Origin::Corpus)),
         }
     }
 
