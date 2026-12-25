@@ -47,8 +47,14 @@ pub(super) struct HeaderSearch<'a> {
     dirs: Vec<PathBuf>,
     /// The indices in `dirs` of those that hold a file of a name.
     holders: HashMap<String, Vec<usize>>,
+    /// Where the names of `#include` lines are found below the `recursive`
+    /// directories.
+    places: HashMap<String, Places>,
     files: Vec<File>,
     file_ids: HashMap<PathBuf, usize>,
+    /// The directories that headers are found through.
+    needed: Vec<Needed>,
+    needed_ids: HashMap<(PathBuf, bool), usize>,
 }
 
 struct File {
@@ -64,10 +70,54 @@ struct File {
 /// One `#include`, resolved.
 struct Include {
     file: usize,
-    /// The directory of a `/**` entry it is found through, when nothing else
+    /// The directory below a `/**` entry it is found through, when nothing else
     /// finds it.
-    through: Option<PathBuf>,
+    through: Option<usize>,
+}
+
+/// A directory below a `/**` entry that headers are found through.
+struct Needed {
+    dir: PathBuf,
+    /// Whether by `#include "x.h"`.
     quoted: bool,
+    /// The last source that needed it.
+    by: Option<usize>,
+}
+
+/// The directories one name (`gen/table.h`) is found in.
+#[derive(Default)]
+struct Places {
+    /// For every directory that is or holds one of them, the highest: how deep
+    /// it lies, and its index. Of several, the first.
+    highest: HashMap<PathBuf, (usize, usize)>,
+}
+
+impl Places {
+    fn add(&mut self, dir: &Path, index: usize) {
+        let place = (depth(dir), index);
+        for above in up_from(dir) {
+            match self.highest.get_mut(above) {
+                // It is no higher for the directories around that one either.
+                Some(known) if *known <= place => return,
+                Some(known) => *known = place,
+                None => {
+                    self.highest.insert(above.to_path_buf(), place);
+                }
+            }
+        }
+    }
+
+    /// The index of the place that is the fewest steps from `from`, and of
+    /// several the first. The way to it goes up to a directory around both, and
+    /// down to the highest place there.
+    fn nearest(&self, from: &Path) -> Option<usize> {
+        let ways = up_from(from).filter_map(|above| {
+            let (place, index) = self.highest.get(above)?;
+            let steps = depth(from) + place - 2 * depth(above);
+            Some((steps, *index))
+        });
+        ways.min().map(|(_, index)| index)
+    }
 }
 
 impl<'a> HeaderSearch<'a> {
@@ -84,8 +134,11 @@ impl<'a> HeaderSearch<'a> {
             system: system_dirs(host),
             dirs: Vec::new(),
             holders: HashMap::new(),
+            places: HashMap::new(),
             files: Vec::new(),
             file_ids: HashMap::new(),
+            needed: Vec::new(),
+            needed_ids: HashMap::new(),
         };
         for root in recursive {
             tree.walk(root, &mut |path, is_dir| {
@@ -136,14 +189,15 @@ impl<'a> HeaderSearch<'a> {
         let mut reached = queue.len();
         while let Some(file) = queue.pop_front() {
             for include in self.includes_of(file).iter() {
-                if let Some(dir) = &include.through {
-                    let dirs = if include.quoted {
-                        &mut needed.quoted
-                    } else {
-                        &mut needed.angled
+                if let Some(through) = include.through {
+                    let through = &mut self.needed[through];
+                    let dirs = match through.quoted {
+                        true => &mut needed.quoted,
+                        false => &mut needed.angled,
                     };
-                    if !dirs.contains(dir) && dirs.len() < MAX_DIRS {
-                        dirs.push(dir.clone());
+                    let is_new = through.by.replace(source) != Some(source);
+                    if is_new && dirs.len() < MAX_DIRS {
+                        dirs.push(through.dir.clone());
                     }
                 }
                 let header = &mut self.files[include.file];
@@ -221,28 +275,47 @@ impl<'a> HeaderSearch<'a> {
             }
             None => {
                 let dir = self.dir_below(name, from)?;
-                (dir.join(name), Some(dir))
+                (dir.join(name), Some(self.needed_id(dir, quoted)))
             }
         };
         Some(Include {
             file: self.file_id(normalize_lexically(&path)),
             through,
-            quoted,
+        })
+    }
+
+    fn needed_id(&mut self, dir: PathBuf, quoted: bool) -> usize {
+        let entry = self.needed_ids.entry((dir, quoted));
+        *entry.or_insert_with_key(|(dir, quoted)| {
+            self.needed.push(Needed {
+                dir: dir.clone(),
+                quoted: *quoted,
+                by: None,
+            });
+            self.needed.len() - 1
         })
     }
 
     /// The directory below a `/**` entry in which `name` (`gen/table.h`)
     /// exists: of several, the one nearest to `from`.
-    fn dir_below(&self, name: &str, from: &Path) -> Option<PathBuf> {
+    fn dir_below(&mut self, name: &str, from: &Path) -> Option<PathBuf> {
         let parts: Vec<&str> = name.split('/').filter(|part| *part != ".").collect();
         let (file, dirs) = parts.split_last()?;
-        self.holders
-            .get(&name_key(file))?
-            .iter()
-            .filter_map(|holder| parent_through(&self.dirs[*holder], dirs))
-            .filter(|dir| self.recursive.iter().any(|root| dir.starts_with(root)))
-            .min_by_key(|dir| distance(dir, from))
-            .map(Path::to_path_buf)
+        let places = self.places.entry(name_key(&parts.join("/")));
+        let places = places.or_insert_with(|| {
+            let holders = self.holders.get(&name_key(file)).into_iter().flatten();
+            let is_below = |dir: &&Path| self.recursive.iter().any(|root| dir.starts_with(root));
+            let mut places = Places::default();
+            for holder in holders {
+                let dir = parent_through(&self.dirs[*holder], dirs);
+                if let Some(dir) = dir.filter(is_below) {
+                    places.add(dir, *holder);
+                }
+            }
+            places
+        });
+        let holder = places.nearest(from)?;
+        parent_through(&self.dirs[holder], dirs).map(Path::to_path_buf)
     }
 }
 
@@ -288,18 +361,20 @@ fn parent_through<'p>(holder: &'p Path, dirs: &[&str]) -> Option<&'p Path> {
     })
 }
 
-/// How many steps lead from one directory to the other.
-fn distance(a: &Path, b: &Path) -> usize {
-    let common = a
-        .components()
-        .zip(b.components())
-        .take_while(|(a, b)| a == b)
-        .count();
-    a.components().count() + b.components().count() - 2 * common
+fn depth(dir: &Path) -> usize {
+    dir.components().count()
+}
+
+/// `dir` and the directories around it. The last one, which has no name, is
+/// around all of them, as the drives of Windows have nothing else in common.
+fn up_from(dir: &Path) -> impl Iterator<Item = &Path> {
+    dir.ancestors().chain([Path::new("")])
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const HOST: Host = Host {
@@ -371,6 +446,101 @@ mod tests {
             let needed = search.needed_by(&root.join(program).join("src/main.c"), &[]);
             assert_eq!(shown(&tree, &needed.quoted), [format!("{program}/include")]);
         }
+    }
+
+    /// Of the places that are the fewest steps away, the first is taken.
+    #[test]
+    fn the_nearest_place_is_found_from_everywhere() {
+        let names = [
+            "", "a", "b", "a/a", "a/b", "b/a", "a/a/b", "a/b/a", "b/a/a", "b/b/a/a",
+        ];
+        let dirs = names.map(|name| Path::new("/tree").join(name));
+        let distance = |a: &Path, b: &Path| {
+            let common = a.components().zip(b.components());
+            let common = common.take_while(|(a, b)| a == b).count();
+            depth(a) + depth(b) - 2 * common
+        };
+        for chosen in 1_usize..1 << names.len() {
+            let places: Vec<(usize, &PathBuf)> = dirs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| chosen & (1 << index) != 0)
+                .collect();
+            let mut found = Places::default();
+            for (index, dir) in &places {
+                found.add(dir, *index);
+            }
+            for from in dirs
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([Path::new("/other")])
+            {
+                let expected = places.iter().min_by_key(|(_, dir)| distance(dir, from));
+                let expected = expected.map(|(index, _)| *index);
+                assert_eq!(found.nearest(from), expected, "{chosen:b} {from:?}");
+            }
+        }
+    }
+
+    /// A tree of many programs has as many headers of one name.
+    #[test]
+    fn many_headers_of_one_name_are_told_apart_at_once() {
+        const PROGRAMS: usize = 3_000;
+        const HEADERS: [&str; 5] = ["config", "log", "types", "util", "version"];
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        let includes = HEADERS.map(|name| format!("#include \"{name}.h\"\n"));
+        for program in 0..PROGRAMS {
+            let source = format!("p{program}/src/main.c");
+            write(&root, &source, &includes.concat());
+            for name in HEADERS {
+                write(&root, &format!("p{program}/include/{name}.h"), "");
+            }
+        }
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        let recursive = [root.clone()];
+        let started = Instant::now();
+        let mut search = HeaderSearch::new(&HOST, &tree, &[], &recursive);
+        for program in 0..PROGRAMS {
+            let source = root.join(format!("p{program}/src/main.c"));
+            let needed = search.needed_by(&source, &[]);
+            assert_eq!(
+                shown(&tree, &needed.quoted),
+                [format!("p{program}/include")]
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    }
+
+    /// The sources of a large library reach the same headers, each through the
+    /// same directories.
+    #[test]
+    fn sources_that_reach_many_directories_are_read_at_once() {
+        const DIRS: usize = 200;
+        const SOURCES: usize = 100;
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        let includes = (0..DIRS).map(|dir| format!("#include <h{dir}.h>\n"));
+        let includes: String = includes.collect();
+        for dir in 0..DIRS {
+            write(&root, &format!("lib{dir}/include/h{dir}.h"), &includes);
+        }
+        for source in 0..SOURCES {
+            write(&root, &format!("src/{source}.c"), "#include <h0.h>\n");
+        }
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        let recursive = [root.clone()];
+        let started = Instant::now();
+        let mut search = HeaderSearch::new(&HOST, &tree, &[], &recursive);
+        for source in 0..SOURCES {
+            let source = root.join(format!("src/{source}.c"));
+            let needed = search.needed_by(&source, &[]);
+            assert_eq!(needed.angled.len(), MAX_DIRS);
+            assert_eq!(needed.angled[1], root.join("lib1/include"));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
     }
 
     /// A copy of a system header in the tree does not stand in for `<x.h>`,

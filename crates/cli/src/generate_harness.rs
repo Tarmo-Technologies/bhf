@@ -8452,7 +8452,7 @@ fn cmake_config_template_host_capability_flags(source_path: &Path) -> Vec<String
 }
 
 fn try_compile_database_flags_for_source(source_path: &Path) -> Result<Vec<String>> {
-    let project_db = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
+    let project_db = project_compile_database();
     for db_path in compile_databases_for(source_path) {
         let from_import = project_db.as_ref() == Some(&db_path);
         if let Some(flags) = compile_database_flags_in(&db_path, source_path, from_import)? {
@@ -8812,41 +8812,41 @@ pub(crate) const PROJECT_COMPILE_DB_ENV: &str = "BHF_PROJECT_COMPILE_DB";
 
 /// The compile databases of the builds around `source_path`, the first to ask
 /// first.
-pub(crate) fn compile_databases_for(source_path: &Path) -> impl Iterator<Item = PathBuf> {
+fn compile_databases_for(source_path: &Path) -> impl Iterator<Item = PathBuf> {
     let candidates = compile_database_candidates(source_path).into_iter();
     candidates.filter(|path| path.is_file())
 }
 
+/// The compile databases of the builds in `dir`, the first to ask first.
+pub(crate) fn compile_databases_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let candidates = compile_database_candidates_in(dir).into_iter();
+    candidates.filter(|path| path.is_file())
+}
+
+/// The compile database that is asked after those of all builds in the tree.
+pub(crate) fn project_compile_database() -> Option<PathBuf> {
+    std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from)
+}
+
 fn compile_database_candidates(source_path: &Path) -> Vec<PathBuf> {
-    let mut candidates = compile_database_candidates_in_tree(source_path);
-    if let Some(db) = std::env::var_os(PROJECT_COMPILE_DB_ENV) {
-        push_unique_path(&mut candidates, PathBuf::from(db));
+    let dirs = source_path.ancestors().skip(1);
+    let places = dirs.flat_map(compile_database_candidates_in);
+    let mut candidates = Vec::new();
+    for place in places.chain(project_compile_database()) {
+        push_unique_path(&mut candidates, place);
     }
     candidates
 }
 
-fn compile_database_candidates_in_tree(source_path: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut cursor = source_path.parent().map(Path::to_path_buf);
-    while let Some(dir) = cursor {
-        push_unique_path(&mut candidates, dir.join("compile_commands.json"));
-        for sub in COMPILE_DB_BUILD_SUBDIRS {
-            push_unique_path(&mut candidates, dir.join(sub).join("compile_commands.json"));
-        }
-        // The `--probe-build` step writes the recovered database here: in
-        // the work dir's probe home, or in the tree for an earlier probe.
-        push_unique_path(
-            &mut candidates,
-            crate::auto::build_probe::probe_dir(&dir).join("compile_commands.json"),
-        );
-        push_unique_path(
-            &mut candidates,
-            dir.join(crate::auto::build_probe::PROBE_DIR)
-                .join("compile_commands.json"),
-        );
-        cursor = dir.parent().map(Path::to_path_buf);
-    }
-    candidates
+fn compile_database_candidates_in(dir: &Path) -> Vec<PathBuf> {
+    use crate::auto::build_probe::{probe_dir, PROBE_DIR};
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(COMPILE_DB_BUILD_SUBDIRS.iter().map(|sub| dir.join(sub)));
+    // The `--probe-build` step writes the recovered database here: in the work
+    // dir's probe home, or in the tree for an earlier probe.
+    dirs.extend([probe_dir(dir), dir.join(PROBE_DIR)]);
+    let dirs = dirs.into_iter();
+    dirs.map(|dir| dir.join("compile_commands.json")).collect()
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {

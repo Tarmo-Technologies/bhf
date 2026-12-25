@@ -10,12 +10,14 @@ use std::rc::Rc;
 
 use super::tree::Tree;
 use crate::auto::build_probe::build_file_in;
-use crate::generate_harness::{compile_databases_for, has_compile_command, is_c_family_header};
+use crate::generate_harness::{
+    compile_databases_in, has_compile_command, is_c_family_header, project_compile_database,
+};
 
 /// The builds of the tree, looked up once for each directory.
 pub(super) struct Builds<'t> {
     tree: &'t Tree,
-    databases: HashMap<PathBuf, Vec<PathBuf>>,
+    databases: HashMap<PathBuf, Rc<[PathBuf]>>,
     files: HashMap<PathBuf, Option<Rc<str>>>,
 }
 
@@ -30,7 +32,8 @@ impl<'t> Builds<'t> {
 
     /// Whether a compile database says how `source` is compiled.
     pub(super) fn compile(&mut self, source: &Path) -> bool {
-        has_compile_command(self.databases_around(source), source)
+        let databases = self.databases_around(source.parent().unwrap_or(source));
+        has_compile_command(&databases, source)
     }
 
     /// The file that describes how `source` is built, as reports name it: of
@@ -42,15 +45,24 @@ impl<'t> Builds<'t> {
         if file.is_some() || !is_c_family_header(source) {
             return file;
         }
-        let tree = self.tree;
-        let database = self.databases_around(source).first()?;
-        Some(tree.display(database).into())
+        let databases = self.databases_around(source.parent()?);
+        Some(self.tree.display(databases.first()?).into())
     }
 
-    fn databases_around(&mut self, source: &Path) -> &[PathBuf] {
-        let dir = source.parent().unwrap_or(source).to_path_buf();
-        let databases = self.databases.entry(dir);
-        databases.or_insert_with(|| compile_databases_for(source).collect())
+    /// The compile databases of the builds around `dir`, the first to ask
+    /// first.
+    fn databases_around(&mut self, dir: &Path) -> Rc<[PathBuf]> {
+        if let Some(known) = self.databases.get(dir) {
+            return known.clone();
+        }
+        let others = match dir.parent() {
+            Some(parent) => self.databases_around(parent),
+            None => project_compile_database().into_iter().collect(),
+        };
+        let found = compile_databases_in(dir).chain(others.iter().cloned());
+        let found: Rc<[PathBuf]> = found.collect();
+        self.databases.insert(dir.to_path_buf(), found.clone());
+        found
     }
 
     fn file_for_dir(&mut self, dir: &Path) -> Option<Rc<str>> {
