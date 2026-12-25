@@ -43,6 +43,8 @@ pub(super) struct Rechecked {
     /// The edges its last run hit, as [`CoverageTracker::edges_of_run`] gives
     /// them: without those of what the process did once, in the first of them.
     pub(super) edges: Option<Vec<u8>>,
+    /// Those are the edges it hits each time.
+    pub(super) settled: bool,
 }
 
 /// Re-run `input`, which `cov` has just credited with something new and which
@@ -93,12 +95,14 @@ pub(super) fn recheck(
     }
     let holds = cov.end_recheck();
     calibration.observe(&runs, holds);
+    let settled = settled(&runs);
     Rechecked {
         holds,
         suggested,
         stopped,
         time,
         edges: runs.pop(),
+        settled,
     }
 }
 
@@ -197,7 +201,9 @@ impl Calibration {
         self.reruns
     }
 
-    pub(super) fn summary(&self) -> Option<StabilitySummary> {
+    /// All that a run knows of the state its target keeps, with the processes that
+    /// were `stuck`.
+    pub(super) fn summary(&self, stuck: Option<StuckProcesses>) -> Option<StabilitySummary> {
         Some(StabilitySummary {
             stability_pct: self.stability_pct()?,
             calibrated_entries: self.entries,
@@ -205,6 +211,7 @@ impl Calibration {
             observed_edges: count(&self.observed),
             variable_edges: count(&self.variable),
             unstable_entries_dropped: self.dropped,
+            stuck,
         })
     }
 }
@@ -231,11 +238,56 @@ pub(crate) struct StabilitySummary {
     /// Entries left out of the corpus because nothing new they showed was
     /// there in every run.
     pub(crate) unstable_entries_dropped: usize,
+    /// Absent where none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stuck: Option<StuckProcesses>,
+}
+
+/// The processes that an input left where they did no longer what a new one does
+/// ([`super::state_watch`]), each of which another took over from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct StuckProcesses {
+    pub(crate) processes: usize,
+    /// How many of the edges that one input hits in a new process the last of
+    /// them still reached with it, and how many those are.
+    pub(crate) edges_reached: usize,
+    pub(crate) edges: usize,
+}
+
+impl StuckProcesses {
+    /// Those of several workers, with what the last of one of them did.
+    pub(super) fn of_all<'a>(workers: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        workers.cloned().reduce(|all, one| Self {
+            processes: all.processes + one.processes,
+            ..all
+        })
+    }
 }
 
 impl StabilitySummary {
-    /// What a stability below [`STABILITY_HINT_PCT`] means, and what to do.
-    pub(super) fn hint(&self) -> Option<String> {
+    /// What to know of a target that keeps state, and what to do.
+    pub(super) fn hints(&self) -> impl Iterator<Item = String> {
+        self.unstable_hint().into_iter().chain(self.stuck_hint())
+    }
+
+    fn stuck_hint(&self) -> Option<String> {
+        let stuck = self.stuck.as_ref()?;
+        let times = match stuck.processes {
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        Some(format!(
+            "bhf fuzz: {times}, the harness's process had to be replaced: it reached {} of the {} \
+             edges that the same input hits in a new one. An input before that had left the target \
+             in a state that it did not come out of, such as an error or a shutdown, and those that \
+             ran after it showed nothing. Reset the target's state at the start of each call to \
+             have all of them count.",
+            stuck.edges_reached, stuck.edges,
+        ))
+    }
+
+    /// What a stability below [`STABILITY_HINT_PCT`] means.
+    fn unstable_hint(&self) -> Option<String> {
         (self.stability_pct < STABILITY_HINT_PCT).then(|| {
             format!(
                 "bhf fuzz: stability {:.1}%: {} of the {} edges calibration saw differ between \
@@ -264,7 +316,7 @@ impl StabilitySummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{same_edges, settled, Calibration, MAX_RERUNS};
+    use super::{same_edges, settled, Calibration, StuckProcesses, MAX_RERUNS};
 
     /// The map of a run that hit `edges`, cut where the last of them is.
     fn run(edges: &[usize]) -> Vec<u8> {
@@ -281,19 +333,19 @@ mod tests {
     fn a_deterministic_target_is_fully_stable() {
         let mut calibration = Calibration::default();
         assert_eq!(calibration.stability_pct(), None);
-        assert!(calibration.summary().is_none());
+        assert!(calibration.summary(None).is_none());
         for edges in [&[1, 2, 3][..], &[1, 2, 4, 5]] {
             let mut again = run(edges);
             again[1] = 9;
             calibration.observe(&[run(edges), again], true);
         }
-        let summary = calibration.summary().unwrap();
+        let summary = calibration.summary(None).unwrap();
         assert_eq!(summary.stability_pct, 100.0);
         assert_eq!((summary.observed_edges, summary.variable_edges), (5, 0));
         assert_eq!(summary.calibrated_entries, 2);
         assert_eq!(summary.reruns_per_entry, 1.0);
         assert_eq!(summary.unstable_entries_dropped, 0);
-        assert_eq!(summary.hint(), None);
+        assert_eq!(summary.hints().count(), 0);
     }
 
     /// A static counter picks the edge: the edges that differ between the runs
@@ -310,22 +362,35 @@ mod tests {
         calibration.observe(&runs(4..8, &[]), false);
         calibration.observe(&runs(8..12, &[50]), true);
 
-        let summary = calibration.summary().unwrap();
+        let summary = calibration.summary(None).unwrap();
         assert_eq!(summary.observed_edges, 3 + 12 + 1);
         assert_eq!(summary.variable_edges, 12);
         assert_eq!(summary.stability_pct, 25.0);
         assert_eq!(summary.unstable_entries_dropped, 1);
         assert_eq!(summary.reruns_per_entry, 3.0);
-        let hint = summary.hint().expect("a hint below 90%");
+        let hint = summary.hints().next().expect("a hint below 90%");
         assert!(hint.contains("stability 25.0%"), "{hint}");
         assert!(hint.contains("12 of the 16 edges"), "{hint}");
         assert!(hint.contains("1 new corpus entry whose"), "{hint}");
         assert!(hint.contains("--no-fork-server"), "{hint}");
 
+        // A target that was stuck says so, whatever its stability.
+        let mut steady = Calibration::default();
+        steady.observe(&[run(&[1, 2]), run(&[1, 2])], true);
+        let stuck = StuckProcesses {
+            processes: 2,
+            edges_reached: 3,
+            edges: 20,
+        };
+        let hints: Vec<String> = steady.summary(Some(stuck)).unwrap().hints().collect();
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("2 times"), "{}", hints[0]);
+        assert!(hints[0].contains("3 of the 20 edges"), "{}", hints[0]);
+
         // One kept for another reason is not one left out.
         calibration.observe(&runs(4..8, &[]), false);
         calibration.kept_all_the_same();
-        let summary = calibration.summary().unwrap();
+        let summary = calibration.summary(None).unwrap();
         assert_eq!(summary.unstable_entries_dropped, 1);
     }
 
@@ -352,12 +417,12 @@ mod tests {
 
         let mut calibration = Calibration::default();
         calibration.observe(&runs(&[&later, &later, &later]), true);
-        let summary = calibration.summary().unwrap();
+        let summary = calibration.summary(None).unwrap();
         assert_eq!((summary.observed_edges, summary.variable_edges), (5, 0));
         assert_eq!(summary.stability_pct, 100.0);
         // State that goes on changing shows in the re-runs.
         calibration.observe(&runs(&[&later, &later, &first, &first]), true);
-        assert_eq!(calibration.summary().unwrap().variable_edges, 3);
+        assert_eq!(calibration.summary(None).unwrap().variable_edges, 3);
     }
 
     /// 90% is the mark: at it, no hint; just under, one.
@@ -367,12 +432,12 @@ mod tests {
         let mut runs = vec![run(&(0..10).collect::<Vec<_>>()); 1 + MAX_RERUNS];
         runs[1].pop();
         calibration.observe(&runs, true);
-        let summary = calibration.summary().unwrap();
+        let summary = calibration.summary(None).unwrap();
         assert_eq!(summary.stability_pct, 90.0);
-        assert_eq!(summary.hint(), None);
+        assert_eq!(summary.hints().count(), 0);
         let mut lower = summary;
         lower.stability_pct = 89.9;
-        assert!(lower.hint().is_some());
+        assert_eq!(lower.hints().count(), 1);
     }
 
     #[test]

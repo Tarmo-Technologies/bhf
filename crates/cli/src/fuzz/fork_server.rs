@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How long a persistent process goes on for in a run that has a time. What a
+/// target keeps of its inputs is gone with it: a table that has filled up, a
+/// setting one of them changed, threads. A fork of the next one takes some
+/// milliseconds, a thousandth of that.
+const LIFETIME: Duration = Duration::from_secs(10);
+/// One that has to be started goes on for so many times what that took: the
+/// runtimes of some languages take some seconds more to be as quick as before.
+const STARTS_PER_LIFETIME: u32 = 1000;
+
 /// What bhf's driver answers an input with that left more blocks on the heap
 /// than it found there (`BHF_RAN_AND_KEPT` in `c_runtime/bhf_driver.c`). After
 /// any other, and from any other harness, the byte is another one.
@@ -100,6 +109,9 @@ pub(super) struct ForkServer {
     /// Which of the run's persistent processes this is: a new one has run
     /// no input yet (#345).
     serial: u64,
+    /// When it began, and how long it goes on for.
+    began: Instant,
+    lifetime: Duration,
     in_step: bool,
     /// The inputs sent to it since [`Self::take_sent`] last took them, when a
     /// second build's process follows this one
@@ -130,6 +142,7 @@ impl ForkServer {
             rss_limit_mb: plan.rss_limit_mb,
             renews: !plan.in_step,
         };
+        let began = Instant::now();
         let forked = zygote::Persistent::start(
             plan.runner,
             plan.work_dir,
@@ -151,9 +164,15 @@ impl ForkServer {
                 .first_input_within(plan.first_input_timeout),
             )),
         };
+        let start = match &process {
+            Process::Started(_) => began.elapsed(),
+            Process::Forked(_) => Duration::ZERO,
+        };
         Ok(Self {
             process,
             serial: next_serial(),
+            began: Instant::now(),
+            lifetime: LIFETIME.max(start * STARTS_PER_LIFETIME),
             in_step: plan.in_step,
             sent: None,
             ends: Arc::clone(plan.ends),
@@ -186,11 +205,21 @@ impl ForkServer {
         if !process.start_over() {
             return None;
         }
-        self.serial = next_serial();
+        self.process_is_new();
         if let Some(sent) = self.sent.as_mut() {
             sent.clear();
         }
         Some(self)
+    }
+
+    fn process_is_new(&mut self) {
+        self.serial = next_serial();
+        self.began = Instant::now();
+    }
+
+    /// Whether this process has gone on for as long as one does.
+    pub(super) fn has_had_its_time(&self) -> bool {
+        self.began.elapsed() >= self.lifetime
     }
 
     pub(super) fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
@@ -248,6 +277,7 @@ impl ForkServer {
                 // The next one is forked while the caller looks at this run.
                 if let Process::Forked(process) = &mut self.process {
                     process.start_over();
+                    self.process_is_new();
                 }
                 ForkOutcome::Ran(Box::new(HarnessRun {
                     rejected: !status.success(),

@@ -354,6 +354,11 @@ impl Pool {
         }
     }
 
+    /// About how long an entry takes.
+    pub(super) fn typical_time(&self) -> Duration {
+        self.typical
+    }
+
     /// One more entry takes `time`.
     fn timed(&mut self, time: Option<Duration>) {
         if let Some(time) = time {

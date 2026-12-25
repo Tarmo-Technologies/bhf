@@ -32,7 +32,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 - In C++, declare it `extern "C"`.
 - Return 0 and do not call `exit()`: the same process runs many inputs. An input on which the target itself calls `exit()` counts as run, but each takes another process (a fork on Linux, a start of the harness elsewhere).
 - Do not define `main`. bhf supplies the driver.
-- Keep it deterministic, and reset any global state the code under test keeps between calls.
+- Keep it deterministic, and reset any global state the code under test keeps between calls. A target that an input leaves in an error state would do nothing with those after it: bhf notices and [gives it another process](./sanitizers.md#the-process-the-loop-runs-inputs-in), but the inputs in between are lost.
 
 Wrap it with `generate-harness`. List the library sources it calls with `--extra-source` and their header directories with `--extra-include`:
 

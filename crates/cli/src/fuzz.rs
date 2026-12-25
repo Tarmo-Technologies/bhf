@@ -43,11 +43,12 @@ mod pool;
 mod resident;
 mod saved_queue;
 pub(crate) mod shared_map;
+mod state_watch;
 pub(crate) mod typed_spans;
 mod winafl;
 mod zygote;
 use ahead::{Ahead, Made};
-use calibration::{Calibration, StabilitySummary};
+use calibration::{Calibration, StabilitySummary, StuckProcesses};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
 use fork_server::{ForkOutcome, ForkServer, ServerPlan};
@@ -57,6 +58,7 @@ use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
 use saved_queue::{EarlierInputs, SavedCorpusSummary, SavedQueue};
+use state_watch::StateWatch;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
 
 /// Belt-and-suspenders kernel rails on every fuzz harness spawn.
@@ -1704,9 +1706,12 @@ pub(crate) struct PersistentRuns {
     /// ([`ahead`]).
     run_ahead: usize,
     /// The runs beside those, each of an input that had run before: to record its
-    /// comparisons, to see that it does the same each time, or whether it keeps
-    /// memory each time.
+    /// comparisons, to see that it does the same each time, whether it keeps
+    /// memory each time, or whether the process is stuck.
     run_again: usize,
+    /// How many times another process took over from one that had not ended: one
+    /// that was stuck ([`state_watch`]), or that had had its time.
+    renewed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2988,7 +2993,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             per_worker,
         }),
     };
-    if let Some(hint) = summary.stability.as_ref().and_then(StabilitySummary::hint) {
+    for hint in summary.stability.iter().flat_map(StabilitySummary::hints) {
         bhfeprintln!("{hint}");
     }
     write_run_summary(&work_dir, &summary)?;
@@ -3074,14 +3079,18 @@ fn campaign_fresh_reruns<'a>(
 }
 
 /// A campaign pass's stability: the calibration of its least stable
-/// worker, whose hint a pass on that worker alone would print. `None` when
-/// no worker calibrated an entry.
+/// worker, whose hint a pass on that worker alone would print, and the stuck
+/// processes of all of them. `None` when no worker calibrated an entry.
 fn campaign_stability<'a>(
     summaries: impl Iterator<Item = &'a serde_json::Value>,
 ) -> Option<StabilitySummary> {
-    worker_blocks::<StabilitySummary>(summaries, "stability")
+    let workers = worker_blocks::<StabilitySummary>(summaries, "stability");
+    let stuck = StuckProcesses::of_all(workers.iter().filter_map(|worker| worker.stuck.as_ref()));
+    let mut least = workers
         .into_iter()
-        .min_by(|a, b| a.stability_pct.total_cmp(&b.stability_pct))
+        .min_by(|a, b| a.stability_pct.total_cmp(&b.stability_pct))?;
+    least.stuck = stuck;
+    Some(least)
 }
 
 /// A count in a worker's run summary, 0 when it has none.
@@ -7131,6 +7140,8 @@ fn run_builtin_with_progress(
     // nothing to look at after each but what the driver sees itself.
     let mut ahead = Ahead::for_run();
     let mut persistent_runs = PersistentRuns::default();
+    // What another build's process follows is not replaced on its own (#345).
+    let mut state_watch = (!followed).then(StateWatch::new);
     let looks_at_each = differential.is_some()
         || extension_stage.is_some()
         || prepared.deadline.is_some()
@@ -7169,6 +7180,26 @@ fn run_builtin_with_progress(
             if let Some(cov) = cov_tracker.as_mut() {
                 cov.discard_run();
             }
+        }
+        // An input may have left the target where it does nothing more with
+        // others: another process takes over, as it does after a while anyway.
+        if let (Some(watch), Some(cov)) = (state_watch.as_mut(), cov_tracker.as_mut()) {
+            watch.look_after(
+                cov,
+                &mut fork_server,
+                executions,
+                prepared.time.map(|_| start),
+                |server| {
+                    restart_fork_server(
+                        &prepared,
+                        server,
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
+                    )
+                },
+            );
         }
         let mut parents = crate::fuzz_lineage::InputParents::Queued(iteration);
         // One of the start inputs, which is in the pool already.
@@ -7367,7 +7398,10 @@ fn run_builtin_with_progress(
             let over = pass_deadline.is_some_and(|deadline| Instant::now() >= deadline);
             let round = match (cov_tracker.as_ref(), fork_server.as_mut()) {
                 (Some(cov), Some(server)) if !over && !looks_at_each => {
-                    ahead.run(cov, server, prepared.iterations - iteration)
+                    let left = state_watch
+                        .as_ref()
+                        .map_or(usize::MAX, |watch| watch.left(executions));
+                    ahead.run(cov, server, left.min(prepared.iterations - iteration))
                 }
                 _ => None,
             };
@@ -7930,6 +7964,13 @@ fn run_builtin_with_progress(
             // The first run may have been the one that waited for the CPU.
             time = time.into_iter().chain(rechecked.time).min();
             edges_hit = rechecked.edges;
+            if let (true, Some(watch), Some(edges)) = (
+                rechecked.settled && rechecked.holds,
+                state_watch.as_mut(),
+                &edges_hit,
+            ) {
+                watch.kept(&input, edges, time, pool.typical_time());
+            }
             // It was new to the second build, or to the events it raised.
             let other_progress = !new_signatures.is_empty() || peer_novelty.made_progress();
             if !rechecked.holds && other_progress {
@@ -8406,6 +8447,7 @@ fn run_builtin_with_progress(
     }
     let elapsed_secs = start.elapsed().as_secs_f64();
     let coverage = coverage_from_env(&prepared.extra_env, &prepared.harness_path);
+    let watched = state_watch.map(|watch| watch.seen()).unwrap_or_default();
     let summary = FuzzRunSummary {
         schema_version: 1,
         harness_id: prepared.harness_id,
@@ -8424,7 +8466,8 @@ fn run_builtin_with_progress(
         execution: builtin_execution_summary(
             protocol,
             forkserver_started.then(|| {
-                persistent_runs.run_again += calibration.reruns();
+                persistent_runs.run_again += calibration.reruns() + watched.looks;
+                persistent_runs.renewed = watched.renewed;
                 (persistent_runs, prepared.process_ends.so_far())
             }),
         ),
@@ -8443,12 +8486,12 @@ fn run_builtin_with_progress(
         unreproduced_sanitizer_hits: sanitizer_dedup.unreproduced_hits(),
         fresh_reruns: (fresh_rerun_summary.submitted > 0).then_some(fresh_rerun_summary),
         hangs: (hangs.observed > 0).then_some(hangs),
-        stability: calibration.summary(),
+        stability: calibration.summary(watched.stuck),
         symcc: symcc_stage.as_ref().map(|stage| stage.summary().clone()),
         differential: differential.map(DifferentialPeer::finish),
         workers: None,
     };
-    if let Some(hint) = summary.stability.as_ref().and_then(StabilitySummary::hint) {
+    for hint in summary.stability.iter().flat_map(StabilitySummary::hints) {
         bhfeprintln!("{hint}");
     }
     if prepared.print_final_stats {
@@ -21292,10 +21335,10 @@ exit 0
         assert_eq!(fs::read(&outside).unwrap(), [0]);
     }
 
-    /// #332: a campaign pass reports its workers' hangs and fresh-process
-    /// re-runs summed, the inputs left unchecked as the campaign holds them,
-    /// and the stability of its least stable worker; a pass whose workers
-    /// had none of them has no such block.
+    /// #332: a campaign pass reports its workers' hangs, fresh-process re-runs
+    /// and stuck processes summed, the inputs left unchecked as the campaign
+    /// holds them, and the stability of its least stable worker; a pass whose
+    /// workers had none of them has no such block.
     #[test]
     fn a_campaign_pass_sums_its_workers_hangs_reruns_and_stability() {
         let worker = |observed: usize, confirmed: usize, stability_pct: f64| {
@@ -21325,7 +21368,7 @@ exit 0
                 },
             })
         };
-        let summaries = [
+        let mut summaries = [
             worker(5, 4, 95.0),
             serde_json::json!({ "executions": 7 }),
             worker(2, 1, 80.0),
@@ -21357,7 +21400,16 @@ exit 0
         assert_eq!(none_held.unchecked_dir, None);
         let stability = campaign_stability(summaries.iter()).unwrap();
         assert_eq!(stability.stability_pct, 80.0);
-        assert!(stability.hint().is_some());
+        assert!(stability.stuck.is_none());
+        assert_eq!(stability.hints().count(), 1);
+        for (worker, processes) in [(0, 3), (2, 4)] {
+            summaries[worker]["stability"]["stuck"] =
+                serde_json::json!({ "processes": processes, "edges_reached": 1, "edges": 9 });
+        }
+        let stability = campaign_stability(summaries.iter()).unwrap();
+        assert_eq!(stability.stability_pct, 80.0);
+        assert_eq!(stability.stuck.as_ref().unwrap().processes, 7);
+        assert_eq!(stability.hints().count(), 2);
 
         let quiet = [serde_json::json!({ "executions": 7 })];
         assert_eq!(campaign_hangs(quiet.iter()), None);

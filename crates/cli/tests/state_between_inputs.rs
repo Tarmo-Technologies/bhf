@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The builtin loop runs its inputs in one process, one after another, and some
+//! targets keep state from each. One that an input leaves where it does nothing
+//! with the others any more, as a receiver in its fault state, is given another
+//! process, and one that does the same each time keeps its own.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+mod support;
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+use test_support::TestDir;
+
+fn clang_runs() -> bool {
+    let present = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    support::require_tool(present, "clang")
+}
+
+/// A target that takes frames: `first` is what it does with one before it looks
+/// at it. Each byte of one that begins with an S has to go with those before it,
+/// which no single comparison gives away, and each that does has a function of its
+/// own. It notes every process that runs input after input.
+fn build_into(dir: &Path, processes: &Path, first: &str) {
+    let steps: String = (0..12)
+        .map(|n| {
+            format!("__attribute__((noinline)) static void step_{n}(void) {{ sink += {n} + 1; }}\n")
+        })
+        .collect();
+    let table: String = (0..12).map(|n| format!("step_{n}, ")).collect();
+    let source = format!(
+        "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+         #include <string.h>\n#include <time.h>\n#include <unistd.h>\n\
+         static volatile int sink;\n{steps}\
+         __attribute__((no_sanitize(\"coverage\"))) static void note_process(void) {{\n\
+             static int noted;\n\
+             int log;\n\
+             if (noted || !getenv(\"BHF_FRAMED\")) return;\n\
+             noted = 1;\n\
+             log = open(\"{processes}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
+             if (log < 0 || write(log, \"p\", 1) < 0) _exit(9);\n\
+             close(log);\n\
+         }}\n\
+         __attribute__((noinline)) static int take(const uint8_t *data, size_t size) {{\n\
+             static void (*const step[])(void) = {{{table}}};\n\
+             uint8_t sum = 7;\n\
+             if (data[0] != 'S') return 0;\n\
+             for (size_t i = 1; i < size && i <= 12; i++) {{\n\
+                 sum = (uint8_t)((sum * 31) ^ data[i - 1]);\n\
+                 if ((data[i] & 0x0f) != (sum & 0x0f)) return 0;\n\
+                 step[i - 1]();\n\
+             }}\n\
+             return 1;\n\
+         }}\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             note_process();\n\
+             if (size == 0) return 0;\n\
+             {first}\n\
+             return take(data, size);\n\
+         }}\n",
+        processes = processes.display()
+    );
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("target.c"), source).unwrap();
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
+    let compiled = |args: &[&str]| {
+        let built = Command::new("clang")
+            .current_dir(dir)
+            .args(["-O1", "-g"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{stderr}");
+    };
+    compiled(&["-c", "-o", "driver.o", driver.to_str().unwrap()]);
+    compiled(&[
+        "-fsanitize=address",
+        "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+        "-o",
+        "main",
+        "target.c",
+        "driver.o",
+        "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose",
+    ]);
+}
+
+struct Pass {
+    summary: serde_json::Value,
+    stderr: String,
+    /// How many processes ran input after input.
+    processes: usize,
+}
+
+impl Pass {
+    fn edges(&self) -> u64 {
+        self.summary["coverage"]["edges"].as_u64().unwrap()
+    }
+
+    fn stuck(&self) -> u64 {
+        self.summary["stability"]["stuck"]["processes"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    fn renewed(&self) -> u64 {
+        self.summary["execution"]["renewed"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{:#}", self.summary))
+    }
+}
+
+/// A pass over the target that does `first`; its processes are forks of a harness
+/// that ran nothing, or each is started, as on other systems.
+fn pass(name: &str, first: &str, forks: bool, args: &[&str]) -> Pass {
+    let root = TestDir::new(&format!("state-between-{name}-{forks}"));
+    let work = root.join("work");
+    let processes = root.join("processes.log");
+    build_into(&work.join("harnesses/H-STATE"), &processes, first);
+    let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
+        .arg("fuzz")
+        .arg(&work)
+        .args(["--harness", "H-STATE", "--engine", "builtin"])
+        .args(["--rng-seed", "3", "--sandbox", "none", "--max-len", "32"])
+        .args(["--seed-input", "Sxxxxxxxxxxxxx"])
+        .args(args)
+        .env("BHF_ZYGOTE", if forks { "1" } else { "0" })
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let summary = fs::read(work.join("fuzz_runs/H-STATE-latest.json")).unwrap();
+    Pass {
+        summary: serde_json::from_slice(&summary).unwrap(),
+        stderr,
+        processes: fs::read(&processes).map_or(0, |log| log.len()),
+    }
+}
+
+/// One frame in sixteen, by its first byte, is a fault, and the target does not
+/// come out of that state.
+const FAULTS: &str = "static int fault; if (fault) return -1;\n\
+                      if ((data[0] & 0xf0) == 0xf0) { fault = 1; return -1; }";
+
+/// A target that is left in its fault state by one input after another is fuzzed
+/// all the same: what a run finds is about what it finds in the target without
+/// that state, and the run says so.
+#[test]
+fn a_target_that_is_stuck_after_some_input_goes_on_in_another_process() {
+    if !clang_runs() {
+        return;
+    }
+    for (forks, executions) in [(true, "60000"), (false, "30000")] {
+        let args = ["--iterations", executions];
+        let without = pass("no-fault", "", forks, &args);
+        let with = pass("fault", FAULTS, forks, &args);
+        assert_eq!(without.stuck(), 0, "{:#}", without.summary);
+        assert!(without.edges() > 20, "{:#}", without.summary);
+        assert!(
+            with.edges() + 4 >= without.edges(),
+            "{} of {} edges: {:#}",
+            with.edges(),
+            without.edges(),
+            with.summary
+        );
+        assert!(with.stuck() > 10, "{:#}", with.summary);
+        assert_eq!(with.renewed(), with.stuck(), "{:#}", with.summary);
+        assert!(with.processes > with.stuck() as usize, "{}", with.processes);
+        assert!(
+            with.stderr.contains("did not come out of"),
+            "{}",
+            with.stderr
+        );
+        assert!(
+            !without.stderr.contains("did not come out of"),
+            "{}",
+            without.stderr
+        );
+    }
+}
+
+/// A target that does something once in its process's life, one that remembers
+/// what it was given, and one that does something else each time, by chance, are
+/// none that is stuck.
+#[test]
+fn a_target_that_does_as_a_new_one_would_keeps_its_process() {
+    if !clang_runs() {
+        return;
+    }
+    let once = "static int ready; if (!ready) { ready = 1; sink++; step_11(); }";
+    let remembers = "static uint8_t last[32]; static size_t held;\n\
+                     if (held == size && !memcmp(last, data, size)) return sink++;\n\
+                     if (size <= 32) { memcpy(last, data, size); held = size; }";
+    let by_chance = "static uint32_t state = 1; int n;\n\
+                     for (n = 0; n < 12; n++) {\n\
+                         state = state * 1103515245u + 12345u;\n\
+                         if (state >> 30 & 1) step_0(); else step_1();\n\
+                         if (state >> 29 & 1) switch (n) {\n\
+                         case 0: step_2(); break; case 1: step_3(); break; case 2: step_4(); break;\n\
+                         case 3: step_5(); break; case 4: step_6(); break; default: step_7(); }\n\
+                     }";
+    for (name, first) in [
+        ("plain", ""),
+        ("once", once),
+        ("remembers", remembers),
+        ("by-chance", by_chance),
+    ] {
+        let pass = pass(name, first, true, &["--iterations", "60000"]);
+        assert_eq!(pass.stuck(), 0, "{name}: {:#}", pass.summary);
+        assert_eq!(pass.renewed(), 0, "{name}: {:#}", pass.summary);
+        assert_eq!(pass.processes, 1, "{name}: {:#}", pass.summary);
+    }
+}
+
+/// Nor is one stuck that some input brings back: a mode that is switched on and
+/// off again. Another process for each time it is on would cost far more than
+/// the inputs that it runs in the meantime.
+#[test]
+fn a_target_that_comes_back_by_itself_keeps_its_process() {
+    if !clang_runs() {
+        return;
+    }
+    for one_in in [8, 64] {
+        let mode = format!(
+            "static int other; unsigned all = 0; size_t at;\n\
+             for (at = 0; at < size; at++) all = all * 33 + data[at];\n\
+             if ((all >> 7) % {one_in} == 3) {{ other = !other; return 0; }}\n\
+             if (other) {{ step_11(); return 0; }}"
+        );
+        let name = format!("mode-{one_in}");
+        let pass = pass(&name, &mode, true, &["--iterations", "60000"]);
+        assert!(pass.edges() > 10, "{:#}", pass.summary);
+        assert!(pass.renewed() < 100, "{one_in}: {:#}", pass.summary);
+    }
+}
+
+/// What the target keeps is bounded by time as well, in a run that has one: a
+/// table that fills up, or a thread left behind by each input, is gone with its
+/// process. A run of so many executions does the same each time.
+#[test]
+fn a_process_is_replaced_after_a_while() {
+    if !clang_runs() {
+        return;
+    }
+    let timed = pass("timed", "", true, &["--time", "12s"]);
+    assert_eq!(timed.renewed(), 1, "{:#}", timed.summary);
+    assert_eq!(timed.stuck(), 0, "{:#}", timed.summary);
+    assert_eq!(timed.processes, 2);
+}

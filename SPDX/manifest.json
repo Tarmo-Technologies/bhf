@@ -1943,6 +1943,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/state_watch.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/typed_spans.rs",
       "license": "Apache-2.0"
     },
@@ -3600,6 +3604,10 @@
     },
     {
       "path": "crates/cli/tests/stack_depth_novelty.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/state_between_inputs.rs",
       "license": "Apache-2.0"
     },
     {
