@@ -7775,17 +7775,11 @@ fn run_builtin_with_progress(
             if heap_watch.worth_another_run(executions, || cov.path_of_run()) {
                 cov.begin_run();
                 let again = fork.run_one(&input);
-                let keeps = match &again {
-                    ForkOutcome::Ran(again) => {
-                        cov.note_run();
-                        again.kept_memory
-                    }
-                    // What it does on its own is worth knowing then too.
-                    _ => {
-                        cov.discard_run();
-                        true
-                    }
-                };
+                // What it reached now and not before is no news of an input.
+                cov.discard_run();
+                // If it ended the process, what it does on its own is worth
+                // knowing too.
+                let keeps = !matches!(&again, ForkOutcome::Ran(again) if !again.kept_memory);
                 if !matches!(again, ForkOutcome::Ran(_)) {
                     fork_server = restart_fork_server(
                         &prepared,
