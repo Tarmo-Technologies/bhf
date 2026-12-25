@@ -64,9 +64,15 @@ impl Workspace {
     }
 
     fn copy_of(fixture: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let workspace = Self::empty();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-        copy_tree(&fixtures.join(fixture), &temp.path().join("tree"));
+        copy_tree(&fixtures.join(fixture), &workspace.tree());
+        workspace
+    }
+
+    fn empty() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("tree")).unwrap();
         Self { temp }
     }
 
@@ -192,6 +198,58 @@ fn the_library_does_not_compile_without_its_settings() {
     assert_eq!(outcome["outcome"], "failed_build", "{stderr}");
     let error = &outcome["last_errors"][0]["kind"];
     assert_eq!(error, "config_guard_error", "{outcome}");
+}
+
+/// A C++ library in the language of now, with the settings that the editor and
+/// its users write: an older standard, a macro as after `#define`, options of
+/// another toolchain. The harness builds with bhf's standard and the macros, and
+/// `make` in its directory, which reports tell a reader to run, links it.
+#[test]
+fn a_cpp_library_is_built_with_the_settings_of_an_older_standard() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let workspace = Workspace::empty();
+    let settings = serde_json::json!({"configurations": [{
+        "name": CONFIGURATION,
+        "includePath": ["${workspaceFolder}/include"],
+        "defines": ["FRAME_LIMIT 64"],
+        "cppStandard": "gnu++17",
+        "compilerPath": "/usr/bin/gcc",
+        "compilerArgs": ["--sysroot", "/", "-DFRAME_STEP=2"],
+    }]});
+    workspace.write(".vscode/c_cpp_properties.json", &settings.to_string());
+    workspace.write(
+        "include/frame.hpp",
+        "#include <cstddef>\n#include <cstdint>\n\
+         template <typename T> concept Byte = sizeof(T) == 1;\n\
+         template <Byte T> int first(const T *data) { return data[0]; }\n\
+         int read_frame(const uint8_t *data, size_t size);\n",
+    );
+    workspace.write(
+        "src/frame.cpp",
+        "#include \"frame.hpp\"\n\
+         #if FRAME_LIMIT != 64 || FRAME_STEP != 2\n#error \"not the build of the project\"\n#endif\n\
+         int read_frame(const uint8_t *data, size_t size) {\n\
+         \x20   return size > FRAME_STEP && size < FRAME_LIMIT ? first(data) : 0;\n}\n",
+    );
+    let (stderr, run, makefile) = workspace.fuzz(&["--languages", "cpp"]);
+    assert_eq!(run["summary"]["built_and_fuzzed"], 1, "{stderr}");
+    let flags = variable(&makefile, "COMPILE_DB_FLAGS");
+    for expected in ["-DFRAME_LIMIT=64", "-DFRAME_STEP=2", "include"] {
+        assert!(flags.contains(expected), "missing {expected}: {flags}");
+    }
+    let harness = run["targets"][0]["harness_id"].as_str().unwrap();
+    let make = Command::new("make")
+        .args(["-B", "main"])
+        .current_dir(workspace.work().join("harnesses").join(harness))
+        .env_remove("CC")
+        .env_remove("CXX")
+        .output()
+        .expect("spawn make");
+    let log = String::from_utf8_lossy(&make.stderr);
+    assert!(make.status.success(), "{log}");
 }
 
 /// The same library, described by the task that compiles it and nothing else.

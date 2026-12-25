@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use harness_gen::build_safety::is_compile_flag_usable;
+use harness_gen::build_safety::{harness_cxx_standard, is_compile_flag_usable};
 use harness_gen::compiler_family::{driver_base_name, family_from_name, CompilerFamily};
 use serde_json::{Map, Value};
 
@@ -41,6 +41,11 @@ const MAX_FLAGS: usize = 10_000;
 const MAX_FORCED_INCLUDES: usize = 64;
 /// How many compile databases.
 const MAX_DATABASES: usize = 16;
+/// The years of the C++ standards, old to new, with the names compilers knew
+/// them by before.
+const CPP_YEARS: [&str; 14] = [
+    "98", "03", "0x", "11", "1y", "14", "1z", "17", "2a", "20", "2b", "23", "2c", "26",
+];
 
 /// The settings of one folder, with every reference replaced.
 #[derive(Debug, Default)]
@@ -57,6 +62,7 @@ pub(super) struct Properties {
     pub defines: Vec<String>,
     pub forced_includes: Vec<String>,
     pub c_standard: Option<String>,
+    /// The C++ standard, when it is newer than the one of a harness.
     pub cpp_standard: Option<String>,
     /// Compiler options in the GCC spelling.
     pub compiler_args: Vec<String>,
@@ -173,7 +179,8 @@ impl Properties {
         };
         self.forced_includes = paths("forcedInclude");
         self.c_standard = text("cStandard").as_deref().and_then(c_dialect);
-        self.cpp_standard = text("cppStandard").as_deref().and_then(cpp_dialect);
+        let cpp_standard = text("cppStandard").as_deref().and_then(cpp_dialect);
+        self.cpp_standard = cpp_standard.filter(|standard| raises_cpp_standard(standard));
         let (compiler, mut args) = split_compiler_path(&text("compilerPath").unwrap_or_default());
         args.splice(0..0, list("compilerArgs"));
         let msvc_mode = || text("intelliSenseMode").is_some_and(|mode| mode.contains("msvc"));
@@ -182,8 +189,13 @@ impl Properties {
             false => family_from_name(&compiler) == Some(CompilerFamily::Msvc),
         };
         let args = Arguments::read(tree, args, root, speaks_cl);
-        self.defines = list("defines");
+        let mut defines = list("defines");
         self.compiler_args = args.options;
+        self.compiler_args
+            .retain(|arg| match arg.strip_prefix("-std=") {
+                Some(standard) => !standard.contains("++") || raises_cpp_standard(standard),
+                None => true,
+            });
         let mut databases = paths("compileCommands");
         let cut = [
             keep_first(
@@ -191,14 +203,14 @@ impl Properties {
                 MAX_FORCED_INCLUDES,
                 "forced includes",
             ),
-            keep_first(&mut self.defines, MAX_FLAGS, "macros"),
+            keep_first(&mut defines, MAX_FLAGS, "macros"),
             keep_first(&mut self.compiler_args, MAX_FLAGS, "compiler arguments"),
             keep_first(&mut databases, MAX_DATABASES, "compile databases"),
         ];
         for text in cut.iter().flatten() {
             self.note(text);
         }
-        self.drop_unusable_defines(args.left_out);
+        self.set_defines(defines, args.left_out);
         for path in databases {
             let path = resolve_path(root, &path);
             if path.is_file() && tree.holds(&path) {
@@ -212,22 +224,23 @@ impl Properties {
         }
     }
 
-    /// Leave out the macros no Makefile can hold, and say so of them and of
-    /// the compiler arguments that were `left_out`.
-    fn drop_unusable_defines(&mut self, left_out: Vec<String>) {
+    /// Take the macros that the `entries` define, and say which do not name one
+    /// or cannot be given in a Makefile, and which compiler arguments were
+    /// `left_out`.
+    fn set_defines(&mut self, entries: Vec<String>, left_out: Vec<String>) {
         let mut dropped = Vec::new();
-        self.defines.retain(|define| {
-            let is_usable = is_compile_flag_usable(&format!("-D{define}"));
-            if !is_usable {
-                dropped.push(define.clone());
+        for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
+            let define = definition(entry);
+            match define.filter(|define| is_compile_flag_usable(&format!("-D{define}"))) {
+                Some(define) => self.defines.push(define),
+                None => dropped.push(entry),
             }
-            is_usable
-        });
-        dropped.extend(left_out);
+        }
+        dropped.extend(&left_out);
         if !dropped.is_empty() {
             self.note(&format!(
-                "left out what a harness Makefile cannot hold, or no file of the tree gives: {}",
-                listed(dropped.iter().map(String::as_str))
+                "left out what a harness build cannot take: {}",
+                listed(dropped.into_iter().map(String::as_str))
             ));
         }
     }
@@ -432,6 +445,39 @@ fn split_compiler_path(text: &str) -> (String, Vec<String>) {
     (words.next().unwrap_or_default(), words.collect())
 }
 
+/// What a `-D` option says for an entry of `defines`, or `None` for one that
+/// names no macro. `NAME VALUE` counts as after `#define`: a compiler would
+/// define `NAME` as `VALUE 1`.
+fn definition(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    let is_name = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut name_end = entry.find(|ch| !is_name(ch)).unwrap_or(entry.len());
+    if name_end == 0 || entry.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return None;
+    }
+    if entry[name_end..].starts_with('(') {
+        name_end += entry[name_end..].find(')')? + 1;
+    }
+    let (name, rest) = entry.split_at(name_end);
+    if rest.is_empty() || rest.starts_with('=') {
+        return Some(entry.to_owned());
+    }
+    let value = rest.trim_start();
+    let is_apart = value.len() < rest.len();
+    let value = value.strip_prefix('=').map_or(value, str::trim_start);
+    is_apart.then(|| format!("{name}={value}"))
+}
+
+/// Whether a C++ `standard` is newer than the one a harness is built in first.
+/// An older one that the settings name, as the editor writes it into each new
+/// configuration, need not be that of the build, and code that needs a newer
+/// one would not compile. A harness that does not compile is tried in the older
+/// standards as well.
+fn raises_cpp_standard(standard: &str) -> bool {
+    let age = |standard: &str| CPP_YEARS.iter().position(|year| standard.ends_with(year));
+    age(standard) > age(&harness_cxx_standard(None))
+}
+
 /// The `-std=` value for a `cStandard`: always the GNU dialect, as a strict one
 /// hides the POSIX functions, which the editor's setting does not mean to.
 fn c_dialect(standard: &str) -> Option<String> {
@@ -574,7 +620,7 @@ mod tests {
             json!({
                 "C_Cpp.default.includePath": ["from_default"],
                 "C_Cpp.default.defines": ["D"],
-                "C_Cpp.default.cppStandard": "c++20",
+                "C_Cpp.default.cppStandard": "c++23",
             }),
             None,
         );
@@ -592,13 +638,65 @@ mod tests {
         assert_eq!(dirs(temp.path(), &properties.recursive_dirs), [""]);
         assert_eq!(properties.defines, ["A=1", "TEXT=\"a b\"", "D"]);
         assert_eq!(properties.c_standard.as_deref(), Some("gnu11"));
-        assert_eq!(properties.cpp_standard.as_deref(), Some("c++20"));
+        assert_eq!(properties.cpp_standard.as_deref(), Some("c++2b"));
         assert_eq!(properties.compiler_args, ["-fshort-enums", "-m32"]);
         assert!(properties.origin.ends_with("(configuration Linux)"));
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(notes.iter().any(|note| note.ends_with("here: gone")));
         assert!(notes.iter().any(|note| note.contains("BAD=$(id), @args")));
         assert!(notes.iter().any(|note| note.contains("${env:NO_SUCH}")));
+    }
+
+    /// For a compiler, `-DSIZE 480` defines `SIZE` as `480 1`, and an entry
+    /// that names no macro is an error in every source.
+    #[test]
+    fn a_macro_is_defined_as_its_entry_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        for (entry, define) in [
+            ("SIZE 480", Some("SIZE=480")),
+            ("SIZE\t480", Some("SIZE=480")),
+            ("SIZE = 480", Some("SIZE=480")),
+            (" SIZE ", Some("SIZE")),
+            ("_t1=a b", Some("_t1=a b")),
+            ("EMPTY=", Some("EMPTY=")),
+            ("add(a, b)=((a) + (b))", Some("add(a, b)=((a) + (b))")),
+            ("add(a, b) ((a) + (b))", Some("add(a, b)=((a) + (b))")),
+            ("-DSIZE", None),
+            ("1SIZE", None),
+            ("SIZE-1", None),
+            ("{{SIZE}}", None),
+            ("add(a", None),
+        ] {
+            let settings = json!({"C_Cpp.default.defines": ["A", entry, "", "Z"]});
+            let (properties, notes) = read(temp.path(), Platform::Linux, None, settings, None);
+            let defines = properties.unwrap().defines;
+            let expected = ["A"].into_iter().chain(define).chain(["Z"]);
+            assert_eq!(defines, expected.collect::<Vec<_>>(), "{entry}");
+            let named = notes.iter().filter(|note| note.ends_with(entry)).count();
+            assert_eq!(named, usize::from(define.is_none()), "{entry}: {notes:?}");
+        }
+    }
+
+    /// The editor writes a `cppStandard` into every new configuration, and the
+    /// standard a harness is built in first is newer than most.
+    #[test]
+    fn the_settings_do_not_lower_the_cpp_standard() {
+        let temp = tempfile::tempdir().unwrap();
+        for (standard, arg, expected) in [
+            ("gnu++17", "-std=c++14", ""),
+            ("c++20", "-std=gnu++20", ""),
+            ("gnu++23", "-std=c++26", "gnu++2b -std=c++26"),
+            ("c++98", "-std=c11", " -std=c11"),
+        ] {
+            let settings = json!({
+                "C_Cpp.default.cppStandard": standard, "C_Cpp.default.compilerArgs": [arg, "-DA"],
+            });
+            let (properties, _) = read(temp.path(), Platform::Linux, None, settings, None);
+            let properties = properties.unwrap();
+            let own = properties.cpp_standard.unwrap_or_default();
+            let all = [&[own], &properties.compiler_args[..]].concat();
+            assert_eq!(all.join(" "), format!("{expected} -DA"), "{standard} {arg}");
+        }
     }
 
     /// The names are those of the extension's `getConfigIndexForPlatform`,
@@ -638,14 +736,14 @@ mod tests {
             let file = format!(
                 r#"{{"configurations": [{{
                     "name": "Win32", {compiler},
-                    "compilerArgs": ["/DWIDE", "/std:c++17", "/Zp1"]
+                    "compilerArgs": ["/DWIDE", "/std:c++latest", "/Zp1"]
                 }}]}}"#
             );
             let (properties, _) =
                 read(temp.path(), Platform::Windows, Some(&file), json!({}), None);
             let args = properties.unwrap().compiler_args;
             assert!(args.contains(&"-DWIDE".to_owned()), "{args:?}");
-            assert!(args.contains(&"-std=c++17".to_owned()), "{args:?}");
+            assert!(args.contains(&"-std=c++2b".to_owned()), "{args:?}");
             assert!(!args.iter().any(|arg| arg.starts_with('/')), "{args:?}");
         }
     }

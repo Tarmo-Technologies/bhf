@@ -125,10 +125,16 @@ fn subject(option: &[String]) -> String {
     let text = option.concat();
     let definition = text.strip_prefix("-D").or_else(|| text.strip_prefix("-U"));
     match definition {
-        Some(definition) => format!("-D{}", definition.split('=').next().unwrap_or_default()),
+        Some(definition) => format!("-D{}", defined_macro(definition)),
         None if text.starts_with("-std=") => "-std=".to_owned(),
         None => text,
     }
+}
+
+/// The macro that the value of a `-D` or `-U` option is for: `min` of
+/// `min(a,b)=...`.
+pub(crate) fn defined_macro(definition: &str) -> &str {
+    definition.split(['=', '(']).next().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -189,6 +195,9 @@ mod tests {
         let mut flags = Vec::new();
         add_new(&mut flags, &owned(&["-std=c11", "-std=c99"]));
         assert_eq!(flags, ["-std=c11"]);
+        let mut flags = owned(&["-Dmin(a)=a"]);
+        add_new(&mut flags, &owned(&["-Dmin(x)=x", "-Dmin=3", "-Dminute"]));
+        assert_eq!(flags, ["-Dmin(a)=a", "-Dminute"]);
     }
 
     /// A database of the settings, as the import writes it. It is the only one

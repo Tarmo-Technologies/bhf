@@ -10,6 +10,7 @@ use harness_gen::build_safety::make_path;
 use super::headers::NeededDirs;
 use super::properties::Properties;
 use super::tasks::Compile;
+use crate::generate_harness::defined_macro;
 
 /// Macros the C/C++ extension writes into every new configuration for Windows,
 /// whatever the build defines.
@@ -88,7 +89,7 @@ impl FolderFlags<'_> {
     fn add_macros(&self, flags: &mut Vec<String>) {
         let named: Vec<String> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
         let missing = self.properties.defines.iter().filter(|define| {
-            let name = define.split('=').next().unwrap_or_default();
+            let name = defined_macro(define);
             !EDITOR_MACROS.contains(&name) && !named.iter().any(|named| named == name)
         });
         flags.extend(missing.map(|define| format!("-D{define}")));
@@ -136,7 +137,7 @@ fn macro_name(flag: &str) -> Option<String> {
     let definition = flag
         .strip_prefix("-D")
         .or_else(|| flag.strip_prefix("-U"))?;
-    Some(definition.split('=').next()?.to_owned())
+    Some(defined_macro(definition).to_owned())
 }
 
 fn add_paths(flags: &mut Vec<String>, option: &str, paths: &[PathBuf]) {

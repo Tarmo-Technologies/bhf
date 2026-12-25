@@ -25,43 +25,73 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Arguments {
     /// The options that may shape how a source is compiled, in the spelling of
-    /// GCC and clang.
+    /// GCC and clang, with absolute paths.
     pub options: Vec<String>,
     /// The words that name files.
     pub files: Vec<String>,
     /// The libraries it links, as `name.lib`.
     pub libraries: Vec<String>,
-    /// What could not be used: response files that are not in the tree, and
-    /// options no Makefile can hold.
+    /// What could not be used: response files that are not in the tree,
+    /// options that choose a toolchain, and those no Makefile can hold.
     pub left_out: Vec<String>,
 }
 
-/// Options with an operand that a harness build needs. An operand in the next
-/// word is joined to these.
-const JOINED: [&str; 3] = ["-D", "-U", "-I"];
-/// The same, for options that keep their operand in the next word.
-const PAIRED: [&str; 5] = ["-include", "-imacros", "-isystem", "-iquote", "-idirafter"];
-/// Options with an operand in the next word that a harness build does without.
-const SKIPPED: [&str; 19] = [
-    "-o",
-    "-x",
-    "-L",
-    "-MF",
-    "-MT",
-    "-MQ",
-    "-MJ",
-    "-T",
-    "-u",
-    "-z",
-    "-e",
-    "-Xlinker",
-    "-Xassembler",
-    "-Xpreprocessor",
-    "-Xclang",
-    "-framework",
-    "-arch",
-    "-target",
-    "--param",
+/// What the operand of an option is.
+#[derive(Clone, Copy)]
+enum Operand {
+    Macro,
+    Directory,
+    Header,
+    Library,
+    /// Where a compiler has its headers and tools. A harness is built with
+    /// bhf's compiler, which has its own.
+    Toolchain,
+    /// Something a harness build does without.
+    Unused,
+}
+
+/// Options with an operand, which is the rest of the word or else the next one.
+/// Of two that start alike, the longer one comes first.
+const OPTIONS: [(Operand, &[&str]); 7] = [
+    (
+        Operand::Unused,
+        &[
+            "-o", "-x", "-T", "-u", "-z", "-e", "-B", "-F", "-L", "-MF", "-MT", "-MQ", "-MJ",
+            "-Wl,", "-arch", "-rpath", "-specs", "-mllvm", "-target", "--param", "-Xclang",
+        ],
+    ),
+    (
+        Operand::Unused,
+        &[
+            "--target",
+            "-Xlinker",
+            "-Xassembler",
+            "-Xpreprocessor",
+            "-Xanalyzer",
+            "-dependency-file",
+            "-framework",
+            "-iframework",
+            "-include-pch",
+            "-install_name",
+            "-ivfsoverlay",
+        ],
+    ),
+    (
+        Operand::Toolchain,
+        &[
+            "--sysroot",
+            "-isysroot",
+            "--gcc-toolchain",
+            "--gcc-install-dir",
+        ],
+    ),
+    (Operand::Macro, &["-D", "-U"]),
+    (
+        Operand::Directory,
+        &["-I", "-isystem", "-iquote", "-idirafter"],
+    ),
+    (Operand::Header, &["-include", "-imacros"]),
+    (Operand::Library, &["-l"]),
 ];
 /// Stands for the root of the tree while the options of `cl` are read, which
 /// may start with a slash as a path does.
@@ -80,7 +110,7 @@ impl Arguments {
             found.libraries = words.iter().filter(is_library).cloned().collect();
             words = respelled(tree, &words, directory);
         }
-        found.sort(words);
+        found.sort(words, directory);
         found
     }
 
@@ -120,46 +150,60 @@ impl Arguments {
         out
     }
 
-    /// Tell the options in `words`, in the GCC spelling, from the files.
-    fn sort(&mut self, words: Vec<String>) {
+    /// Tell the options in `words`, in the GCC spelling, from the files. Paths
+    /// are given from `directory`.
+    fn sort(&mut self, words: Vec<String>, directory: &Path) {
         let mut words = words.into_iter();
         while let Some(word) = words.next() {
-            let option = if JOINED.contains(&word.as_str()) {
-                let Some(operand) = words.next() else { break };
-                vec![word + &operand]
-            } else if PAIRED.contains(&word.as_str()) {
-                let Some(operand) = words.next() else { break };
-                vec![word, operand.replace('\\', "/")]
-            } else if SKIPPED.contains(&word.as_str()) {
-                words.next();
-                continue;
-            } else if let Some(name) = word.strip_prefix("-l") {
-                let name = match name {
+            let mut options = OPTIONS
+                .iter()
+                .flat_map(|(kind, names)| names.iter().map(|name| (*name, *kind)));
+            if let Some((name, kind)) = options.find(|(name, _)| word.starts_with(name)) {
+                let operand = match &word[name.len()..] {
                     "" => words.next(),
-                    name => Some(name.to_owned()),
+                    joined => Some(joined.to_owned()),
                 };
-                self.libraries.extend(name.map(|name| name + ".lib"));
-                continue;
-            } else if word.starts_with("-L") || word.starts_with("-Wl,") {
-                continue;
+                if let Some(operand) = operand {
+                    self.add_operand(name, kind, &operand, directory);
+                }
             } else if word.starts_with('-') {
-                vec![word]
+                self.add_option(vec![word]);
             } else {
                 self.files.push(word);
-                continue;
-            };
-            let option = option
-                .into_iter()
-                .map(|word| match word.strip_prefix("-I") {
-                    Some(dir) => format!("-I{}", dir.replace('\\', "/")),
-                    None => word,
-                });
-            let option: Vec<String> = option.collect();
-            if option.iter().all(|word| is_compile_flag_usable(word)) {
-                self.options.extend(option);
-            } else {
-                self.left_out.push(option.join(" "));
             }
+        }
+    }
+
+    /// Add the option `name` with its `operand`.
+    fn add_operand(&mut self, name: &str, kind: Operand, operand: &str, directory: &Path) {
+        let path = resolve_path(directory, operand);
+        match kind {
+            Operand::Macro => self.add_option(vec![format!("{name}{operand}")]),
+            Operand::Directory if name == "-I" => {
+                self.add_option(vec![format!("-I{}", slash_text(&path))]);
+            }
+            Operand::Directory => self.add_option(vec![name.to_owned(), slash_text(&path)]),
+            // One that is not there may be a header of the compiler.
+            Operand::Header if path.is_file() => {
+                self.add_option(vec![name.to_owned(), slash_text(&path)]);
+            }
+            Operand::Header => {
+                self.add_option(vec![name.to_owned(), operand.replace('\\', "/")]);
+            }
+            Operand::Library => self.libraries.push(format!("{operand}.lib")),
+            Operand::Toolchain if operand.starts_with('=') => {
+                self.left_out.push(format!("{name}{operand}"));
+            }
+            Operand::Toolchain => self.left_out.push(format!("{name} {operand}")),
+            Operand::Unused => {}
+        }
+    }
+
+    fn add_option(&mut self, option: Vec<String>) {
+        if option.iter().all(|word| is_compile_flag_usable(word)) {
+            self.options.extend(option);
+        } else {
+            self.left_out.push(option.join(" "));
         }
     }
 }
@@ -191,9 +235,16 @@ mod tests {
         Arguments::read(&tree, words, tree.root(), speaks_cl)
     }
 
+    /// The options of `found` as one line, the root of the tree as `ROOT`.
+    fn options(root: &Path, found: &Arguments) -> String {
+        let root = slash_text(&normalize_lexically(root));
+        found.options.join(" ").replace(&root, "ROOT")
+    }
+
     #[test]
     fn options_are_told_from_files_and_libraries() {
         let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("own.h"), "").unwrap();
         let found = read(
             temp.path(),
             false,
@@ -208,8 +259,11 @@ mod tests {
                 "-Ilib",
                 "-isystem",
                 "sys",
+                "-isystem/opt/../sys",
                 "-include",
-                "pre.h",
+                "own.h",
+                "-include",
+                "iostream",
                 "a.c",
                 "-o",
                 "b.c",
@@ -231,12 +285,62 @@ mod tests {
             ],
         );
         assert_eq!(
-            found.options.join(" "),
-            "-c -Wall -DA=1 -DB -Iinc/sub -Ilib -isystem sys -include pre.h -std=c11"
+            options(temp.path(), &found),
+            "-c -Wall -DA=1 -DB -IROOT/inc/sub -IROOT/lib -isystem ROOT/sys -isystem /sys \
+             -include ROOT/own.h -include iostream -std=c11"
         );
         assert_eq!(found.files, ["a.c", "libd.a"]);
         assert_eq!(found.libraries, ["z.lib", "m.lib"]);
         assert_eq!(found.left_out, ["-DC=$(id)", "-include e#.h"]);
+    }
+
+    /// An option whose operand is not known to be one takes the word after it
+    /// for its own in every later reading of the command.
+    #[test]
+    fn an_operand_is_neither_a_file_nor_an_option() {
+        let temp = tempfile::tempdir().unwrap();
+        for option in [
+            "-o",
+            "-MF",
+            "-dependency-file",
+            "-include-pch",
+            "-isysroot",
+            "--sysroot",
+            "--gcc-toolchain",
+            "--gcc-install-dir",
+            "-target",
+            "--target",
+            "-iframework",
+            "-ivfsoverlay",
+            "-B",
+            "-F",
+            "-specs",
+            "-mllvm",
+            "-Xclang",
+        ] {
+            let found = read(temp.path(), false, &[option, "b.c", "-DMODE=3", "a.c"]);
+            assert_eq!(found.options, ["-DMODE=3"], "{option}");
+            assert_eq!(found.files, ["a.c"], "{option}");
+        }
+    }
+
+    /// The harness is built with bhf's compiler, which has headers and tools of
+    /// its own.
+    #[test]
+    fn another_toolchain_is_left_out_and_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let words = [
+            "--sysroot",
+            "sdk",
+            "-DA",
+            "--sysroot=/sdk",
+            "-isysroot",
+            "/mac",
+        ];
+        let found = read(temp.path(), false, &words);
+        assert_eq!(found.options, ["-DA"]);
+        let named = ["--sysroot sdk", "--sysroot=/sdk", "-isysroot /mac"];
+        assert_eq!(found.left_out, named);
     }
 
     /// A path of the tree starts with a slash off Windows, as the options of
@@ -268,8 +372,8 @@ mod tests {
             ],
         );
         assert_eq!(
-            found.options.join(" ").replace(&root, "ROOT"),
-            "-DA=1 -IROOT/inc -Iinc/sub -std=c++17"
+            options(temp.path(), &found),
+            "-DA=1 -IROOT/inc -IROOT/inc/sub -std=c++17"
         );
         let files: Vec<_> = found
             .files

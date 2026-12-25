@@ -351,7 +351,7 @@ mod tests {
                 "defines": ["MODE=2"],
                 "forcedInclude": ["force.h"],
                 "cStandard": "c99",
-                "cppStandard": "c++17",
+                "cppStandard": "c++23",
                 "compilerArgs": ["-funsigned-char"]
             }]}"#,
         );
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(
             arguments(root, &import, "src/b.cpp").as_deref(),
             Some(
-                "clang -IROOT/api -DMODE=2 -include ROOT/api/force.h -std=c++17 \
+                "clang -IROOT/api -DMODE=2 -include ROOT/api/force.h -std=c++2b \
                  -iquote ROOT/vendor/base -funsigned-char -c ROOT/src/b.cpp"
             )
         );
@@ -396,7 +396,7 @@ mod tests {
         write(
             root,
             ".vscode/settings.json",
-            r#"{"C_Cpp.default.defines": ["D"], "C_Cpp.default.cppStandard": "c++20"}"#,
+            r#"{"C_Cpp.default.defines": ["D"], "C_Cpp.default.cppStandard": "c++23"}"#,
         );
         write(root, "a.c", "#include \"used.h\"\n#include \"b.c\"\n");
         write(root, "b.c", "");
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(files, ["a.c", "b.c", "inner.h", "lib.hpp", "x.h"]);
         assert_eq!(
             arguments(root, &import, "only/lib.hpp").as_deref(),
-            Some("clang -DD -std=c++20 -idirafter ROOT/only/inc -c ROOT/only/lib.hpp")
+            Some("clang -DD -std=c++2b -idirafter ROOT/only/inc -c ROOT/only/lib.hpp")
         );
     }
 
@@ -423,7 +423,7 @@ mod tests {
         write(
             root,
             ".vscode/settings.json",
-            r#"{"C_Cpp.default.defines": ["FROM_SETTINGS"],
+            r#"{"C_Cpp.default.defines": ["_DEBUG", "FROM_SETTINGS"],
                 "C_Cpp.default.forcedInclude": ["${workspaceFolder}/pre.h"]}"#,
         );
         write(root, "pre.h", "");
@@ -447,6 +447,8 @@ mod tests {
                 flags.contains(&"-DFROM_SETTINGS".to_owned()),
                 "{file}: {flags:?}"
             );
+            // The runtime library of a harness is no debug version.
+            assert!(!flags.contains(&"-D_DEBUG".to_owned()), "{file}: {flags:?}");
         }
     }
 

@@ -647,14 +647,15 @@ mod tests {
             ],
         );
         let import = import_on(Platform::Linux, root);
-        let build = "clang -std=c11 -DMODE=2 -DNAME=\"x\" -DTEXT=\"a b\" -IROOT/inc dir -Ilib -c";
+        let build = "clang -std=c11 -DMODE=2 -DNAME=\"x\" -DTEXT=\"a b\" -IROOT/inc dir \
+                     -IROOT/src/lib -c";
         for (file, expected) in [
             ("src/a.c", Some(format!("{build} ROOT/src/a.c"))),
             ("src/b.c", Some(format!("{build} ROOT/src/b.c"))),
             ("main.c", Some(format!("{build} ROOT/main.c"))),
             (
                 "tests/t.cpp",
-                Some("clang -std=c++17 -DTEST -I. -c ROOT/tests/t.cpp".to_owned()),
+                Some("clang -std=c++17 -DTEST -IROOT/tests -c ROOT/tests/t.cpp".to_owned()),
             ),
             ("other.c", None),
             ("a.c", None),
@@ -695,7 +696,7 @@ mod tests {
                 "defines": ["MODE=1", "EXTRA", "_DEBUG", "UNICODE"],
                 "forcedInclude": ["${workspaceFolder}/pre.h"],
                 "cStandard": "c99",
-                "cppStandard": "c++17",
+                "cppStandard": "c++23",
                 "compilerArgs": ["-funsigned-char"]
             }]}"#,
         );
@@ -717,7 +718,7 @@ mod tests {
         for (file, expected) in [
             (
                 "a.c",
-                "clang -DMODE=2 -Iinc -std=gnu99 -idirafter ROOT/api -idirafter ROOT/vendor/x \
+                "clang -DMODE=2 -IROOT/inc -std=gnu99 -idirafter ROOT/api -idirafter ROOT/vendor/x \
                  -c ROOT/a.c",
             ),
             (
@@ -727,7 +728,7 @@ mod tests {
             ),
             (
                 "c.cpp",
-                "clang -DMODE=3 -std=c++17 -DEXTRA -include ROOT/pre.h -funsigned-char \
+                "clang -DMODE=3 -std=c++2b -DEXTRA -include ROOT/pre.h -funsigned-char \
                  -idirafter ROOT/api -c ROOT/c.cpp",
             ),
         ] {
@@ -742,6 +743,34 @@ mod tests {
                 format!("read 1 entry from {settings}"),
                 format!("read 1 entry from .vscode/tasks.json (task all) and {settings}"),
             ]
+        );
+    }
+
+    /// The settings name paths from their folder, wherever a task compiles, and
+    /// the standard of a task is that of the build.
+    #[test]
+    fn the_arguments_of_the_settings_hold_for_their_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            ".vscode/c_cpp_properties.json",
+            r#"{"configurations": [{
+                "name": "Linux", "includePath": [], "cppStandard": "c++17",
+                "compilerArgs": ["-Iapi/v1", "-include", "api/v1/pre.h"]
+            }]}"#,
+        );
+        write(
+            root,
+            ".vscode/tasks.json",
+            r#"{"tasks": [{"type": "cppbuild", "label": "build active file", "command": "g++",
+                "args": ["-std=c++14", "${file}"], "options": {"cwd": "${fileDirname}"}}]}"#,
+        );
+        write_sources(root, &["src/a.cpp", "api/v1/pre.h"]);
+        let import = import_on(Platform::Linux, root);
+        assert_eq!(
+            arguments(root, &import, "src/a.cpp").as_deref(),
+            Some("clang -std=c++14 -IROOT/api/v1 -include ROOT/api/v1/pre.h -c ROOT/src/a.cpp")
         );
     }
 
@@ -791,11 +820,11 @@ mod tests {
             ("ex 1/a.c", Some("clang -std=c11 -DN=a -c ROOT/ex 1/a.c")),
             (
                 "ex2/b.cpp",
-                Some("clang -std=c++20 -Iinc -c ROOT/ex2/b.cpp"),
+                Some("clang -std=c++20 -IROOT/inc -c ROOT/ex2/b.cpp"),
             ),
             (
                 "ex2/sub/c.cpp",
-                Some("clang -std=c++20 -Iinc -c ROOT/ex2/sub/c.cpp"),
+                Some("clang -std=c++20 -IROOT/inc -c ROOT/ex2/sub/c.cpp"),
             ),
             ("own/d.c", Some("clang -DOWN -c ROOT/own/d.c")),
             // Only the C compiler takes this one.
@@ -851,13 +880,13 @@ mod tests {
             (
                 Platform::Windows,
                 "src/a.c",
-                Some("-DNAME=\"it's\" -Iinc/sub -DRSP -DT=\"a\" -std=c11"),
+                Some("-DNAME=\"it's\" -IROOT/inc/sub -DRSP -DT=\"a\" -std=c11"),
             ),
             (Platform::Windows, "main.c", None),
             (Platform::Linux, "src/a.c", None),
             (Platform::Linux, "main.c", Some("-DPOSIX")),
-            (Platform::Windows, "tool/t.cpp", Some("-Iinc/sub")),
-            (Platform::Linux, "tool/t.cpp", Some("-Iinc/sub")),
+            (Platform::Windows, "tool/t.cpp", Some("-IROOT/inc/sub")),
+            (Platform::Linux, "tool/t.cpp", Some("-IROOT/inc/sub")),
             (Platform::Windows, "lib/l.c", Some("-DP=a b")),
             (Platform::Linux, "lib/l.c", Some("-DP=a b")),
         ] {
