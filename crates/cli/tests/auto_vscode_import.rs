@@ -133,11 +133,9 @@ fn a_vscode_workspace_is_built_with_its_settings() {
     let workspace = Workspace::new();
     let before = snapshot(&workspace.tree());
     let (stderr, run, makefile) = workspace.fuzz(&[]);
-    let settings = Path::new(".vscode").join("c_cpp_properties.json");
     assert!(
         stderr.contains(&format!(
-            "read 2 entries from {} (configuration {CONFIGURATION})",
-            settings.display()
+            "read 2 entries from .vscode/c_cpp_properties.json (configuration {CONFIGURATION})"
         )),
         "the import names the file and configuration it read:\n{stderr}"
     );
@@ -162,6 +160,67 @@ fn a_vscode_workspace_is_built_with_its_settings() {
         "the planted overflow is found:\n{index}\n{stderr}"
     );
     assert_eq!(snapshot(&workspace.tree()), before, "the tree is only read");
+}
+
+/// The same library, described by the task that compiles it and nothing else.
+/// The task names the sources of two directories, takes a macro and an include
+/// directory from a response file, and on Windows starts `cl`.
+#[test]
+fn a_task_describes_the_build_of_the_sources_it_names() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let workspace = Workspace::new();
+    let tree = workspace.tree();
+    std::fs::remove_file(tree.join(".vscode/c_cpp_properties.json")).unwrap();
+    std::fs::create_dir(tree.join("sums")).unwrap();
+    std::fs::rename(tree.join("src/checksum.c"), tree.join("sums/checksum.c")).unwrap();
+    std::fs::write(
+        tree.join("wire/gcc.rsp"),
+        "-DFRAME_PROFILE=3\n-I wire/profiles/v3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("wire/cl.rsp"),
+        "/DFRAME_PROFILE=3\r\n/I wire\\profiles\\v3\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join(".vscode/tasks.json"),
+        r#"{
+            "version": "2.0.0",
+            "tasks": [{
+                "type": "cppbuild",
+                "label": "build frames",
+                "command": "gcc",
+                "args": ["-c", "-I${workspaceFolder}/wire/defs", "@wire/gcc.rsp",
+                         "src/*.c", "${workspaceFolder}/sums/checksum.c"],
+                "windows": {
+                    "command": "cl.exe",
+                    "args": ["/c", "/nologo", "/I", "${workspaceFolder}\\wire\\defs", "@wire\\cl.rsp",
+                             "src\\*.c", "${workspaceFolder}\\sums\\checksum.c"]
+                },
+                "group": {"kind": "build", "isDefault": true}, // Ctrl+Shift+B
+            }],
+        }"#,
+    )
+    .unwrap();
+    let (stderr, run, makefile) = workspace.fuzz(&[]);
+    assert!(
+        stderr.contains("read 2 entries from .vscode/tasks.json (task build frames)"),
+        "{stderr}"
+    );
+    assert_eq!(run["summary"]["built_and_fuzzed"], 1, "{stderr}");
+    let flags = variable(&makefile, "COMPILE_DB_FLAGS");
+    for expected in ["-DFRAME_PROFILE=3", "wire/defs", "wire/profiles/v3"] {
+        assert!(flags.contains(expected), "missing {expected}: {flags}");
+    }
+    let target = &run["targets"][0];
+    assert!(
+        target.get("build_fidelity").is_none(),
+        "nothing was made up for the build, `frame_checksum` included: {target}"
+    );
 }
 
 /// The macros of the settings decide which branches of a source are compiled,

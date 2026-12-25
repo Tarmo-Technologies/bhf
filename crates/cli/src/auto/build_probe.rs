@@ -834,24 +834,21 @@ pub(crate) struct ImportedEntry {
 }
 
 impl ImportedEntry {
-    pub(crate) fn of_source(
-        source: &crate::auto::msbuild_import::ImportedSource,
+    /// The entry of a `file` that the command of `arguments`, run in
+    /// `directory`, compiles, and whose harnesses link `link_libraries`.
+    pub(crate) fn new(
+        directory: PathBuf,
+        file: PathBuf,
+        arguments: Vec<String>,
         link_libraries: Vec<String>,
     ) -> Self {
-        Self {
-            entry: probe_entry_for_imported_source(source),
-            link_libraries,
-        }
-    }
-
-    pub(crate) fn of_command(directory: PathBuf, file: PathBuf, arguments: Vec<String>) -> Self {
         Self {
             entry: ProbeEntry {
                 directory,
                 file,
                 arguments,
             },
-            link_libraries: Vec::new(),
+            link_libraries,
         }
     }
 
@@ -864,6 +861,11 @@ impl ImportedEntry {
     #[cfg(test)]
     pub(crate) fn file(&self) -> &Path {
         &self.entry.file
+    }
+
+    #[cfg(test)]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.entry.directory
     }
 
     #[cfg(test)]
@@ -979,7 +981,10 @@ pub(crate) fn import_msbuild_projects_with(
             if !source.file.is_file() {
                 continue;
             }
-            entries.push(ImportedEntry::of_source(source, link_libraries.clone()));
+            entries.push(ImportedEntry {
+                entry: probe_entry_for_imported_source(source),
+                link_libraries: link_libraries.clone(),
+            });
         }
         let unresolved: Vec<&str> = project
             .unresolved

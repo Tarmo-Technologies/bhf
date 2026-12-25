@@ -13,10 +13,23 @@ use serde_json::{Map, Value};
 
 use super::tree::Tree;
 use crate::auto::jsonc;
-use crate::auto::msbuild_import::resolve_path;
+use crate::auto::msbuild_import::{normalize_lexically, resolve_path};
+use crate::generate_harness::{is_c_family_header, is_c_or_cpp_translation_unit};
 
 /// How many folders, and how many workspace files, one tree may have.
 const MAX_FOLDERS: usize = 200;
+/// How many sources and headers one import lists.
+const MAX_SOURCES: usize = 50_000;
+
+/// What VS Code would open in a tree.
+pub(super) struct Workspace {
+    /// By path.
+    pub folders: Vec<Folder>,
+    /// The C and C++ sources and headers of the tree.
+    pub sources: Vec<PathBuf>,
+    /// How many more there are than one import lists.
+    pub left_out: usize,
+}
 
 /// One folder of the workspace.
 #[derive(Debug, Default)]
@@ -29,23 +42,29 @@ pub(super) struct Folder {
     pub settings_files: Vec<PathBuf>,
 }
 
-/// The folders of `tree`, by path, with a note on each file that could not be
-/// used.
-pub(super) fn folders(tree: &Tree) -> (Vec<Folder>, Vec<String>) {
+/// The workspace in `tree`, with a note on each file that could not be used.
+pub(super) fn open(tree: &Tree, notes: &mut Vec<String>) -> Workspace {
     let mut opened = Vec::new();
     let mut workspace_files = Vec::new();
+    let mut sources = Vec::new();
+    let mut left_out = 0;
     tree.walk(tree.root(), &mut |path, is_dir| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if is_dir && name == ".vscode" {
             opened.extend(path.parent().map(Path::to_path_buf));
         } else if !is_dir && name.ends_with(".code-workspace") {
             workspace_files.push(path.to_path_buf());
+        } else if !is_dir && (is_c_or_cpp_translation_unit(path) || is_c_family_header(path)) {
+            if sources.len() < MAX_SOURCES {
+                sources.push(normalize_lexically(path));
+            } else {
+                left_out += 1;
+            }
         }
     });
-    let mut notes = Vec::new();
     let mut folders = BTreeMap::new();
     for file in workspace_files.iter().take(MAX_FOLDERS) {
-        add_workspace_file(tree, file, &mut folders, &mut notes);
+        add_workspace_file(tree, file, &mut folders, notes);
     }
     for root in opened {
         folders
@@ -61,9 +80,13 @@ pub(super) fn folders(tree: &Tree) -> (Vec<Folder>, Vec<String>) {
     let folders = folders
         .into_values()
         .take(MAX_FOLDERS)
-        .map(|folder| folder.with_own_settings(tree, &mut notes))
+        .map(|folder| folder.with_own_settings(tree, notes))
         .collect();
-    (folders, notes)
+    Workspace {
+        folders,
+        sources,
+        left_out,
+    }
 }
 
 /// Add the folders the workspace `file` lists. A folder that an earlier file
@@ -220,7 +243,8 @@ mod tests {
         write(&root, "tools/gen/.vscode/tasks.json", "{}");
         write(temp.path(), "outside/x.c", "");
         let tree = Tree::new(&root, Path::new("/nowhere"));
-        let (folders, notes) = folders(&tree);
+        let mut notes = Vec::new();
+        let folders = open(&tree, &mut notes).folders;
         let row = |path: &str, name: &str, standard: Option<&str>| {
             (
                 path.to_owned(),
@@ -258,7 +282,8 @@ mod tests {
         )
         .unwrap();
         let tree = Tree::new(&root, Path::new("/nowhere"));
-        let (folders, notes) = folders(&tree);
+        let mut notes = Vec::new();
+        let folders = open(&tree, &mut notes).folders;
         assert_eq!(folders.len(), 3);
         assert!(folders.iter().all(|folder| folder.settings.is_empty()));
         assert!(notes[0].contains("line 1 column"), "{notes:?}");

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::auto::msbuild_import::{glob_matches, normalize_lexically};
+use crate::auto::msbuild_import::{glob_matches, normalize_lexically, slash_text};
 
 /// How many directory entries all listings of one import look at together.
 const MAX_ENTRIES: usize = 2_000_000;
@@ -48,8 +48,8 @@ impl Tree {
     pub(super) fn display(&self, path: &Path) -> String {
         match path.strip_prefix(&self.root) {
             Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
-            Ok(relative) => relative.display().to_string(),
-            Err(_) => path.display().to_string(),
+            Ok(relative) => slash_text(relative),
+            Err(_) => slash_text(path),
         }
     }
 

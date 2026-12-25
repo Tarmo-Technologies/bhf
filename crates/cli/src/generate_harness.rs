@@ -9593,7 +9593,7 @@ fn is_harness_incompatible_flag(flag: &str) -> bool {
 /// single/double quoting to group whitespace and a backslash to escape the next
 /// character. Newlines are whitespace. Covers the common subset a build system
 /// emits (`-I/abs/path`, `-DFOO=bar`, one per line or space-separated).
-fn tokenize_response_file(contents: &str) -> Vec<String> {
+pub(crate) fn tokenize_response_file(contents: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
@@ -9858,7 +9858,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
 
 /// The leaf of a compiler or launcher argument, lowercased, with either path
 /// separator and a `.exe` suffix removed: `C:\tools\ccache.exe` -> `ccache`.
-fn compile_command_leaf(argument: &str) -> String {
+pub(crate) fn compile_command_leaf(argument: &str) -> String {
     let trimmed = argument.trim().trim_matches('"');
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = leaf.to_ascii_lowercase();
@@ -9868,7 +9868,7 @@ fn compile_command_leaf(argument: &str) -> String {
         .unwrap_or(lower)
 }
 
-fn is_compiler_launcher_leaf(leaf: &str) -> bool {
+pub(crate) fn is_compiler_launcher_leaf(leaf: &str) -> bool {
     matches!(
         leaf,
         "ccache" | "sccache" | "distcc" | "icecc" | "buildcache"
@@ -14814,7 +14814,7 @@ fn link_flag_from_build_token(base_dir: &Path, token: &str) -> Option<String> {
 /// `lib<name>.so.N` is deliberately insufficient: the linker cannot resolve
 /// `-l<name>` without the development symlink or archive. Used to drop project-internal CMake
 /// targets that masquerade as link libraries (see `link_flag_from_build_token`).
-fn bare_library_resolves(name: &str) -> bool {
+pub(crate) fn bare_library_resolves(name: &str) -> bool {
     bare_library_resolves_in(name, &system_library_dirs(std::env::consts::ARCH))
 }
 

@@ -11,13 +11,15 @@ use harness_gen::build_safety::is_compile_flag_usable;
 use harness_gen::compiler_family::{driver_base_name, family_from_name, CompilerFamily};
 use serde_json::{Map, Value};
 
+use super::arguments::Arguments;
+use super::flags::is_cpp;
 use super::headers::{is_compilers_own, system_dirs};
 use super::tree::{is_wildcard, Tree};
 use super::variables::Variables;
 use super::workspace::{self, Folder};
 use super::{listed, texts, Host, Platform};
 use crate::auto::msbuild_import::resolve_path;
-use crate::generate_harness::{split_command_line, translate_msvc_compile_arguments};
+use crate::generate_harness::split_command_line;
 
 const DEFAULT_PREFIX: &str = "C_Cpp.default.";
 /// The fields this import reads.
@@ -121,10 +123,9 @@ impl Properties {
     /// The language standard for `source`; none for a `.h`, which may be of
     /// either language.
     pub(super) fn standard_for(&self, source: &Path) -> Option<&String> {
-        match source.extension()?.to_str()? {
-            "c" => self.c_standard.as_ref(),
-            "h" => None,
-            _ => self.cpp_standard.as_ref(),
+        match is_cpp(source)? {
+            false => self.c_standard.as_ref(),
+            true => self.cpp_standard.as_ref(),
         }
     }
 
@@ -172,18 +173,14 @@ impl Properties {
             true => msvc_mode(),
             false => family_from_name(&compiler) == Some(CompilerFamily::Msvc),
         };
-        if speaks_cl {
-            args.insert(0, "cl".to_owned());
-            args = translate_msvc_compile_arguments(&args, root).0;
-            args.remove(0);
-        }
+        let args = Arguments::read(tree, args, root, speaks_cl);
         self.defines = list("defines");
         cut(&mut self.defines, MAX_FLAGS, "macros");
-        self.compiler_args = args;
+        self.compiler_args = args.options;
         cut(&mut self.compiler_args, MAX_FLAGS, "compiler arguments");
         let mut databases = paths("compileCommands");
         cut(&mut databases, MAX_DATABASES, "compile databases");
-        self.drop_unusable_flags(notes);
+        self.drop_unusable_defines(args.left_out, notes);
         for path in databases {
             let path = resolve_path(root, &path);
             if path.is_file() && tree.holds(&path) {
@@ -198,27 +195,22 @@ impl Properties {
         }
     }
 
-    /// Leave out what no Makefile can hold, and response files, which name
-    /// options in a file no one has looked at.
-    fn drop_unusable_flags(&mut self, notes: &mut Vec<String>) {
+    /// Leave out the macros no Makefile can hold, and say so of them and of
+    /// the compiler arguments that were `left_out`.
+    fn drop_unusable_defines(&mut self, left_out: Vec<String>, notes: &mut Vec<String>) {
         let mut dropped = Vec::new();
         self.defines.retain(|define| {
-            let usable = is_compile_flag_usable(&format!("-D{define}"));
-            if !usable {
+            let is_usable = is_compile_flag_usable(&format!("-D{define}"));
+            if !is_usable {
                 dropped.push(define.clone());
             }
-            usable
+            is_usable
         });
-        self.compiler_args.retain(|arg| {
-            let usable = is_compile_flag_usable(arg) && !arg.starts_with('@');
-            if !usable {
-                dropped.push(arg.clone());
-            }
-            usable
-        });
+        dropped.extend(left_out);
         if !dropped.is_empty() {
             notes.push(format!(
-                "{}: left out what a harness Makefile cannot hold: {}",
+                "{}: left out what a harness Makefile cannot hold, or no file of the tree gives: \
+                 {}",
                 self.origin,
                 listed(dropped.iter().map(String::as_str))
             ));
@@ -514,7 +506,7 @@ mod tests {
             "C_Cpp.default.includePath": [],
             "C_Cpp.default.defines": names,
             "C_Cpp.default.forcedInclude": names,
-            "C_Cpp.default.compilerArgs": names,
+            "C_Cpp.default.compilerArgs": names.iter().map(|name| format!("-f{name}")).collect::<Vec<_>>(),
         });
         let (properties, notes) = read(temp.path(), Platform::Linux, None, settings, None);
         let properties = properties.unwrap();

@@ -19,6 +19,11 @@ pub(crate) fn read(path: &Path) -> Result<Value, String> {
 
 /// The text of the regular file at `path`, refused past `limit` bytes.
 pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<String, String> {
+    read_bytes(path, limit).map(crate::source_text::decode_source_bytes)
+}
+
+/// The content of the regular file at `path`, refused past `limit` bytes.
+pub(crate) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".to_owned());
@@ -30,7 +35,7 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<String, String> {
     if bytes.len() as u64 > limit {
         return Err(format!("larger than the {limit} bytes read of such a file"));
     }
-    Ok(crate::source_text::decode_source_bytes(bytes))
+    Ok(bytes)
 }
 
 /// `text` as a JSON value. An error names the line and column in `text`.

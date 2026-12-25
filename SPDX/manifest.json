@@ -1723,7 +1723,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/vscode/arguments.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/flags.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/vscode/headers.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/libraries.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1732,6 +1744,14 @@
     },
     {
       "path": "crates/cli/src/auto/vscode/properties.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/shell.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/tasks.rs",
       "license": "Apache-2.0"
     },
     {

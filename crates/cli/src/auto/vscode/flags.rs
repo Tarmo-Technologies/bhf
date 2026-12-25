@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The compile flags of one source: those of the task that compiles it, and
+//! those the settings of its folder add.
+
+use std::path::{Path, PathBuf};
+
+use harness_gen::build_safety::make_path;
+
+use super::headers::NeededDirs;
+use super::properties::Properties;
+use super::tasks::Compile;
+
+/// Macros the C/C++ extension writes into every new configuration for Windows,
+/// whatever the build defines.
+const EDITOR_MACROS: [&str; 3] = ["_DEBUG", "UNICODE", "_UNICODE"];
+
+/// What the settings of a folder give each of its sources.
+pub(super) struct FolderFlags<'a> {
+    pub properties: &'a Properties,
+    pub forced_includes: Vec<PathBuf>,
+}
+
+impl FolderFlags<'_> {
+    /// The flags of a `source` that no task compiles, whose includes need the
+    /// directories `needed`.
+    pub(super) fn alone(&self, source: &Path, needed: &NeededDirs) -> Vec<String> {
+        let mut flags = Vec::new();
+        for dir in &self.properties.include_dirs {
+            flags.push(format!("-I{}", make_path(dir)));
+        }
+        flags.extend(
+            self.properties
+                .defines
+                .iter()
+                .map(|name| format!("-D{name}")),
+        );
+        add_paths(&mut flags, "-include", &self.forced_includes);
+        flags.extend(self.standard(source));
+        add_paths(&mut flags, "-iquote", &needed.quoted);
+        add_paths(&mut flags, "-idirafter", &needed.angled);
+        flags.extend(self.arguments(source));
+        flags
+    }
+
+    /// The flags of a `source` that `command` compiles. The include
+    /// directories of the settings come after all others, so that they hide no
+    /// header of the build. Macros are added only to a command that may lack
+    /// some.
+    pub(super) fn after(
+        &self,
+        command: &Compile,
+        source: &Path,
+        needed: &NeededDirs,
+    ) -> Vec<String> {
+        let mut flags = command.flags_for(source);
+        if !flags.iter().any(|flag| flag.starts_with("-std=")) {
+            flags.extend(self.standard(source));
+        }
+        if !command.is_complete {
+            let named: Vec<String> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
+            let missing = self.properties.defines.iter().filter(|define| {
+                let name = define.split('=').next().unwrap_or_default();
+                !EDITOR_MACROS.contains(&name) && !named.iter().any(|named| named == name)
+            });
+            flags.extend(missing.map(|define| format!("-D{define}")));
+            add_paths(&mut flags, "-include", &self.forced_includes);
+            flags.extend(self.arguments(source));
+        }
+        for dirs in [
+            &self.properties.include_dirs,
+            &needed.quoted,
+            &needed.angled,
+        ] {
+            add_paths(&mut flags, "-idirafter", dirs);
+        }
+        flags
+    }
+
+    fn standard(&self, source: &Path) -> Option<String> {
+        let standard = self.properties.standard_for(source)?;
+        Some(format!("-std={standard}"))
+    }
+
+    fn arguments<'s>(&'s self, source: &'s Path) -> impl Iterator<Item = String> + 's {
+        let arguments = self.properties.compiler_args.iter();
+        arguments.filter(|flag| fits(flag, source)).cloned()
+    }
+}
+
+/// Whether `source` is C++; unknown for a `.h`, which may be of either
+/// language.
+pub(super) fn is_cpp(source: &Path) -> Option<bool> {
+    match source.extension()?.to_str()? {
+        "c" => Some(false),
+        "h" => None,
+        _ => Some(true),
+    }
+}
+
+/// Whether `flag` may be given for `source`: a language standard only for a
+/// source of its language.
+pub(super) fn fits(flag: &str, source: &Path) -> bool {
+    flag.strip_prefix("-std=")
+        .is_none_or(|standard| is_cpp(source) == Some(standard.contains("++")))
+}
+
+/// The macro a `-D` or `-U` flag names.
+fn macro_name(flag: &str) -> Option<String> {
+    let definition = flag
+        .strip_prefix("-D")
+        .or_else(|| flag.strip_prefix("-U"))?;
+    Some(definition.split('=').next()?.to_owned())
+}
+
+fn add_paths(flags: &mut Vec<String>, option: &str, paths: &[PathBuf]) {
+    for path in paths {
+        flags.extend([option.to_owned(), make_path(path)]);
+    }
+}

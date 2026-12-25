@@ -17,10 +17,20 @@ use crate::auto::msbuild_import::slash_text;
 /// The longest text one entry may become. A value of the `env` block may name
 /// others, so a small file can describe a huge one.
 const MAX_TEXT: usize = 64 * 1024;
-/// How many references are replaced for one folder.
-const MAX_REFERENCES: usize = 200_000;
+/// How much the replacements for one folder may cost: a byte of their text
+/// each, and [`REFERENCE_WORK`] for every reference.
+const MAX_WORK: usize = 1 << 27;
+const REFERENCE_WORK: usize = 64;
 /// How deep values may name each other.
 const MAX_DEPTH: usize = 16;
+
+/// A text with its references replaced.
+pub(super) struct Expanded {
+    /// The text, in which a reference with no value stays as it is.
+    pub text: String,
+    /// The first such reference, or what it needs that has no value.
+    pub missing: Option<String>,
+}
 
 /// What a reference was found to stand for.
 enum Found<'a> {
@@ -33,6 +43,8 @@ enum Found<'a> {
 /// What the references in one folder's files stand for.
 pub(super) struct Variables<'a> {
     host: &'a Host<'a>,
+    /// The folder the files are for.
+    root: PathBuf,
     /// Every folder of the workspace: `${workspaceFolder:NAME}`.
     folders: &'a [(String, PathBuf)],
     /// The settings `${config:NAME}` reads.
@@ -41,7 +53,10 @@ pub(super) struct Variables<'a> {
     known: BTreeMap<&'static str, String>,
     /// Values the tree's files define, which may hold references themselves.
     defined: BTreeMap<String, Vec<String>>,
-    references: Cell<usize>,
+    /// The defaults of `${input:ID}`.
+    inputs: BTreeMap<String, String>,
+    /// What is left of [`MAX_WORK`].
+    work_left: Cell<usize>,
     unresolved: RefCell<BTreeSet<String>>,
 }
 
@@ -60,6 +75,7 @@ impl<'a> Variables<'a> {
                 folder.rsplit('/').next().unwrap_or_default().to_owned(),
             ),
             ("workspaceRoot", folder.clone()),
+            ("cwd", folder.clone()),
             ("workspaceFolder", folder),
             ("pathSeparator", separator.clone()),
             ("/", separator),
@@ -69,11 +85,13 @@ impl<'a> Variables<'a> {
         }
         Self {
             host,
+            root: root.to_path_buf(),
             folders,
             settings,
             known,
             defined: BTreeMap::new(),
-            references: Cell::new(MAX_REFERENCES),
+            inputs: BTreeMap::new(),
+            work_left: Cell::new(MAX_WORK),
             unresolved: RefCell::default(),
         }
     }
@@ -86,22 +104,78 @@ impl<'a> Variables<'a> {
         }
     }
 
+    /// Whether nothing more is replaced, for the work it has been so far.
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.work_left.get() == 0
+    }
+
     /// The references met so far that have no value here.
     pub(super) fn unresolved(&self) -> BTreeSet<String> {
         self.unresolved.borrow().clone()
+    }
+
+    /// Add the `inputs` a `tasks.json` asks for, which stand for their defaults.
+    pub(super) fn define_inputs(&mut self, inputs: &Value) {
+        for input in inputs.as_array().into_iter().flatten() {
+            if let (Some(id), Some(default)) = (input["id"].as_str(), input["default"].as_str()) {
+                self.inputs.insert(id.to_owned(), default.to_owned());
+            }
+        }
+    }
+
+    /// Take `file` for the one that is open in the editor.
+    pub(super) fn open_file(&mut self, file: &Path) {
+        let name = |path: &Path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let dir = file.parent().unwrap_or(file);
+        let relative = |path: &Path| match path.strip_prefix(&self.root) {
+            Ok(path) if path.as_os_str().is_empty() => ".".to_owned(),
+            Ok(path) => slash_text(path),
+            Err(_) => slash_text(path),
+        };
+        let extension = file.extension().unwrap_or_default().to_string_lossy();
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        let values = [
+            ("file", slash_text(file)),
+            ("fileBasename", name(file)),
+            ("fileBasenameNoExtension", stem.into_owned()),
+            ("fileExtname", format!(".{extension}")),
+            ("fileDirname", slash_text(dir)),
+            ("fileDirnameBasename", name(dir)),
+            ("fileWorkspaceFolder", slash_text(&self.root)),
+            ("relativeFile", relative(file)),
+            ("relativeFileDirname", relative(dir)),
+        ];
+        self.known.extend(values);
     }
 
     /// `text` with every reference replaced, or `None` when one has no value:
     /// an include directory that starts with an unset variable would name a
     /// wrong place.
     pub(super) fn expand(&self, text: &str) -> Option<String> {
-        let expanded = self.expand_nested(text, 0)?;
-        match (expanded.strip_prefix('~'), self.known.get("userHome")) {
-            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-                Some(format!("{home}{rest}"))
-            }
-            _ => Some(expanded),
+        let expanded = self.resolve(text);
+        if let Some(reference) = expanded.missing {
+            self.unresolved.borrow_mut().insert(reference);
+            return None;
         }
+        Some(expanded.text)
+    }
+
+    /// `text` with every reference replaced that has a value.
+    pub(super) fn resolve(&self, text: &str) -> Expanded {
+        let mut expanded = self.expand_nested(text, 0);
+        if let (Some(rest), Some(home)) =
+            (expanded.text.strip_prefix('~'), self.known.get("userHome"))
+        {
+            if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                expanded.text = format!("{home}{rest}");
+            }
+        }
+        expanded
     }
 
     /// `entries` with every reference replaced and the entries that cannot be
@@ -127,53 +201,74 @@ impl<'a> Variables<'a> {
         self.defined.get(name).filter(|items| items.len() != 1)
     }
 
-    fn expand_nested(&self, text: &str, depth: usize) -> Option<String> {
-        let mut out = String::new();
+    fn expand_nested(&self, text: &str, depth: usize) -> Expanded {
+        let mut out = Expanded {
+            text: String::new(),
+            missing: None,
+        };
         let mut rest = text;
         while let Some(start) = rest.find("${") {
             let after = &rest[start + 2..];
             let Some(end) = after.find('}') else {
                 break;
             };
-            let name = &after[..end];
-            let value = self.value(name, depth)?;
-            if out.len() + value.len() > MAX_TEXT {
-                return self.no_value(name);
+            let (before, reference) = (&rest[..start], &rest[start..start + end + 3]);
+            out.text.push_str(before);
+            let value = self.value(&after[..end], depth).and_then(|value| {
+                let work = self.work_left.get();
+                self.work_left
+                    .set(work.saturating_sub(REFERENCE_WORK + value.len()));
+                match out.text.len() + value.len() > MAX_TEXT {
+                    true => Err(reference.to_owned()),
+                    false => Ok(value),
+                }
+            });
+            match value {
+                Ok(value) => out.text.push_str(&value),
+                Err(missing) => {
+                    out.text.push_str(reference);
+                    out.missing.get_or_insert(missing);
+                    // A value that is not whole is none.
+                    if depth > 0 {
+                        return out;
+                    }
+                }
             }
-            out.push_str(&rest[..start]);
-            out.push_str(&value);
             rest = &after[end + 1..];
         }
-        out.push_str(rest);
-        Some(out)
+        out.text.push_str(rest);
+        out
     }
 
-    /// What `${name}` stands for.
-    fn value(&self, name: &str, depth: usize) -> Option<String> {
-        let left = self.references.get().saturating_sub(1);
-        self.references.set(left);
-        if left == 0 || depth >= MAX_DEPTH {
-            return self.no_value(name);
+    /// What `${name}` stands for, or the reference that has no value.
+    fn value(&self, name: &str, depth: usize) -> Result<String, String> {
+        let missing = || format!("${{{name}}}");
+        if self.is_exhausted() || depth >= MAX_DEPTH {
+            return Err(missing());
         }
         let found = match name.split_once([':', '.']) {
             Some(("env", variable)) => self.variable(variable),
             Some(("config", setting)) => self.setting(setting),
             Some(("workspaceFolder", folder)) => self.folder_named(folder),
+            Some(("input", id)) => self.inputs.get(id).cloned().map(Found::Text),
             _ => match self.known.get(name) {
                 Some(value) => Some(Found::Text(value.clone())),
                 None => self.variable(name),
             },
         };
-        match found {
-            Some(Found::Text(text)) => Some(text),
-            Some(Found::Nested(items)) => {
-                let items: Option<Vec<String>> = items
-                    .iter()
-                    .map(|item| self.expand_nested(item, depth + 1))
-                    .collect();
-                Some(items?.join(self.host.platform.list_separator()))
+        match found.ok_or_else(missing)? {
+            Found::Text(text) => Ok(text),
+            Found::Nested(items) => {
+                let mut values = Vec::new();
+                for item in items.iter() {
+                    let value = self.expand_nested(item, depth + 1);
+                    if let Some(missing) = value.missing {
+                        return Err(missing);
+                    }
+                    values.push(value.text);
+                }
+                Ok(values.join(self.host.platform.list_separator()))
             }
-            None => self.no_value(name),
         }
     }
 
@@ -198,12 +293,6 @@ impl<'a> Variables<'a> {
             .iter()
             .find(|(folder, _)| folder.eq_ignore_ascii_case(name))
             .map(|(_, path)| Found::Text(slash_text(path)))
-    }
-
-    /// Record that `${name}` has no value here.
-    fn no_value(&self, name: &str) -> Option<String> {
-        self.unresolved.borrow_mut().insert(format!("${{{name}}}"));
-        None
     }
 }
 
