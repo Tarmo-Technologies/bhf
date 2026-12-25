@@ -16,8 +16,8 @@ mod editor_flags;
 use crate::auto::vscode::cmake::{configuration_of, Configuration};
 pub(crate) use compile_db::has_compile_command;
 use compile_db::CompileDatabase;
-pub(crate) use editor_flags::EDITOR_COMPILE_DB_ENV;
 use editor_flags::{add_missing_flags, all_flags, EDITOR_SETTINGS};
+pub(crate) use editor_flags::{are_flags_supposed, EDITOR_COMPILE_DB_ENV};
 use harness_gen::build_safety::{is_build_path_usable, is_compile_flag_usable};
 
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";
@@ -8128,6 +8128,18 @@ pub(crate) fn compile_database_flags_for_source(source_path: &Path) -> Vec<Strin
     }
 }
 
+/// Where the flags come from that [`compile_database_flags_for_source`] has for
+/// a source.
+fn compile_database_provenance(source_path: &Path) -> &'static str {
+    if are_flags_supposed(source_path) {
+        EDITOR_SETTINGS
+    } else if is_c_family_header(source_path) {
+        "associated_header_compile_database"
+    } else {
+        "exact_tu_compile_database"
+    }
+}
+
 /// Recover C compile flags from the strongest available project evidence.
 /// A checked-in/probe compile database remains authoritative. Without one, the
 /// `-D`/`-U` defines a non-executing scan of the project's CMakeLists.txt or
@@ -8140,14 +8152,8 @@ pub(crate) fn compile_database_flags_for_source(source_path: &Path) -> Vec<Strin
 fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
     let mut flags = compile_database_flags_for_source(source_path);
     if !flags.is_empty() {
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{}",
-            if is_c_family_header(source_path) {
-                "associated_header_compile_database"
-            } else {
-                "exact_tu_compile_database"
-            }
-        ));
+        let provenance = compile_database_provenance(source_path);
+        flags.push(format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{provenance}"));
         return flags;
     }
     let (mut flags, mut provenance) = statically_recovered_c_flags(source_path);
@@ -13934,13 +13940,11 @@ fn cpp_build_context_for_source(source_path: &Path) -> CppBuildContext {
             let extra_sources = find_upward_build_file(source_path, &["CMakeLists.txt"])
                 .map(|cmake| infer_cmake_build_context(source_path, &cmake).extra_sources)
                 .unwrap_or_default();
+            let provenance = compile_database_provenance(source_path);
+            let is_supposed = provenance == EDITOR_SETTINGS;
             return CppBuildContext {
-                provenance: if is_c_family_header(source_path) {
-                    "associated_header_compile_database".to_owned()
-                } else {
-                    "exact_tu_compile_database".to_owned()
-                },
-                confidence: "high".to_owned(),
+                provenance: provenance.to_owned(),
+                confidence: if is_supposed { "low" } else { "high" }.to_owned(),
                 compile_flags: flags,
                 link_flags: Vec::new(),
                 extra_sources,

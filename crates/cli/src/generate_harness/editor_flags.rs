@@ -39,12 +39,20 @@ struct Entry {
     /// Whether a build file describes the source too, so that `flags` are only
     /// what that may lack.
     is_addition: bool,
+    /// Whether the build of the source may define more macros than `flags`.
+    is_supposed: bool,
 }
 
 /// The flags of `source` when the settings are all that describes its build.
 pub(super) fn all_flags(source: &Path) -> Result<Vec<String>> {
     let entry = entry_of(source)?.filter(|entry| !entry.is_addition);
     Ok(entry.map(|entry| entry.flags).unwrap_or_default())
+}
+
+/// Whether [`all_flags`] of `source` are what an editor supposes, and its build
+/// may define more macros.
+pub(crate) fn are_flags_supposed(source: &Path) -> bool {
+    matches!(entry_of(source), Ok(Some(entry)) if entry.is_supposed)
 }
 
 /// Add to `flags`, which the build files give `source`, what only the settings
@@ -70,6 +78,7 @@ fn entry_of(source: &Path) -> Result<Option<Entry>> {
     Ok(database.row_for(source).map(|row| Entry {
         flags: database.flags_of(row, true),
         is_addition: database.is_addition(row),
+        is_supposed: database.is_supposed(row),
     }))
 }
 
@@ -200,6 +209,8 @@ mod tests {
             "meson/c.c",
             "meson/d.cpp",
             "own/e.c",
+            "own/f.c",
+            "own/g.cpp",
         ] {
             write(file, "");
         }
@@ -220,6 +231,11 @@ mod tests {
             }
             row
         };
+        let supposed = |file: &str| {
+            let mut row = row(file, None);
+            row["bhf_is_supposed"] = true.into();
+            row
+        };
         let database = root.join("settings.json");
         let rows = [
             row("lib/a.c", Some("lib/CMakeLists.txt")),
@@ -227,6 +243,8 @@ mod tests {
             row("meson/c.c", Some("meson/meson.build")),
             row("meson/d.cpp", Some("meson/meson.build")),
             row("own/e.c", None),
+            supposed("own/f.c"),
+            supposed("own/g.cpp"),
         ];
         std::fs::write(&database, serde_json::to_vec(&rows).unwrap()).unwrap();
         std::env::set_var(EDITOR_COMPILE_DB_ENV, &database);
@@ -257,6 +275,12 @@ mod tests {
             own.contains(&provenance("exact_tu_compile_database")),
             "{own:?}"
         );
+        let supposed = c_flags("own/f.c");
+        assert!(supposed.contains(&"-DMODE=2".to_owned()), "{supposed:?}");
+        assert!(
+            supposed.contains(&provenance(EDITOR_SETTINGS)),
+            "{supposed:?}"
+        );
 
         let context = |file: &str| cpp_build_context_for_source(&root.join(file));
         let cmake = context("lib/b.cpp");
@@ -271,11 +295,17 @@ mod tests {
             meson.compile_flags,
             owned(&[&["-DMODE=2"], &added[..]].concat())
         );
+        let supposed = context("own/g.cpp");
+        let said = (&*supposed.provenance, &*supposed.confidence);
+        assert_eq!(said, (EDITOR_SETTINGS, "low"));
+        assert!(supposed.compile_flags.contains(&"-DMODE=2".to_owned()));
 
         // The macros discovery reads a source with must be all it is compiled
         // with, or it misses functions.
         let known = |file: &str| compile_database_flags_for_source(&root.join(file));
         assert!(known("lib/a.c").is_empty() && known("meson/d.cpp").is_empty());
         assert!(known("own/e.c").contains(&"-DEXTRA".to_owned()));
+        assert!(!are_flags_supposed(&root.join("own/e.c")));
+        assert!(are_flags_supposed(&root.join("own/f.c")));
     }
 }

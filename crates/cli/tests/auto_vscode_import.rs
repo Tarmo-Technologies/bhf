@@ -416,3 +416,30 @@ fn an_edit_of_a_task_changes_the_targets_of_the_next_run() {
     let in_cxx17 = tree.targets(&["--cxx-std", "c++17"]);
     assert_eq!(in_cxx17, ["cxx", "old", "two"]);
 }
+
+/// The settings of the editor name some macros of a source, and headers or a
+/// build bhf does not know may define others: a function under one of those is
+/// a target with the settings as it is without them.
+#[test]
+fn the_settings_of_the_editor_hide_no_function() {
+    let tree = Gated::new(
+        "parse.c",
+        &[
+            ("one", "defined(WITH_one)"),
+            ("two", "defined(WITH_two)"),
+            ("jpeg", "ENABLE_JPEG"),
+            ("ipv6", "defined(AF_INET6)"),
+            ("release", "!defined(_DEBUG)"),
+        ],
+    );
+    let all = ["ipv6", "jpeg", "one", "release", "two"];
+    assert_eq!(tree.targets(&[]), all);
+    // What the C/C++ extension writes into a new configuration for Windows.
+    let new = r#"{"C_Cpp.default.defines": ["_DEBUG", "UNICODE", "_UNICODE", "WITH_one"]}"#;
+    tree.configure("settings.json", new);
+    assert_eq!(tree.targets(&[]), all);
+    // Nor does the task for the file that is open, which is not the project's.
+    let task = r#"{"type": "cppbuild", "command": "clang", "args": ["-DWITH_two", "${file}"]}"#;
+    tree.configure("tasks.json", &format!(r#"{{"tasks": [{task}]}}"#));
+    assert_eq!(tree.targets(&[]), all);
+}

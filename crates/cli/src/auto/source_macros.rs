@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::auto::candidate::Lang;
-use crate::generate_harness::compile_database_flags_for_source;
+use crate::generate_harness::{are_flags_supposed, compile_database_flags_for_source};
 use crate::toolchain::{effective_compilers, predefined_macros, ENV_TARGET_FLAGS};
 
 /// The text each macro stands for, by its name.
@@ -24,12 +24,17 @@ pub(super) struct SourceMacros {
     standard: Option<String>,
     /// What its flags define, and `None` for what they undefine.
     given: BTreeMap<String, Option<String>>,
+    /// Whether its build may define more.
+    are_supposed: bool,
 }
 
 impl SourceMacros {
     pub(super) fn of(source: &Path, lang: Lang) -> Self {
         let flags = compile_database_flags_for_source(source);
-        Self::from_flags(lang == Lang::Cpp, &flags)
+        Self {
+            are_supposed: are_flags_supposed(source),
+            ..Self::from_flags(lang == Lang::Cpp, &flags)
+        }
     }
 
     pub(super) fn from_flags(is_cpp: bool, flags: &[String]) -> Self {
@@ -56,9 +61,10 @@ impl SourceMacros {
         macros
     }
 
-    /// Whether the flags define a macro.
+    /// Whether the macros are known well enough to leave out what they compile
+    /// out: the flags are those of a compile command that defines some.
     pub(super) fn has_project_context(&self) -> bool {
-        self.given.values().any(Option::is_some)
+        !self.are_supposed && self.given.values().any(Option::is_some)
     }
 
     /// All of them, by name.

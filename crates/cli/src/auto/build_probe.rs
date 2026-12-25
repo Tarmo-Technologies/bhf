@@ -850,6 +850,10 @@ pub(crate) struct ImportedEntry {
     /// what that may lack.
     #[serde(rename = "bhf_adds_to", skip_serializing_if = "Option::is_none")]
     adds_to: Option<String>,
+    /// Whether the arguments are no compile command of the source but the
+    /// settings of an editor, and may lack macros its build defines.
+    #[serde(rename = "bhf_is_supposed", skip_serializing_if = "std::ops::Not::not")]
+    is_supposed: bool,
 }
 
 impl ImportedEntry {
@@ -869,12 +873,19 @@ impl ImportedEntry {
             },
             link_libraries,
             adds_to: None,
+            is_supposed: false,
         }
     }
 
     /// The same entry, for a source the `build` file describes.
     pub(crate) fn adding_to(mut self, build: Option<&str>) -> Self {
         self.adds_to = build.map(str::to_owned);
+        self
+    }
+
+    /// The same entry, with arguments that may lack macros when `is_supposed`.
+    pub(crate) fn supposed(mut self, is_supposed: bool) -> Self {
+        self.is_supposed = is_supposed;
         self
     }
 
@@ -1011,6 +1022,7 @@ pub(crate) fn import_msbuild_projects_with(
                 entry: probe_entry_for_imported_source(source),
                 link_libraries: link_libraries.clone(),
                 adds_to: None,
+                is_supposed: false,
             });
         }
         let unresolved: Vec<&str> = project

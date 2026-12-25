@@ -40,6 +40,10 @@ struct ImportedRow {
     /// The build file that describes the source too, when the row only has
     /// what that may lack.
     bhf_adds_to: Option<String>,
+    /// Whether the command is made of the settings of an editor, which may
+    /// lack macros the build of the source defines.
+    #[serde(default)]
+    bhf_is_supposed: bool,
 }
 
 /// What tells one state of a file from the next.
@@ -120,6 +124,12 @@ impl CompileDatabase {
     pub fn is_addition(&self, row: usize) -> bool {
         let imported = self.imported.get(row);
         imported.is_some_and(|row| row.bhf_adds_to.is_some())
+    }
+
+    /// Whether `row`, of bhf's own import, may lack macros of its source.
+    pub fn is_supposed(&self, row: usize) -> bool {
+        let imported = self.imported.get(row);
+        imported.is_some_and(|row| row.bhf_is_supposed)
     }
 
     /// The row that compiles `source`.

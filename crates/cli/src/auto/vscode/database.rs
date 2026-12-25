@@ -198,8 +198,10 @@ impl Importer<'_> {
         arguments.extend(flags);
         arguments.extend(["-c".to_owned(), source.display().to_string()]);
         let directory = directory.unwrap_or(self.tree.root()).to_path_buf();
-        let entry = ImportedEntry::new(directory, source.to_path_buf(), arguments, libraries);
-        self.import.add(&origin, entry.adding_to(build.as_deref()));
+        let entry = ImportedEntry::new(directory, source.to_path_buf(), arguments, libraries)
+            .adding_to(build.as_deref())
+            .supposed(command.is_none_or(|command| !command.is_complete));
+        self.import.add(&origin, entry);
     }
 
     /// Add the sources that a task compiles in folders without settings.
@@ -714,6 +716,45 @@ mod tests {
         let arguments = arguments(root, &import, "src/frame.c").unwrap();
         let flags = "clang -DFRAME_PROFILE=3 -IROOT/wire/defs -IROOT/wire/profiles/v3 -std=gnu11 ";
         assert!(arguments.starts_with(flags), "{arguments}");
+    }
+
+    /// Discovery leaves out what the macros of a compile command compile out,
+    /// and must not do so by macros that need not be all there are.
+    #[test]
+    fn only_a_whole_compile_command_is_none_that_is_supposed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let tasks = [
+            "gcc -DA -c whole.c",
+            "gcc -DA $(pkg-config --cflags x) -c part.c",
+            "g++ -DA ${file}",
+        ];
+        let tasks = tasks.map(|line| json!({"label": line, "type": "shell", "command": line}));
+        let tasks = json!({ "tasks": tasks });
+        write(root, ".vscode/tasks.json", &tasks.to_string());
+        let settings = r#"{"C_Cpp.default.defines": ["B"],
+            "C_Cpp.default.compileCommands": "known/compile_commands.json"}"#;
+        write(root, ".vscode/settings.json", settings);
+        let row = json!([{"directory": root, "file": "known.c", "command": "cc -DC -c known.c"}]);
+        write(root, "known/compile_commands.json", &row.to_string());
+        for file in ["whole.c", "part.c", "open.cpp", "known.c", "alone.h"] {
+            write(root, file, "");
+        }
+        let import = import_on(Platform::Linux, root);
+        let rows = import.entries.iter().map(|entry| {
+            let name = entry.file().file_name().unwrap().to_string_lossy();
+            let row = serde_json::to_value(entry).unwrap();
+            (name.into_owned(), row["bhf_is_supposed"] == json!(true))
+        });
+        let expected = [
+            ("alone.h", true),
+            ("known.c", false),
+            ("open.cpp", true),
+            ("part.c", true),
+            ("whole.c", false),
+        ];
+        let expected = expected.map(|(file, is_supposed)| (file.to_owned(), is_supposed));
+        assert_eq!(rows.collect::<BTreeMap<_, _>>(), BTreeMap::from(expected));
     }
 
     /// Opening a named pipe waits for a writer that never comes.
