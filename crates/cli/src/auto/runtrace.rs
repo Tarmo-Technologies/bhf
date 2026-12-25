@@ -319,9 +319,23 @@ fn should_keep_event(event: &RuntraceEvent) -> bool {
     }
 }
 
+/// Keep the first of each event that repeats, and the `close` of every open
+/// that is kept: descriptors are used again, so the same `close` ends one open
+/// after another, and an open without one is a leak to the oracles.
 pub fn dedupe_in_place(events: &mut Vec<RuntraceEvent>) {
     let mut seen = std::collections::HashSet::new();
-    events.retain(|event| seen.insert(event.clone()));
+    let mut open = BTreeSet::new();
+    events.retain(|event| {
+        let first = seen.insert(event.clone());
+        match event {
+            RuntraceEvent::FileClosed { fd } => open.remove(fd) || first,
+            RuntraceEvent::FileOpened { fd, .. } if first => {
+                open.insert(*fd);
+                true
+            }
+            _ => first,
+        }
+    });
 }
 
 pub fn oracle_hits_from_events(
@@ -2091,6 +2105,31 @@ mod tests {
         );
     }
 
+    /// Files used one after another get the same descriptor, so the `close` of
+    /// the second is a repeated event, and the second is no leak for that.
+    #[test]
+    fn dedupe_in_place_keeps_the_close_of_every_open() {
+        let open = |path: &str| RuntraceEvent::FileOpened {
+            syscall: "open".to_owned(),
+            fd: 3,
+            path: path.to_owned(),
+            taint_offset: None,
+        };
+        let close = || RuntraceEvent::FileClosed { fd: 3 };
+        let used = vec![open("/srv/a.conf"), close(), open("/srv/b.conf"), close()];
+
+        let mut events = [used.clone(), used.clone()].concat();
+        dedupe_in_place(&mut events);
+        assert_eq!(events, used, "what repeats as a whole is dropped");
+        assert_eq!(oracle_hits_from_events(&events), []);
+
+        events.extend([open("/srv/leaked.conf"), open("/srv/c.conf"), close()]);
+        dedupe_in_place(&mut events);
+        let hits = oracle_hits_from_events(&events);
+        let leaks: Vec<_> = hits.iter().map(|hit| hit.evidence_value("path")).collect();
+        assert_eq!(leaks, [Some("/srv/leaked.conf")]);
+    }
+
     #[test]
     fn oracle_hits_from_events_maps_parent_path_file_events() {
         let hits = oracle_hits_from_events(&[RuntraceEvent::FileMissing {
@@ -3087,7 +3126,10 @@ mod tests {
         let exec = to_collector_event(&events[0], &ctx, 1, 1.0, &gate).unwrap();
         assert_eq!(exec.kind, EventKind::ProcessCreate);
         assert_eq!(exec.process.image.as_deref(), Some("/bin/sh -c pwned"));
-        assert!(exec.is_tainted(), "a confirmed input-derived exec carries taint");
+        assert!(
+            exec.is_tainted(),
+            "a confirmed input-derived exec carries taint"
+        );
         assert_eq!(exec.taint_offset, Some(3));
 
         let lib = to_collector_event(&events[1], &ctx, 2, 2.0, &gate).unwrap();
@@ -3190,9 +3232,14 @@ mod tests {
             taint_offset: None,
         };
         let direct = oracle_runtime_event(&runtrace).unwrap();
-        let collector_ev =
-            to_collector_event(&runtrace, &adapter_ctx(), 1, 1.0, &CollectorTaintGate::empty())
-                .unwrap();
+        let collector_ev = to_collector_event(
+            &runtrace,
+            &adapter_ctx(),
+            1,
+            1.0,
+            &CollectorTaintGate::empty(),
+        )
+        .unwrap();
         let via_collector = runtime_collector::to_oracle_event(&collector_ev, root).unwrap();
         match (direct, via_collector) {
             (
