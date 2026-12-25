@@ -5712,21 +5712,13 @@ fn run_fuzz_with_runtrace(
     if gated_launcher {
         remove_published_inputs(harness_dir);
     }
-    remove_seen_table(&runtrace_log);
+    crate::auto::runtrace::remove_seen_table(&runtrace_log);
     let events = if runtrace_log.is_file() {
         crate::auto::runtrace::parse_log(&runtrace_log).unwrap_or_default()
     } else {
         Vec::new()
     };
     Ok((summary, events))
-}
-
-/// Remove the table the shim keeps beside a long log (`runtrace.jsonl.seen`) of
-/// what the log holds: only the processes that write the log use it.
-fn remove_seen_table(runtrace_log: &std::path::Path) {
-    let mut table = runtrace_log.as_os_str().to_owned();
-    table.push(".seen");
-    let _ = std::fs::remove_file(table);
 }
 
 /// The per-process input files (`shim_input.bin.<pid>`) a launcher's driver
@@ -13514,9 +13506,9 @@ mod stamp_tests {
         ada_subunit_parent, ada_unit_key_from_filename, ada_variant_dest_basename,
         afl_skipped_message, build_ada_unit_file_map, c_file_is_simd_backend,
         compute_ada_build_closure, ensure_ada_src_instrumented, env_injections_from_events,
-        fuzz_pass_shim_armed, mirror_harness_into_generated_harnesses, remove_seen_table,
-        reset_repairs_dir, rewrite_legacy_gnat_calendar_c_time, stage_ada_c_repair_sources,
-        stamp_runtime_mode, walk_to_common_src_root,
+        fuzz_pass_shim_armed, mirror_harness_into_generated_harnesses, reset_repairs_dir,
+        rewrite_legacy_gnat_calendar_c_time, stage_ada_c_repair_sources, stamp_runtime_mode,
+        walk_to_common_src_root,
     };
     use crate::auto::pass::Pass;
     use crate::auto::runtrace::RuntraceEvent;
@@ -13777,19 +13769,6 @@ mod stamp_tests {
             without,
             lanes_with(|oracles| oracles == LaneSinkOracles::None)
         );
-    }
-
-    #[test]
-    fn the_shims_table_beside_a_log_does_not_outlive_the_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("runtrace.jsonl");
-        for name in ["runtrace.jsonl", "runtrace.jsonl.seen"] {
-            fs::write(dir.path().join(name), "").unwrap();
-        }
-        remove_seen_table(&log);
-        let left = fs::read_dir(dir.path()).unwrap();
-        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
-        assert_eq!(left, [log]);
     }
 
     #[test]

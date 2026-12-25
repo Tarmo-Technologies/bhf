@@ -227,6 +227,14 @@ pub fn log_shows_shim_loaded(path: &Path) -> bool {
     }
 }
 
+/// Remove the table the shim keeps beside a long log (`runtrace.jsonl.seen`) of
+/// what the log holds: only the processes that write the log use it.
+pub fn remove_seen_table(log: &Path) {
+    let mut table = log.as_os_str().to_owned();
+    table.push(".seen");
+    let _ = std::fs::remove_file(table);
+}
+
 pub fn parse_str(text: &str) -> Vec<RuntraceEvent> {
     text.lines().filter_map(parse_event).collect()
 }
@@ -1611,6 +1619,19 @@ mod tests {
                 name: "WIDGET_HOME".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn the_shims_table_is_removed_and_the_log_beside_it_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runtrace.jsonl");
+        for name in ["runtrace.jsonl", "runtrace.jsonl.seen"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        remove_seen_table(&log);
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(left, [log]);
     }
 
     #[test]

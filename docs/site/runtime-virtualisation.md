@@ -53,7 +53,7 @@ The shim keeps the events in the log below 16 MiB, the least bhf reads of one, h
 
 A `log_cut` event says that what the execution did after it is not in the log: it follows each event written by itself, and stands where one execution alone writes more than the log holds. The per-execution oracles (BHF-306, BHF-418) pair nothing across it.
 
-What counts as known is kept in `<BHF_RUNTRACE_LOG>.seen`, a table of about 1.3 MiB that every process writing the log shares: a harness restarted after a crash, the children a server forks. It is made when the file reaches 8 MiB, and `bhf auto` removes it after the pass.
+What counts as known is kept in `<BHF_RUNTRACE_LOG>.seen`, a table of about 1.3 MiB that every process writing the log shares: a harness restarted after a crash, the children a server forks. It is made when the file reaches 8 MiB, and bhf removes it after a pass of `bhf auto` and after a session campaign.
 
 The table also remembers which paths, commands and names the target used without the input holding them. Such a one is not logged as tainted afterwards, because it is a constant of the target that the input repeats. This is kept for each kind of sink by itself, as in bhf's oracles: a path the target opened untainted can still be logged as tainted where it is deleted. There is room for about 250,000 of them, and then a new one takes the place of the oldest. A constant the target did not use while that many others came can be logged as tainted again. When the target next uses it without the input holding it, that is logged too, and bhf reports nothing for it.
 
