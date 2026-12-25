@@ -428,6 +428,24 @@ pub fn is_cxx_standard_token(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
 }
 
+/// The C++ standard a harness is built in: that of the run (`--cxx-std`, published
+/// by `auto` as `BHF_CXX_STD`), else `recovered`, the one the project's build gives
+/// the source, else `gnu++20`.
+///
+/// SECURITY: the result is spliced into `CXX_STD ?= <value>` and expanded into the
+/// `-std=$(CXX_STD)` recipe that make runs through /bin/sh. BOTH sources here are
+/// attacker-reachable from a scanned tree — `BHF_CXX_STD` carries the auto-loaded
+/// `.bhf.toml`'s `cxx-std`, and `recovered` a `-std=` from the tree's own
+/// `compile_commands.json`. A value that is not a bare dialect name is dropped for
+/// the built-in default rather than trusted.
+pub fn harness_cxx_standard(recovered: Option<&str>) -> String {
+    let of_run = std::env::var("BHF_CXX_STD").unwrap_or_default();
+    let of_run = Some(of_run.trim()).filter(|standard| !standard.is_empty());
+    let standard = of_run.or(recovered);
+    let standard = standard.filter(|standard| is_cxx_standard_token(standard));
+    standard.unwrap_or("gnu++20").to_owned()
+}
+
 /// Whether `value` may be emitted as the generated Makefile's `CC`/`CXX`.
 ///
 /// SECURITY: the compiler token heads every recipe line (`$(CXX) $(CXXFLAGS) …`), so
@@ -532,6 +550,13 @@ mod tests {
         ] {
             assert!(is_cxx_standard_token(ok), "{ok:?} should be accepted");
         }
+    }
+
+    #[test]
+    fn a_harness_takes_a_recovered_standard_that_is_one() {
+        assert_eq!(harness_cxx_standard(Some("c++17")), "c++17");
+        assert_eq!(harness_cxx_standard(Some("c++17; id")), "gnu++20");
+        assert_eq!(harness_cxx_standard(None), "gnu++20");
     }
 
     /// GHSA-725h-95qg-44fv: the pre-fix check was `starts_with("c++")`, so every

@@ -5819,15 +5819,21 @@ mod tests {
         }
     }
 
-    /// The compiler defines macros by itself, for its language, its system and
-    /// its processor, and no compile command names them: what is compiled only
-    /// with them is a target, and what is compiled only without them is none.
+    /// The compiler defines macros by itself, for its language, its system, its
+    /// processor and its options, and no compile command names them: what is
+    /// compiled only with them is a target, and what is compiled only without
+    /// them is none.
     #[test]
     fn the_macros_of_the_compiler_count_under_project_macros() {
+        if which::which("clang").is_err() || which::which("clang++").is_err() {
+            eprintln!("skipping: clang not on PATH");
+            return;
+        }
         let functions: String = [
             ("c", "!defined(__cplusplus)"),
             ("cxx", "defined(__cplusplus)"),
             ("cxx20", "__cplusplus >= 202002L"),
+            ("openmp", "defined(_OPENMP)"),
             ("windows", "defined(_WIN32)"),
             ("linux", "defined(__linux__)"),
             ("mac", "defined(__APPLE__)"),
@@ -5864,13 +5870,19 @@ mod tests {
         } else {
             "linux_parse"
         };
-        let c = ["c_parse", here, "processor_parse", "project_parse"];
-        assert_eq!(targets("port.c", "clang"), c);
-        let cxx = ["cxx_parse", here, "processor_parse", "project_parse"];
-        assert_eq!(targets("port.cpp", "clang++ -std=c++17"), cxx);
-        let mut cxx20 = cxx.to_vec();
-        cxx20.insert(0, "cxx20_parse");
-        assert_eq!(targets("port.cpp", "clang++ -std=gnu++20"), cxx20);
+        let expected = |others: &[&'static str]| {
+            let mut names = [others, &[here, "processor_parse", "project_parse"]].concat();
+            names.sort();
+            names
+        };
+        assert_eq!(targets("port.c", "clang"), expected(&["c_parse"]));
+        let cxx17 = targets("port.cpp", "clang++ -std=c++17");
+        assert_eq!(cxx17, expected(&["cxx_parse"]));
+        let cxx20 = targets("port.cpp", "clang++ -std=gnu++20 -fopenmp");
+        assert_eq!(
+            cxx20,
+            expected(&["cxx_parse", "cxx20_parse", "openmp_parse"])
+        );
     }
 
     #[test]

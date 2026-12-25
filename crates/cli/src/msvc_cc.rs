@@ -312,6 +312,8 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
 
     if defines_probe && preprocess {
         out.predefined_macros_probe = true;
+        out.args = compile_args;
+        out.stdin_source = Some(if cpp_mode == Some(true) { "cpp" } else { "c" });
         return Ok(out);
     }
     if debug {
@@ -730,15 +732,65 @@ pub(crate) fn routed_compiler() -> Option<String> {
     )
 }
 
-/// The `#define`s a `-dM -E` probe gets when cl compiles for `arch`: enough to
-/// tell that it is cl, on Windows, and which processor it is for.
-pub(crate) fn predefined_macros(arch: &str) -> String {
-    let processor = match arch {
-        "x64" | "amd64" => "#define _WIN64 1\n#define _M_X64 100\n#define _M_AMD64 100\n",
-        "arm64" => "#define _WIN64 1\n#define _M_ARM64 1\n",
-        _ => "#define _M_IX86 600\n",
+/// The macros cl defines by itself with the options of `command`, a `-dM -E`
+/// probe, as the `#define` lines it asks for: those that tell the compiler and
+/// its version, the system, the processor, and the language.
+pub(crate) fn predefined_macros(
+    command: &ClCommand,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let arch = env("VSCMD_ARG_TGT_ARCH").map(|arch| arch.to_ascii_lowercase());
+    let processor: &[&str] = match arch.as_deref().unwrap_or(crate::windows_env::host_arch()) {
+        "x64" | "amd64" => &["_WIN64 1", "_M_X64 100", "_M_AMD64 100"],
+        "arm64" => &["_WIN64 1", "_M_ARM64 1"],
+        _ => &["_M_IX86 600"],
     };
-    format!("#define _MSC_VER 1900\n#define _WIN32 1\n{processor}")
+    let version = compiler_version(&env("VCToolsInstallDir").unwrap_or_default());
+    let version = format!("_MSC_VER {version}");
+    let mut macros = vec![version.as_str(), "_WIN32 1"];
+    macros.extend(processor);
+    macros.extend(command.args.iter().flat_map(|option| option_macros(option)));
+    if command.stdin_source == Some("cpp") {
+        // In every standard, as bhf does not pass `/Zc:__cplusplus`.
+        macros.push("__cplusplus 199711L");
+    }
+    let lines = macros.iter().map(|line| format!("#define {line}\n"));
+    lines.collect()
+}
+
+/// The `_MSC_VER` of the compiler in the directory `tools`, which is named after
+/// its version (`...\MSVC\14.44.35207\`): the tools 14.44 have the compiler
+/// 19.44. Any other name gives the first of these compilers.
+fn compiler_version(tools: &str) -> u32 {
+    let separators = ['\\', '/'];
+    let name = tools.trim_end_matches(separators).rsplit(separators).next();
+    let minor = name.and_then(|name| name.strip_prefix("14.")?.split('.').next()?.parse().ok());
+    1900 + minor.filter(|minor| *minor < 100).unwrap_or(0)
+}
+
+/// The macros an `option` of cl defines.
+fn option_macros(option: &str) -> &'static [&'static str] {
+    match option {
+        "/J" => &["_CHAR_UNSIGNED 1"],
+        "/arch:AVX" => &["__AVX__ 1"],
+        "/arch:AVX2" => &["__AVX__ 1", "__AVX2__ 1"],
+        "/arch:AVX512" => &[
+            "__AVX__ 1",
+            "__AVX2__ 1",
+            "__AVX512BW__ 1",
+            "__AVX512CD__ 1",
+            "__AVX512DQ__ 1",
+            "__AVX512F__ 1",
+            "__AVX512VL__ 1",
+        ],
+        "/std:c11" => &["__STDC_VERSION__ 201112L"],
+        "/std:c17" => &["__STDC_VERSION__ 201710L"],
+        "/std:c++14" => &["_MSVC_LANG 201402L"],
+        "/std:c++17" => &["_MSVC_LANG 201703L"],
+        "/std:c++20" => &["_MSVC_LANG 202002L"],
+        "/std:c++latest" => &["_MSVC_LANG 202302L"],
+        _ => &[],
+    }
 }
 
 /// Entry point of the `bhf-cl` front end. Returns the real compiler's exit
@@ -759,9 +811,8 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
         }
     };
     if command.predefined_macros_probe {
-        let arch = std::env::var("VSCMD_ARG_TGT_ARCH").map(|arch| arch.to_ascii_lowercase());
-        let arch = arch.unwrap_or_else(|_| crate::windows_env::host_arch().to_owned());
-        print!("{}", predefined_macros(&arch));
+        let env = |name: &str| std::env::var(name).ok();
+        print!("{}", predefined_macros(&command, &env));
         return 0;
     }
     let _stdin_dir;
@@ -1211,24 +1262,55 @@ mod tests {
     fn probes_and_stdin_sources() {
         let probe = translate(&words("-dM -E -x c -"), Backend::Cl).unwrap();
         assert!(probe.predefined_macros_probe);
-        for (arch, processor) in [
-            ("x64", "_M_X64"),
-            ("amd64", "_M_X64"),
-            ("arm64", "_M_ARM64"),
-        ] {
-            let macros = predefined_macros(arch);
-            assert_eq!(
-                harness_gen::compiler_family::family_from_predefined_macros(&macros),
-                Some(harness_gen::compiler_family::CompilerFamily::Msvc)
-            );
-            let names = macros.lines().filter_map(|line| line.split(' ').nth(1));
-            let names: Vec<&str> = names.collect();
-            assert!(names.contains(&"_WIN64") && names.contains(&processor));
-        }
-        assert!(!predefined_macros("x86").contains("_WIN64"));
+        assert_eq!(
+            harness_gen::compiler_family::family_from_predefined_macros(&predefined_macros(
+                &probe,
+                &|_| None
+            )),
+            Some(harness_gen::compiler_family::CompilerFamily::Msvc)
+        );
         let stdin = translate(&words("-fsanitize=address -x c - -o probe"), Backend::Cl).unwrap();
         assert_eq!(stdin.stdin_source, Some("c"));
         assert!(stdin.args.contains(&"/TC".to_owned()));
+    }
+
+    /// Code for cl asks for its version, the processor and the C++ standard,
+    /// for which it has a macro of its own.
+    #[test]
+    fn a_probe_gets_the_macros_cl_defines_with_its_options() {
+        let macros = |line: &str, tools: &str, arch: &str| {
+            let command = translate(&words(line), Backend::Cl).unwrap();
+            let macros = predefined_macros(&command, &|name| match name {
+                "VCToolsInstallDir" => Some(tools.to_owned()),
+                "VSCMD_ARG_TGT_ARCH" => Some(arch.to_owned()),
+                _ => None,
+            });
+            let definitions = macros.lines().map(|line| line.strip_prefix("#define "));
+            definitions
+                .map(|definition| definition.unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let tools = "C:\\VS\\VC\\Tools\\MSVC\\14.44.35207\\";
+        let x64 = ["_WIN32 1", "_WIN64 1", "_M_X64 100", "_M_AMD64 100"];
+        let c = macros("-dM -E -x c -", tools, "x64");
+        assert_eq!(c, [&["_MSC_VER 1944"], &x64[..]].concat());
+        let cxx = "-std=gnu++20 -mavx2 -funsigned-char -pthread -dM -E -x c++ -";
+        let of_options = [
+            "_MSVC_LANG 202002L",
+            "__AVX__ 1",
+            "__AVX2__ 1",
+            "_CHAR_UNSIGNED 1",
+            "__cplusplus 199711L",
+        ];
+        let expected = [&["_MSC_VER 1929"], &x64[..], &of_options].concat();
+        assert_eq!(macros(cxx, "C:/VS/MSVC/14.29.30133", "x64"), expected);
+        assert_eq!(
+            macros("-dM -E -x c -", "C:/VS/MSVC/15.0", "ARM64"),
+            ["_MSC_VER 1900", "_WIN32 1", "_WIN64 1", "_M_ARM64 1"]
+        );
+        let c11 = macros("-std=c11 -dM -E -x c -", "", "x86");
+        let expected = ["_MSC_VER 1900", "_WIN32 1", "_M_IX86 600"];
+        assert_eq!(c11, [&expected[..], &["__STDC_VERSION__ 201112L"]].concat());
     }
 
     #[test]
