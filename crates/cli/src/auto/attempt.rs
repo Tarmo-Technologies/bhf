@@ -1687,11 +1687,17 @@ pub fn attempt(
 fn report_only_attempt(
     candidate: &Candidate,
     work_dir: &Path,
+    decl_index: &DeclarationIndex,
     reason: String,
 ) -> Result<AttemptResult> {
     let harness_dir = crate::auto::layout::harness_dir(work_dir, &candidate.harness_id);
     std::fs::create_dir_all(&harness_dir)?;
-    let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+    let outcome = crate::auto::report_only::emit_report_only(
+        candidate,
+        reason,
+        work_dir,
+        &decl_index.static_scans,
+    );
     Ok(AttemptResult {
         candidate: candidate.clone(),
         outcome,
@@ -1760,7 +1766,12 @@ fn attempt_unclassified(
                     dialect.label()
                 )
             };
-            let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: candidate.clone(),
                 outcome,
@@ -1927,8 +1938,12 @@ fn attempt_unclassified(
                     missing.join(", ")
                 );
                 let harness_dir = result.harness_dir.clone();
-                let outcome =
-                    crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    &result.candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: result.candidate,
                     outcome,
@@ -1993,8 +2008,12 @@ fn attempt_unclassified(
                 evidence
             );
             let harness_dir = result.harness_dir.clone();
-            let outcome =
-                crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                &result.candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: result.candidate,
                 outcome,
@@ -3341,8 +3360,12 @@ fn run_attempt(
                      statically analyzed, not fuzzed",
                     candidate.name
                 );
-                let outcome =
-                    crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: candidate.clone(),
                     outcome,
@@ -3446,7 +3469,7 @@ fn run_attempt(
             == Some(harness_gen::compiler_family::CompilerFamily::Gcc)
         {
             let reason = crate::auto::preflight::windows_gcc_refusal(env_var, compiler);
-            return report_only_attempt(candidate, work_dir, reason);
+            return report_only_attempt(candidate, work_dir, decl_index, reason);
         }
     }
     let cross_runner = match &strategy {
@@ -3558,8 +3581,12 @@ fn run_attempt(
             Ok(()) => {}
             Err(reason) => {
                 if generation_error_is_report_only(&reason) {
-                    let outcome =
-                        crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                    let outcome = crate::auto::report_only::emit_report_only(
+                        candidate,
+                        reason,
+                        work_dir,
+                        &decl_index.static_scans,
+                    );
                     return Ok(AttemptResult {
                         candidate: candidate.clone(),
                         outcome,

@@ -188,6 +188,9 @@ pub struct DeclarationIndex {
     /// out like the checkout (repo-relative paths): a header there is judged by
     /// where it lived in the checkout.
     vcs_recovery_roots: Vec<PathBuf>,
+    /// What the static analyzer finds in the tree, directory by directory, as
+    /// far as targets that are only analyzed have asked.
+    pub(crate) static_scans: crate::auto::static_scans::StaticScans,
 }
 
 /// `path` and `root` in one spelling: `/` separators and no `\\?\` verbatim

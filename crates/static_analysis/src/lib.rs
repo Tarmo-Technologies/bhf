@@ -21,7 +21,7 @@ pub const STATIC_SCHEMA_VERSION: &str = "bhf.static.v1";
 pub const SUPPRESSIONS_SCHEMA_VERSION: &str = "bhf.static.suppressions.v1";
 pub const CALL_GRAPH_SCHEMA_VERSION: &str = "bhf.static.call_graph.v1";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaticScanOptions {
     pub root: PathBuf,
     pub out_dir: PathBuf,
@@ -991,12 +991,36 @@ fn file_uri(path: &str) -> String {
     }
 }
 
-/// Set when the RSS watchdog observes memory use crossing the ceiling; parallel
-/// workers then skip further files (recording a gap) instead of pushing the box
-/// into an OOM kill. Process-global, reset at the start of each scan.
-static MEMORY_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static MEMORY_SKIPPED_FILES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// What the RSS watchdog of one scan observed, and what the scan left out
+/// because of it. Once memory use crosses the ceiling, parallel workers skip
+/// further files (recording a gap) instead of pushing the box into an OOM kill.
+/// A scan has its own, so that another one that starts meanwhile does not clear
+/// it.
+#[derive(Debug, Default)]
+struct MemoryPressure {
+    over_ceiling: std::sync::atomic::AtomicBool,
+    skipped_files: std::sync::atomic::AtomicUsize,
+}
+
+impl MemoryPressure {
+    fn is_high(&self) -> bool {
+        self.over_ceiling.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The [`AnalysisGap`] reasons of a scan that memory pressure cut short.
+const FILES_SKIPPED_FOR_MEMORY: &str = "files_skipped_memory_pressure";
+const TAINT_STOPPED_FOR_MEMORY: &str = "taint_analysis_stopped_memory_pressure";
+
+impl StaticScanReport {
+    /// Whether the scan left files or flows out because memory was short. The
+    /// next scan of the same tree can find more.
+    pub fn is_cut_by_memory_pressure(&self) -> bool {
+        self.analysis_gaps
+            .iter()
+            .any(|gap| [FILES_SKIPPED_FOR_MEMORY, TAINT_STOPPED_FOR_MEMORY].contains(&&*gap.reason))
+    }
+}
 
 /// A single source file larger than this is skipped before it is read (recorded
 /// as a gap). The default follows the memory ceiling the watchdog enforces
@@ -1226,11 +1250,12 @@ fn cgroup_memory_limit_kb() -> Option<u64> {
         .or_else(|| read_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
 }
 
-/// Spawn a background watchdog that samples this process's RSS ~2/s and raises
-/// [`MEMORY_PRESSURE`] when it crosses the ceiling. Returns a stop-flag to end the
-/// thread. No-op where resident memory cannot be measured (other than Linux and
-/// Windows) — the file-size cap still applies there.
+/// A background thread that samples this process's RSS ~2/s until it is dropped
+/// and notes in `pressure` when it crosses the ceiling. No-op where resident
+/// memory cannot be measured (other than Linux and Windows) — the file-size cap
+/// still applies there.
 struct MemoryWatchdog {
+    pressure: std::sync::Arc<MemoryPressure>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -1254,7 +1279,7 @@ impl Drop for MemoryWatchdog {
 /// RSS crosses the ceiling, and the caller stops taking on new work. Dropping the
 /// guard stops the sampling thread.
 pub struct MemoryGuard {
-    _watchdog: MemoryWatchdog,
+    watchdog: MemoryWatchdog,
 }
 
 impl MemoryGuard {
@@ -1270,19 +1295,20 @@ impl MemoryGuard {
         // the guard — it can never clear pressure.
         if let (Some(rss), Some(ceiling)) = (resident_kb(), memory_ceiling_kb()) {
             if rss >= ceiling {
-                MEMORY_PRESSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+                watchdog
+                    .pressure
+                    .over_ceiling
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Self {
-            _watchdog: watchdog,
-        }
+        Self { watchdog }
     }
 
     /// Whether RSS has crossed the ceiling. Cheap enough to call per file: a
     /// relaxed atomic load, with the actual `/proc` sampling on the watchdog
     /// thread.
     pub fn under_pressure(&self) -> bool {
-        MEMORY_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+        self.watchdog.pressure.is_high()
     }
 
     /// The configured ceiling in kB, for diagnostics. `None` when no ceiling
@@ -1320,27 +1346,35 @@ fn ssprof(label: &str, start: std::time::Instant) {
 }
 
 fn spawn_memory_watchdog() -> MemoryWatchdog {
+    watch_memory(enforced_ceiling_kb())
+}
+
+fn watch_memory(ceiling_kb: Option<u64>) -> MemoryWatchdog {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    MEMORY_PRESSURE.store(false, Ordering::Relaxed);
-    MEMORY_SKIPPED_FILES.store(0, Ordering::Relaxed);
+    let pressure = Arc::new(MemoryPressure::default());
     let stop = Arc::new(AtomicBool::new(false));
     // The watchdog runs where resident memory can be measured: `/proc` on
     // Linux, the working set on Windows.
+    let seen = Arc::clone(&pressure);
     let stop_thread = Arc::clone(&stop);
-    let handle = enforced_ceiling_kb().map(|ceiling| {
+    let handle = ceiling_kb.map(|ceiling| {
         std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 if let Some(rss) = resident_kb() {
                     if rss >= ceiling {
-                        MEMORY_PRESSURE.store(true, Ordering::Relaxed);
+                        seen.over_ceiling.store(true, Ordering::Relaxed);
                     }
                 }
                 std::thread::park_timeout(std::time::Duration::from_millis(500));
             }
         })
     });
-    MemoryWatchdog { stop, handle }
+    MemoryWatchdog {
+        pressure,
+        stop,
+        handle,
+    }
 }
 
 /// The set of absolute paths changed since the `BHF_SINCE_REV` git revision
@@ -1411,12 +1445,13 @@ fn scan_thread_count() -> usize {
 /// Scan ONE file: read it, detect the language, run the per-file rule packs, and
 /// parse its functions for the interprocedural pass. The source (and its
 /// comment-stripped copy) is dropped when this returns, so steady-state source
-/// residency is bounded to O(workers × file size), not O(total SLOC). Pure and
-/// self-contained so it runs on a rayon worker with no shared state.
+/// residency is bounded to O(workers × file size), not O(total SLOC). It shares
+/// only `pressure` with the other files' workers.
 fn scan_one_file(
     root: &Path,
     path: &Path,
     max_bytes: u64,
+    pressure: &MemoryPressure,
 ) -> (Vec<StaticFinding>, Vec<FunctionModel>, Vec<AnalysisGap>) {
     use std::sync::atomic::Ordering;
     let mut findings = Vec::new();
@@ -1432,8 +1467,8 @@ fn scan_one_file(
     };
     // Under memory pressure, stop pulling new files into memory — graceful
     // degradation with an honest gap, never an OOM kill.
-    if MEMORY_PRESSURE.load(Ordering::Relaxed) {
-        MEMORY_SKIPPED_FILES.fetch_add(1, Ordering::Relaxed);
+    if pressure.is_high() {
+        pressure.skipped_files.fetch_add(1, Ordering::Relaxed);
         return (findings, functions, gaps);
     }
     // A single oversized (generated/minified/vendored) blob is skipped before read.
@@ -1507,7 +1542,8 @@ fn discover_findings(
     let mut analysis_gaps = Vec::new();
     // A memory-ceiling watchdog runs for the scan's duration; workers skip files
     // under pressure so the scan degrades gracefully instead of OOM-killing.
-    let _watchdog = spawn_memory_watchdog();
+    let watchdog = spawn_memory_watchdog();
+    let pressure = &*watchdog.pressure;
     let max_bytes = max_file_bytes();
     // Phase A (embarrassingly parallel): scan each file independently on a bounded
     // worker pool. `collect()` on an indexed parallel iterator preserves file
@@ -1522,7 +1558,7 @@ fn discover_findings(
         pool.install(|| {
             files
                 .par_iter()
-                .map(|path| scan_one_file(root, path, max_bytes))
+                .map(|path| scan_one_file(root, path, max_bytes, pressure))
                 .collect()
         });
     let total_findings: usize = per_file.iter().map(|(f, _, _)| f.len()).sum();
@@ -1534,14 +1570,16 @@ fn discover_findings(
         taint_functions.extend(file_functions);
         analysis_gaps.extend(file_gaps);
     }
-    let skipped_for_memory = MEMORY_SKIPPED_FILES.load(std::sync::atomic::Ordering::Relaxed);
+    let skipped_for_memory = pressure
+        .skipped_files
+        .load(std::sync::atomic::Ordering::Relaxed);
     if skipped_for_memory > 0 {
         analysis_gaps.push(AnalysisGap {
             path: path_string(root),
             line: 0,
             caller: String::new(),
             callee: String::new(),
-            reason: "files_skipped_memory_pressure".to_owned(),
+            reason: FILES_SKIPPED_FOR_MEMORY.to_owned(),
             snippet: format!(
                 "skipped {skipped_for_memory} file(s): RSS ceiling reached \
                  (set --max-memory-mb or BHF_MAX_MEMORY_KB)"
@@ -1553,7 +1591,13 @@ fn discover_findings(
     // pool so the whole scan honors the cores-1 cap (no global-pool 100% pinning).
     pool.install(|| {
         let _tt = std::time::Instant::now();
-        scan_taint_project(root, &taint_functions, &mut findings, &mut analysis_gaps);
+        scan_taint_project(
+            root,
+            &taint_functions,
+            &mut findings,
+            &mut analysis_gaps,
+            pressure,
+        );
         ssprof("phaseB:taint", _tt);
         if profiling() {
             let sites = CALL_SITES.load(std::sync::atomic::Ordering::Relaxed);
@@ -1748,10 +1792,10 @@ fn annotate_reachability(root: &Path, functions: &[FunctionModel], findings: &mu
 fn parse_project_functions(root: &Path) -> Result<Vec<FunctionModel>, StaticScanError> {
     let files = walk_files(root)?;
     let mut functions = Vec::new();
-    let _watchdog = spawn_memory_watchdog();
+    let watchdog = spawn_memory_watchdog();
     let max_bytes = max_file_bytes();
     for path in files {
-        if MEMORY_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        if watchdog.pressure.is_high() {
             return Err(StaticScanError::Io(std::io::Error::other(
                 "static call-graph analysis stopped at its memory ceiling; raise \
                  BHF_MAX_MEMORY_KB only if the machine has sufficient RAM",
@@ -23607,6 +23651,7 @@ fn scan_taint_project(
     functions: &[FunctionModel],
     findings: &mut Vec<StaticFinding>,
     analysis_gaps: &mut Vec<AnalysisGap>,
+    pressure: &MemoryPressure,
 ) {
     use rayon::prelude::*;
     const LANGUAGES: [&str; 8] = ["ada", "c", "cpp", "go", "rust", "java", "python", "perl"];
@@ -23623,7 +23668,14 @@ fn scan_taint_project(
             );
             let mut lang_findings = Vec::new();
             let mut lang_gaps = Vec::new();
-            scan_taint_language(root, language, &index, &mut lang_findings, &mut lang_gaps);
+            scan_taint_language(
+                root,
+                language,
+                &index,
+                &mut lang_findings,
+                &mut lang_gaps,
+                pressure,
+            );
             (lang_findings, lang_gaps)
         })
         .collect();
@@ -23706,6 +23758,7 @@ fn scan_taint_language(
     index: &FunctionIndex,
     findings: &mut Vec<StaticFinding>,
     analysis_gaps: &mut Vec<AnalysisGap>,
+    pressure: &MemoryPressure,
 ) {
     if index.is_empty() {
         return;
@@ -23761,13 +23814,13 @@ fn scan_taint_language(
         std::collections::HashMap::new();
     let mut truncated: std::collections::HashSet<FunctionKey> = std::collections::HashSet::new();
     while let Some((key, trace, tainted)) = queue.pop_front() {
-        if MEMORY_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        if pressure.is_high() {
             analysis_gaps.push(AnalysisGap {
                 path: path_string(root),
                 line: 0,
                 caller: String::new(),
                 callee: String::new(),
-                reason: "taint_analysis_stopped_memory_pressure".to_owned(),
+                reason: TAINT_STOPPED_FOR_MEMORY.to_owned(),
                 snippet: format!(
                     "{language} interprocedural analysis stopped at the configured RSS ceiling"
                 ),
@@ -29635,7 +29688,8 @@ fn count_source_lines(source: &str, language: &str) -> (usize, usize, usize, usi
 pub fn sloc_report(root: &Path) -> Result<SlocReport, StaticScanError> {
     use rayon::prelude::*;
     let files = walk_files(root)?;
-    let _watchdog = spawn_memory_watchdog();
+    let watchdog = spawn_memory_watchdog();
+    let pressure = &*watchdog.pressure;
     let max_bytes = max_sloc_file_bytes();
     let oversized_files = std::sync::atomic::AtomicUsize::new(0);
     // Each file's read + language detection + line count is independent, so count
@@ -29649,7 +29703,7 @@ pub fn sloc_report(root: &Path) -> Result<SlocReport, StaticScanError> {
         files
             .par_iter()
             .filter_map(|path| {
-                if MEMORY_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+                if pressure.is_high() {
                     return None;
                 }
                 if fs::metadata(path).is_ok_and(|metadata| metadata.len() > max_bytes) {
@@ -29672,7 +29726,7 @@ pub fn sloc_report(root: &Path) -> Result<SlocReport, StaticScanError> {
             })
             .collect()
     });
-    if MEMORY_PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+    if pressure.is_high() {
         return Err(StaticScanError::Io(std::io::Error::other(
             "SLOC counting stopped at its memory ceiling; retry with fewer static jobs",
         )));
@@ -29985,6 +30039,40 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two scans at the same time: one that is over its ceiling stays so when
+    /// the other starts, and the other takes all its files and counts none as
+    /// skipped.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn memory_pressure_belongs_to_one_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copy.c");
+        std::fs::write(
+            &file,
+            "int f(char *d, char *s) { strcpy(d, s); return 0; }\n",
+        )
+        .unwrap();
+        // Any process is over one kilobyte.
+        let over = watch_memory(Some(1));
+        let started = std::time::Instant::now();
+        while !over.pressure.is_high() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        let other = watch_memory(Some(u64::MAX));
+        let findings = |scan: &MemoryWatchdog| {
+            let (findings, _, _) = scan_one_file(dir.path(), &file, 1 << 20, &scan.pressure);
+            findings.len()
+        };
+        assert_eq!((findings(&over), findings(&other)), (0, 1));
+        let skipped = |scan: &MemoryWatchdog| {
+            scan.pressure
+                .skipped_files
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!((skipped(&over), skipped(&other)), (1, 0));
+    }
 
     /// The memory watchdog measures resident memory on Linux and on Windows
     /// (the working set), so a memory ceiling degrades discovery there instead

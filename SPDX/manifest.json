@@ -1707,6 +1707,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/static_scans.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/storage.rs",
       "license": "Apache-2.0"
     },
@@ -2900,6 +2904,10 @@
     },
     {
       "path": "crates/cli/tests/auto_spaced_paths.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_static_only_targets.rs",
       "license": "Apache-2.0"
     },
     {
