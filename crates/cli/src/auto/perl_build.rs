@@ -502,6 +502,67 @@ mod tests {
         }
     }
 
+    /// A hang's report starts in the function that loops, wherever the signal
+    /// finds it. Perl runs the handler in an `eval` of its own: when the signal
+    /// came in the target and not in the coverage hook, that was the first frame,
+    /// so one loop gave a finding in `(eval)` or in its function by chance.
+    #[cfg(unix)]
+    #[test]
+    fn a_hang_is_reported_in_the_function_that_loops() {
+        let Some(perl) = probe_perl() else {
+            return; // no interpreter installed -> skip
+        };
+        let runtime = locate_perl_runtime().expect("perl_runtime locatable in-tree");
+        let dir = tempfile::tempdir().unwrap();
+        let harness = dir.path().join("harness.pl");
+        std::fs::write(
+            &harness,
+            "use lib do { require File::Basename; File::Basename::dirname(__FILE__) };\n\
+             package bhfgen;\nrequire Spin;\nsub bhf_run_one { Spin::outer($_[0]) }\n1;\n",
+        )
+        .unwrap();
+        // One statement each: the coverage hook runs once, before the loop.
+        std::fs::write(
+            dir.path().join("Spin.pm"),
+            "package Spin;\n\
+             sub turn {\n    1 while 1;\n}\n\
+             sub guarded {\n    eval {\n        1 while 1;\n    };\n}\n\
+             sub outer { $_[0] eq 'e' ? guarded() : turn() }\n1;\n",
+        )
+        .unwrap();
+        let module = dir.path().join("Spin.pm").display().to_string();
+        for (input, frames) in [
+            ("t", vec![format!("Spin::turn @ {module}:3")]),
+            // An `eval` of the target's is one of its frames.
+            (
+                "e",
+                vec![
+                    format!("(eval) @ {module}:7"),
+                    format!("Spin::guarded @ {module}:6"),
+                ],
+            ),
+        ] {
+            let testcase = dir.path().join("input");
+            std::fs::write(&testcase, input).unwrap();
+            let run = Command::new(&perl)
+                .arg("-d:BhfCov")
+                .arg(runtime.join("bhf_driver.pl"))
+                .arg(&testcase)
+                .env("BHF_HARNESS", &harness)
+                .env("PERL5LIB", &runtime)
+                .env("BHF_HANG_REPORT_MS", "300")
+                .env_remove("BHF_FRAMED")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let reported: Vec<&str> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("== bhf frame: "))
+                .collect();
+            assert_eq!(reported[..frames.len()], frames, "{stderr}");
+        }
+    }
+
     #[test]
     fn perl_version_parses_installed_interpreter() {
         let Some(perl) = probe_perl() else {

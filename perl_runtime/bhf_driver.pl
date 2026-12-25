@@ -49,12 +49,14 @@ sub bug_cwe {
 # records them where the die happened; the message's own `at FILE line N` is
 # trimmed from the finding line.
 my @DIE_FRAMES;
-sub capture_die_frames {
+sub capture_die_frames { capture_frames_from(1); }
+sub capture_frames_from {
+    my ($first) = @_;
     @DIE_FRAMES = ();
     # Frame $i is where the sub named by frame $i + 1 was running.
     # The coverage hook (DB::DB) runs inside the target's statements.
     my $coverage = defined($INC{'Devel/BhfCov.pm'}) ? $INC{'Devel/BhfCov.pm'} : '';
-    for (my $i = 0; my @here = caller($i); $i++) {
+    for (my $i = $first; my @here = caller($i); $i++) {
         next if $here[1] eq __FILE__ || $here[1] eq $harness || $here[1] =~ /^\(eval/;
         next if $here[1] eq $coverage;
         my @in = caller($i + 1);
@@ -75,7 +77,10 @@ sub arm_hang_report {
     my $left = $after / 1000 - (time() - $^T);
     $left = 0.001 if $left <= 0;
     $SIG{ALRM} = sub {
-        capture_die_frames();
+        # Perl runs a handler in an `eval` of its own, between it and the code
+        # that was interrupted: no frame of the target's.
+        my @by = caller(1);
+        capture_frames_from(@by && $by[3] eq '(eval)' ? 2 : 1);
         print STDERR "== bhf hang: perl\n";
         print STDERR "== bhf frame: $_\n" for @DIE_FRAMES;
         require POSIX;
