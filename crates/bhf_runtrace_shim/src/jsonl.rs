@@ -86,8 +86,6 @@ extern "C" fn open_log_at_load() {
     // `open` hook) is not itself recorded.
     if let Some(_guard) = crate::reentrancy::HookGuard::acquire() {
         ensure_fd();
-        // Here because making it allocates, which no hook may do.
-        crate::policy::owned_dir_prefix();
     }
 }
 

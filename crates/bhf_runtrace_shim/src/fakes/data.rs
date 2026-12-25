@@ -147,7 +147,7 @@ fn fnv_seed(resource: &[u8]) -> u64 {
     h
 }
 
-fn run_seed() -> &'static [u8] {
+pub(crate) fn run_seed() -> &'static [u8] {
     static SEED: OnceLock<Vec<u8>> = OnceLock::new();
     SEED.get_or_init(|| {
         let seed = std::env::var_os("BHF_RUNTRACE_SEED").unwrap_or_default();

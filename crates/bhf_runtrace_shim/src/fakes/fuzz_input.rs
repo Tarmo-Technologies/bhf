@@ -16,7 +16,7 @@
 //! 2. **Shared memfd fallback** — `BHF_FUZZ_INPUT_FD` +
 //!    `BHF_FUZZ_INPUT_LEN` env vars point at a parent-owned
 //!    memfd the auto loop populates before exec. The shim mmaps it
-//!    once at first use. Used when the harness hasn't published a
+//!    as it is loaded. Used when the harness hasn't published a
 //!    live buffer yet (e.g. before the first iteration runs, or for
 //!    a harness built without the publish call).
 //!
@@ -32,7 +32,7 @@ use crate::fakes::data::repeat_into;
 use crate::own_lock::OwnLock;
 use crate::search;
 
-struct Shared {
+pub(crate) struct Shared {
     ptr: *const u8,
     len: usize,
 }
@@ -170,7 +170,8 @@ pub(crate) fn start_child() {
     LIVE_INPUT.free_in_child();
 }
 
-fn load() -> Option<&'static Shared> {
+/// The memfd that a parent shares, if one does.
+pub(crate) fn shared() -> Option<&'static Shared> {
     SHARED
         .get_or_init(|| {
             let fd: i32 = std::env::var_os("BHF_FUZZ_INPUT_FD")
@@ -273,7 +274,7 @@ fn with_published<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
 /// the shared memfd, without moving the read cursor; `None` when there is
 /// none. The desocket mode serves it as a connection's bytes (#312).
 pub fn with_current<R>(mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
-    with_published(&mut f).or_else(|| Some(f(load()?.bytes())))
+    with_published(&mut f).or_else(|| Some(f(shared()?.bytes())))
 }
 
 pub fn read_into(out: &mut [u8]) -> usize {

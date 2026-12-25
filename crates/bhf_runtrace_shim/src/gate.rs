@@ -21,7 +21,7 @@ const WAITING: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static ENTRY_PATH: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
-fn entry_path() -> Option<&'static [u8]> {
+pub(crate) fn entry_path() -> Option<&'static [u8]> {
     ENTRY_PATH
         .get_or_init(|| {
             use std::os::unix::ffi::OsStrExt;
@@ -40,8 +40,6 @@ fn state() -> u8 {
     let gated = std::env::var_os("BHF_RUNTRACE_AFTER_TARGET_ENTRY")
         .is_some_and(|value| value == "1")
         && entry_path().is_some();
-    // Name the input's file now, in the driver's process (see `path`).
-    let _ = crate::fakes::input_file::path();
     let next = if gated { WAITING } else { RECORDING };
     let _ = STATE.compare_exchange(UNKNOWN, next, Ordering::AcqRel, Ordering::Acquire);
     STATE.load(Ordering::Acquire)

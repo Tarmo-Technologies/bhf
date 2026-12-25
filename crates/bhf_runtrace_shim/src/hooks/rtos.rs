@@ -43,7 +43,7 @@
 use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Max fuzz-driven messages delivered per receive channel for one input before
 /// it reports "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
@@ -505,16 +505,28 @@ pub unsafe extern "C" fn xQueueGenericSend(
 // the id is only ever passed back to RcvMsg, which ignores it.
 
 const CFE_MSG_BUF_LEN: usize = 4096;
-/// Address of the process-lifetime, fuzz-filled cFE message buffer, allocated
-/// once. Stored as an address so the `static` is `Sync` without wrapping the raw
-/// pointer.
-static CFE_MSG_BUF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// The process-lifetime, fuzz-filled cFE message buffer, made for the first
+/// receive.
+static CFE_MSG_BUF: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Two threads that receive their first message at the same time each make a
+/// buffer, and one is kept. Neither waits for the other: a child forked
+/// meanwhile has only one of them.
 fn cfe_msg_buf() -> *mut u8 {
-    *CFE_MSG_BUF.get_or_init(|| {
-        let boxed = vec![0u8; CFE_MSG_BUF_LEN].into_boxed_slice();
-        Box::leak(boxed).as_mut_ptr() as usize
-    }) as *mut u8
+    let kept = CFE_MSG_BUF.load(Ordering::Acquire);
+    if !kept.is_null() {
+        return kept;
+    }
+    let made = Box::into_raw(Box::new([0u8; CFE_MSG_BUF_LEN]));
+    let none = std::ptr::null_mut();
+    match CFE_MSG_BUF.compare_exchange(none, made.cast(), Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => made.cast(),
+        Err(first) => {
+            // SAFETY: made above, and nothing else refers to it.
+            drop(unsafe { Box::from_raw(made) });
+            first
+        }
+    }
 }
 
 unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {

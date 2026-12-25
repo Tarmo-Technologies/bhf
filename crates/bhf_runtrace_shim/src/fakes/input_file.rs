@@ -209,8 +209,8 @@ fn is_shared() -> bool {
 /// The input's file on disk, `<BHF_SHIM_INPUT_FILE>.<pid>`. One per process:
 /// bhf runs fresh processes beside the persistent one, and a shared file would
 /// be rewritten under another process's read, and give it the other's input.
-/// Resolved in the driver's process, before it forks a command it runs, whose
-/// exec the shim matches against the same input.
+/// Resolved as the shim is loaded, in the driver's process: the driver may fork
+/// a command it runs, whose exec the shim matches against the same input.
 ///
 /// With `BHF_SHIM_INPUT_FILE_SHARED=1` the file is the one named, for every
 /// process (#364): a service the session lane drives handles one session at a

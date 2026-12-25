@@ -1327,6 +1327,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/fork_at_first_use.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/input_in_use.rs",
       "license": "Apache-2.0"
     },
@@ -1368,6 +1372,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/published_input.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/recorded_environment.rs",
       "license": "Apache-2.0"
     },
     {
