@@ -2007,11 +2007,18 @@ __attribute__((weak)) BHF_NOCOV int __lsan_is_turned_off(void) {
  * takes any word on the stack for a reference, and the frames of what runs
  * between the target's return and the check cover, without writing to, slots
  * that still hold the address of a block the target lost: the leak of a single
- * block went unreported. */
+ * block went unreported. Not checked by AddressSanitizer where this file is
+ * compiled with it, which would leave up to 300 bytes between the caller's
+ * frame and the array, and the target's first frames are there. */
 #if defined(BHF_MSVC)
 #define bhf_stack_wipe() ((void)0)
 #else
-BHF_NOCOV BHF_COLD static void bhf_stack_wipe(void) {
+#if defined(__clang__)
+#define BHF_PLAIN_FRAME __attribute__((no_sanitize("coverage", "address")))
+#else
+#define BHF_PLAIN_FRAME BHF_NOCOV __attribute__((no_sanitize_address))
+#endif
+BHF_PLAIN_FRAME BHF_COLD static void bhf_stack_wipe(void) {
     unsigned char dead[16 * 1024];
     memset(dead, 0, sizeof dead);
     __asm__ __volatile__("" : : "r"(dead) : "memory");

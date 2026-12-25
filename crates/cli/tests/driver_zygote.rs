@@ -81,6 +81,11 @@ impl Harness {
     }
 
     fn build_with(compiler: &str, flags: &[&str], source: &str) -> Self {
+        Self::with_driver(&[], compiler, flags, source)
+    }
+
+    /// With `driver_flags` for the driver alone.
+    fn with_driver(driver_flags: &[&str], compiler: &str, flags: &[&str], source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.c");
         std::fs::write(
@@ -110,7 +115,9 @@ impl Harness {
         };
         let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
         let object = dir.path().join("driver.o");
-        compile(&["-O2", "-g", "-c"], &driver, &object);
+        let mut args = vec!["-O2", "-g", "-c"];
+        args.extend(driver_flags);
+        compile(&args, &driver, &object);
         let mut args = vec!["-O1", "-g", "-pthread"];
         args.extend(flags);
         let object = object.display().to_string();
@@ -737,16 +744,12 @@ fn a_leak_is_reported_from_a_fresh_run() {
 /// target used, at any distance below the driver's own frame. The check takes
 /// it for a reference wherever a later frame covers it without writing to it,
 /// so the driver wipes that part first. GCC's build of the driver lost three
-/// of these leaks before it did.
+/// of these leaks before it did, and one with AddressSanitizer, which moves and
+/// aligns a function's arrays, half of those next to the driver's frame, by
+/// where the stack happened to begin.
 #[test]
 fn a_lost_block_is_reported_wherever_its_address_was_kept() {
-    if !compiler_runs("gcc") {
-        return;
-    }
-    let harness = Harness::build_with(
-        "gcc",
-        &["-fsanitize=address"],
-        "#include <alloca.h>\n\
+    const LOSES: &str = "#include <alloca.h>\n\
          __attribute__((noinline)) static void lose(char *volatile *slot) {\n\
            *slot = malloc(33); (*slot)[0] = 1;\n\
          }\n\
@@ -755,29 +758,52 @@ fn a_lost_block_is_reported_wherever_its_address_was_kept() {
            lose(area);\n\
            return area[0][0];\n\
          }\n\
+         /* The part of the stack nearest to the driver's. */\n\
+         __attribute__((noinline, no_sanitize_address)) static int near(void) {\n\
+           char *volatile slots[40];\n\
+           char *lost = malloc(33);\n\
+           for (int i = 0; i < 40; i++) slots[i] = lost;\n\
+           lost[0] = 1;\n\
+           return slots[7][0];\n\
+         }\n\
+         __attribute__((no_sanitize_address))\n\
          int bhf_run_one(const uint8_t *data, size_t size) {\n\
-           return size == 1 ? leak(data[0] * 16u) : 0;\n\
-         }\n",
-    );
-    let mut fresh = harness.start();
-    let lost = |stderr: &str| stderr.contains("Direct leak of 33 byte(s)");
-    let missed: Vec<u32> = (0..=128u8)
-        .filter(|below| !lost(&fresh.run(&[*below]).stderr))
-        .map(|below| u32::from(below) * 16)
-        .collect();
-    assert!(missed.is_empty(), "in a fork, not at {missed:?}");
-    let missed: Vec<u32> = (0..=16u8)
-        .filter(|below| {
-            !lost(&String::from_utf8_lossy(
-                &harness.run_file(&[*below]).stderr,
-            ))
-        })
-        .map(|below| u32::from(below) * 16)
-        .collect();
-    assert!(
-        missed.is_empty(),
-        "in a process of its own, not at {missed:?}"
-    );
+           if (size != 1) return 0;\n\
+           return data[0] == 255 ? near() : leak(data[0] * 16u);\n\
+         }\n";
+    const NEAR: u8 = 255;
+    for compiler in ["gcc", "clang"] {
+        if !compiler_runs(compiler) {
+            continue;
+        }
+        for driver_flags in [&[][..], &["-fsanitize=address"]] {
+            let build = format!("{compiler}, driver {driver_flags:?}");
+            let harness =
+                Harness::with_driver(driver_flags, compiler, &["-fsanitize=address"], LOSES);
+            let lost = |stderr: &str| stderr.contains("Direct leak of 33 byte(s)");
+            // Each process has its stack begin somewhere else.
+            for start in 0..6 {
+                let mut fresh = harness.start();
+                let furthest = if start == 0 { 128 } else { 12 };
+                let missed: Vec<u8> = (0..=furthest)
+                    .chain([NEAR])
+                    .filter(|below| !lost(&fresh.run(&[*below]).stderr))
+                    .collect();
+                assert!(missed.is_empty(), "{build}: in a fork, not at {missed:?}");
+            }
+            let missed: Vec<u8> = (0..=16)
+                .chain([NEAR; 6])
+                .filter(|below| {
+                    let run = harness.run_file(&[*below]);
+                    !lost(&String::from_utf8_lossy(&run.stderr))
+                })
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "{build}: in a process of its own, not at {missed:?}"
+            );
+        }
+    }
 }
 
 /// Told to, a run whose allocations were all freed ends without the check,
