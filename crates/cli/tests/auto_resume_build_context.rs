@@ -87,6 +87,49 @@ fn resume_reuses_on_unchanged_context_but_reattempts_on_build_context_change() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// The settings of VS Code are no build file and have many other uses, so a
+/// resumed run looks at what they make of the compile commands.
+#[test]
+fn resume_reattempts_when_the_editor_settings_compile_otherwise() {
+    if !have_c_compiler() {
+        eprintln!("SKIP: no C compiler on PATH");
+        return;
+    }
+    let root = tmpdir("editor-src");
+    std::fs::write(
+        root.join("lib.c"),
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         int decode(const uint8_t*d,size_t n){return n>LIMIT&&d[0]=='Z';}\n",
+    )
+    .unwrap();
+    let work = tmpdir("editor-work");
+    let settings = |text: &str| {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(root.join(".vscode/settings.json"), text).unwrap();
+    };
+    settings(r#"{"C_Cpp.default.defines": ["LIMIT=4"]}"#);
+    let first = run_auto(&root, &work, &[]);
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(result_times(&work).len(), 1, "stderr:\n{first_err}");
+
+    let resume = || {
+        let resumed = run_auto(&root, &work, &["--resume"]);
+        String::from_utf8_lossy(&resumed.stderr).into_owned()
+    };
+    settings(r#"{"editor.tabSize": 4, "C_Cpp.default.defines": ["LIMIT=4"] /* bytes */}"#);
+    let stderr = resume();
+    assert!(
+        stderr.contains("reloaded 1 completed target(s)"),
+        "a setting that no compiler sees leaves the results as they are; stderr:\n{stderr}"
+    );
+    settings(r#"{"editor.tabSize": 4, "C_Cpp.default.defines": ["LIMIT=8"]}"#);
+    let stderr = resume();
+    assert!(
+        stderr.contains("build context changed"),
+        "a macro with another value is another build; stderr:\n{stderr}"
+    );
+}
+
 /// The `result.json` modification time of the harness for each target name.
 fn result_times(work: &Path) -> std::collections::BTreeMap<String, std::time::SystemTime> {
     let mut times = std::collections::BTreeMap::new();
