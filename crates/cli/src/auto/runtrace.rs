@@ -486,6 +486,12 @@ fn sink_observation(event: &RuntraceEvent) -> Option<(SinkClass, &str, &str, Opt
             taint_offset,
             ..
         } => Some((SinkClass::OpenPath, syscall, path, *taint_offset)),
+        // A lookup shows only which paths are the target's own.
+        RuntraceEvent::FileMissing {
+            syscall,
+            taint_offset: Some(_),
+            ..
+        } if is_lookup(syscall) => None,
         RuntraceEvent::FileMissing {
             syscall,
             path,
@@ -1126,6 +1132,14 @@ fn parse_taint_offset(obj: &serde_json::Map<String, Value>) -> Option<u32> {
         .and_then(|offset| u32::try_from(offset).ok())
 }
 
+/// The calls that ask about a path and open nothing.
+fn is_lookup(syscall: &str) -> bool {
+    matches!(
+        syscall,
+        "stat" | "access" | "faccessat" | "readlink" | "readlinkat"
+    )
+}
+
 fn parse_line(line: &str) -> Option<RuntraceEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let obj = v.as_object()?;
@@ -1160,12 +1174,12 @@ fn parse_line(line: &str) -> Option<RuntraceEvent> {
                 })
             }
         }
-        "stat" | "access" | "faccessat" | "readlink" | "readlinkat" => {
+        _ if is_lookup(kind) => {
             let path = obj.get("p").and_then(Value::as_str)?.to_owned();
             Some(RuntraceEvent::FileMissing {
                 syscall: kind.to_owned(),
                 path,
-                taint_offset: None,
+                taint_offset: parse_taint_offset(obj),
             })
         }
         "path_check" => {
@@ -2317,6 +2331,26 @@ mod tests {
                 .is_some_and(|p| p.contains("→ open(path)")),
             "BHF-405 hit must carry a source→sink taint path"
         );
+    }
+
+    /// A target that looks for a file before it opens it has used no constant
+    /// with that, and a lookup alone opens nothing.
+    #[test]
+    fn a_lookup_of_a_path_from_the_input_neither_hides_its_open_nor_counts_as_one() {
+        let confirmed = |lines: &[&str]| -> Vec<String> {
+            let mut tracker = SinkTaintTracker::default();
+            tracker.observe(&parse_str(&lines.join("\n")), b"/srv/from-input");
+            let confirmed = tracker.into_confirmed().into_iter();
+            confirmed.map(|sink| sink.api).collect()
+        };
+        let open = r#"{"e":"open","p":"/srv/from-input","d":3,"r":3,"u":1,"o":0}"#;
+        for lookup in ["stat", "access", "faccessat", "readlink", "readlinkat"] {
+            let of_a_constant = format!(r#"{{"e":"{lookup}","p":"/srv/from-input","r":-1,"n":2}}"#);
+            let of_the_input = of_a_constant.replace("}", r#","u":1,"o":0}"#);
+            assert_eq!(confirmed(&[&of_the_input, open]), ["open"], "{lookup}");
+            assert!(confirmed(&[&of_the_input]).is_empty(), "{lookup} alone");
+            assert!(confirmed(&[&of_a_constant, open]).is_empty(), "{lookup}");
+        }
     }
 
     #[test]

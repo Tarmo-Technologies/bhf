@@ -552,7 +552,7 @@ Runtrace events promote to these oracle findings:
 | `dlopen` of a bare, relative, parent-directory, temporary-directory or other non-system library path | BHF-413 `dynamic-library-load-runtime` |
 | a successful `unlink`, `unlinkat` or `remove` of a path with a parent-directory segment | BHF-414 `file-deletion-runtime` |
 | a native C/C++ assertion failure the shim observed | BHF-415 `native-assertion-contract`, with expression and source evidence |
-| an open of a path that carried byte-origin taint from the fuzz input and was never opened untainted in the run | BHF-405 `path-controlled-open-runtime`, with a `taint_path` string (`fuzz_input[offset..] → open(path)`) |
+| an open of a path that carried byte-origin taint from the fuzz input and was never opened, nor looked for in vain, untainted in the run | BHF-405 `path-controlled-open-runtime`, with a `taint_path` string (`fuzz_input[offset..] → open(path)`) |
 
 BHF-405 findings come from matching across executions: once per run, not per input, and capped per harness.
 
