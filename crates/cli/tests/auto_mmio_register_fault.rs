@@ -98,7 +98,8 @@ fn a_segv_on_a_device_register_is_an_environment_result() {
     // No input hung on the poll: a mapped status register would have spun each
     // one to the per-input timeout. The number of executions is no measure of
     // that. Every input crashes, and where the debug symbols of libc are
-    // installed, the report of one crash takes 0.1 s or more.
+    // installed, the report of one crash takes 0.1 s or more: on a busy host a
+    // pass gets to one or two inputs. The edges say that they ran.
     let run: serde_json::Value =
         serde_json::from_slice(&std::fs::read(work.join("auto/run.json")).unwrap()).unwrap();
     let send = run["targets"]
@@ -110,7 +111,6 @@ fn a_segv_on_a_device_register_is_an_environment_result() {
     let passes = send["outcome"]["passes"].as_array().unwrap();
     for pass in passes {
         assert!(pass["hangs"].is_null(), "{pass:#}");
-        assert!(pass["executions"].as_u64().unwrap() > 1, "{pass:#}");
     }
     let edges = passes
         .iter()
