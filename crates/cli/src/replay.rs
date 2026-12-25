@@ -680,6 +680,31 @@ impl CRun {
     }
 }
 
+/// How the harness ended, from the exit of the command it ran in. The sandbox
+/// launchers do as a shell does: for a harness that signal N killed, they exit
+/// with status 128 + N.
+#[cfg(unix)]
+fn harness_status(
+    runner: &HarnessRunner,
+    status: std::process::ExitStatus,
+) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    let signal = status.code().map_or(0, |code| code - 128);
+    if (1..=64).contains(&signal) && runner.sandbox_metadata().mode != "none" {
+        std::process::ExitStatus::from_raw(signal)
+    } else {
+        status
+    }
+}
+
+#[cfg(not(unix))]
+fn harness_status(
+    _runner: &HarnessRunner,
+    status: std::process::ExitStatus,
+) -> std::process::ExitStatus {
+    status
+}
+
 #[cfg(unix)]
 fn exit_parts(status: Option<std::process::ExitStatus>) -> (Option<i32>, Option<i32>) {
     use std::os::unix::process::ExitStatusExt;
@@ -848,8 +873,8 @@ pub(crate) fn recorded_rss_limit_mb(raw: &Value) -> Option<usize> {
 /// and the run reports that out-of-memory crash.
 ///
 /// A run whose MSan runtime could not start (see
-/// [`crate::auto::msan::msan_could_not_start`]) never ran the testcase, and is
-/// run again.
+/// [`crate::auto::msan::msan_could_not_start`]), or that firejail did not start
+/// at all, never ran the testcase, and is run again.
 pub(crate) fn run_c_harness(
     runner: &HarnessRunner,
     input: CInput,
@@ -861,13 +886,22 @@ pub(crate) fn run_c_harness(
     let mut attempt = 1;
     loop {
         let run = run_c_harness_once(runner, input, testcase_path, timeout, env, rss_limit_mb)?;
-        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::auto::msan::msan_could_not_start(&run.stderr)
-        {
+        let started =
+            !crate::auto::msan::msan_could_not_start(&run.stderr) && !firejail_gave_up(&run.stderr);
+        if started || attempt == crate::auto::msan::MSAN_START_ATTEMPTS {
             return Ok(run);
         }
         attempt += 1;
     }
+}
+
+/// Whether firejail ended before it started the harness. It compares each of
+/// its mounts with the newest one on the host, and takes one that another
+/// process has made since, a container that starts for example, for a failure
+/// of its own.
+fn firejail_gave_up(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.contains("Access error: uid ") && stderr.contains("cannot sync with peer")
 }
 
 /// One run of [`run_c_harness`].
@@ -953,7 +987,7 @@ fn run_c_harness_once(
             .unwrap_or_default()
     };
     Ok(CRun {
-        status,
+        status: status.map(|status| harness_status(runner, status)),
         timed_out,
         duration,
         stdout: written(stdout),
@@ -2775,6 +2809,69 @@ mod silent_abort_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// An executable `/bin/sh` script named `name` in `dir`.
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// What a sandbox's launcher does with its command line.
+    const LAUNCH: &str =
+        "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; exit $?";
+
+    /// Run `runner`'s harness on a testcase in `dir`.
+    fn run_in(dir: &std::path::Path, runner: &HarnessRunner) -> super::CRun {
+        let testcase = dir.join("testcase.bin");
+        fs::write(&testcase, "input").expect("testcase");
+        let input = super::CInput::ArgvFile;
+        let timeout = std::time::Duration::from_secs(10);
+        super::run_c_harness(runner, input, &testcase, timeout, &[], None).expect("run")
+    }
+
+    /// A harness that a signal kills in a sandbox crashed as it does without
+    /// one. One that runs by itself and exits with status 139 did not.
+    #[test]
+    fn a_crash_in_a_sandbox_is_one_by_signal() {
+        let root = tempdir().expect("tempdir");
+        let root = root.path();
+        let sandbox = replay_min::SandboxConfig::bubblewrap(script(root, "bwrap", LAUNCH));
+        let crash = HarnessRunner::direct(script(root, "crash.sh", "kill -SEGV $$"));
+        let crashed = run_in(root, &crash.with_sandbox(sandbox));
+        assert_eq!(super::exit_parts(crashed.status), (None, Some(11)));
+        assert!(crashed.report().is_some());
+
+        let exited = run_in(
+            root,
+            &HarnessRunner::direct(script(root, "exit.sh", "exit 139")),
+        );
+        assert_eq!(super::exit_parts(exited.status), (Some(139), None));
+        assert!(exited.report().is_none());
+    }
+
+    /// Firejail ends before it starts the harness when something else on the
+    /// host is mounted at the wrong moment: that says nothing of the testcase.
+    #[test]
+    fn a_harness_that_firejail_did_not_start_is_run_again() {
+        let root = tempdir().expect("tempdir");
+        let root = root.path();
+        let gives_up_once = format!(
+            "case \"$*\" in *crash.sh*) if mkdir '{}' 2>/dev/null; then\n\
+             echo 'Access error: uid 1000, last mount name:/ dir:/m type:overlay - invalid \
+             read-only mount' >&2\n\
+             echo 'Error: proc 7 cannot sync with peer: unexpected EOF' >&2\n\
+             exit 1\n\
+             fi;; esac\n{LAUNCH}",
+            root.join("gave-up").display()
+        );
+        let sandbox = replay_min::SandboxConfig::firejail(script(root, "firejail", &gives_up_once));
+        let crash = HarnessRunner::direct(script(root, "crash.sh", "kill -SEGV $$"));
+        let crashed = run_in(root, &crash.with_sandbox(sandbox));
+        assert!(root.join("gave-up").is_dir());
+        assert_eq!(super::exit_parts(crashed.status), (None, Some(11)));
     }
 }
 
