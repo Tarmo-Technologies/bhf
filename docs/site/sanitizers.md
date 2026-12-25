@@ -346,7 +346,7 @@ After the fuzz passes, each marked C/C++ harness is built with `-fsanitize=realt
 
 ## Bounds of the MSan, TSan, CFI and RealtimeSanitizer replays
 
-Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A run past it is a hang under that sanitizer: it is not run again, and the replay that comes next (TSan, after MSan) skips that input. A harness's replay stops when it has taken the harness's `--per-target-time`. Every run is a line of `auto/sanitizer-replay.jsonl`: the sanitizer, harness, input, `elapsed_ms`, `timeout_ms` and the outcome (`completed`, `timeout`, `spawn_failed` or `skipped_known_hang`).
+Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A run past it is a hang under that sanitizer: it is not run again, and the replay of the same harness that comes next (TSan, after MSan) skips that input. A harness's replay stops when it has taken the harness's `--per-target-time`. Up to `--jobs` harnesses are replayed at the same time, and a run that is stopped or out of time leaves out the rest and says so: see [Corpus replays after the sweep](auto.md#corpus-replays-after-the-sweep). Every run is a line of `auto/sanitizer-replay.jsonl`: the sanitizer, harness, input, `elapsed_ms`, `timeout_ms` and the outcome (`completed`, `timeout`, `spawn_failed` or `skipped_known_hang`).
 
 ## Bug classes a run could not observe
 

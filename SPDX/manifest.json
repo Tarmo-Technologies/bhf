@@ -1611,6 +1611,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/permits.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/php.rs",
       "license": "Apache-2.0"
     },
@@ -1644,6 +1648,10 @@
     },
     {
       "path": "crates/cli/src/auto/repair.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replays.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2820,6 +2828,10 @@
     },
     {
       "path": "crates/cli/tests/auto_replay_mode.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_replay_stage.rs",
       "license": "Apache-2.0"
     },
     {

@@ -494,7 +494,6 @@ const REPLAY_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
 /// [`bounded_replay_output`]: crate::command_output::bounded_replay_output
 fn replay_command(bin: &Path) -> Command {
     let mut cmd = crate::command_output::killed_after(bin, 10);
-    crate::command_output::run_target_beside_binary(&mut cmd, bin);
     disable_address_randomization(&mut cmd);
     cmd
 }

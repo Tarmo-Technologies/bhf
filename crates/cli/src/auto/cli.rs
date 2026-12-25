@@ -7,9 +7,13 @@
 
 use crate::auto::attempt::AttemptOptions;
 use crate::auto::candidate::Lang;
+use crate::auto::controls::{self, Controls};
 use crate::auto::decl_index::DeclarationIndex;
 use crate::auto::discovery::DirFilter;
+use crate::auto::permits::{Permits, PARKED};
+use crate::auto::replays::{Lanes, Replays};
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
+use crate::auto::sanitizer_replay::{ReplayBounds, ReplayLane};
 use crate::auto::source_names::SourceNames;
 use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
@@ -268,9 +272,11 @@ pub struct AutoArgs {
     /// attempt; discovery and preflight do not count, so a large tree whose
     /// indexing takes minutes still gets fuzzed. Once it passes, bhf starts no
     /// new target (the running ones finish) and reports how many of the
-    /// discovered targets it reached. With `--min-target-time` it is instead
-    /// the total fuzzing time, divided across the targets attempted. Without
-    /// it, every target runs its own `--per-target-time`.
+    /// discovered targets it reached. The corpus replays after the sweep may
+    /// start for a quarter of the limit longer (10 seconds to 2 minutes). With
+    /// `--min-target-time` it is instead the total fuzzing time, divided across
+    /// the targets attempted. Without it, every target runs its own
+    /// `--per-target-time`.
     #[arg(long)]
     pub campaign_time: Option<u64>,
 
@@ -325,8 +331,9 @@ pub struct AutoArgs {
     #[arg(long = "single-pass")]
     pub single_pass: bool,
 
-    /// Targets to build and fuzz at the same time. Default: half the host's
-    /// cores (capped, at least 1); `--jobs 1` runs one target at a time. Each
+    /// Targets to build and fuzz at the same time, and to replay at the same
+    /// time after the sweep. Default: half the host's cores (capped, at least
+    /// 1); `--jobs 1` runs one target at a time. Each
     /// running fuzz uses up to `--rss-limit-mb` of memory, so allow `jobs x
     /// rss-limit-mb` plus room for bhf, the compilers and the OS; too high a
     /// value gets processes killed for lack of memory, as in a cgroup with
@@ -1406,7 +1413,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     }
     // #298: the targets the RealtimeSanitizer replay runs in a real-time
     // context, marked as their harnesses are generated.
-    if replay_lanes.contains(&crate::auto::sanitizer_replay::ReplayLane::Realtime) {
+    if replay_lanes.contains(&ReplayLane::Realtime) {
         crate::generate_harness::set_nonblocking_targets(if args.nonblocking.is_empty() {
             vec!["entry-points".to_owned()]
         } else {
@@ -2879,7 +2886,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // Keyboard control needs a controlling terminal; a piped or CI run gets
     // neither the keys nor the raw-mode switch.
     let controls =
-        crate::auto::controls::Controls::start(status.clone(), console.clone()).inspect(|_| {
+        Controls::start(status.clone(), console.clone(), controls::action_for).inspect(|_| {
             // Deliberately short and pointed at `[?]`: the full legend is a
             // permanent line of the block below, so repeating it here would
             // scroll away a second copy of what is already always on screen.
@@ -3286,6 +3293,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
+    // The targets of this run are replayed before those it took over from the
+    // run it resumes.
+    let replay_order: Vec<String> = results
+        .iter()
+        .chain(&resumed_results)
+        .map(|result| result.candidate.harness_id.clone())
+        .collect();
+
     // Re-integrate `--resume`-reloaded targets into the report alongside the
     // freshly-attempted ones, restoring discovery (score-descending) order so the
     // combined report reads the same as a single uninterrupted run.
@@ -3318,23 +3333,47 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
+    // Replay each target's corpus through everything the fuzzed build does not
+    // measure. The findings are written below, in the order in which the passes
+    // that read them need them. A sanitizer replay runs each input for at most
+    // `min(--timeout, 30 s)`, once if it times out, skips an input that hung
+    // under another one, and stops a harness's corpus at its per-target budget.
+    let rtsan_compilers = options
+        .replay_lanes
+        .contains(&ReplayLane::Realtime)
+        .then(crate::auto::rtsan::rtsan_compilers);
+    let cfi_enabled = options.replay_lanes.contains(&ReplayLane::Cfi);
+    let replays = Replays {
+        work_dir: &work,
+        source_root: Some(&path),
+        lanes: Lanes {
+            msan: sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Msan),
+            tsan: sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Tsan),
+            memory: cfg!(target_os = "linux"),
+            rtsan: rtsan_compilers.clone().and_then(Result::ok),
+            cfi: cfi_enabled,
+            capabilities: crate::auto::capability::shim_preload(),
+            coverage: true,
+        },
+        bounds: &ReplayBounds::new(args.timeout, options.per_target_time, Some(&work)),
+        status: &status,
+        // The time that what is running at the campaign's deadline gets to end:
+        // a run that uses its whole budget would have nothing replayed otherwise.
+        start_until: campaign_deadline
+            .map(|deadline| deadline + crate::command_output::campaign_grace()),
+        target_memory: (args.rss_limit_mb as u64).saturating_mul(1024 * 1024),
+    };
+    let controls = Controls::start(status.clone(), console.clone(), controls::replay_action_for);
+    let _treplays = std::time::Instant::now();
+    let replayed = replays.run(&replay_order);
+    crate::auto::discovery::bhfprof("auto:replays", _treplays);
+    drop(controls);
+
     // MemorySanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate MSan build to surface uninitialized-memory reads (CWE-457) that
-    // ASan/UBSan miss — no second fuzz loop. Runs before the confirmation join so an
-    // MSan crash can also confirm a static finding at the same site.
-    // Both replays run each input for at most `min(--timeout, 30 s)`, once if
-    // it times out, skip an input that hung under the other, and stop a
-    // harness's corpus at its per-target budget.
-    let replay_bounds = crate::auto::sanitizer_replay::ReplayBounds::new(
-        args.timeout,
-        options.per_target_time,
-        Some(&work),
-    );
-    let msan = if sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Msan) {
-        crate::auto::msan::run_msan_replay(&work, &replay_bounds)
-    } else {
-        0
-    };
+    // ASan/UBSan miss — no second fuzz loop. Written before the confirmation join so
+    // an MSan crash can also confirm a static finding at the same site.
+    let msan = crate::auto::msan::write_findings(&work, &replayed);
     if msan > 0 {
         bhfeprintln!(
             "bhf auto: MemorySanitizer — {msan} uninitialized-memory read(s) found by corpus replay"
@@ -3344,11 +3383,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // ThreadSanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate TSan build to surface data races (CWE-362) that ASan/UBSan miss — no
     // second fuzz loop. Only targets that spawn threads per input surface a race.
-    let tsan = if sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Tsan) {
-        crate::auto::tsan::run_tsan_replay(&work, &replay_bounds)
-    } else {
-        crate::auto::tsan::TsanReplay::default()
-    };
+    let tsan = crate::auto::tsan::write_findings(&work, &replayed);
     if tsan.findings > 0 {
         bhfeprintln!(
             "bhf auto: ThreadSanitizer — {} data race(s) found by corpus replay",
@@ -3401,7 +3436,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // Memory-consumption profile (C/C++): replay the corpus in fresh processes and
     // flag an input whose peak resident set is far above baseline and amplified vs its
     // size — uncontrolled memory consumption (CWE-400) a crash-only fuzzer misses.
-    let memfindings = crate::auto::memprofile::run_mem_profile(&work);
+    let memfindings = crate::auto::memprofile::write_findings(&work, &replayed);
     if memfindings > 0 {
         bhfeprintln!(
             "bhf auto: memory profile — {memfindings} uncontrolled-consumption input(s) found by corpus replay"
@@ -3410,48 +3445,41 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
 
     // RealtimeSanitizer corpus replay (C/C++, #298): only when asked for; it
     // needs clang 20 or newer.
-    if options
-        .replay_lanes
-        .contains(&crate::auto::sanitizer_replay::ReplayLane::Realtime)
-    {
-        match crate::auto::rtsan::rtsan_compilers() {
-            Err(found) => bhfeprintln!(
-                "bhf auto: RealtimeSanitizer — skipped: it needs clang 20 or newer, and {found}"
-            ),
-            Ok(compilers) => {
-                let rtsan = crate::auto::rtsan::run_rtsan_replay(&work, &replay_bounds, &compilers);
+    match rtsan_compilers {
+        None => {}
+        Some(Err(found)) => bhfeprintln!(
+            "bhf auto: RealtimeSanitizer — skipped: it needs clang 20 or newer, and {found}"
+        ),
+        Some(Ok(_)) => {
+            let rtsan = crate::auto::rtsan::write_findings(&work, &replayed);
+            bhfeprintln!(
+                "bhf auto: RealtimeSanitizer — {} real-time unsafe call(s) found by corpus \
+                 replay of {} nonblocking target(s)",
+                rtsan.findings,
+                rtsan.nonblocking
+            );
+            if rtsan.nonblocking == 0 {
                 bhfeprintln!(
-                    "bhf auto: RealtimeSanitizer — {} real-time unsafe call(s) found by corpus \
-                     replay of {} nonblocking target(s)",
-                    rtsan.findings,
-                    rtsan.nonblocking
+                    "bhf auto: RealtimeSanitizer — no target was marked nonblocking; name \
+                     them with --nonblocking (the default marks interrupt handlers and \
+                     RTOS task bodies)"
                 );
-                if rtsan.nonblocking == 0 {
-                    bhfeprintln!(
-                        "bhf auto: RealtimeSanitizer — no target was marked nonblocking; name \
-                         them with --nonblocking (the default marks interrupt handlers and \
-                         RTOS task bodies)"
-                    );
-                }
-                if !rtsan.unbuilt.is_empty() {
-                    bhfeprintln!(
-                        "bhf auto: RealtimeSanitizer — {} harness(es) did not build with \
-                         -fsanitize=realtime: {}; their corpus is UNMEASURED",
-                        rtsan.unbuilt.len(),
-                        rtsan.unbuilt.join(", ")
-                    );
-                }
+            }
+            if !rtsan.unbuilt.is_empty() {
+                bhfeprintln!(
+                    "bhf auto: RealtimeSanitizer — {} harness(es) did not build with \
+                     -fsanitize=realtime: {}; their corpus is UNMEASURED",
+                    rtsan.unbuilt.len(),
+                    rtsan.unbuilt.join(", ")
+                );
             }
         }
     }
 
     // Control-flow integrity corpus replay (C/C++, #297): only when asked for,
     // since its build is a whole-program LTO link.
-    if options
-        .replay_lanes
-        .contains(&crate::auto::sanitizer_replay::ReplayLane::Cfi)
-    {
-        let cfi = crate::auto::cfi::run_cfi_replay(&work, &replay_bounds);
+    if cfi_enabled {
+        let cfi = crate::auto::cfi::write_findings(&work, &replayed);
         bhfeprintln!(
             "bhf auto: control-flow integrity — {} violation(s) found by corpus replay",
             cfi.findings
@@ -3506,7 +3534,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // attack surface (BHF-668) — a map of what an attacker who controls the input can
     // make the program DO, which crash-only fuzzing never reports. Writes
     // `auto/capabilities.json` and one clustered finding per (harness, kind).
-    let capabilities = crate::auto::capability::run_capability_profile(&work);
+    let capabilities = crate::auto::capability::write_findings(&work, &replayed);
     if capabilities > 0 {
         bhfeprintln!(
             "bhf auto: capability profiling — {capabilities} input-triggered capability finding(s) (BHF-668)"
@@ -3566,10 +3594,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
-    // Compiled-lane line coverage for negative confirmation: build a source-coverage
-    // variant of each C/C++ harness and replay the corpus to learn which lines the
+    // Compiled-lane line coverage for negative confirmation: a source-coverage
+    // variant of each C/C++ harness replayed the corpus to learn which lines the
     // campaign executed (the interpreted lanes get this from their tracers directly).
-    let coverage = crate::auto::coverage_replay::run_coverage_replay(&work, Some(&path));
+    let coverage = crate::auto::coverage_replay::totals(&replayed);
     if coverage.blockers > 0 {
         bhfeprintln!(
             "bhf auto: {} comparison(s) reached but never passed \
@@ -4308,28 +4336,6 @@ fn run_plan(
     )
 }
 
-/// Whether a parked worker may take the next candidate.
-///
-/// The pool cannot wedge at zero admitted workers: `limit` is clamped to at least
-/// 1, so `current >= limit` implies some worker holds a permit and will release
-/// it. That is why no slot needs an exemption — an exemption would let the pool
-/// exceed the operator's `--jobs`, which is the one thing admission control is
-/// there to prevent.
-fn may_admit(current: usize, limit: usize) -> bool {
-    current < limit
-}
-
-/// Releases a worker's concurrency permit when its candidate finishes, however
-/// it finishes — including the `?`-free error paths and a panic caught further
-/// up. A leaked permit permanently lowers the sweep's effective `--jobs`.
-struct AdmissionGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-
-impl Drop for AdmissionGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_sweep(
     candidates: Vec<crate::auto::candidate::Candidate>,
@@ -4381,41 +4387,10 @@ fn run_parallel_sweep(
     // attempts; C/C++ and interpreted targets retain full `--jobs` parallelism.
     let ada_attempt_lock = Mutex::new(());
     // Spawn to the CEILING, not to `--jobs`: a thread that is not currently
-    // allowed to run parks in `admit` below. Raising concurrency at runtime then
-    // costs nothing but a permit — spawning new threads into a live
-    // `thread::scope` is not possible, so a pool sized to the initial `--jobs`
-    // could never grow.
+    // allowed to run waits for a permit below, so raising concurrency at runtime
+    // costs nothing but a permit.
     let worker_count = status.jobs_ceiling().min(n);
-    // Workers currently holding a permit. Compared against the live `--jobs`
-    // value on every iteration, so lowering concurrency parks the surplus workers
-    // as they finish their current target rather than killing it mid-build.
-    let admitted = AtomicUsize::new(0);
-    // Admission control for one candidate. Returns false when the worker should
-    // park (over the current limit) — the caller retries after a short sleep, so
-    // a raise takes effect within one poll interval.
-    let admit = || -> bool {
-        // [p]: park every worker. Checked here so a pause costs nothing but a
-        // failed admission — in-flight targets are never interrupted.
-        if status.paused() {
-            return false;
-        }
-        let limit = status.jobs();
-        let mut current = admitted.load(Ordering::SeqCst);
-        loop {
-            if !may_admit(current, limit) {
-                return false;
-            }
-            match admitted.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-    };
+    let permits = Permits::default();
 
     // Shadow every shared value with a reference so the per-worker closure can be
     // `move` — it must be, to take its own `slot` by value — while still sharing
@@ -4424,26 +4399,24 @@ fn run_parallel_sweep(
         stopped,
         cursor,
         reached,
-        admitted,
+        permits,
         candidates,
         success_count,
         stderr_lock,
         ada_attempt_lock,
         dependency_checkpoint,
         slots,
-        admit,
     ) = (
         &stopped,
         &cursor,
         &reached,
-        &admitted,
+        &permits,
         &candidates,
         &success_count,
         &stderr_lock,
         &ada_attempt_lock,
         &dependency_checkpoint,
         &slots,
-        &admit,
     );
     let profile = config::Profile::given();
     std::thread::scope(|scope| {
@@ -4469,14 +4442,16 @@ fn run_parallel_sweep(
                         break;
                     }
                 }
-                if !admit() {
+                // [p]: park every worker. Checked here so a pause costs nothing
+                // but a permit not taken; in-flight targets are never interrupted.
+                let limit = if status.paused() { 0 } else { status.jobs() };
+                let Some(_permit) = permits.take(limit) else {
                     // Parked: over the current `--jobs`. Poll rather than block on
                     // a condvar so a raise, a `q`, or the campaign deadline is
                     // noticed without another wakeup path.
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    std::thread::sleep(PARKED);
                     continue;
-                }
-                let _admission = AdmissionGuard(admitted);
+                };
                 let i = cursor.fetch_add(1, Ordering::SeqCst);
                 if i >= n {
                     break;
@@ -6414,18 +6389,6 @@ mod tests {
         );
         assert!(!plan.contains("--max-targets"), "{plan}");
         assert!(plan.contains("add --force for a second"), "{plan}");
-    }
-
-    #[test]
-    fn admission_respects_a_lowered_jobs_value_but_never_starves_the_pool() {
-        // Three permits already out, limit lowered to 2: surplus workers park as
-        // they finish rather than being killed mid-build.
-        assert!(!may_admit(3, 2));
-        assert!(may_admit(1, 2));
-        // At `--jobs 1` a second worker never joins, so a lowered run really does
-        // become serial rather than merely reporting that it has.
-        assert!(!may_admit(1, 1));
-        assert!(may_admit(0, 1));
     }
 
     #[test]

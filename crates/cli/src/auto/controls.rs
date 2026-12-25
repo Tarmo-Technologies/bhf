@@ -74,6 +74,15 @@ pub fn action_for(key: u8) -> Action {
     }
 }
 
+/// What a key does while the corpora are replayed, after the sweep: its cap, time
+/// per target, forced pass and progress block are over.
+pub fn replay_action_for(key: u8) -> Action {
+    match action_for(key) {
+        action @ (Action::Quit | Action::Pause | Action::Jobs(_)) => action,
+        _ => Action::Ignore,
+    }
+}
+
 /// Apply an action, returning the line to echo to the operator (`None` for keys
 /// that change nothing). Pure with respect to the terminal: the caller prints.
 pub fn apply(action: Action, status: &RunStatus) -> Option<String> {
@@ -205,13 +214,22 @@ pub struct Controls {
 impl Controls {
     /// Start reading keys, or return `None` when there is no controlling
     /// terminal (CI, `| tee`, a cron run) — where a key reader would both be
-    /// useless and risk consuming another process's stdin.
-    pub fn start(status: Arc<RunStatus>, console: Arc<Console>) -> Option<Self> {
-        Self::start_impl(status, console)
+    /// useless and risk consuming another process's stdin. `action_for` says
+    /// what each key does.
+    pub fn start(
+        status: Arc<RunStatus>,
+        console: Arc<Console>,
+        action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
+        Self::start_impl(status, console, action_for)
     }
 
     #[cfg(unix)]
-    fn start_impl(status: Arc<RunStatus>, console: Arc<Console>) -> Option<Self> {
+    fn start_impl(
+        status: Arc<RunStatus>,
+        console: Arc<Console>,
+        action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
         use std::io::Read;
 
         let tty = std::fs::File::open("/dev/tty").ok()?;
@@ -250,7 +268,11 @@ impl Controls {
     }
 
     #[cfg(not(unix))]
-    fn start_impl(_status: Arc<RunStatus>, _console: Arc<Console>) -> Option<Self> {
+    fn start_impl(
+        _status: Arc<RunStatus>,
+        _console: Arc<Console>,
+        _action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
         None
     }
 }
@@ -331,6 +353,18 @@ mod tests {
         assert_eq!(action_for(b'f'), Action::Force);
         assert_eq!(action_for(b'v'), Action::Verbose);
         assert_eq!(action_for(b'x'), Action::Ignore);
+    }
+
+    /// Nothing is left of the sweep for its other keys to change.
+    #[test]
+    fn during_the_replays_the_keys_stop_pause_and_change_the_jobs() {
+        let does_something: String = (b' '..=b'~')
+            .filter(|key| replay_action_for(*key) != Action::Ignore)
+            .map(char::from)
+            .collect();
+        assert_eq!(does_something, "+-=PQ_pq");
+        assert_eq!(replay_action_for(b'q'), Action::Quit);
+        assert_eq!(replay_action_for(b'-'), Action::Jobs(-1));
     }
 
     #[test]

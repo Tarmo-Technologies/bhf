@@ -6,12 +6,12 @@
 //!
 //! Each replayed input runs at most `min(--timeout, 30 s)`, and a run that
 //! times out is not retried: the input is a hang under that sanitizer, and an
-//! input that hung under one is not replayed under the other. A harness's
-//! replay stops at its per-target budget (`--per-target-time`). Every run is a
-//! line of `auto/sanitizer-replay.jsonl`.
+//! input that hung a harness under one is not replayed on it under the other.
+//! A harness's replay stops at its per-target budget (`--per-target-time`).
+//! Every run is a line of `auto/sanitizer-replay.jsonl`.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -87,15 +87,16 @@ pub fn validate_host(lanes: &[ReplayLane], os: &str) -> Result<(), String> {
 /// The longest one replayed input may run, whatever `--timeout` says.
 pub(crate) const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The command that replays one input on the sanitizer build `bin`, its
-/// symbolizer kept off the network. On stock Ubuntu `DEBUGINFOD_URLS` names a
-/// server, and the symbolizer then fetches debug info for every report: that
-/// took seconds here and, on a CI runner, longer than the run's timeout, so
-/// the report counted as a hang and was no finding. Local symbolization still
-/// names the target's frames.
+/// The command that replays one input on the sanitizer build `bin`, in the
+/// build's directory, its symbolizer kept off the network. On stock Ubuntu
+/// `DEBUGINFOD_URLS` names a server, and the symbolizer then fetches debug info
+/// for every report: that took seconds here and, on a CI runner, longer than
+/// the run's timeout, so the report counted as a hang and was no finding. Local
+/// symbolization still names the target's frames.
 pub(crate) fn replay_command(bin: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(bin);
     command.env("DEBUGINFOD_URLS", "");
+    crate::command_output::run_target_beside_binary(&mut command, bin);
     command
 }
 
@@ -164,12 +165,42 @@ impl RunOutcome {
     }
 }
 
+/// What came of the replay of one target's corpus through a sanitizer build.
+#[derive(Default)]
+pub(crate) enum LaneReplay {
+    /// The target has no corpus, or nothing to build from.
+    #[default]
+    Nothing,
+    /// The build failed: the corpus was not replayed.
+    Unbuilt,
+    Sites(Sites),
+}
+
+impl LaneReplay {
+    /// The places to write findings for, when the sanitizer reported any.
+    pub(crate) fn reported(&self) -> Option<&Sites> {
+        match self {
+            LaneReplay::Sites(sites) if !sites.reports.is_empty() => Some(sites),
+            _ => None,
+        }
+    }
+}
+
+/// The places in the target that a sanitizer reported.
+pub(crate) struct Sites {
+    /// The build that ran the corpus, which `bhf replay` runs again.
+    pub(crate) binary: PathBuf,
+    /// For each file and line, the first queue entry that showed it and the
+    /// sanitizer's report.
+    pub(crate) reports: BTreeMap<(String, u64), (PathBuf, String)>,
+}
+
 /// The bounds of one `bhf auto` run's sanitizer replays.
 pub struct ReplayBounds {
     pub(crate) run_timeout: Duration,
     /// How long one harness's replay may take, per sanitizer.
     pub(crate) per_harness: Duration,
-    /// SHA-256 of each input that timed out under a sanitizer.
+    /// The [`digest`] of each input that timed out under a sanitizer.
     hangs: Mutex<HashSet<[u8; 32]>>,
     log: Option<PathBuf>,
 }
@@ -201,19 +232,23 @@ impl ReplayBounds {
         }
     }
 
-    pub(crate) fn is_known_hang(&self, input: &[u8]) -> bool {
+    /// Whether `input` hung the harness under a sanitizer. What hung another
+    /// harness says nothing about this one, and depends on which was replayed
+    /// first.
+    pub(crate) fn is_known_hang(&self, harness_id: &str, input: &[u8]) -> bool {
         self.hangs
             .lock()
-            .is_ok_and(|hangs| hangs.contains(&digest(input)))
+            .is_ok_and(|hangs| hangs.contains(&digest(harness_id, input)))
     }
 
-    pub(crate) fn note_hang(&self, input: &[u8]) {
+    pub(crate) fn note_hang(&self, harness_id: &str, input: &[u8]) {
         if let Ok(mut hangs) = self.hangs.lock() {
-            hangs.insert(digest(input));
+            hangs.insert(digest(harness_id, input));
         }
     }
 
-    /// Append one run to the replay log.
+    /// Append one run to the replay log, in a single write: several harnesses
+    /// are replayed at a time.
     pub(crate) fn log_run(
         &self,
         sanitizer: &str,
@@ -225,7 +260,7 @@ impl ReplayBounds {
         let Some(log) = &self.log else {
             return;
         };
-        let line = serde_json::json!({
+        let run = serde_json::json!({
             "sanitizer": sanitizer,
             "harness": harness_id,
             "input": input.file_name().map(|name| name.to_string_lossy()),
@@ -241,13 +276,18 @@ impl ReplayBounds {
             .append(true)
             .open(log)
         {
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(format!("{run}\n").as_bytes());
         }
     }
 }
 
-fn digest(input: &[u8]) -> [u8; 32] {
-    Sha256::digest(input).into()
+fn digest(harness_id: &str, input: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(harness_id)
+        .chain_update([0])
+        .chain_update(input)
+        .finalize()
+        .into()
 }
 
 #[cfg(test)]
@@ -319,12 +359,13 @@ mod tests {
     }
 
     #[test]
-    fn an_input_that_hung_once_is_a_known_hang() {
+    fn an_input_that_hung_once_is_a_known_hang_of_its_harness() {
         let bounds = ReplayBounds::unbounded(Duration::from_secs(1));
-        assert!(!bounds.is_known_hang(b"spin"));
-        bounds.note_hang(b"spin");
-        assert!(bounds.is_known_hang(b"spin"));
-        assert!(!bounds.is_known_hang(b"other"));
+        assert!(!bounds.is_known_hang("H-1", b"spin"));
+        bounds.note_hang("H-1", b"spin");
+        assert!(bounds.is_known_hang("H-1", b"spin"));
+        assert!(!bounds.is_known_hang("H-1", b"other"));
+        assert!(!bounds.is_known_hang("H-2", b"spin"));
     }
 
     #[test]

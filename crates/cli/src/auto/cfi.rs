@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::auto::sanitizer_replay::{ReplayBounds, RunOutcome};
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::{LaneReplay, ReplayBounds, RunOutcome, Sites};
 
 /// Cap the number of corpus inputs replayed per harness.
 const MAX_INPUTS: usize = 2000;
@@ -36,57 +37,18 @@ pub struct CfiReplay {
     pub unbuilt: Vec<String>,
 }
 
-/// Replay every C/C++ harness's corpus through its CFI build, writing a
-/// finding per distinct violation site, within `bounds`.
-pub fn run_cfi_replay(work_dir: &Path, bounds: &ReplayBounds) -> CfiReplay {
-    let mut replay = CfiReplay::default();
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return replay;
-    };
-    let mut index = 0usize;
-    let mut harnesses: Vec<PathBuf> = harnesses.flatten().map(|entry| entry.path()).collect();
-    harnesses.sort();
-    for hdir in harnesses {
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        match replay_one(work_dir, &hdir, &harness_id, &mut index, bounds) {
-            Some(written) => replay.findings += written,
-            None => replay.unbuilt.push(harness_id),
-        }
+/// Replay a C or C++ target's corpus through its CFI build, within `bounds`,
+/// for the sites that violate control-flow integrity.
+pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
+    let inputs = target.inputs();
+    if inputs.is_empty() || !hdir.join("Makefile").is_file() {
+        return LaneReplay::Nothing;
     }
-    replay
-}
-
-/// One harness's replay: the findings it wrote, or `None` when its CFI build
-/// failed. A harness with no Makefile or no corpus writes none.
-fn replay_one(
-    work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
-    index: &mut usize,
-    bounds: &ReplayBounds,
-) -> Option<usize> {
-    if !hdir.join("Makefile").is_file() {
-        return Some(0);
-    }
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let Ok(inputs) = std::fs::read_dir(&queue) else {
-        return Some(0);
-    };
-    let mut inputs: Vec<PathBuf> = inputs
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .collect();
-    if inputs.is_empty() {
-        return Some(0);
-    }
-    inputs.sort();
     let built = crate::command_output::output_with_timeout(
         Command::new("make").arg("cfi").current_dir(hdir),
         Duration::from_secs(600),
@@ -95,11 +57,10 @@ fn replay_one(
     .unwrap_or(false);
     let bin = crate::auto::layout::harness_exe(hdir, "main_cfi");
     if !built || !bin.is_file() {
-        return None;
+        return LaneReplay::Unbuilt;
     }
 
-    // Each site, with the first queue entry that showed it.
-    let mut sites: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
+    let mut reports: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
     let started = Instant::now();
     let hdir_text = hdir.to_string_lossy().into_owned();
     for path in inputs.into_iter().take(MAX_INPUTS) {
@@ -109,7 +70,7 @@ fn replay_one(
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        if bounds.is_known_hang(&bytes) {
+        if bounds.is_known_hang(harness_id, &bytes) {
             bounds.log_run(
                 "cfi",
                 harness_id,
@@ -137,7 +98,7 @@ fn replay_one(
             }
             Ok((_, true)) => {
                 bounds.log_run("cfi", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(&bytes);
+                bounds.note_hang(harness_id, &bytes);
                 continue;
             }
             Err(_) => {
@@ -147,25 +108,45 @@ fn replay_one(
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Some(site) = violation_site(&stderr, &hdir_text) {
-            sites
+            reports
                 .entry(site)
                 .or_insert_with(|| (path, stderr.into_owned()));
         }
     }
+    LaneReplay::Sites(Sites {
+        binary: bin,
+        reports,
+    })
+}
 
-    let mut written = 0usize;
-    let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
-    for ((file, line), (input, report)) in sites {
-        let id = format!("F-CFI-{:04}", *index);
-        *index += 1;
-        let shown_by = queue.entry(&input);
-        if write_cfi_finding(
-            work_dir, &id, harness_id, &file, line, &input, &report, &bin, &shown_by,
-        ) {
-            written += 1;
+/// Write a finding per target and violation site.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> CfiReplay {
+    let mut numbers = replayed.numbers(work_dir, "F-CFI-");
+    let mut total = CfiReplay::default();
+    for (target, seen) in replayed.targets() {
+        let harness_id = &target.harness_id;
+        if matches!(seen.cfi, LaneReplay::Unbuilt) {
+            total.unbuilt.push(harness_id.clone());
+        }
+        let Some(sites) = seen.cfi.reported() else {
+            continue;
+        };
+        let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
+        for ((file, line), (input, report)) in &sites.reports {
+            total.findings += usize::from(write_cfi_finding(
+                work_dir,
+                &numbers.next_id(),
+                harness_id,
+                file,
+                *line,
+                input,
+                report,
+                &sites.binary,
+                &queue.entry(input),
+            ));
         }
     }
-    Some(written)
+    total
 }
 
 /// The target source and line of a control-flow-integrity report in

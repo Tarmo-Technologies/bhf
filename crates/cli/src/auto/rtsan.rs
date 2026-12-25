@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::auto::sanitizer_replay::{ReplayBounds, RunOutcome};
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::{LaneReplay, ReplayBounds, RunOutcome, Sites};
 
 /// Cap the number of corpus inputs replayed per harness.
 const MAX_INPUTS: usize = 2000;
@@ -112,62 +113,26 @@ fn is_nonblocking(hdir: &Path) -> bool {
     })
 }
 
-/// Replay the corpus of every harness whose target is marked nonblocking
-/// through its RTSan build, writing a finding per distinct site.
-pub fn run_rtsan_replay(
-    work_dir: &Path,
+/// Replay the corpus of a target that is marked nonblocking through its RTSan
+/// build, within `bounds`, for the sites that can block. `None` for any other
+/// target.
+pub(crate) fn replay(
+    target: &Target,
     bounds: &ReplayBounds,
     compilers: &RtsanCompilers,
-) -> RtsanReplay {
-    let mut replay = RtsanReplay::default();
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return replay;
-    };
-    let mut harnesses: Vec<PathBuf> = harnesses.flatten().map(|entry| entry.path()).collect();
-    harnesses.sort();
-    let mut index = 0usize;
-    for hdir in harnesses {
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        if !hdir.join("Makefile").is_file() || !is_nonblocking(&hdir) {
-            continue;
-        }
-        replay.nonblocking += 1;
-        match replay_one(work_dir, &hdir, &harness_id, &mut index, bounds, compilers) {
-            Some(written) => replay.findings += written,
-            None => replay.unbuilt.push(harness_id),
-        }
+) -> Option<LaneReplay> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
+    if !hdir.join("Makefile").is_file() || !is_nonblocking(hdir) {
+        return None;
     }
-    replay
-}
-
-fn replay_one(
-    work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
-    index: &mut usize,
-    bounds: &ReplayBounds,
-    compilers: &RtsanCompilers,
-) -> Option<usize> {
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let mut inputs: Vec<PathBuf> = std::fs::read_dir(&queue)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .collect()
-        })
-        .unwrap_or_default();
+    let inputs = target.inputs();
     if inputs.is_empty() {
-        return Some(0);
+        return Some(LaneReplay::Nothing);
     }
-    inputs.sort();
     let built = crate::command_output::output_with_timeout(
         Command::new("make")
             .arg("rtsan")
@@ -180,10 +145,10 @@ fn replay_one(
     .unwrap_or(false);
     let bin = crate::auto::layout::harness_exe(hdir, "main_rtsan");
     if !built || !bin.is_file() {
-        return None;
+        return Some(LaneReplay::Unbuilt);
     }
     let hdir_text = hdir.to_string_lossy().into_owned();
-    let mut sites: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
+    let mut reports: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
     let started = Instant::now();
     for path in inputs.into_iter().take(MAX_INPUTS) {
         if started.elapsed() >= bounds.per_harness {
@@ -192,7 +157,7 @@ fn replay_one(
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        if bounds.is_known_hang(&bytes) {
+        if bounds.is_known_hang(harness_id, &bytes) {
             bounds.log_run(
                 "rtsan",
                 harness_id,
@@ -222,7 +187,7 @@ fn replay_one(
             }
             Ok((_, true)) => {
                 bounds.log_run("rtsan", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(&bytes);
+                bounds.note_hang(harness_id, &bytes);
                 continue;
             }
             Err(_) => {
@@ -232,24 +197,49 @@ fn replay_one(
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Some(site) = violation_site(&stderr, &hdir_text) {
-            sites
+            reports
                 .entry(site)
                 .or_insert_with(|| (path, stderr.into_owned()));
         }
     }
-    let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
-    let mut written = 0usize;
-    for ((file, line), (input, report)) in sites {
-        let id = format!("F-RTSAN-{:04}", *index);
-        *index += 1;
-        let shown_by = queue.entry(&input);
-        if write_rtsan_finding(
-            work_dir, &id, harness_id, &file, line, &input, &report, &bin, &shown_by,
-        ) {
-            written += 1;
+    Some(LaneReplay::Sites(Sites {
+        binary: bin,
+        reports,
+    }))
+}
+
+/// Write a finding per target and site that can block.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> RtsanReplay {
+    let mut numbers = replayed.numbers(work_dir, "F-RTSAN-");
+    let mut total = RtsanReplay::default();
+    for (target, seen) in replayed.targets() {
+        let Some(replay) = &seen.rtsan else {
+            continue;
+        };
+        total.nonblocking += 1;
+        let harness_id = &target.harness_id;
+        if matches!(replay, LaneReplay::Unbuilt) {
+            total.unbuilt.push(harness_id.clone());
+        }
+        let Some(sites) = replay.reported() else {
+            continue;
+        };
+        let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
+        for ((file, line), (input, report)) in &sites.reports {
+            total.findings += usize::from(write_rtsan_finding(
+                work_dir,
+                &numbers.next_id(),
+                harness_id,
+                file,
+                *line,
+                input,
+                report,
+                &sites.binary,
+                &queue.entry(input),
+            ));
         }
     }
-    Some(written)
+    total
 }
 
 /// The target source and line of a RealtimeSanitizer report: the first frame

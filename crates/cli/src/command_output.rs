@@ -52,7 +52,8 @@ static CAMPAIGN_GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new(
 /// per-subprocess ceiling.
 static CAMPAIGN_TOTAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
-fn campaign_grace() -> Duration {
+/// How long after the campaign's deadline its work may still go on.
+pub(crate) fn campaign_grace() -> Duration {
     *CAMPAIGN_GRACE.get().unwrap_or(&Duration::from_secs(120))
 }
 
@@ -129,14 +130,16 @@ fn per_call_ceiling() -> Duration {
 /// Beyond the mess, it breaks `--resume`: a write into the scanned tree changes
 /// the source identity the next run compares against, so a run can invalidate its
 /// own fingerprint. The harness's own directory is under the work dir, so writes
-/// stay with the run that caused them.
+/// stay with the run that caused them, and out of the way of the other harnesses
+/// that run at the same time.
 pub(crate) fn run_target_beside_binary(command: &mut Command, binary: &std::path::Path) {
     if let Some(dir) = binary.parent().filter(|dir| dir.is_dir()) {
         command.current_dir(dir);
     }
 }
 
-/// A command that runs `binary`, killed after `seconds` by coreutils `timeout`
+/// A command that runs the target `binary` in its own directory
+/// ([`run_target_beside_binary`]), killed after `seconds` by coreutils `timeout`
 /// where that is on `PATH`. Callers run it with [`bounded_replay_output`],
 /// whose bound is the only one where no wrapper runs; the wrapper makes sure
 /// the binary itself dies (`timeout` signals the program it execs). Never on
@@ -144,7 +147,7 @@ pub(crate) fn run_target_beside_binary(command: &mut Command, binary: &std::path
 /// (`System32\timeout.exe`), which rejects `-s KILL` and runs nothing, so a
 /// replay through it saw no crash at all.
 pub(crate) fn killed_after(binary: &std::path::Path, seconds: u32) -> Command {
-    if cfg!(unix) && which::which("timeout").is_ok() {
+    let mut command = if cfg!(unix) && which::which("timeout").is_ok() {
         let mut command = Command::new("timeout");
         command
             .arg("-s")
@@ -154,7 +157,9 @@ pub(crate) fn killed_after(binary: &std::path::Path, seconds: u32) -> Command {
         command
     } else {
         Command::new(binary)
-    }
+    };
+    run_target_beside_binary(&mut command, binary);
+    command
 }
 
 /// Run a command to completion with INHERITED stdio (so compiler output still
