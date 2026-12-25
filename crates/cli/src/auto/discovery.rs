@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::auto::candidate::{Candidate, Lang};
+use crate::auto::source_macros::SourceMacros;
 use ada_parser::ast::Visibility;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -85,54 +86,6 @@ fn should_preprocess(mode: PreprocessMode, source: &str, has_project_context: bo
     }
 }
 
-/// The macros every compiler of this system defines, which no compile command
-/// names.
-const SYSTEM_MACROS: &[&str] = if cfg!(all(windows, target_pointer_width = "64")) {
-    &["_WIN32", "_WIN64"]
-} else if cfg!(windows) {
-    &["_WIN32"]
-} else if cfg!(target_os = "macos") {
-    &["__APPLE__", "__MACH__"]
-} else {
-    &["__linux__", "__linux", "__unix__", "__unix"]
-};
-
-/// The macros `path` is compiled with, or none when no compile command gives
-/// it any.
-fn compile_database_preprocessor_defines(path: &Path) -> Vec<(String, String)> {
-    let flags = crate::generate_harness::compile_database_flags_for_source(path);
-    let mut defines = Vec::new();
-    let mut index = 0usize;
-    while index < flags.len() {
-        let flag = &flags[index];
-        let value = if flag == "-D" {
-            index += 1;
-            flags.get(index).map(String::as_str)
-        } else {
-            flag.strip_prefix("-D")
-        };
-        if let Some(value) = value.filter(|value| !value.is_empty()) {
-            let (name, replacement) = value
-                .split_once('=')
-                .map_or((value, "1"), |(name, replacement)| (name, replacement));
-            if !name.is_empty() {
-                defines.push((name.to_owned(), replacement.to_owned()));
-            }
-        }
-        index += 1;
-    }
-    if !defines.is_empty() {
-        defines.extend(
-            SYSTEM_MACROS
-                .iter()
-                .map(|name| ((*name).to_owned(), "1".to_owned())),
-        );
-    }
-    defines.sort();
-    defines.dedup();
-    defines
-}
-
 /// Tell the operator about every `#if`/`#elif` in `origin` that CPP-lite could
 /// not evaluate (a function-like macro, say): discovery kept every branch of
 /// it, so functions from a branch the compiler drops may be listed.
@@ -161,10 +114,10 @@ fn parse_c_functions_preprocessed(
     origin: &Path,
     source: &str,
     mode: PreprocessMode,
-    defines: &[(String, String)],
+    macros: &SourceMacros,
 ) -> Result<Vec<c_parser::CFunction>, c_parser::CParseError> {
-    if should_preprocess(mode, source, !defines.is_empty()) {
-        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, defines);
+    if should_preprocess(mode, source, macros.has_project_context()) {
+        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, &macros.all());
         note_unevaluated_conditionals(origin, &pp);
         let mut fns = c_parser::parse_c_functions(&pp)?;
         for f in &mut fns {
@@ -201,10 +154,10 @@ fn parse_cpp_functions_preprocessed(
     origin: &Path,
     source: &str,
     mode: PreprocessMode,
-    defines: &[(String, String)],
+    macros: &SourceMacros,
 ) -> Result<Vec<cpp_parser::CppFunction>, cpp_parser::CppParseError> {
-    if should_preprocess(mode, source, !defines.is_empty()) {
-        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, defines);
+    if should_preprocess(mode, source, macros.has_project_context()) {
+        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, &macros.all());
         note_unevaluated_conditionals(origin, &pp);
         let mut fns = cpp_parser::parse_cpp_functions(&pp)?;
         for f in &mut fns {
@@ -2026,10 +1979,10 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
     let dialect = file_dialect(lang, &source);
     bhfprof("pre:file_dialect", _tfd);
     let _tcd = std::time::Instant::now();
-    let preprocessor_defines = if matches!(lang, Lang::C | Lang::Cpp) {
-        compile_database_preprocessor_defines(path)
+    let macros = if matches!(lang, Lang::C | Lang::Cpp) {
+        SourceMacros::of(path, lang)
     } else {
-        Vec::new()
+        SourceMacros::default()
     };
     bhfprof("pre:compile_db_defines", _tcd);
     bhfprof("pre:lang+dialect+defines", _tpre);
@@ -2165,7 +2118,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
                 // while the actual old-style helper stays in the report-only lane.
                 let mut merged = knr;
                 if let Ok(modern) =
-                    parse_c_functions_preprocessed(path, &source, preprocess, &preprocessor_defines)
+                    parse_c_functions_preprocessed(path, &source, preprocess, &macros)
                 {
                     for function in modern {
                         if !knr_names.contains(&function.name) {
@@ -2175,18 +2128,14 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
                 }
                 merged
             } else {
-                let modern = match parse_c_functions_preprocessed(
-                    path,
-                    &source,
-                    preprocess,
-                    &preprocessor_defines,
-                ) {
-                    Ok(modern) => modern,
-                    // #102: record a malformed C translation unit instead of dropping it.
-                    Err(error) => {
-                        return record_discovery_drop(path, "c", "parse", &format!("{error:?}"))
-                    }
-                };
+                let modern =
+                    match parse_c_functions_preprocessed(path, &source, preprocess, &macros) {
+                        Ok(modern) => modern,
+                        // #102: record a malformed C translation unit instead of dropping it.
+                        Err(error) => {
+                            return record_discovery_drop(path, "c", "parse", &format!("{error:?}"))
+                        }
+                    };
                 modern
             };
             let fns = dedup_c_functions(fns);
@@ -2271,12 +2220,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // §27.6: parse the preprocessed text under `preprocess`, translating
             // each surviving function's line back to the ORIGINAL source.
             let _t0 = std::time::Instant::now();
-            let fns = match parse_cpp_functions_preprocessed(
-                path,
-                &source,
-                preprocess,
-                &preprocessor_defines,
-            ) {
+            let fns = match parse_cpp_functions_preprocessed(path, &source, preprocess, &macros) {
                 Ok(fns) => fns,
                 // #102: record a malformed C++ translation unit instead of dropping it.
                 Err(error) => {
@@ -5875,45 +5819,58 @@ mod tests {
         }
     }
 
-    /// The compiler defines the macros of its system, and no compile command
-    /// names them: what is compiled only here is a target, and what is compiled
-    /// only elsewhere is none.
+    /// The compiler defines macros by itself, for its language, its system and
+    /// its processor, and no compile command names them: what is compiled only
+    /// with them is a target, and what is compiled only without them is none.
     #[test]
-    fn a_function_for_this_system_is_a_target_under_project_macros() {
-        let root = tmpdir();
-        fs::write(
-            root.join("port.c"),
-            "#if defined(_WIN32)\nint win_parse(const char *p, int n){return p[0]+n;}\n#endif\n\
-             #ifdef __linux__\nint linux_parse(const char *p, int n){return p[1]+n;}\n#endif\n\
-             #ifdef __APPLE__\nint mac_parse(const char *p, int n){return p[2]+n;}\n#endif\n\
-             #ifdef HAVE_X\nint x_parse(const char *p, int n){return p[3]+n;}\n#endif\n\
-             #if 0\nint dead_parse(const char *p, int n){return p[4]+n;}\n#endif\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("compile_commands.json"),
-            serde_json::json!([{
+    fn the_macros_of_the_compiler_count_under_project_macros() {
+        let functions: String = [
+            ("c", "!defined(__cplusplus)"),
+            ("cxx", "defined(__cplusplus)"),
+            ("cxx20", "__cplusplus >= 202002L"),
+            ("windows", "defined(_WIN32)"),
+            ("linux", "defined(__linux__)"),
+            ("mac", "defined(__APPLE__)"),
+            ("processor", "defined(__x86_64__) || defined(__aarch64__)"),
+            ("elsewhere", "defined(__AVR__)"),
+            ("project", "HAVE_X"),
+        ]
+        .iter()
+        .map(|(name, gate)| {
+            format!(
+                "#if {gate}\nint {name}_parse(const char *p, int n){{return p[0]+n;}}\n#endif\n"
+            )
+        })
+        .collect();
+        let targets = |file: &str, command: &str| {
+            let root = tmpdir();
+            fs::write(root.join(file), &functions).unwrap();
+            let row = serde_json::json!({
                 "directory": root.path(),
-                "file": "port.c",
-                "arguments": ["clang", "-DHAVE_X", "-c", "port.c"],
-            }])
-            .to_string(),
-        )
-        .unwrap();
-        let mut names: Vec<String> = discover(&root)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        names.sort();
+                "file": file,
+                "command": format!("{command} -DHAVE_X -c {file}"),
+            });
+            let database = serde_json::json!([row]).to_string();
+            fs::write(root.join("compile_commands.json"), database).unwrap();
+            let found = discover(&root).unwrap().into_iter();
+            let mut names: Vec<String> = found.map(|target| target.name).collect();
+            names.sort();
+            names
+        };
         let here = if cfg!(windows) {
-            "win_parse"
+            "windows_parse"
         } else if cfg!(target_os = "macos") {
             "mac_parse"
         } else {
             "linux_parse"
         };
-        assert_eq!(names, [here, "x_parse"]);
+        let c = ["c_parse", here, "processor_parse", "project_parse"];
+        assert_eq!(targets("port.c", "clang"), c);
+        let cxx = ["cxx_parse", here, "processor_parse", "project_parse"];
+        assert_eq!(targets("port.cpp", "clang++ -std=c++17"), cxx);
+        let mut cxx20 = cxx.to_vec();
+        cxx20.insert(0, "cxx20_parse");
+        assert_eq!(targets("port.cpp", "clang++ -std=gnu++20"), cxx20);
     }
 
     #[test]
@@ -6571,12 +6528,12 @@ mod tests {
                       #else\nint parse_legacy(const char *s) { return s[0]; }\n#endif\n\
                       #if API_LEVEL != 0\nint checksum(const char *s) { return s[1]; }\n#endif\n\
                       int always(const char *s) { return s[2]; }\n";
-        let defines = [("BUILD_FLAVOR".to_owned(), "1".to_owned())];
+        let macros = SourceMacros::from_flags(false, &["-DBUILD_FLAVOR".to_owned()]);
         let names: Vec<String> = parse_c_functions_preprocessed(
             Path::new("src/lib.c"),
             source,
             PreprocessMode::Auto,
-            &defines,
+            &macros,
         )
         .unwrap()
         .into_iter()
@@ -6601,7 +6558,7 @@ mod tests {
             Path::new("src/lib.c"),
             source,
             PreprocessMode::Always,
-            &[],
+            &SourceMacros::default(),
         )
         .unwrap()
         .into_iter()
@@ -6629,9 +6586,13 @@ mod tests {
                       int mpack_reader_init(int x) { return x; }\n\
                       int mpack_read_u8(int x) { return x + 1; }\n\
                       #endif\n";
-        let fns =
-            parse_c_functions_preprocessed(Path::new("t.c"), source, PreprocessMode::Always, &[])
-                .unwrap();
+        let fns = parse_c_functions_preprocessed(
+            Path::new("t.c"),
+            source,
+            PreprocessMode::Always,
+            &SourceMacros::default(),
+        )
+        .unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert!(
             names.contains(&"mpack_reader_init") && names.contains(&"mpack_read_u8"),
@@ -6646,7 +6607,7 @@ mod tests {
             Path::new("t.cpp"),
             source,
             PreprocessMode::Always,
-            &[],
+            &SourceMacros::default(),
         )
         .unwrap();
         assert!(

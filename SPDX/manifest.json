@@ -1707,6 +1707,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/source_macros.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/storage.rs",
       "license": "Apache-2.0"
     },

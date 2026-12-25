@@ -336,42 +336,83 @@ fn the_real_build_goes_before_the_settings() {
     assert!(stderr.contains(&read), "{stderr}");
 }
 
-/// The macros of the settings decide which branches of a source are compiled,
-/// so a run after an edit of the settings must not reuse the targets of the
-/// run before it.
-#[test]
-fn an_edit_of_the_settings_changes_the_targets_of_the_next_run() {
-    let temp = tempfile::tempdir().unwrap();
-    let tree = temp.path().join("tree");
-    std::fs::create_dir_all(tree.join(".vscode")).unwrap();
-    let branches: String = ["ONE", "TWO", "THREE", "FOUR", "FIVE"]
-        .iter()
-        .map(|name| {
+/// A tree with a source whose functions are each compiled under one condition,
+/// and the files of the editor.
+struct Gated {
+    temp: tempfile::TempDir,
+}
+
+impl Gated {
+    /// A function `parse_NAME` for each `(NAME, condition)`.
+    fn new(source: &str, gates: &[(&str, &str)]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("tree/.vscode")).unwrap();
+        let functions = gates.iter().map(|(name, condition)| {
             format!(
-                "#ifdef WITH_{name}\nint parse_{name}(const char *text, int size) \
+                "#if {condition}\nint parse_{name}(const char *text, int size) \
                  {{ return size > 1 ? text[1] : 0; }}\n#endif\n"
             )
-        })
-        .collect();
-    std::fs::write(tree.join("parse.c"), branches).unwrap();
-    let targets = |define: &str| {
-        let settings = format!(r#"{{"C_Cpp.default.defines": ["WITH_{define}"]}}"#);
-        std::fs::write(tree.join(".vscode/settings.json"), settings).unwrap();
+        });
+        let functions: String = functions.collect();
+        std::fs::write(temp.path().join("tree").join(source), functions).unwrap();
+        Self { temp }
+    }
+
+    fn configure(&self, file: &str, text: &str) {
+        let editor = self.temp.path().join("tree/.vscode");
+        std::fs::write(editor.join(file), text).unwrap();
+    }
+
+    /// The NAMEs of the targets of one more run in the same work directory.
+    fn targets(&self, extra: &[&str]) -> Vec<String> {
         let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
             .arg("auto")
-            .arg(&tree)
+            .arg(self.temp.path().join("tree"))
             .arg("--work-dir")
-            .arg(temp.path().join("work"))
-            .args(["--languages", "c", "--list-targets"])
+            .arg(self.temp.path().join("work"))
+            .args(["--languages", "c,cpp", "--list-targets"])
+            .args(extra)
             .output()
             .expect("spawn bhf auto");
         let listing = String::from_utf8_lossy(&output.stdout).into_owned();
-        let names = listing.split_whitespace();
+        let words = listing.split_whitespace();
+        let mut names: Vec<String> = words
+            .filter_map(|word| Some(word.strip_prefix("parse_")?.to_owned()))
+            .collect();
+        names.sort();
         names
-            .filter(|word| word.starts_with("parse_"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    }
+}
+
+/// The macros of a compile command decide which branches of a source are
+/// compiled, and so do those the compiler defines by itself. A run after an
+/// edit of the task, or in another language standard, must not reuse the
+/// targets of the run before it.
+#[test]
+fn an_edit_of_a_task_changes_the_targets_of_the_next_run() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let tree = Gated::new(
+        "parse.cpp",
+        &[
+            ("one", "defined(WITH_one)"),
+            ("two", "defined(WITH_two)"),
+            ("cxx", "defined(__cplusplus)"),
+            ("cxx20", "__cplusplus >= 202002L"),
+            ("old", "__cplusplus < 202002L"),
+        ],
+    );
+    let task = |define: &str| {
+        let args = format!(r#"["-DWITH_{define}", "-c", "parse.cpp"]"#);
+        let task = format!(r#"{{"type": "cppbuild", "command": "clang++", "args": {args}}}"#);
+        tree.configure("tasks.json", &format!(r#"{{"tasks": [{task}]}}"#));
     };
-    assert_eq!(targets("ONE"), ["parse_ONE"]);
-    assert_eq!(targets("TWO"), ["parse_TWO"]);
+    task("one");
+    assert_eq!(tree.targets(&[]), ["cxx", "cxx20", "one"]);
+    task("two");
+    assert_eq!(tree.targets(&[]), ["cxx", "cxx20", "two"]);
+    let in_cxx17 = tree.targets(&["--cxx-std", "c++17"]);
+    assert_eq!(in_cxx17, ["cxx", "old", "two"]);
 }

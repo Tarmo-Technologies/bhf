@@ -730,10 +730,15 @@ pub(crate) fn routed_compiler() -> Option<String> {
     )
 }
 
-/// The `#define`s a `-dM -E` probe gets: enough for bhf's family detection
-/// to read the MSVC dialect.
-pub(crate) fn predefined_macros() -> &'static str {
-    "#define _MSC_VER 1900\n#define _WIN32 1\n"
+/// The `#define`s a `-dM -E` probe gets when cl compiles for `arch`: enough to
+/// tell that it is cl, on Windows, and which processor it is for.
+pub(crate) fn predefined_macros(arch: &str) -> String {
+    let processor = match arch {
+        "x64" | "amd64" => "#define _WIN64 1\n#define _M_X64 100\n#define _M_AMD64 100\n",
+        "arm64" => "#define _WIN64 1\n#define _M_ARM64 1\n",
+        _ => "#define _M_IX86 600\n",
+    };
+    format!("#define _MSC_VER 1900\n#define _WIN32 1\n{processor}")
 }
 
 /// Entry point of the `bhf-cl` front end. Returns the real compiler's exit
@@ -754,7 +759,9 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
         }
     };
     if command.predefined_macros_probe {
-        print!("{}", predefined_macros());
+        let arch = std::env::var("VSCMD_ARG_TGT_ARCH").map(|arch| arch.to_ascii_lowercase());
+        let arch = arch.unwrap_or_else(|_| crate::windows_env::host_arch().to_owned());
+        print!("{}", predefined_macros(&arch));
         return 0;
     }
     let _stdin_dir;
@@ -1204,10 +1211,21 @@ mod tests {
     fn probes_and_stdin_sources() {
         let probe = translate(&words("-dM -E -x c -"), Backend::Cl).unwrap();
         assert!(probe.predefined_macros_probe);
-        assert_eq!(
-            harness_gen::compiler_family::family_from_predefined_macros(predefined_macros()),
-            Some(harness_gen::compiler_family::CompilerFamily::Msvc)
-        );
+        for (arch, processor) in [
+            ("x64", "_M_X64"),
+            ("amd64", "_M_X64"),
+            ("arm64", "_M_ARM64"),
+        ] {
+            let macros = predefined_macros(arch);
+            assert_eq!(
+                harness_gen::compiler_family::family_from_predefined_macros(&macros),
+                Some(harness_gen::compiler_family::CompilerFamily::Msvc)
+            );
+            let names = macros.lines().filter_map(|line| line.split(' ').nth(1));
+            let names: Vec<&str> = names.collect();
+            assert!(names.contains(&"_WIN64") && names.contains(&processor));
+        }
+        assert!(!predefined_macros("x86").contains("_WIN64"));
         let stdin = translate(&words("-fsanitize=address -x c - -o probe"), Backend::Cl).unwrap();
         assert_eq!(stdin.stdin_source, Some("c"));
         assert!(stdin.args.contains(&"/TC".to_owned()));

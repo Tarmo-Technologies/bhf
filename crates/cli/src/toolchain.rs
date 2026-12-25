@@ -913,12 +913,24 @@ fn command_words(compiler: &str) -> Vec<String> {
 }
 
 fn probe_family(compiler: &str, cxx: bool) -> Option<CompilerFamily> {
+    let macros = predefined_macros(compiler, cxx, [])?;
+    compiler_family::family_from_predefined_macros(&macros)
+}
+
+/// The `#define` lines of the macros `compiler`, run with `options`, defines by
+/// itself in C, or in C++ (`cxx`); `None` when it cannot say.
+pub(crate) fn predefined_macros<'o>(
+    compiler: &str,
+    cxx: bool,
+    options: impl IntoIterator<Item = &'o str>,
+) -> Option<String> {
     use std::process::{Command, Stdio};
     let words = command_words(compiler);
     let (program, args) = words.split_first()?;
     let mut command = Command::new(program);
     command
         .args(args)
+        .args(options)
         .args(["-dM", "-E", "-x", if cxx { "c++" } else { "c" }, "-"])
         .stdin(Stdio::null());
     let output = crate::command_output::output_with_timeout(
@@ -926,10 +938,8 @@ fn probe_family(compiler: &str, cxx: bool) -> Option<CompilerFamily> {
         std::time::Duration::from_secs(60),
     )
     .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    compiler_family::family_from_predefined_macros(&String::from_utf8_lossy(&output.stdout))
+    let macros = String::from_utf8_lossy(&output.stdout).into_owned();
+    output.status.success().then_some(macros)
 }
 
 /// Set by [`publish`] once the toolchain (`[toolchain]` cc/cxx/target or

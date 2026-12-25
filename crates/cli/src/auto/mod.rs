@@ -82,6 +82,7 @@ pub mod sanitizer_replay;
 pub mod script_load_roots;
 pub(crate) mod seed_manifest;
 pub mod shim_path;
+mod source_macros;
 pub mod sink_oracle;
 pub mod storage;
 pub mod triage;

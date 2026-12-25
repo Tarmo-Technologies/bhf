@@ -118,7 +118,7 @@ The flags are grouped by purpose below. `bhf auto --help` prints the same flags,
 
 | Flag | Default | Purpose |
 |---|---|---|
-| _(discovery cache)_ | on | Discovery is saved to `<work>/discovery-cache.json` and reused when a content fingerprint of the target source (file paths, sizes, content hashes and the directory filter) is unchanged, skipping the tree-sitter parse and ranking, the largest cost of a re-run on a big tree. The fingerprint depends only on the fuzzed code, so rebuilding bhf keeps it valid. A mismatch recomputes and rewrites the cache; a stale cache is never used |
+| _(discovery cache)_ | on | Discovery is saved to `<work>/discovery-cache.json` and reused, which skips the tree-sitter parse and ranking, the largest cost of a re-run on a big tree. That needs an unchanged fingerprint of the target source (file paths, sizes, content hashes and the directory filter) and of what decides which `#if` branches count (imported projects, the compiler, `--cxx-std`). It depends only on the fuzzed code and how it is compiled, so rebuilding bhf keeps it valid. A mismatch recomputes and rewrites the cache; a stale cache is never used |
 | `--discovery-cache <PATH>` | `<work>/discovery-cache.json` | Keep the cache at this path instead, for example on a known volume or across work dirs |
 | `--fresh-discovery` | off | Discover again this run, ignoring the cache, then overwrite it |
 | `--no-discovery-cache` | off | Never read or write the cache. Each source file's hash is still recorded, so `--resume` re-attempts the targets whose file changed |

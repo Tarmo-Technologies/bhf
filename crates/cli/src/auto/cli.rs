@@ -4002,20 +4002,22 @@ fn emit_campaign_sbom(root: &Path, work: &Path) {
 /// in-crate flag all match. The flag is folded in because `discovery` changes the
 /// candidate set according to it (#83): a cache built with the flag OFF must not
 /// be reused once it is ON (it would suppress the new private targets), nor the
-/// reverse. The flag is read once per run and reflected here. So is `imported`,
-/// the digest of the compile databases bhf's project imports wrote: their macros
-/// decide which preprocessor branches discovery reads, and they come from files
-/// the tree digest leaves out.
+/// reverse. The flag is read once per run and reflected here. So is what gives
+/// the sources their macros, which decide which preprocessor branches discovery
+/// reads, and is not in the tree digest: the digest of the compile databases
+/// bhf's project imports wrote (`imported`), and the `compiler`.
 fn discovery_cache_fingerprint(
     tree_digest: &str,
     preprocess: crate::auto::discovery::PreprocessMode,
     incrate_private: bool,
     imported: &str,
+    compiler: &str,
 ) -> String {
     let mut fingerprint = format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}");
     if !imported.is_empty() {
         fingerprint.push_str(&format!("-db:{imported}"));
     }
+    fingerprint.push_str(&format!("-cc:{compiler}"));
     fingerprint
 }
 
@@ -4068,6 +4070,7 @@ fn discover_or_reuse(
         preprocess,
         incrate_private,
         &imported_settings_digest(),
+        &crate::auto::source_macros::compiler_identity(),
     );
     crate::auto::discovery::bhfprof("auto:fingerprint", _tf);
     // Persist the source identity SEPARATELY from the ranked-list cache, and do it
@@ -8240,27 +8243,25 @@ mod tests {
         // once it is ON (which would suppress the new private targets) and vice
         // versa. Same inputs → stable key.
         use crate::auto::discovery::PreprocessMode;
-        let off = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, "");
-        let on = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, true, "");
+        let fingerprint = discovery_cache_fingerprint;
+        let auto = PreprocessMode::Auto;
+        let off = fingerprint("treedigest", auto, false, "", "clang");
+        let on = fingerprint("treedigest", auto, true, "", "clang");
         assert_ne!(off, on, "the flag must be part of the cache identity");
         assert_eq!(
             off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, ""),
+            fingerprint("treedigest", auto, false, "", "clang"),
             "the fingerprint is stable for identical inputs"
         );
-        // The preprocess mode and tree digest still participate.
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Never, false, "")
-        );
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("other", PreprocessMode::Auto, false, "")
-        );
-        // So does what the project imports found.
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false, "1f")
-        );
+        // The preprocess mode and tree digest still participate, and what the
+        // macros of the sources come from.
+        for other in [
+            fingerprint("treedigest", PreprocessMode::Never, false, "", "clang"),
+            fingerprint("other", auto, false, "", "clang"),
+            fingerprint("treedigest", auto, false, "1f", "clang"),
+            fingerprint("treedigest", auto, false, "", "gcc"),
+        ] {
+            assert_ne!(off, other);
+        }
     }
 }
