@@ -32,6 +32,8 @@ pub struct CorpusManager {
     /// is called for every execution, and making them again each time cost
     /// six system calls an execution.
     record_dirs_made: HashSet<String>,
+    /// How many inputs [`Self::persist_coverage_corpus`] had no room for.
+    left_out: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +56,14 @@ impl CorpusManager {
             usage: HashMap::new(),
             known_signatures: HashMap::new(),
             record_dirs_made: HashSet::new(),
+            left_out: 0,
         }
+    }
+
+    /// How many inputs [`Self::persist_coverage_corpus`] has not written since
+    /// the retention limits were reached.
+    pub fn left_out(&self) -> usize {
+        self.left_out
     }
 
     /// Bound all files retained under one harness's corpus directory. Event
@@ -190,6 +199,7 @@ impl CorpusManager {
                 continue;
             }
             if !self.reserve(harness_id, 1, &[bytes.len()])? {
+                self.left_out += 1;
                 continue;
             }
             fs::write(&path, bytes)?;
@@ -610,6 +620,7 @@ mod tests {
             .persist_coverage_corpus("harness", vec![b"coverage-input".to_vec()])
             .unwrap();
         assert_eq!(coverage_written, 0, "the shared queue entry cap is full");
+        assert_eq!(manager.left_out(), 1);
         let queue = root.join("corpus/harness/queue");
         assert_eq!(fs::read_dir(queue).unwrap().count(), 1);
 

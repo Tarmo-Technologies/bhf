@@ -785,7 +785,13 @@ where
                 &work,
                 "fuzz",
                 None,
-                |_| results::model::ProducerStatus::Complete,
+                |_| {
+                    if replay_min::interrupt::requested() {
+                        results::model::ProducerStatus::Partial
+                    } else {
+                        results::model::ProducerStatus::Complete
+                    }
+                },
                 || fuzz::run(fuzz_args),
             )
         }
@@ -932,6 +938,23 @@ where
     }
 }
 
+/// The process: run the command it was given and end with its exit code, or by
+/// the signal that told it to stop, where the command saved what it had first.
+/// A child that an orchestrator spawned ends with its exit code then too: it
+/// did all it was asked to.
+pub fn main() -> ! {
+    let code = run_from(std::env::args());
+    if !results_are_deferred() {
+        replay_min::interrupt::end_if_requested();
+    }
+    std::process::exit(code)
+}
+
+/// Whether an orchestrator spawned this bhf, and records what it did itself.
+fn results_are_deferred() -> bool {
+    std::env::var_os(::corpus::layout::RESULTS_DEFER_ENV).is_some_and(|v| v == "1")
+}
+
 /// Run a findings-producing command inside a results bracket: migrate a legacy
 /// work dir, run, then append to results/manifest.json and rebuild results/.
 /// `prepare` is idempotent, so commands that also call it themselves are fine.
@@ -943,7 +966,7 @@ fn with_results(
     status: impl FnOnce(&std::path::Path) -> results::model::ProducerStatus,
     run: impl FnOnce() -> i32,
 ) -> i32 {
-    let defer = std::env::var_os(::corpus::layout::RESULTS_DEFER_ENV).is_some_and(|v| v == "1");
+    let defer = results_are_deferred();
     with_results_in(work_dir, command, source_root, defer, status, run)
 }
 

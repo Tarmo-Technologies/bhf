@@ -52,6 +52,7 @@
 #else
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -195,6 +196,19 @@ BHF_NOCOV void __asan_on_error(void) {
 #define BHF_UNCHECKED BHF_NOCOV
 #endif
 
+#ifndef _WIN32
+/* Whether to make a shared file that is not there. As a rule: a harness run by
+ * hand has nobody else to, and a sweep names files it has not made. But not when
+ * the engine, which has the other end of stdin, was killed while a sandbox was
+ * still starting this process: a later run may have cleaned up behind it, and
+ * what is made here would be left lying around. */
+BHF_NOCOV static int bhf_makes_files(void) {
+    struct pollfd in = {0, POLLIN, 0};
+    if (!getenv("BHF_FRAMED") && !getenv("BHF_ZYGOTE")) return 1;
+    return poll(&in, 1, 0) <= 0 || (in.revents & (POLLIN | POLLHUP)) != POLLHUP;
+}
+#endif
+
 /* Map a shared, file-backed region of `size` bytes at `path`, or 0 on failure.
  * Both platforms back the map with a real file so the engine (a separate
  * process on the host; under wine the host sees the same file) reads the same
@@ -215,7 +229,7 @@ BHF_NOCOV static void *bhf_map_shared(const char *path, size_t size) {
      * reclaims both at exit. */
     return MapViewOfFile(mh, FILE_MAP_ALL_ACCESS, 0, 0, size);
 #else
-    int fd = bhf_open(path, O_RDWR | O_CREAT, 0600);
+    int fd = bhf_open(path, bhf_makes_files() ? O_RDWR | O_CREAT : O_RDWR, 0600);
     if (fd < 0) return NULL;
     void *p = NULL;
     struct stat file;
@@ -2078,7 +2092,6 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
 }
 #if defined(__linux__) && !defined(_WIN32)
 #include <limits.h>
-#include <poll.h>
 #include <sys/resource.h>
 #include <time.h>
 /* The zygote (BHF_ZYGOTE=1, no BHF_FRAMED and no input file): a process that has

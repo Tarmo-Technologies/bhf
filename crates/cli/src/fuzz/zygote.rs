@@ -806,8 +806,7 @@ mod linux {
             // Rounded up, so that a wait shorter than a millisecond is one.
             let millis = timeout.as_micros().div_ceil(1000);
             let millis = i32::try_from(millis).unwrap_or(i32::MAX);
-            // SAFETY: two initialized pollfds, for the duration of the call.
-            let polled = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+            let polled = replay_min::process::poll(&mut fds, millis);
             Ready {
                 answer: polled > 0 && fds[0].revents != 0,
                 diagnostics: polled > 0 && fds[1].revents & libc::POLLIN != 0,

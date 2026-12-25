@@ -15,8 +15,9 @@ pub(crate) const SHM_DIR: &str = "fuzz_shm";
 
 /// One shared map's file, removed when this drops.
 pub(crate) struct SharedMapFile {
-    #[cfg(unix)]
-    slot: Option<usize>,
+    // Before the file goes, so that a stopping signal never unlinks a name
+    // another file has taken since.
+    _stopped: replay_min::interrupt::RemovedWhenStopped,
     _path: tempfile::TempPath,
 }
 
@@ -40,23 +41,11 @@ impl SharedMapFile {
         let value = path.to_string_lossy().into_owned();
         Ok((
             Self {
-                #[cfg(unix)]
-                slot: interrupt::register(&path),
+                _stopped: replay_min::interrupt::remove_when_stopped(&path),
                 _path: path,
             },
             value,
         ))
-    }
-}
-
-impl Drop for SharedMapFile {
-    fn drop(&mut self) {
-        // Before the file goes, so the handler never unlinks a name another
-        // file has taken since.
-        #[cfg(unix)]
-        if let Some(slot) = self.slot.take() {
-            interrupt::unregister(slot);
-        }
     }
 }
 
@@ -98,87 +87,6 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn process_alive(_pid: u32) -> bool {
     true
-}
-
-/// Unlinks the registered maps when SIGINT, SIGTERM or SIGHUP ends the
-/// process, then lets the signal end it as it would have. Lock-free: a
-/// handler may run while another thread registers or drops a map, and
-/// whichever of the two takes a slot's path first owns it.
-#[cfg(unix)]
-mod interrupt {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-    use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicPtr, Ordering};
-    use std::sync::Once;
-
-    const SLOTS: usize = 64;
-    static PATHS: [AtomicPtr<libc::c_char>; SLOTS] = [const { AtomicPtr::new(null_mut()) }; SLOTS];
-    static INSTALL: Once = Once::new();
-
-    /// Register `path` for removal on a stopping signal; its slot, or `None`
-    /// when every slot is taken (the file then only goes with its run).
-    pub(super) fn register(path: &Path) -> Option<usize> {
-        INSTALL.call_once(install);
-        let raw = CString::new(path.as_os_str().as_bytes()).ok()?.into_raw();
-        for (index, slot) in PATHS.iter().enumerate() {
-            if slot
-                .compare_exchange(null_mut(), raw, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return Some(index);
-            }
-        }
-        // SAFETY: `raw` came from `into_raw` and no slot holds it.
-        drop(unsafe { CString::from_raw(raw) });
-        None
-    }
-
-    pub(super) fn unregister(slot: usize) {
-        let raw = PATHS[slot].swap(null_mut(), Ordering::SeqCst);
-        if !raw.is_null() {
-            // SAFETY: the swap took the only copy of a pointer `register`
-            // made with `into_raw`.
-            drop(unsafe { CString::from_raw(raw) });
-        }
-    }
-
-    extern "C" fn on_signal(signal: libc::c_int) {
-        for slot in &PATHS {
-            let raw = slot.swap(null_mut(), Ordering::SeqCst);
-            if !raw.is_null() {
-                // SAFETY: a NUL-terminated path; unlink is async-signal-safe.
-                unsafe { libc::unlink(raw) };
-            }
-        }
-        // SA_RESETHAND put the default action back: the signal ends the
-        // process as it would have without this handler.
-        // SAFETY: raise is async-signal-safe.
-        unsafe { libc::raise(signal) };
-    }
-
-    fn install() {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: plain sigaction calls on zeroed structs.
-            unsafe {
-                let mut previous: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(signal, std::ptr::null(), &mut previous) != 0 {
-                    continue;
-                }
-                // An ignored signal (nohup) stays ignored, and a handler
-                // someone else installed stays theirs.
-                if previous.sa_sigaction != libc::SIG_DFL {
-                    continue;
-                }
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-                action.sa_flags = libc::SA_RESETHAND;
-                libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(signal, &action, null_mut());
-            }
-        }
-    }
 }
 
 #[cfg(test)]

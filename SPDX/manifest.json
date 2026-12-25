@@ -1923,6 +1923,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/saved_queue.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/shared_map.rs",
       "license": "Apache-2.0"
     },
@@ -3276,6 +3280,10 @@
     },
     {
       "path": "crates/cli/tests/fuzz_stability.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/fuzz_stop.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4848,6 +4856,10 @@
     },
     {
       "path": "crates/replay_min/src/differential.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/interrupt.rs",
       "license": "Apache-2.0"
     },
     {

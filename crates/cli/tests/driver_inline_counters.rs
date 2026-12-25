@@ -212,6 +212,36 @@ impl Drop for Loop {
     }
 }
 
+/// A harness makes the maps that are not there, except for an engine that was
+/// killed before the harness was up: a later run may have removed them.
+#[test]
+fn a_harness_makes_no_maps_for_an_engine_that_is_gone() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &["-fsanitize-coverage=trace-pc-guard"],
+        &[],
+        "int bhf_run_one(const uint8_t *data, size_t size) { return size && data[0] == 'x'; }\n",
+    );
+    let maps = ["cov", "cnt", "extent"].map(|map| harness.map(map));
+    let made = || maps.iter().filter(|map| map.exists()).count();
+    let (stdin, engine) = std::io::pipe().unwrap();
+    drop(engine);
+    let late = harness
+        .command()
+        .env("BHF_FRAMED", "1")
+        .stdin(stdin)
+        .output()
+        .unwrap();
+    assert!(late.status.success(), "{late:?}");
+    assert_eq!(made(), 0);
+
+    let mut in_time = Loop::start(harness.command());
+    assert!(in_time.run(b"input"));
+    assert_eq!(made(), 3);
+}
+
 #[test]
 fn inline_counters_reach_the_edge_and_hit_count_maps() {
     if !have("clang") {

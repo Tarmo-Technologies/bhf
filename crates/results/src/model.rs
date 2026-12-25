@@ -69,7 +69,8 @@ pub struct ProducerRecord {
     pub findings_total: usize,
 }
 
-/// `partial` only when the producer itself says so (`auto/run.json` `partial`).
+/// `partial` only when the producer itself says so (`auto/run.json` `partial`,
+/// a `bhf fuzz` that was told to stop before its time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProducerStatus {

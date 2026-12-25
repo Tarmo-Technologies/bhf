@@ -93,11 +93,9 @@ pub fn kill_process_group(child: &mut Child) {
 /// A child started with [`isolate_process_group`] does not get the terminal's
 /// Ctrl-C, and `PR_SET_PDEATHSIG` ends only the child itself, so without the
 /// guard an interrupted bhf would leave whatever a launcher harness started
-/// running. The signal handler (installed with the first guard, for each
-/// signal whose disposition is still the default) kills every guarded group
-/// and then re-raises the signal, so bhf still ends by it. At most
-/// [`GUARDED_GROUPS`] groups are covered by the handler at once; a guard taken
-/// beyond that still kills its group when dropped.
+/// running (see [`crate::interrupt`], which covers at most
+/// [`crate::interrupt::SLOTS`] groups at once; a guard taken beyond that still
+/// kills its group when dropped).
 ///
 /// Wait for the child with [`ProcessGroupGuard::wait_then_kill`]: it kills the
 /// group before the child is reaped, while the child's pid (the group's id)
@@ -123,28 +121,13 @@ pub enum Ended {
     Stopped,
 }
 
-/// How many live process groups the signal handler can kill.
-pub const GUARDED_GROUPS: usize = 64;
-
-#[cfg(unix)]
-static GROUPS: [std::sync::atomic::AtomicI32; GUARDED_GROUPS] =
-    [const { std::sync::atomic::AtomicI32::new(0) }; GUARDED_GROUPS];
-
 /// Guard `child`'s process group (it must have been started with
 /// [`isolate_process_group`]); see [`ProcessGroupGuard`].
 #[cfg(unix)]
 pub fn guard_process_group(child: &Child) -> ProcessGroupGuard {
-    use std::sync::atomic::Ordering;
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(install_group_killer);
     let pgid = i32::try_from(child.id()).unwrap_or(0);
     let slot = (pgid > 0)
-        .then(|| {
-            GROUPS.iter().position(|slot| {
-                slot.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            })
-        })
+        .then(|| crate::interrupt::hold_group(pgid))
         .flatten();
     ProcessGroupGuard { pgid, slot }
 }
@@ -245,7 +228,7 @@ impl ProcessGroupGuard {
         }
         self.pgid = 0;
         if let Some(slot) = self.slot.take() {
-            GROUPS[slot].store(0, std::sync::atomic::Ordering::SeqCst);
+            crate::interrupt::release_group(slot);
         }
     }
 }
@@ -283,51 +266,6 @@ fn leader_exited(child: &mut Child) -> std::io::Result<bool> {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill_and_release();
-    }
-}
-
-/// Install [`kill_guarded_groups`] for SIGINT, SIGTERM and SIGHUP, each only
-/// when its disposition is the default: a signal bhf ignores (under `nohup`)
-/// or that something else handles is left alone.
-#[cfg(unix)]
-fn install_group_killer() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: sigaction with a zeroed struct only reads the current
-        // disposition; the handler installed is async-signal-safe.
-        unsafe {
-            let mut current: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(signal, std::ptr::null(), &mut current) != 0
-                || current.sa_sigaction != libc::SIG_DFL
-            {
-                continue;
-            }
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = kill_guarded_groups as extern "C" fn(libc::c_int) as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            // Back to the default on entry, so the re-raise below ends bhf.
-            action.sa_flags = libc::SA_RESETHAND;
-            libc::sigaction(signal, &action, std::ptr::null_mut());
-        }
-    }
-}
-
-/// The signal handler: SIGKILL every guarded group, then raise `signal` again
-/// (its disposition is the default by now), so bhf ends by it. Only
-/// async-signal-safe calls.
-#[cfg(unix)]
-extern "C" fn kill_guarded_groups(signal: libc::c_int) {
-    for slot in &GROUPS {
-        let pgid = slot.load(std::sync::atomic::Ordering::SeqCst);
-        if pgid > 0 {
-            // SAFETY: kill is async-signal-safe.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-    // SAFETY: raise is async-signal-safe.
-    unsafe {
-        libc::raise(signal);
     }
 }
 
@@ -446,6 +384,21 @@ fn poll_until_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Opti
         }
         std::thread::sleep(nap.min(deadline - now));
         nap = (nap * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// poll(2). A signal that asks bhf to stop once it is through
+/// ([`crate::interrupt`]) does not end the wait: it starts over then, as such a
+/// signal comes once or twice.
+#[cfg(unix)]
+pub fn poll(fds: &mut [libc::pollfd], millis: i32) -> i32 {
+    loop {
+        // SAFETY: initialized pollfds, and their number, for the duration of
+        // the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if ready >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return ready;
+        }
     }
 }
 
@@ -782,7 +735,6 @@ mod tests {
     #[test]
     fn waiting_through_the_guard_kills_the_group_and_releases_it() {
         use std::io::BufRead;
-        use std::sync::atomic::Ordering;
         let mut command = Command::new("sh");
         command
             .args(["-c", "sleep 30 & echo $!"])
@@ -791,9 +743,7 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let pgid = i32::try_from(child.id()).unwrap();
         let mut guard = guard_process_group(&child);
-        assert!(GROUPS
-            .iter()
-            .any(|slot| slot.load(Ordering::SeqCst) == pgid));
+        assert!(crate::interrupt::holds_group(pgid));
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -816,10 +766,8 @@ mod tests {
         }
         assert!(gone, "process {background} outlived the wait");
         assert!(
-            GROUPS
-                .iter()
-                .all(|slot| slot.load(Ordering::SeqCst) != pgid),
-            "the handler no longer kills group {pgid}"
+            !crate::interrupt::holds_group(pgid),
+            "a signal no longer kills group {pgid}"
         );
         assert_eq!(guard.pgid, 0, "the drop no longer kills group {pgid}");
     }

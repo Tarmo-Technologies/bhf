@@ -14,6 +14,7 @@ use fuzz_engine_builtin::{
     generate_symbolic_seeds, Dictionary, Grammar, MutationRng, MutatorConfig,
     OperationSequenceLayout, OperationStepSpan, SymbolicSeedSource,
 };
+use replay_min::interrupt;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -37,6 +38,7 @@ mod libfuzzer;
 mod peer_sync;
 mod pool;
 mod resident;
+mod saved_queue;
 pub(crate) mod shared_map;
 pub(crate) mod typed_spans;
 mod winafl;
@@ -48,6 +50,7 @@ use fork_server::{ForkOutcome, ForkServer, ServerPlan};
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
+use saved_queue::SavedQueue;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
 
 /// Belt-and-suspenders kernel rails on every fuzz harness spawn.
@@ -2015,7 +2018,10 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         }
     };
     let result = match prepared.engine {
-        FuzzEngine::Builtin => run_builtin_with_progress(prepared, Some(&print_progress)),
+        FuzzEngine::Builtin => {
+            let _finishes_first = interrupt::finish_first(STOP_GRACE);
+            run_builtin_with_progress(prepared, Some(&print_progress))
+        }
         FuzzEngine::AflPlusPlus => run_afl_plus_plus(prepared),
         FuzzEngine::Winafl => winafl::run(prepared),
         FuzzEngine::Libfuzzer => libfuzzer::run(prepared),
@@ -3605,6 +3611,7 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
         lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len.max(1)).entries),
     };
 
+    let _finishes_first = interrupt::finish_first(CAMPAIGN_STOP_GRACE);
     match multicore_fuzz::run_multicore(&config) {
         Ok(summary) => {
             report_failed_workers(&summary);
@@ -6042,8 +6049,11 @@ fn run_builtin_with_progress(
     let start = Instant::now();
     let pass_deadline = prepared.time.map(|budget| start + budget);
     let mut last_tick = Instant::now();
-    let mut corpus = CorpusManager::new(prepared.work_dir.clone())
-        .with_retention_limits(corpus_limits.entries, corpus_limits.bytes);
+    let mut saved_queue = SavedQueue::new(
+        CorpusManager::new(prepared.work_dir.clone())
+            .with_retention_limits(corpus_limits.entries, corpus_limits.bytes),
+        &prepared.harness_id,
+    );
     // Interpreted lanes (Python/Perl) run the target under an interpreter whose OWN
     // file activity the shim traces; there the resource-leak oracle is taint-gated
     // to avoid flagging the interpreter's fixed env/stdlib opens as target leaks.
@@ -6186,24 +6196,21 @@ fn run_builtin_with_progress(
     let mut learn_tokens = false;
     // #256: `BHF_LIVE_CORPUS_DIR` gets each input as the pool keeps it, so a
     // harness that watches the corpus over a campaign (the engine trade
-    // study's coverage-over-time snapshots) sees it grow. The queue is
-    // written when the pass ends, after its re-run checks.
+    // study's coverage-over-time snapshots) sees it grow, also by those that
+    // the check before the queue lets go.
     let live_corpus_dir = std::env::var_os("BHF_LIVE_CORPUS_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
     if let Some(dir) = live_corpus_dir.as_deref() {
         let _ = fs::create_dir_all(dir);
     }
-    // #277: a worker of a `--workers` campaign shares the entries its pool
-    // keeps with the other workers as it runs, and runs theirs.
+    // #277: a worker of a `--workers` campaign shares the inputs it saves
+    // with the other workers as it runs, and runs theirs.
     let mut peer_sync = peer_sync::PeerSync::from_env(
         &prepared.work_dir,
         pool.iter().map(|entry| entry.bytes.as_slice()),
         prepared.max_len,
     );
-    if let Some(sync) = peer_sync.as_mut() {
-        sync.skip_seeds(pool.len());
-    }
     // #331: on a plateau, the pool's newest entries run through SymCC and the
     // inputs it solves run next.
     let mut symcc_stage = prepared.symcc.take().map(|config| {
@@ -6646,6 +6653,25 @@ fn run_builtin_with_progress(
             })
         };
     }
+    // Save an input nothing speaks against, and share it with the campaign's
+    // other workers. A crasher (known by a finding, or by a fresh re-run) is
+    // left out (#416 AC2).
+    let mut corpus_format_recorded = false;
+    macro_rules! save {
+        ($input:expr) => {{
+            let input: &[u8] = $input;
+            if !crashing_inputs.contains(&crash_input_key(input)) {
+                // The corpus is about to hold inputs of this harness's format.
+                if !std::mem::replace(&mut corpus_format_recorded, true) {
+                    emitter.record_corpus_format();
+                }
+                saved_queue.save([input]);
+                if let Some(sync) = peer_sync.as_mut() {
+                    sync.share(input);
+                }
+            }
+        }};
+    }
     let mut fresh_rerun_summary = FreshRerunSummary::default();
     let unchecked_dir = corpus::manager::unchecked_dir(&prepared.work_dir, &prepared.harness_id);
     let mut carried_over = if driver_harness && fork_server.is_some() {
@@ -6658,6 +6684,9 @@ fn run_builtin_with_progress(
         .iter()
         .map(|(path, input)| (crash_input_key(input), path.clone()))
         .collect();
+    for (_, input) in &carried_over {
+        saved_queue.await_check_of(input);
+    }
     // Re-run results waiting to be taken in at the end of an iteration.
     let mut arrived: Vec<crate::fresh_rerun::Checked<FreshRerunResult>> = Vec::new();
     // The inputs this pass has sent for a re-run, by key. An input whose
@@ -6716,9 +6745,8 @@ fn run_builtin_with_progress(
                 match &fresh.sanitizer {
                     None => {
                         fresh_rerun_summary.checked += 1;
-                        if carried_over_files.contains_key(&key) {
-                            let _ = corpus
-                                .persist_coverage_corpus(&prepared.harness_id, [input.as_slice()]);
+                        if saved_queue.checked(&input) {
+                            save!(&input);
                         }
                     }
                     // Held back once the run has its findings: never queued,
@@ -6742,9 +6770,8 @@ fn run_builtin_with_progress(
                             }
                             pool.retire(&input, &mut suggestions);
                             forget_queued_input(&prepared.work_dir, &prepared.harness_id, &input);
-                        } else if carried_over_files.contains_key(&key) {
-                            let _ = corpus
-                                .persist_coverage_corpus(&prepared.harness_id, [input.as_slice()]);
+                        } else if saved_queue.checked(&input) {
+                            save!(&input);
                         }
                     }
                 }
@@ -6796,7 +6823,9 @@ fn run_builtin_with_progress(
         None => None,
     };
     for iteration in 0..prepared.iterations {
-        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || interrupt::requested()
+        {
             break;
         }
         // Near the end, stop issuing inputs once the re-runs still out need
@@ -6830,10 +6859,7 @@ fn run_builtin_with_progress(
         // A peer's entry runs as it is, once the seeds have run.
         let imported = match peer_sync.as_mut() {
             Some(sync) if iteration >= initial_seed_count => {
-                sync.tick(
-                    pool.iter()
-                        .map(|entry| (entry.bytes.as_slice(), entry.retired())),
-                );
+                sync.tick();
                 sync.next_import()
             }
             _ => None,
@@ -7270,8 +7296,8 @@ fn run_builtin_with_progress(
             }
         }
 
-        let records = corpus
-            .record(&prepared.harness_id, &input, &run.events)
+        let records = saved_queue
+            .record(&input, &run.events)
             .map_err(|error| format!("record corpus entry: {error}"))?;
         let mut new_signatures = HashSet::<Signature>::new();
         for record in records {
@@ -7557,9 +7583,9 @@ fn run_builtin_with_progress(
         // to stall the loop on every new corpus entry. Its report, when it
         // arrives, takes the same finding path and retires the input from the
         // pool. Until a clean result arrives the input is only a mutation base:
-        // the queue saved at the end of the pass leaves it out, and one still
-        // unchecked then is kept in `corpus/<harness>/unchecked/` for the next
-        // pass. Where it runs, and at what priority: `fresh_rerun_placement`.
+        // it is saved in the queue then, and one still unchecked when the pass
+        // ends is kept in `corpus/<harness>/unchecked/` for the next pass.
+        // Where it runs, and at what priority: `fresh_rerun_placement`.
         // An input whose news did not come back is sent too: something the
         // target does once in a process's life, such as setting up a table, is
         // what the re-run is for.
@@ -7570,9 +7596,17 @@ fn run_builtin_with_progress(
             && !input.is_empty()
             && sent_for_rerun.insert(crash_input_key(&input))
         {
+            if keep {
+                saved_queue.await_check_of(&input);
+            }
             arrived.extend(fresh_reruns!().submit(input.clone()));
-        } else if let Some(reruns) = fresh_reruns.as_mut() {
-            arrived.extend(reruns.take_checked());
+        } else {
+            if keep && !input.is_empty() && !(from_fork_server && driver_harness) {
+                save!(&input);
+            }
+            if let Some(reruns) = fresh_reruns.as_mut() {
+                arrived.extend(reruns.take_checked());
+            }
         }
         if !input.is_empty() && keep {
             if let Some(lane) = portfolio_lane.and_then(|lane| {
@@ -7636,21 +7670,31 @@ fn run_builtin_with_progress(
     }
     let loop_ended = Instant::now();
 
+    let told_to_stop = interrupt::requested();
+    if told_to_stop {
+        bhfeprintln!(
+            "bhf fuzz: stopping, once what this run found is saved (another signal ends it at once)"
+        );
+    }
+
     // End of pass: wait for the outstanding re-runs while the pass has time
     // left (all of them when it has no `--time`, none once it has its
-    // findings), then keep what is still unchecked for the next pass, out of
-    // the queue.
+    // findings, a moment when it was told to stop), then keep what is still
+    // unchecked for the next pass, out of the queue.
     adopt_fresh_reruns!(std::mem::take(&mut arrived));
-    if !finding_cap_reached!() {
+    if !finding_cap_reached!() && !told_to_stop {
         send_carried_over!(|_: &FreshReruns<FreshRerunResult>, _| {
             pass_deadline.is_none_or(|deadline| Instant::now() < deadline)
         });
         adopt_fresh_reruns!(std::mem::take(&mut arrived));
     }
+    let left = pass_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
     let wait = if finding_cap_reached!() {
         Some(Duration::ZERO)
+    } else if told_to_stop {
+        Some(left.map_or(STOPPED_DRAIN, |left| left.min(STOPPED_DRAIN)))
     } else {
-        pass_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        left
     };
     if let Some(finished) = fresh_reruns.as_mut().map(|reruns| reruns.finish(wait)) {
         adopt_fresh_reruns!(finished.checked);
@@ -7810,14 +7854,15 @@ fn run_builtin_with_progress(
         );
     }
 
-    // #401/#412: flush the coverage-guided corpus (the in-memory pool — seeds plus
-    // every retained input) to `corpus/<hid>/queue/`, content-hash named, so the
-    // explored corpus is replayable for neutral coverage measurement /
-    // `corpus minimize` instead of lost on exit. The pool is retention-gated
-    // (coverage-or-signature progress) and bounded by the derived corpus budget, so
-    // `corpus_persisted` tracks `corpus_new` and stays bounded even when coverage
-    // reads zero. Best-effort: a persistence I/O error must not fail an otherwise-
-    // successful run.
+    // #401/#412: the coverage-guided corpus (the in-memory pool — seeds plus
+    // every retained input) goes to `corpus/<hid>/queue/`, content-hash named, so
+    // the explored corpus is replayable for neutral coverage measurement /
+    // `corpus minimize` instead of lost on exit. Most of it was saved as the pass
+    // went ([`SavedQueue`]): this adds what is left, such as the seeds that showed
+    // nothing new. The pool is retention-gated (coverage-or-signature progress)
+    // and bounded by the derived corpus budget, so `corpus_persisted` tracks
+    // `corpus_new` and stays bounded even when coverage reads zero. Best-effort: a
+    // persistence I/O error must not fail an otherwise-successful run.
     //
     // The corpus is about to hold this pass's inputs, of this harness's input
     // format, whether or not the pass found anything: record that format.
@@ -7840,19 +7885,13 @@ fn run_builtin_with_progress(
             && !crashing_inputs.contains(&key)
             && !unchecked_keys.contains(&key)
     };
-    let corpus_persisted = match corpus.persist_coverage_corpus(
-        &prepared.harness_id,
+    saved_queue.save(
         pool.iter()
             .enumerate()
             .filter(|entry| queueable(entry))
             .map(|(_, entry)| &entry.bytes),
-    ) {
-        Ok(count) => count,
-        Err(error) => {
-            bhfeprintln!("bhf fuzz: warning: could not persist coverage corpus: {error}");
-            0
-        }
-    };
+    );
+    let corpus_persisted = saved_queue.written();
     lineage.persist();
     if let (Some(harness_dir), Some(lanes)) = (prepared.harness_path.parent(), portfolio_feedback) {
         let payload = serde_json::json!({
@@ -7897,7 +7936,13 @@ fn run_builtin_with_progress(
     // never aborts the run nor becomes a target finding. Reuses the run's
     // finding emitter so an extension finding carries the harness identity.
     let stages = extension_stage.map(extension_stage::ExtensionStage::finish);
-    let extension_block = prepared.extension_manifest.as_deref().map(|manifest| {
+    let evaluated = prepared.extension_manifest.as_deref().filter(|_| {
+        if told_to_stop {
+            bhfeprintln!("bhf fuzz: the extension's oracle did not see this run's corpus");
+        }
+        !told_to_stop
+    });
+    let extension_block = evaluated.map(|manifest| {
         let mut block = crate::extension::drive_fuzz_extension(
             manifest,
             &emitter,
@@ -9908,6 +9953,14 @@ fn restore_spawn_priority(child: &std::process::Child) {
 
 #[cfg(not(windows))]
 fn restore_spawn_priority(_child: &std::process::Child) {}
+
+/// How long a run that was told to stop has to save what it found.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// And a campaign, whose workers have [`STOP_GRACE`] first.
+const CAMPAIGN_STOP_GRACE: Duration = Duration::from_secs(30);
+/// How much of it goes to the fresh runs that are still out. An input whose run
+/// does not come back by then is checked by the next run.
+const STOPPED_DRAIN: Duration = Duration::from_secs(1);
 
 /// The longest a timed-out process has, once asked for its stack, to print
 /// it and exit before it is killed. A sanitizer symbolizes the stack first.
@@ -13643,13 +13696,12 @@ mod win_pipe {
 #[cfg(unix)]
 fn stdout_readable_within(stdout: &std::process::ChildStdout, timeout_ms: i32) -> bool {
     use std::os::unix::io::AsRawFd;
-    let mut pfd = libc::pollfd {
+    let mut fds = [libc::pollfd {
         fd: stdout.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    // SAFETY: `pfd` is a valid initialized pollfd for the duration of the call.
-    unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
+    }];
+    replay_min::process::poll(&mut fds, timeout_ms) > 0
 }
 
 /// Windows has no `poll` for an anonymous pipe; `PeekNamedPipe` reports the

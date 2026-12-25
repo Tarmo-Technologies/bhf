@@ -152,6 +152,19 @@ impl WorkerCount {
 ///
 /// Matched on `ErrorKind` rather than raw errno so it compiles on every target.
 fn spawn_worker(command: &mut Command) -> std::io::Result<std::process::Child> {
+    // A worker works for the campaign alone: told to stop when the campaign is
+    // gone, however it ended, it saves what it has for the next one.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+                Ok(())
+            });
+        }
+    }
     const RETRY_DELAY: Duration = Duration::from_millis(25);
     const RETRIES: usize = 40; // ~1s total, far longer than either window lasts
     for _ in 0..RETRIES {
@@ -300,7 +313,21 @@ struct RunningWorker {
     child: std::process::Child,
 }
 
+/// How long the workers of a campaign that was told to stop have to save what
+/// they found: the 10 s each gives itself, and a little.
+const STOP_GRACE: Duration = Duration::from_secs(12);
+
 impl RunningWorker {
+    /// Tell the worker to stop, once it has saved what it found. A console's
+    /// Ctrl-C has reached it already, and on Windows nothing else can.
+    fn ask_to_stop(&self) {
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: kill(2) on a child that is not reaped yet.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+
     fn report(self, exit_code: Option<i32>, stopped_at_deadline: bool) -> WorkerReport {
         let completed = exit_code == Some(0);
         let findings_count = count_findings(&self.work_dir);
@@ -463,9 +490,17 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
     let kill_grace = config.kill_grace.unwrap_or(DEFAULT_KILL_GRACE);
     let enforce_deadline = !config.time_budget.is_zero();
     let mut pending = children;
+    let mut asked_to_stop: Option<Instant> = None;
     while !pending.0.is_empty() {
-        let should_kill =
-            enforce_deadline && start.elapsed() > config.time_budget.saturating_add(kill_grace);
+        if asked_to_stop.is_none() && replay_min::interrupt::requested() {
+            asked_to_stop = Some(Instant::now());
+            for worker in &pending.0 {
+                worker.ask_to_stop();
+            }
+        }
+        let should_kill = enforce_deadline
+            && start.elapsed() > config.time_budget.saturating_add(kill_grace)
+            || asked_to_stop.is_some_and(|asked| asked.elapsed() > STOP_GRACE);
         let mut still_pending = RunningWorkers(Vec::with_capacity(pending.0.len()));
         let mut wait_failed = None;
         for mut worker in pending.0.drain(..) {

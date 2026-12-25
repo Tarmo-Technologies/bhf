@@ -1535,6 +1535,7 @@ version = "0.6.1"
 dependencies = [
  "corpus",
  "libc",
+ "replay_min",
  "report",
  "serde",
  "serde_json",
