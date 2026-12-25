@@ -40,6 +40,8 @@ pub mod hooks;
 #[cfg(target_os = "linux")]
 pub mod jsonl;
 #[cfg(target_os = "linux")]
+mod msan;
+#[cfg(target_os = "linux")]
 pub mod own_lock;
 #[cfg(target_os = "linux")]
 pub mod policy;

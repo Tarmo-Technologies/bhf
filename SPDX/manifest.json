@@ -1259,6 +1259,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/msan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/msan.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/own_lock.rs",
       "license": "Apache-2.0"
     },
@@ -1324,6 +1332,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/long_run_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/memory_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {

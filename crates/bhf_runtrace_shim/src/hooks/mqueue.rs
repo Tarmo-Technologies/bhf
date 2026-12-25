@@ -30,6 +30,7 @@
 
 use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
+use crate::msan::is_set;
 use crate::reentrancy::HookGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -132,6 +133,7 @@ unsafe fn deliver_message(
     let n = crate::fakes::data::fill_bytes(b"mqueue", buf);
     if !msg_prio.is_null() {
         *msg_prio = 0;
+        is_set(&*msg_prio);
     }
     // The others of this input are the same.
     if delivered == 0 {
@@ -229,6 +231,7 @@ pub unsafe extern "C" fn mq_getattr(_mqdes: libc::mqd_t, attr: *mut libc::mq_att
             (*attr).mq_maxmsg = 10;
             (*attr).mq_msgsize = 8192;
             (*attr).mq_curmsgs = 1;
+            is_set(&*attr);
         }
         return 0;
     }

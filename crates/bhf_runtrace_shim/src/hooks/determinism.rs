@@ -660,6 +660,7 @@ pub unsafe extern "C" fn timespec_get(ts: *mut libc::timespec, base: libc::c_int
             return 0;
         }
         *ts = timespec_of(virtual_time(libc::CLOCK_REALTIME).unwrap_or_default());
+        crate::msan::is_set(&*ts);
         return base;
     }
     let real = REAL_TIMESPEC_GET.load(Ordering::Relaxed);

@@ -72,6 +72,8 @@ pub unsafe extern "C" fn dlopen(
         }
         if crate::fakes::mode::current().is_faking()
             && std::env::var_os("BHF_DISABLE_DLOPEN_FAKE").is_none()
+            // Its `dlopen` goes from the handle to the library's segments.
+            && !crate::msan::is_present()
         {
             return crate::fakes::dl_handle::alloc_handle();
         }

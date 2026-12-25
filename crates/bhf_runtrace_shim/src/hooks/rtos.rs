@@ -531,6 +531,7 @@ unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {
         match delivered {
             Some(buf) => {
                 *buf_ptr = buf as *mut libc::c_void;
+                crate::msan::is_set(&*buf_ptr);
                 CFE_SUCCESS
             }
             None => CFE_SB_NO_MESSAGE,

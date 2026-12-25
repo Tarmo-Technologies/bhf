@@ -23,9 +23,14 @@ pub fn fill_bytes(resource_name: &[u8], out: &mut [u8]) -> usize {
     // bytes this resource was served during the recorded run, so a crash that
     // depended on the faked environment reproduces deterministically regardless of
     // pass mode. Falls through to normal generation for a resource with no record.
-    if let Some(n) = crate::fakes::envcap::replay_fill(resource_name, out) {
-        return n;
-    }
+    let n = crate::fakes::envcap::replay_fill(resource_name, out)
+        .unwrap_or_else(|| generate(resource_name, out));
+    crate::msan::is_set(&out[..n]);
+    n
+}
+
+/// What the pass serves for the named resource.
+fn generate(resource_name: &[u8], out: &mut [u8]) -> usize {
     let n = match current() {
         Mode::Audit | Mode::Empty => 0,
         Mode::Rng => fill_rng(resource_name, out),
