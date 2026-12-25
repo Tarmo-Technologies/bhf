@@ -151,7 +151,7 @@ fn log_insecure_tempfile(api: &[u8], path: &[u8], flags: libc::c_int) {
         return;
     }
     let mut b = Builder::new(b"insecure_tempfile");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", path);
     b.field_i64(b"f", flags as i64);
     b.emit();
@@ -166,7 +166,7 @@ fn log_path_check(api: &[u8], path: &[u8]) {
         return;
     }
     let mut b = Builder::new(b"path_check");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", path);
     b.emit();
 }
@@ -203,11 +203,10 @@ const TAINT_MIN_LEN: usize = 4;
 /// format-string hook's `u` flag so the CLI can confirm a
 /// path-controlled-open candidate (BHF-405) with a source→sink path.
 fn append_path_taint(b: &mut Builder, path: &[u8]) {
-    crate::fakes::fuzz_input::refresh_from_input_file();
-    if let Some((offset, _len)) = crate::fakes::fuzz_input::taint_span(path, TAINT_MIN_LEN) {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(|| {
+        crate::fakes::fuzz_input::refresh_from_input_file();
+        crate::fakes::fuzz_input::taint_span(path, TAINT_MIN_LEN)
+    });
 }
 
 fn log_path_miss(event: &[u8], path: &[u8], result: i64, errno: i32) {
@@ -265,12 +264,9 @@ fn emit_fs_destroy(api: &[u8], path: &[u8]) {
         return;
     }
     let mut b = Builder::new(b"fs_destroy");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", path);
-    if let Some((offset, _len)) = crate::fakes::fuzz_input::input_derived_run(path, TAINT_MIN_LEN) {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(path, TAINT_MIN_LEN));
     b.emit();
 }
 
@@ -1228,7 +1224,7 @@ pub unsafe extern "C" fn fchmod(fd: libc::c_int, mode: libc::mode_t) -> libc::c_
 /// logs regardless of the call's result.
 fn log_insecure_mkdir(api: &[u8], path: &[u8], mode: libc::mode_t) {
     let mut b = Builder::new(b"insecure_mkdir");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", path);
     b.field_i64(b"m", mode as i64);
     b.emit();

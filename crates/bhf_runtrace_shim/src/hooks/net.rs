@@ -51,12 +51,9 @@ fn emit_egress(api: &[u8], dest: &[u8]) {
         return;
     }
     let mut b = Builder::new(b"net_egress");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"d", dest);
-    if let Some((offset, _len)) = crate::fakes::fuzz_input::input_derived_run(dest, TAINT_MIN_LEN) {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(dest, TAINT_MIN_LEN));
     b.emit();
 }
 

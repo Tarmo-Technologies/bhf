@@ -69,12 +69,7 @@ const TAINT_MIN_LEN: usize = 4;
 /// filesystem-path hooks' taint flag so the CLI can confirm a fuzz-controlled
 /// command reaching `system`/`popen` (BHF-431) with a source→sink path.
 fn append_command_taint(b: &mut Builder, command: &[u8]) {
-    if let Some((offset, _len)) =
-        crate::fakes::fuzz_input::input_derived_run(command, TAINT_MIN_LEN)
-    {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(command, TAINT_MIN_LEN));
 }
 
 fn log_command(event: &[u8], command: &[u8]) {
@@ -134,7 +129,7 @@ unsafe fn log_exec(api: &[u8], path: *const libc::c_char, argv: Argv) {
         return;
     }
     let mut b = Builder::new(b"exec");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", &buf[..n]);
     append_command_taint(&mut b, &buf[..n]);
     b.emit();

@@ -19,8 +19,8 @@
 //! not the target's: when `BHF_TARGET_EXE` names the harness, a process
 //! whose image is another file records nothing. A forked child, such as a
 //! fork server's, runs the same image and records. A process records each
-//! distinct comparison once, and none once the log holds
-//! [`MAX_CMPLOG_LOG_BYTES`], however many processes write it.
+//! distinct comparison once, and none once the log is too large to take every
+//! event ([`crate::execution_log`]), however many processes write it.
 
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::missing_transmute_annotations)]
@@ -34,11 +34,6 @@ const ENV_VAR: &[u8] = b"BHF_CMPLOG\0";
 const TARGET_EXE_VAR: &[u8] = b"BHF_TARGET_EXE\0";
 const MAX_OPERAND_BYTES: usize = 64;
 
-/// Comparisons stop being recorded once the shared log holds this many
-/// bytes.
-const MAX_CMPLOG_LOG_BYTES: u64 = 8 * 1024 * 1024;
-/// Records a process writes between two looks at the log's size.
-const SIZE_CHECK_EVERY: u32 = 256;
 /// Slots of the per-process table of comparisons already recorded.
 const SEEN_SLOTS: usize = 4096;
 /// Slots a comparison's hash probes before it is recorded unseen.
@@ -151,47 +146,6 @@ fn first_time(hash: u64) -> bool {
     true
 }
 
-/// Records since this process last looked at the log's size; it starts, and
-/// a forked child restarts, due for a look.
-static SINCE_SIZE_CHECK: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(SIZE_CHECK_EVERY);
-static LOG_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the shared log has room for comparisons: its size, which every
-/// process writing it adds to, is looked at on a process's first record and
-/// every [`SIZE_CHECK_EVERY`] records after.
-fn log_has_room() -> bool {
-    use std::sync::atomic::Ordering;
-    if LOG_FULL.load(Ordering::Relaxed) {
-        return false;
-    }
-    if SINCE_SIZE_CHECK.fetch_add(1, Ordering::Relaxed) + 1 >= SIZE_CHECK_EVERY {
-        SINCE_SIZE_CHECK.store(0, Ordering::Relaxed);
-        if crate::jsonl::log_len().is_some_and(|len| len >= MAX_CMPLOG_LOG_BYTES) {
-            LOG_FULL.store(true, Ordering::Relaxed);
-            return false;
-        }
-    }
-    true
-}
-
-/// A forked child looks at the log's size on its first record: a fork
-/// server's children each start from the server's count.
-extern "C" fn restart_size_checks_in_child() {
-    SINCE_SIZE_CHECK.store(SIZE_CHECK_EVERY, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[used]
-#[link_section = ".init_array"]
-static REGISTER_FORK_HANDLER: extern "C" fn() = register_fork_handler;
-
-extern "C" fn register_fork_handler() {
-    // SAFETY: registers a handler that only stores to an atomic.
-    unsafe {
-        libc::pthread_atfork(None, None, Some(restart_size_checks_in_child));
-    }
-}
-
 pub struct CmpLog;
 
 impl FakeResource for CmpLog {
@@ -229,9 +183,16 @@ fn records_comparison() -> bool {
     env_enabled() && !crate::reentrancy::in_shim()
 }
 
+/// Whether a comparison made now goes into the log. Asked before it is looked
+/// up among the recorded ones, so that those an interpreter makes before it
+/// enters the target take no room there.
+fn log_takes_comparisons() -> bool {
+    crate::gate::recording() && crate::execution_log::takes_comparisons()
+}
+
 fn emit_cmp(kind: &[u8], a: &[u8], b_bytes: &[u8]) {
     if let Some(_g) = HookGuard::acquire() {
-        if !first_time(comparison_hash(kind, a, b_bytes)) || !log_has_room() {
+        if !log_takes_comparisons() || !first_time(comparison_hash(kind, a, b_bytes)) {
             return;
         }
         let mut buf_a = [0u8; MAX_OPERAND_BYTES * 2];

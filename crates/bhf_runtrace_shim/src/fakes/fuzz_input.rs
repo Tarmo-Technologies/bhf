@@ -207,6 +207,7 @@ fn load() -> Option<&'static Shared> {
 #[no_mangle]
 pub unsafe extern "C" fn bhf_shim_set_fuzz_input(data: *const u8, size: libc::size_t) {
     if size == 0 {
+        crate::execution_log::next_execution();
         // Empty corpus entries are real libFuzzer iterations too. Without this
         // reset, an empty reproducer inherits the RNG stream left by the previous
         // testcase in a persistent process but starts from the seed in standalone
@@ -228,6 +229,7 @@ pub unsafe extern "C" fn bhf_shim_set_fuzz_input(data: *const u8, size: libc::si
         return;
     }
     let slice = std::slice::from_raw_parts(data, size);
+    crate::execution_log::next_execution();
     // The harness runs many testcases in one persistent process. Reset fake RNG
     // state from THIS input before target execution so a saved testcase replays
     // independently of the corpus prefix that happened to precede it.
@@ -311,6 +313,7 @@ pub(crate) fn refresh_from_input_file() {
             return;
         }
         *last = Some(identity);
+        crate::execution_log::next_execution();
         let fd = libc::syscall(
             libc::SYS_openat,
             libc::AT_FDCWD,

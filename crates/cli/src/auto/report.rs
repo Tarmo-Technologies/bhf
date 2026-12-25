@@ -3730,6 +3730,7 @@ fn aggregate_runtrace(
             | RuntraceEvent::DestructiveFsOp { .. }
             | RuntraceEvent::FormatString { .. }
             | RuntraceEvent::RuntimeCheck { .. }
+            | RuntraceEvent::LogCut
             | RuntraceEvent::Unknown { .. } => {}
         }
     }

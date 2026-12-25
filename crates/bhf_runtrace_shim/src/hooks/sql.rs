@@ -81,14 +81,9 @@ unsafe fn emit_sql_bytes(api: &[u8], sql: *const libc::c_char, count: Option<usi
     let saved_errno = save_errno();
     if let Some(_g) = HookGuard::acquire() {
         let mut b = Builder::new(b"sql");
-        b.field_str(b"a", api);
+        b.field_api(api);
         b.field_str(b"q", text);
-        if let Some((offset, _len)) =
-            crate::fakes::fuzz_input::input_derived_run(text, TAINT_MIN_LEN)
-        {
-            b.field_i64(b"u", 1);
-            b.field_i64(b"o", offset as i64);
-        }
+        b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(text, TAINT_MIN_LEN));
         b.emit();
     }
     restore_errno(saved_errno);

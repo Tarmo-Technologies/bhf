@@ -322,69 +322,6 @@ pub(crate) fn auto_iteration_cap(explicit: Option<usize>) -> usize {
 /// The most bytes of records the per-target cmplog snapshot holds.
 pub(crate) const MAX_CMPLOG_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The lines of a log, one at a time, none held longer than its turn. A line
-/// longer than [`BoundedLines::MAX_LINE_BYTES`] is no record of bhf's: it is
-/// passed over without being read into memory.
-struct BoundedLines<R> {
-    reader: std::io::BufReader<R>,
-    line: Vec<u8>,
-}
-
-impl<R: std::io::Read> BoundedLines<R> {
-    /// Far above a record's size (an event line is a few hundred bytes).
-    const MAX_LINE_BYTES: u64 = 1024 * 1024;
-
-    fn new(source: R) -> Self {
-        Self {
-            reader: std::io::BufReader::new(source),
-            line: Vec::new(),
-        }
-    }
-
-    /// The next line, without its line ending; `None` at the end of the log,
-    /// or where it cannot be read.
-    fn next_line(&mut self) -> Option<&[u8]> {
-        use std::io::{BufRead, Read};
-        loop {
-            self.line.clear();
-            let read = (&mut self.reader)
-                .take(Self::MAX_LINE_BYTES)
-                .read_until(b'\n', &mut self.line)
-                .ok()?;
-            if read == 0 {
-                return None;
-            }
-            if self.line.last() != Some(&b'\n') && read as u64 == Self::MAX_LINE_BYTES {
-                // Too long to be a record: skip to the end of the line.
-                loop {
-                    let buffered = self.reader.fill_buf().ok()?;
-                    if buffered.is_empty() {
-                        return None;
-                    }
-                    match buffered.iter().position(|byte| *byte == b'\n') {
-                        Some(newline) => {
-                            self.reader.consume(newline + 1);
-                            break;
-                        }
-                        None => {
-                            let skipped = buffered.len();
-                            self.reader.consume(skipped);
-                        }
-                    }
-                }
-                continue;
-            }
-            if self.line.last() == Some(&b'\n') {
-                self.line.pop();
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-            }
-            return Some(&self.line);
-        }
-    }
-}
-
 /// #378: append the `{"e":"cmplog",...}` records from a pass's runtrace log to
 /// the per-target cmplog snapshot, so comparison operands accumulate across
 /// passes and feed the next pass's mutator (libFuzzer-style cmplog/RedQueen).
@@ -406,7 +343,7 @@ pub(crate) fn append_cmplog_records(runtrace_log: &std::path::Path, snapshot: &s
     let mut records = String::new();
     // The log is read a line at a time: every process of a pass appends to
     // it, and one of a long pass does not fit in memory with room to spare.
-    let mut lines = BoundedLines::new(log);
+    let mut lines = crate::auto::bounded_lines::BoundedLines::new(log);
     while let Some(line) = lines.next_line() {
         let Ok(line) = std::str::from_utf8(line) else {
             continue;
@@ -5775,12 +5712,21 @@ fn run_fuzz_with_runtrace(
     if gated_launcher {
         remove_published_inputs(harness_dir);
     }
+    remove_seen_table(&runtrace_log);
     let events = if runtrace_log.is_file() {
         crate::auto::runtrace::parse_log(&runtrace_log).unwrap_or_default()
     } else {
         Vec::new()
     };
     Ok((summary, events))
+}
+
+/// Remove the table the shim keeps beside a long log (`runtrace.jsonl.seen`) of
+/// what the log holds: only the processes that write the log use it.
+fn remove_seen_table(runtrace_log: &std::path::Path) {
+    let mut table = runtrace_log.as_os_str().to_owned();
+    table.push(".seen");
+    let _ = std::fs::remove_file(table);
 }
 
 /// The per-process input files (`shim_input.bin.<pid>`) a launcher's driver
@@ -13568,9 +13514,9 @@ mod stamp_tests {
         ada_subunit_parent, ada_unit_key_from_filename, ada_variant_dest_basename,
         afl_skipped_message, build_ada_unit_file_map, c_file_is_simd_backend,
         compute_ada_build_closure, ensure_ada_src_instrumented, env_injections_from_events,
-        fuzz_pass_shim_armed, mirror_harness_into_generated_harnesses, reset_repairs_dir,
-        rewrite_legacy_gnat_calendar_c_time, stage_ada_c_repair_sources, stamp_runtime_mode,
-        walk_to_common_src_root,
+        fuzz_pass_shim_armed, mirror_harness_into_generated_harnesses, remove_seen_table,
+        reset_repairs_dir, rewrite_legacy_gnat_calendar_c_time, stage_ada_c_repair_sources,
+        stamp_runtime_mode, walk_to_common_src_root,
     };
     use crate::auto::pass::Pass;
     use crate::auto::runtrace::RuntraceEvent;
@@ -13831,6 +13777,19 @@ mod stamp_tests {
             without,
             lanes_with(|oracles| oracles == LaneSinkOracles::None)
         );
+    }
+
+    #[test]
+    fn the_shims_table_beside_a_log_does_not_outlive_the_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runtrace.jsonl");
+        for name in ["runtrace.jsonl", "runtrace.jsonl.seen"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        remove_seen_table(&log);
+        let left = fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(left, [log]);
     }
 
     #[test]

@@ -327,7 +327,7 @@ Each memory-aware default can be raised when a target needs more:
 | `BHF_MAX_CORPUS_BYTES` | Mutation corpus bytes of standalone `bhf fuzz` |
 | `BHF_MAX_SOURCE_FILE_BYTES`, `BHF_MAX_FILE_BYTES` | Largest source file admitted by discovery and by static analysis |
 | `BHF_MAX_SUBPROCESS_OUTPUT_BYTES`, `BHF_MAX_HARNESS_OUTPUT_BYTES` | Build-command and target-diagnostic output captured per stream |
-| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log |
+| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log; a log with more events is read up to the limit, with a warning |
 | `BHF_MAX_SINK_TRACKING_BYTES`, `BHF_MAX_SINK_SUBJECTS` | Tainted-sink evidence kept across executions |
 | `BHF_MAX_EXTERNAL_TOOL_OUTPUT_BYTES` | External analyzer JSON and SARIF captured |
 

@@ -24,6 +24,10 @@
 #[cfg(target_os = "linux")]
 pub mod dlsym;
 #[cfg(target_os = "linux")]
+pub mod event_key;
+#[cfg(target_os = "linux")]
+pub mod execution_log;
+#[cfg(target_os = "linux")]
 pub mod fakes;
 #[cfg(target_os = "linux")]
 pub mod gate;
@@ -38,6 +42,8 @@ pub mod reentrancy;
 #[cfg(target_os = "linux")]
 pub mod registry;
 pub mod sdk;
+#[cfg(target_os = "linux")]
+pub mod seen;
 #[cfg(target_os = "linux")]
 pub mod symbolizer;
 

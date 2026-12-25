@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the runtrace log holds already, once it no longer takes every event.
+//!
+//! The table is shared by every process that writes the log: one harness after
+//! another when the target crashes, the children a server forks, the fresh
+//! processes bhf starts beside a persistent one. It is the file
+//! `<log>.seen`, made when a process first needs it, so a run whose log stays
+//! small has none. Where the file cannot be made the table is a mapping the
+//! process shares with the children it forks.
+
+use std::ffi::CString;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use crate::event_key::{mix, EventKey, Taint};
+
+/// How many subjects of one class the log takes. A target that opens another
+/// file for every input makes a new subject with each.
+const SUBJECTS_PER_CLASS: u64 = 64;
+
+const SLOTS: usize = 1 << 14;
+/// How far from its place an entry may be.
+const PROBES: usize = 32;
+/// The low bits of a class's entry count its subjects; the rest is the hash.
+const COUNT_MASK: u64 = 0xffff;
+
+const FILTER_WORDS: usize = 1 << 14;
+
+const TAINTED: u64 = 0x7461_696e_7465_6421;
+
+/// All zeros when new, as a fresh mapping is.
+#[repr(C)]
+pub struct Seen {
+    executions: AtomicU64,
+    /// The classes, the pairs of class and subject, and the subjects that were
+    /// new and tainted. Entries are only ever added.
+    entries: [AtomicU64; SLOTS],
+    /// A Bloom filter of the subjects used untainted. Every execution may add
+    /// some, so it can fill up, and then answers yes for others too: bhf
+    /// misses a tainted value then, and never takes a constant for one.
+    untainted: [AtomicU64; FILTER_WORDS],
+}
+
+/// Whether an entry was found, or added.
+enum Entry<'a> {
+    Known(&'a AtomicU64),
+    Added(&'a AtomicU64),
+    /// The table is full there.
+    NoRoom,
+}
+
+impl Seen {
+    /// Count an execution, over all processes; the ones before it.
+    pub fn next_execution(&self) -> u64 {
+        self.executions.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether the log has nothing like this event yet and should get it. It
+    /// counts as logged from then on.
+    pub fn is_new(&self, key: &EventKey) -> bool {
+        let new = self.is_new_subject(key.class(), key.subject());
+        let tainted_before = mix(TAINTED, key.subject());
+        match key.taint {
+            Taint::Tainted if new => {
+                self.enter(tainted_before);
+                true
+            }
+            // bhf holds the subject for input-controlled until it reads this.
+            Taint::FirstUntainted if !new => self.holds(tainted_before),
+            _ => new,
+        }
+    }
+
+    fn is_new_subject(&self, class: u64, subject: u64) -> bool {
+        let count = match self.enter(class) {
+            Entry::Known(count) | Entry::Added(count) => count,
+            Entry::NoRoom => return false,
+        };
+        if count.load(Ordering::Relaxed) & COUNT_MASK >= SUBJECTS_PER_CLASS {
+            return false;
+        }
+        if !matches!(self.enter(mix(class, subject)), Entry::Added(_)) {
+            return false;
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Find the entry for `hash`, or add it.
+    fn enter(&self, hash: u64) -> Entry<'_> {
+        let tag = tag(hash);
+        for slot in self.probe(hash) {
+            let mut held = slot.load(Ordering::Relaxed);
+            if held == 0 {
+                match slot.compare_exchange(0, tag, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return Entry::Added(slot),
+                    Err(added_meanwhile) => held = added_meanwhile,
+                }
+            }
+            if held & !COUNT_MASK == tag {
+                return Entry::Known(slot);
+            }
+        }
+        Entry::NoRoom
+    }
+
+    fn holds(&self, hash: u64) -> bool {
+        self.probe(hash)
+            .any(|slot| slot.load(Ordering::Relaxed) & !COUNT_MASK == tag(hash))
+    }
+
+    fn probe(&self, hash: u64) -> impl Iterator<Item = &AtomicU64> {
+        let start = hash as usize;
+        (0..PROBES).map(move |step| &self.entries[start.wrapping_add(step) % SLOTS])
+    }
+
+    pub fn was_untainted(&self, subject: u64) -> bool {
+        self.filter_bits(subject)
+            .iter()
+            .all(|(word, bit)| word.load(Ordering::Relaxed) & bit != 0)
+    }
+
+    /// Remember that the target used `subject` untainted; whether that is news.
+    pub fn note_untainted(&self, subject: u64) -> bool {
+        let news = !self.was_untainted(subject);
+        if news {
+            for (word, bit) in self.filter_bits(subject) {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        news
+    }
+
+    fn filter_bits(&self, subject: u64) -> [(&AtomicU64, u64); 2] {
+        [subject, subject >> 32].map(|hash| {
+            let bit = (hash & 0xffff_ffff) as usize % (FILTER_WORDS * 64);
+            (&self.untainted[bit / 64], 1 << (bit % 64))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn boxed() -> Box<Self> {
+        // SAFETY: atomics of zero are what a new table holds, and the layout
+        // is that of the type the box frees.
+        unsafe {
+            let layout = std::alloc::Layout::new::<Self>();
+            Box::from_raw(std::alloc::alloc_zeroed(layout).cast())
+        }
+    }
+}
+
+/// The part of `hash` an entry keeps, never that of an empty slot.
+fn tag(hash: u64) -> u64 {
+    (hash & !COUNT_MASK) | (COUNT_MASK + 1)
+}
+
+/// `<log>.seen`, named when the log is opened: naming it allocates, which no
+/// hook may do.
+static PATH: OnceLock<CString> = OnceLock::new();
+
+/// The log at `log` was opened. A table beside a `fresh` log is a left-over of
+/// the log that was there before, and is removed.
+pub fn attach(log: &[u8], fresh: bool) {
+    let path = PATH.get_or_init(|| {
+        let mut path = log.to_vec();
+        path.extend_from_slice(b".seen");
+        CString::new(path).unwrap_or_default()
+    });
+    if fresh {
+        // SAFETY: a plain system call on a NUL-terminated path; raw, so no
+        // hook of the shim's own sees it.
+        unsafe { libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, path.as_ptr(), 0) };
+    }
+}
+
+/// The table, mapped on the first call; `None` when no memory can be mapped.
+pub fn table() -> Option<&'static Seen> {
+    static TABLE: AtomicPtr<Seen> = AtomicPtr::new(std::ptr::null_mut());
+    let mut table = TABLE.load(Ordering::Acquire);
+    if table.is_null() {
+        table = map_file().or_else(|| map(-1))?;
+        if let Err(first) = TABLE.compare_exchange(
+            std::ptr::null_mut(),
+            table,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            // SAFETY: this call's own mapping, which nothing else refers to.
+            unsafe { libc::syscall(libc::SYS_munmap, table, size_of::<Seen>()) };
+            table = first;
+        }
+    }
+    // SAFETY: a mapping of the table's size that is never unmapped, holding
+    // only atomics, for which any content is valid.
+    unsafe { table.as_ref() }
+}
+
+fn map_file() -> Option<*mut Seen> {
+    let path = PATH.get()?;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    // SAFETY: plain system calls on a NUL-terminated path and on the
+    // descriptor this function owns.
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            flags,
+            0o644,
+        ) as libc::c_int;
+        if fd < 0 {
+            return None;
+        }
+        // A file with holes would end the target with SIGBUS on a full disk.
+        let reserved = libc::posix_fallocate(fd, 0, size_of::<Seen>() as libc::off_t) == 0;
+        let mapped = reserved.then(|| map(fd)).flatten();
+        libc::syscall(libc::SYS_close, fd);
+        mapped
+    }
+}
+
+/// Map a table: of the file `fd`, or of new memory for -1.
+fn map(fd: libc::c_int) -> Option<*mut Seen> {
+    let anonymous = if fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
+    // SAFETY: a new mapping; it is used only when the call succeeded.
+    let mapped = unsafe {
+        libc::syscall(
+            libc::SYS_mmap,
+            std::ptr::null_mut::<libc::c_void>(),
+            size_of::<Seen>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | anonymous,
+            libc::c_long::from(fd),
+            0 as libc::c_long,
+        )
+    } as *mut libc::c_void;
+    (mapped != libc::MAP_FAILED).then_some(mapped.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn getenv(name: &str) -> EventKey {
+        let mut key = EventKey::new(b"getenv");
+        key.string(b"n", name.as_bytes());
+        key.null(b"r");
+        key
+    }
+
+    fn open(path: &str, tainted: bool, seen: &Seen) -> EventKey {
+        let mut key = EventKey::new(b"open");
+        key.string(b"p", path.as_bytes());
+        key.settle_taint_by(seen, tainted);
+        key
+    }
+
+    #[test]
+    fn an_event_is_new_once() {
+        let seen = Seen::boxed();
+        assert!(seen.is_new(&getenv("HOME")));
+        assert!(!seen.is_new(&getenv("HOME")));
+        assert!(seen.is_new(&getenv("SHELL")));
+    }
+
+    /// A class with a new subject for every input neither fills the log nor
+    /// keeps another class out of it.
+    #[test]
+    fn a_class_gets_a_share_of_subjects() {
+        let seen = Seen::boxed();
+        let logged = (0..100_000)
+            .filter(|n| seen.is_new(&getenv(&format!("V{n}"))))
+            .count();
+        assert_eq!(logged, 64);
+        assert!(seen.is_new(&getenv("PATH/..")), "another class");
+        assert!(seen.is_new(&open("V1", false, &seen)), "another class");
+    }
+
+    /// bhf takes a subject for input-controlled that it saw tainted and never
+    /// untainted, so the first untainted use of one it saw tainted is news,
+    /// also when its class has had its share.
+    #[test]
+    fn the_first_untainted_use_of_a_logged_tainted_subject_is_new() {
+        let seen = Seen::boxed();
+        for n in 0..100 {
+            seen.is_new(&open(&format!("/fixed/{n}"), false, &seen));
+        }
+        assert!(!seen.is_new(&open("/fixed/more", false, &seen)));
+        assert!(seen.is_new(&open("/from/input", true, &seen)));
+        assert!(seen.is_new(&open("/from/input", false, &seen)));
+        assert!(!seen.is_new(&open("/from/input", false, &seen)));
+    }
+
+    /// The bits that say a subject was untainted are never lost, only shared.
+    #[test]
+    fn no_untainted_subject_is_forgotten() {
+        let seen = Seen::boxed();
+        let path = |n: u32| format!("/fixed/{n}");
+        for n in 0..50_000 {
+            open(&path(n), false, &seen);
+        }
+        for n in 0..50_000 {
+            assert_ne!(open(&path(n), true, &seen).taint, Taint::Tainted, "{n}");
+        }
+        let missed = (50_000..60_000)
+            .filter(|n| open(&path(*n), true, &seen).taint != Taint::Tainted)
+            .count();
+        assert!(missed < 300, "{missed} of 10000 others taken for untainted");
+    }
+}

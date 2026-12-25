@@ -126,38 +126,58 @@ pub enum RuntraceEvent {
         message: String,
         source: String,
     },
+    /// What the execution did after this is not in the log, so nothing before
+    /// belongs together with anything behind it.
+    LogCut,
     /// Unknown event variant in the log (forward compat).
     Unknown { raw: String },
 }
 
 /// Parse a runtrace JSONL log into events. Lines that fail to
 /// parse are returned as `RuntraceEvent::Unknown` so the consumer
-/// can surface them without dropping signal.
+/// can surface them without dropping signal; the comparisons between
+/// the events are left out.
+///
+/// One process keeps its log below the limit, but the logs of several
+/// workers can be joined into one. A log with more events than the limit
+/// is read up to it, and a warning says so.
 pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
-    use std::io::Read;
-
-    let max_parse_bytes = crate::resource_limits::dynamic_bytes(
+    let limit = crate::resource_limits::dynamic_bytes(
         "BHF_MAX_RUNTRACE_PARSE_BYTES",
         512,
         16 * crate::resource_limits::MIB,
         16 * crate::resource_limits::MIB,
         256 * crate::resource_limits::MIB,
-    ) as u64;
-    let file = std::fs::File::open(path)
+    );
+    let log = std::fs::File::open(path)
         .with_context(|| format!("open runtrace log {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(max_parse_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read runtrace log {}", path.display()))?;
-    if bytes.len() as u64 > max_parse_bytes {
-        anyhow::bail!(
-            "runtrace log {} is above the {} MiB parse cap",
-            path.display(),
-            max_parse_bytes / (1024 * 1024)
+    let (events, whole) = read_events(log, limit);
+    if !whole {
+        bhfeprintln!(
+            "bhf: warning: {} holds more than {limit} bytes of events; those behind that are not looked at (BHF_MAX_RUNTRACE_PARSE_BYTES sets the limit)",
+            path.display()
         );
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(parse_str(&text))
+    Ok(events)
+}
+
+/// The events of `log`, up to `limit` bytes of them, and whether that is all.
+fn read_events(log: impl std::io::Read, limit: usize) -> (Vec<RuntraceEvent>, bool) {
+    let mut lines = crate::auto::bounded_lines::BoundedLines::new(log);
+    let mut events = Vec::new();
+    let mut left = limit;
+    while let Some(line) = lines.next_line() {
+        if line.starts_with(b"{\"e\":\"cmplog\"") {
+            continue;
+        }
+        let Some(rest) = left.checked_sub(line.len() + 1) else {
+            events.push(RuntraceEvent::LogCut);
+            return (events, false);
+        };
+        left = rest;
+        events.extend(parse_event(&String::from_utf8_lossy(line)));
+    }
+    (events, true)
 }
 
 /// The event of the line the runtrace shim writes when it first opens a log
@@ -206,21 +226,20 @@ pub fn log_shows_shim_loaded(path: &Path) -> bool {
 }
 
 pub fn parse_str(text: &str) -> Vec<RuntraceEvent> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || is_shim_loaded_line(line) {
-            continue;
-        }
-        match parse_line(line) {
-            Some(ev) if should_keep_event(&ev) => out.push(ev),
-            Some(_) => {}
-            None => out.push(RuntraceEvent::Unknown {
-                raw: line.to_owned(),
-            }),
-        }
+    text.lines().filter_map(parse_event).collect()
+}
+
+/// The event of one line of the log; `None` for a line that says nothing about
+/// the target.
+fn parse_event(line: &str) -> Option<RuntraceEvent> {
+    let line = line.trim();
+    if line.is_empty() || is_shim_loaded_line(line) {
+        return None;
     }
-    out
+    let event = parse_line(line).unwrap_or_else(|| RuntraceEvent::Unknown {
+        raw: line.to_owned(),
+    });
+    should_keep_event(&event).then_some(event)
 }
 
 pub(crate) fn is_internal_env_name(name: &str) -> bool {
@@ -319,22 +338,32 @@ fn should_keep_event(event: &RuntraceEvent) -> bool {
     }
 }
 
-/// Keep the first of each event that repeats, and the `close` of every open
-/// that is kept: descriptors are used again, so the same `close` ends one open
-/// after another, and an open without one is a leak to the oracles.
+/// Keep the first of each event that repeats, and what the oracles need to
+/// tell which events belong together: the `close` of every open that is kept,
+/// since descriptors are used again and the same `close` ends one open after
+/// another, and where the log is cut.
 pub fn dedupe_in_place(events: &mut Vec<RuntraceEvent>) {
     let mut seen = std::collections::HashSet::new();
     let mut open = BTreeSet::new();
+    let mut after_cut = false;
     events.retain(|event| {
         let first = seen.insert(event.clone());
-        match event {
+        let keep = match event {
+            RuntraceEvent::LogCut => {
+                open.clear();
+                !after_cut
+            }
             RuntraceEvent::FileClosed { fd } => open.remove(fd) || first,
             RuntraceEvent::FileOpened { fd, .. } if first => {
                 open.insert(*fd);
                 true
             }
             _ => first,
+        };
+        if keep {
+            after_cut = matches!(event, RuntraceEvent::LogCut);
         }
+        keep
     });
 }
 
@@ -822,6 +851,7 @@ fn toctou_runtime_events(
                     }
                 }
             }
+            RuntraceEvent::LogCut => checked.clear(),
             _ => {}
         }
     }
@@ -935,6 +965,7 @@ fn oracle_runtime_event(
         | RuntraceEvent::LibraryLoad { .. }
         | RuntraceEvent::SqlQuery { .. }
         | RuntraceEvent::DestructiveFsOp { .. }
+        | RuntraceEvent::LogCut
         | RuntraceEvent::Unknown { .. } => None,
     }
 }
@@ -1047,6 +1078,8 @@ fn resource_leak_runtime_events(
             RuntraceEvent::FileClosed { fd } => {
                 opened.remove(fd);
             }
+            // What is still open may be closed in the part that is missing.
+            RuntraceEvent::LogCut => opened.clear(),
             _ => {}
         }
     }
@@ -1155,6 +1188,7 @@ fn parse_line(line: &str) -> Option<RuntraceEvent> {
                 None
             }
         }
+        "log_cut" => Some(RuntraceEvent::LogCut),
         "unlink" | "unlinkat" | "remove" => {
             let result = obj.get("r").and_then(Value::as_i64).unwrap_or(-1);
             if result == 0 {
@@ -1469,6 +1503,7 @@ pub fn to_collector_event(
         | RuntraceEvent::FormatString { .. }
         | RuntraceEvent::RuntimeCheck { .. }
         | RuntraceEvent::SqlQuery { .. }
+        | RuntraceEvent::LogCut
         | RuntraceEvent::Unknown { .. } => return None,
     };
 
@@ -2103,6 +2138,27 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A log with more events than the limit is read up to it, and a file still
+    /// open there is no leak. The comparisons between the events do not count.
+    #[test]
+    fn a_log_over_the_limit_is_read_up_to_it() {
+        let open = "{\"e\":\"open\",\"p\":\"/srv/a\",\"r\":3,\"n\":0,\"d\":3}\n";
+        let close = "{\"e\":\"close\",\"d\":3,\"r\":0}\n";
+        let compared = "{\"e\":\"cmplog\",\"k\":\"memcmp\",\"a\":\"41\",\"b\":\"42\"}\n";
+        let log = [&compared.repeat(100), open, close, compared, open, close].concat();
+        let size = 2 * (open.len() + close.len());
+
+        let (all, whole) = read_events(log.as_bytes(), size);
+        assert!(whole);
+        assert_eq!(all, parse_str(&[open, close, open, close].concat()));
+
+        let (some, whole) = read_events(log.as_bytes(), size - 1);
+        assert!(!whole);
+        assert_eq!(some[..3], all[..3]);
+        assert_eq!(some[3..], [RuntraceEvent::LogCut]);
+        assert_eq!(oracle_hits_from_events(&some), []);
     }
 
     /// Files used one after another get the same descriptor, so the `close` of
@@ -2911,6 +2967,38 @@ mod tests {
         ]);
 
         assert!(hits.is_empty());
+    }
+
+    /// Where the log leaves out the rest of an execution, a file whose `close`
+    /// may be in that rest is no leak, and a path checked before is not the
+    /// one opened after. What came before the cut still counts.
+    #[test]
+    fn what_a_cut_log_leaves_out_makes_no_finding() {
+        let mut events = parse_str(concat!(
+            "{\"e\":\"open\",\"p\":\"/srv/leaked\",\"r\":3,\"n\":0,\"d\":3}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/closed-later\",\"r\":3,\"n\":0,\"d\":3}\n",
+            "{\"e\":\"path_check\",\"a\":\"access\",\"p\":\"/srv/first\"}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/first\",\"r\":4,\"n\":0,\"d\":4}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"path_check\",\"a\":\"access\",\"p\":\"/srv/second\"}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/second\",\"r\":4,\"n\":0,\"d\":4}\n",
+            "{\"e\":\"log_cut\"}\n",
+        ));
+        let findings = |events: &[RuntraceEvent]| -> Vec<(String, String)> {
+            oracle_hits_from_events(events)
+                .iter()
+                .map(|hit| {
+                    let path = hit.evidence_value("path").unwrap_or_default();
+                    (hit.rule_id.to_string(), path.to_owned())
+                })
+                .collect()
+        };
+        let leak = [("BHF-306".to_owned(), "/srv/leaked".to_owned())];
+        assert_eq!(findings(&events), leak);
+        dedupe_in_place(&mut events);
+        assert_eq!(findings(&events), leak, "without repeated events");
     }
 
     #[test]
