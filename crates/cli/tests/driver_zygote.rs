@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
@@ -1329,10 +1330,72 @@ fn a_process_that_grows_with_every_input_is_renewed() {
     assert_eq!((ended.how, ended.value), (EXITED, 9 << 8));
 }
 
+/// The names in `text` that come right before an opening parenthesis.
+fn called(text: &str) -> BTreeSet<&str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices('(')
+        .map(|(at, _)| &text[text[..at].rfind(|c| !word(c)).map_or(0, |end| end + 1)..at])
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The runtrace shim stands in for many of libc's functions, and one more is a
+/// line there: none of them may be what the driver runs the inputs with. With
+/// the shim's `mmap()`, which shares no memory, the forking process never saw
+/// an input start, and none was held to its time limit under `bhf auto`.
+#[test]
+fn the_forking_process_calls_no_function_the_shim_stands_in_for() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let driver = std::fs::read_to_string(crates.join("../c_runtime/bhf_driver.c")).unwrap();
+    let from = driver.find("/* The zygote (BHF_ZYGOTE=1").unwrap();
+    let to = from + driver[from..].find("BHF_NOCOV int main(").unwrap();
+    let mut code = String::new();
+    for (index, part) in driver[from..to].split("/*").enumerate() {
+        code += if index == 0 {
+            part
+        } else {
+            part.split_once("*/").unwrap().1
+        };
+    }
+    let calls = called(&code);
+    assert!(calls.contains("bhf_map_own") && calls.contains("waitid"));
+
+    let mut stood_in_for = BTreeSet::new();
+    let hooks = crates.join("bhf_runtrace_shim/src/hooks");
+    for file in std::fs::read_dir(hooks).unwrap() {
+        let source = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        for line in source.lines() {
+            if let Some((_, hook)) = line
+                .split_once("extern \"C\" fn ")
+                .or_else(|| Some(("", line.strip_prefix("BHF_HOOK ")?)))
+            {
+                let name = hook.split(['(', '<']).next().unwrap();
+                stood_in_for.insert(name.rsplit([' ', '*']).next().unwrap().to_owned());
+            }
+        }
+    }
+    for name in [
+        "mmap",
+        "close",
+        "getpid",
+        "clock_gettime",
+        "snprintf",
+        "execle",
+    ] {
+        assert!(stood_in_for.contains(name), "{name} not found");
+    }
+    let both: Vec<_> = calls
+        .into_iter()
+        .filter(|name| stood_in_for.contains(*name))
+        .collect();
+    assert!(both.is_empty(), "{both:?}");
+}
+
 /// The runtrace shim, preloaded into the target's process, stands in for libc
 /// functions the driver needs too: with a clock that only moves when it is
-/// read, process numbers that are always the same, and a record of every file
-/// opened, where one of the driver's own would be the target's.
+/// read, process numbers that are always the same, memory no process shares,
+/// and a record of every file opened and closed, where one of the driver's own
+/// would be the target's.
 #[test]
 fn the_runs_do_not_rest_on_functions_the_shim_stands_in_for() {
     if !clang_runs() {
@@ -1341,7 +1404,7 @@ fn the_runs_do_not_rest_on_functions_the_shim_stands_in_for() {
     let harness = Harness::build(
         &["-fsanitize-coverage=inline-8bit-counters"],
         &format!(
-            "#include <time.h>\n#include <sys/syscall.h>\n{}\
+            "#include <time.h>\n#include <sys/syscall.h>\n#include <sys/mman.h>\n{}\
              pid_t getpid(void) {{ return 4242; }}\n\
              pid_t getppid(void) {{ return 1; }}\n\
              int clock_gettime(clockid_t clock, struct timespec *now) {{\n\
@@ -1352,6 +1415,11 @@ fn the_runs_do_not_rest_on_functions_the_shim_stands_in_for() {
              int open(const char *path, int flags, ...) {{\n\
                note(\"%s\\n\", path);\n\
                return (int)syscall(SYS_openat, AT_FDCWD, path, flags, 0600);\n\
+             }}\n\
+             int close(int fd) {{ note(\"close\\n\"); return (int)syscall(SYS_close, fd); }}\n\
+             void *mmap(void *at, size_t size, int access, int flags, int fd, off_t offset) {{\n\
+               if (flags & MAP_ANONYMOUS) flags = (flags & ~MAP_SHARED) | MAP_PRIVATE;\n\
+               return (void *)syscall(SYS_mmap, at, size, access, flags, fd, offset);\n\
              }}\n\
              int bhf_run_one(const uint8_t *data, size_t size) {{\n\
                note(\"ran\\n\");\n\
@@ -1364,6 +1432,7 @@ fn the_runs_do_not_rest_on_functions_the_shim_stands_in_for() {
                 "open(\"log\", O_WRONLY | O_APPEND | O_CREAT, 0600)",
                 "(int)syscall(SYS_openat, AT_FDCWD, \"log\", O_WRONLY | O_APPEND | O_CREAT, 0600)"
             )
+            .replace("close(fd)", "syscall(SYS_close, fd)")
         ),
     );
     let mut zygote = harness.start();

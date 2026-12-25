@@ -1339,10 +1339,10 @@ BHF_NOCOV static int bhf_c8_mapped(const struct bhf_module *module) {
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 /* This process's number, and what else the driver asks the system for itself
- * (bhf_now_ms, bhf_open_own). By system call: the runtrace shim, preloaded into
- * the target's process, stands in for the libc functions, with numbers and a
- * clock that are the same in every run, and a record of the files the target
- * opens. */
+ * (bhf_now_ms and the functions beside it). By system call: the runtrace shim,
+ * preloaded into the target's process, stands in for the libc functions, with
+ * numbers and a clock that are the same in every run, memory that no process
+ * shares, and a record of the files the target opens and closes. */
 BHF_NOCOV static pid_t bhf_pid(void) { return (pid_t)syscall(SYS_getpid); }
 /* What the zygote (below) knows of the process that runs one input after
  * another for it; NULL in every other process. */
@@ -2152,35 +2152,53 @@ BHF_NOCOV static unsigned bhf_threads(void) {
 
 /* Milliseconds, of a clock that moves a few at a time and never back. */
 BHF_NOCOV static uint32_t bhf_now_ms(void) {
+    /* The kernel's own struct timespec. */
 #if defined(SYS_clock_gettime)
-    long now[2] = {0, 0}; /* the kernel's own struct timespec */
+    long now[2] = {0, 0};
     syscall(SYS_clock_gettime, CLOCK_MONOTONIC_COARSE, now);
-    return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
 #else
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-    return (uint32_t)((uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+    int64_t now[2] = {0, 0};
+    syscall(SYS_clock_gettime64, CLOCK_MONOTONIC_COARSE, now);
 #endif
+    return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
 }
 BHF_NOCOV static int bhf_open_own(const char *path, int flags) {
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags | O_CLOEXEC, 0);
 }
+BHF_NOCOV static void bhf_close_own(int fd) { syscall(SYS_close, fd); }
+/* Memory of its own, or, with MAP_SHARED, that of the processes forked from it
+ * too. MAP_FAILED when there is none. */
+BHF_NOCOV static void *bhf_map_own(size_t size, int sharing) {
+#if defined(SYS_mmap2)
+    const long call = SYS_mmap2;
+#else
+    const long call = SYS_mmap;
+#endif
+    return (void *)syscall(call, NULL, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS, -1,
+                           0L);
+}
 
-/* The resident size of `pid`, in MiB; 0 when unknown. */
-BHF_NOCOV static uint32_t bhf_resident_mb(pid_t pid) {
+/* /proc/<pid>/statm, open; negative when it cannot be. */
+BHF_NOCOV static int bhf_open_statm(pid_t pid) {
+    char path[40] = "/proc/", digits[24];
+    unsigned long number = (unsigned long)pid;
+    size_t at = 6, count = 0;
+    do digits[count++] = (char)('0' + number % 10);
+    while ((number /= 10) != 0);
+    while (count) path[at++] = digits[--count];
+    memcpy(path + at, "/statm", sizeof "/statm");
+    return bhf_open_own(path, O_RDONLY);
+}
+/* The resident size, in MiB, of the process whose statm is open as `statm`: the
+ * second number there, in pages. 0 when unknown. */
+BHF_NOCOV static uint32_t bhf_resident_mb(int statm) {
     char text[128];
-    unsigned long pages = 0;
-    ssize_t got;
-    int fd;
-    snprintf(text, sizeof text, "/proc/%ld/statm", (long)pid);
-    fd = bhf_open_own(text, O_RDONLY);
-    if (fd < 0) return 0;
-    got = read(fd, text, sizeof text - 1);
-    close(fd);
-    if (got <= 0) return 0;
-    text[got] = 0;
-    if (sscanf(text, "%*u %lu", &pages) != 1) return 0;
-    return (uint32_t)(((uint64_t)pages * (uint64_t)sysconf(_SC_PAGESIZE)) >> 20);
+    uint64_t pages = 0;
+    ssize_t got = pread(statm, text, sizeof text, 0), at = 0;
+    while (at < got && text[at] != ' ') at++;
+    for (at++; at < got && text[at] >= '0' && text[at] <= '9'; at++)
+        pages = pages * 10 + (uint64_t)(text[at] - '0');
+    return (uint32_t)((pages * (uint64_t)sysconf(_SC_PAGESIZE)) >> 20);
 }
 
 /* Only there for SIGCHLD to end a wait: one that is ignored does not. */
@@ -2206,7 +2224,7 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
                                      const uint32_t *request, uint32_t *answer) {
     const int persistent = (request[3] & BHF_ZYGOTE_PERSISTENT) != 0;
     const uint32_t begun = bhf_now_ms(), rss_mb = request[2];
-    int status = 0, engine = 1;
+    int status = 0, engine = 1, statm = rss_mb ? bhf_open_statm(pid) : -1;
     answer[0] = BHF_ZYGOTE_ENDED;
     for (;;) {
         /* No event asked for: that the other end is closed is always told. */
@@ -2223,8 +2241,8 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
             answer[0] = BHF_ZYGOTE_TIMED_OUT;
             break;
         }
-        if (rss_mb) {
-            uint32_t resident = bhf_resident_mb(pid);
+        if (statm >= 0) {
+            uint32_t resident = bhf_resident_mb(statm);
             if (resident > rss_mb) {
                 answer[0] = BHF_ZYGOTE_TOO_BIG;
                 answer[1] = resident;
@@ -2239,6 +2257,7 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
             break;
         }
     }
+    if (statm >= 0) bhf_close_own(statm);
     /* Until it is reaped, no other process can have its number. */
     kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
@@ -2262,7 +2281,7 @@ BHF_NOCOV static pid_t bhf_zygote_fork(const struct bhf_zygote *zygote) {
     setpgid(0, 0);
     sigaction(SIGCHLD, &zygote->on_child, NULL);
     sigprocmask(SIG_SETMASK, &zygote->mask, NULL);
-    close(zygote->start);
+    bhf_close_own(zygote->start);
     return 0;
 }
 
@@ -2280,7 +2299,7 @@ BHF_NOCOV static int bhf_has_grown(void) {
     }
     lowest = fcntl(0, F_DUPFD_CLOEXEC, 0);
     if (lowest < 0) return 1;
-    close(lowest);
+    bhf_close_own(lowest);
     return getrlimit(RLIMIT_NOFILE, &files) == 0 && (rlim_t)lowest >= files.rlim_cur / 2;
 }
 /* How often it is asked, in inputs. */
@@ -2291,8 +2310,7 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
                                                                   uint32_t flags) {
     const unsigned char sync = 1;
     /* A word that a process forked from this one finds cleared. */
-    volatile int *own = (volatile int *)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    volatile int *own = (volatile int *)bhf_map_own(4096, MAP_PRIVATE);
     int report;
     if (own == MAP_FAILED) _exit(1);
 #if defined(MADV_WIPEONFORK)
@@ -2370,13 +2388,12 @@ BHF_NOCOV static int bhf_zygote_main(void) {
     zygote.requests = fcntl(0, F_DUPFD_CLOEXEC, 3);
     zygote.answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
     zygote.start = bhf_open_own(".", O_RDONLY | O_DIRECTORY);
-    bhf_watched = (struct bhf_watch *)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    bhf_watched = (struct bhf_watch *)bhf_map_own(4096, MAP_SHARED);
     if (zygote.requests < 0 || zygote.answers < 0 || null_fd < 0 || bhf_watched == MAP_FAILED)
         return 1;
     dup2(null_fd, 0);
     dup2(null_fd, 1);
-    close(null_fd);
+    bhf_close_own(null_fd);
     memset(&action, 0, sizeof action);
     action.sa_handler = bhf_zygote_on_child;
     sigemptyset(&action.sa_mask);
@@ -2416,8 +2433,7 @@ BHF_NOCOV static int bhf_zygote_main(void) {
         if (request[0] > room) {
             if (given) munmap(given, room);
             room = ((size_t)request[0] + 0xffff) & ~(size_t)0xffff;
-            given = (unsigned char *)mmap(NULL, room, PROT_READ | PROT_WRITE,
-                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            given = (unsigned char *)bhf_map_own(room, MAP_PRIVATE);
             if (given == MAP_FAILED) break;
         }
         if (!bhf_read_n(zygote.requests, given, request[0])) break;
@@ -2428,8 +2444,8 @@ BHF_NOCOV static int bhf_zygote_main(void) {
             if ((request[3] & BHF_ZYGOTE_LOWERED) && nice(10) == -1) {
                 /* As it is, then. */
             }
-            close(zygote.requests);
-            close(zygote.answers);
+            bhf_close_own(zygote.requests);
+            bhf_close_own(zygote.answers);
             if (dir[0]) setenv("TMPDIR", dir, 1);
             input = (uint8_t *)malloc(request[0] ? request[0] : 1);
             if (!input) _exit(1);
@@ -2457,7 +2473,7 @@ BHF_NOCOV int main(int argc, char **argv) {
 #if defined(__linux__) && !defined(_WIN32)
     /* As bhf runs a harness: it reads the report, never the dump. */
     const char *dumps = getenv("BHF_CORE_DUMPS");
-    bhf_dumps_core = !dumps || strcmp(dumps, "0") != 0;
+    bhf_dumps_core = !dumps || dumps[0] != '0' || dumps[1];
 #endif
     BHF_FATAL_SIGNAL_INSTALL();
     BHF_FUZZER_INITIALIZE(&argc, &argv);
@@ -2517,7 +2533,7 @@ BHF_NOCOV int main(int argc, char **argv) {
     if (argc < 2) {
 #if defined(__linux__) && !defined(_WIN32)
         const char *zygote = getenv("BHF_ZYGOTE");
-        if (zygote && strcmp(zygote, "1") == 0) return bhf_zygote_main();
+        if (zygote && zygote[0] == '1' && !zygote[1]) return bhf_zygote_main();
 #endif
         return 0;
     }
