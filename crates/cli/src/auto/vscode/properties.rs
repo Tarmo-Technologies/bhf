@@ -113,8 +113,10 @@ impl Properties {
             ));
         }
         properties.fill(host, tree, &folder.root, &fields, &variables);
-        let sdk = fields.text("windowsSdkVersion").unwrap_or_default();
-        if let Some(used) = other_sdk(host, sdk) {
+        let sdk = fields.text("windowsSdkVersion");
+        let sdk = sdk.and_then(|text| variables.expand(text));
+        let sdk = sdk.unwrap_or_default();
+        if let Some(used) = other_sdk(host, &sdk) {
             properties.note(&format!(
                 "is for Windows SDK {sdk}, and this run builds with {used} (it takes the other \
                  when bhf starts in a shell that `vcvarsall.bat x64 {sdk}` has set up)"
@@ -289,9 +291,10 @@ fn other_sdk(host: &Host, wanted: &str) -> Option<String> {
     if host.platform != Platform::Windows || wanted.is_empty() {
         return None;
     }
-    let used = (host.env)("WindowsSDKVersion")?;
-    let used = used.trim_end_matches('\\');
-    (used != wanted).then(|| used.to_owned())
+    // The scripts of Visual Studio end the version with a backslash.
+    let bare = |version: &str| version.trim_end_matches('\\').to_owned();
+    let used = bare(&(host.env)("WindowsSDKVersion")?);
+    (used != bare(wanted)).then_some(used)
 }
 
 /// Cut `list` to its first `limit` items. Returns what there is to say of it
@@ -465,7 +468,6 @@ mod tests {
     fn env(name: &str) -> Option<String> {
         let value = match name {
             "SDK_ROOT" => "sdk",
-            // As the scripts of Visual Studio set it.
             "WindowsSDKVersion" => "10.0.22621.0\\",
             _ => return None,
         };
@@ -656,6 +658,7 @@ mod tests {
         for (platform, wanted, is_named) in [
             (Platform::Windows, "10.0.17134.0", true),
             (Platform::Windows, "10.0.22621.0", false),
+            (Platform::Windows, "${env:WindowsSDKVersion}", false),
             (Platform::Windows, "", false),
             (Platform::Linux, "10.0.17134.0", false),
         ] {
