@@ -25,7 +25,7 @@
 //! ([`next_execution`]). Its end cannot be seen: nothing calls the shim then,
 //! and bhf has read the log by the time the next input comes.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use crate::event_key::EventKey;
 use crate::jsonl;
@@ -133,8 +133,19 @@ pub fn next_execution() {
     if MODE.load(Ordering::Acquire) == Mode::Held as u8 {
         HELD.with(|held| held.len = 0);
     }
+    // A harness may do its start-up in one process and run the inputs in
+    // others, forked from that one after another. [`start_child`] is not called
+    // in one that `_Fork` made, and what it knows of the log's size is as old
+    // as the start-up.
+    if !RUNS_INPUTS.load(Ordering::Relaxed) {
+        RUNS_INPUTS.store(true, Ordering::Relaxed);
+        SIZE.store(UNKNOWN, Ordering::Relaxed);
+    }
     set_mode(Mode::Undecided);
 }
+
+/// Whether an execution has begun in this process.
+static RUNS_INPUTS: AtomicBool = AtomicBool::new(false);
 
 /// What an event has to come with to be logged in the current execution.
 #[derive(Clone, Copy, PartialEq, Eq)]

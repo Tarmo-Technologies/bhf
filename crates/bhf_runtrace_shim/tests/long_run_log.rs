@@ -19,12 +19,17 @@ const PARSED_BYTES: u64 = 16 * 1024 * 1024;
 /// Each execution opens a file, reads a setting eight times (some 2 KiB of
 /// events) and closes the file; the last one may open another file between.
 /// `fork` runs each input in a child of its own, as a desocketed server does.
+/// So does `clone`, as bhf's driver does it: from a process that has done the
+/// target's start-up and runs no input, and without what is registered to run
+/// at a fork. Its executions write 50 KiB each.
 const PROBE: &str = r#"
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern void bhf_shim_set_fuzz_input(const uint8_t *, size_t) __attribute__((weak));
@@ -72,11 +77,13 @@ int main(int argc, char **argv) {
     memset(setting, 'S', sizeof setting - 1);
     if (!strcmp(how, "loop"))
         for (long i = 0; i < n; i++) execution(file, 8, i == n - 1 ? sink : NULL);
-    if (!strcmp(how, "fork"))
+    if (!strcmp(how, "clone")) touch("/bhf-probe/start-up");
+    if (!strcmp(how, "fork") || !strcmp(how, "clone"))
         for (long i = 0; i < n; i++) {
-            pid_t child = fork();
+            int cloned = how[0] == 'c';
+            pid_t child = cloned ? syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0) : fork();
             if (child == 0) {
-                execution(file, 8, i == n - 1 ? sink : NULL);
+                execution(file, cloned ? 230 : 8, i == n - 1 ? sink : NULL);
                 _exit(0);
             }
             waitpid(child, NULL, 0);
@@ -240,6 +247,19 @@ fn inputs_run_in_forked_children_share_what_was_logged() {
     assert!(grown < 40_000, "300 known executions added {grown} bytes");
     let events = run.events();
     assert_whole(&events);
+    assert!(has_path(&events, &late), "the late sink is not in the log");
+}
+
+/// The process that forks them has seen an empty log, and none of them writes
+/// so much itself that it would look at the size again.
+#[test]
+fn processes_forked_one_after_another_do_not_outgrow_the_log() {
+    let Some(run) = LongRun::new() else { return };
+    let late = sink("in-the-last");
+    run.run("clone", 600, Some(&late));
+    assert!(run.len() <= PARSED_BYTES, "{} bytes", run.len());
+    let events = run.events();
+    assert_eq!(left_open(&events), Vec::<String>::new());
     assert!(has_path(&events, &late), "the late sink is not in the log");
 }
 
