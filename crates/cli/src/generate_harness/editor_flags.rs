@@ -4,6 +4,7 @@
 //! when nothing else describes its build, and else what the build files, as
 //! bhf reads them without running anything, leave out.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,40 @@ const WITH_VALUE: [&str; 8] = [
     "-isystem",
 ];
 
+/// What the settings have to do with the harness that a thread builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    None,
+    /// They gave it a flag.
+    Used,
+    /// It is built as if there were none.
+    Ignored,
+}
+
+thread_local! {
+    static PART: Cell<Part> = const { Cell::new(Part::None) };
+}
+
+/// Run `build`, and say whether the settings gave it any flag.
+pub(crate) fn watching_settings<T>(build: impl FnOnce() -> T) -> (T, bool) {
+    PART.set(Part::None);
+    let built = build();
+    (built, PART.get() == Part::Used)
+}
+
+/// Run `build` as if the editor had no settings.
+pub(crate) fn without_settings<T>(build: impl FnOnce() -> T) -> T {
+    /// A panic in `build` ends one harness and not the thread.
+    struct Restore(Part);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PART.set(self.0);
+        }
+    }
+    let _restore = Restore(PART.replace(Part::Ignored));
+    build()
+}
+
 /// What the settings say of one source.
 struct Entry {
     flags: Vec<String>,
@@ -46,7 +81,11 @@ struct Entry {
 /// The flags of `source` when the settings are all that describes its build.
 pub(super) fn all_flags(source: &Path) -> Result<Vec<String>> {
     let entry = entry_of(source)?.filter(|entry| !entry.is_addition);
-    Ok(entry.map(|entry| entry.flags).unwrap_or_default())
+    let flags = entry.map(|entry| entry.flags).unwrap_or_default();
+    if !flags.is_empty() {
+        PART.set(Part::Used);
+    }
+    Ok(flags)
 }
 
 /// Whether [`all_flags`] of `source` are what an editor supposes, and its build
@@ -67,10 +106,17 @@ pub(super) fn add_missing_flags(source: &Path, flags: &mut Vec<String>) -> bool 
             source.display()
         ),
     }
-    flags.len() > known
+    let is_new = flags.len() > known;
+    if is_new {
+        PART.set(Part::Used);
+    }
+    is_new
 }
 
 fn entry_of(source: &Path) -> Result<Option<Entry>> {
+    if PART.get() == Part::Ignored {
+        return Ok(None);
+    }
     let Some(path) = std::env::var_os(EDITOR_COMPILE_DB_ENV).map(PathBuf::from) else {
         return Ok(None);
     };
@@ -316,5 +362,19 @@ mod tests {
         assert!(known("own/e.c").contains(&"-DEXTRA".to_owned()));
         assert!(!are_flags_supposed(&root.join("own/e.c")));
         assert!(are_flags_supposed(&root.join("own/f.c")));
+
+        // A harness can be built without them.
+        for (file, uses_settings) in [("lib/a.c", true), ("own/e.c", true), ("lib/x.c", false)] {
+            let (with, is_used) = watching_settings(|| c_flags(file));
+            assert_eq!(is_used, uses_settings, "{file}");
+            assert_eq!(with.contains(&"-DEXTRA".to_owned()), uses_settings);
+            let (without, is_used) = watching_settings(|| without_settings(|| c_flags(file)));
+            assert!(
+                !is_used && !without.contains(&"-DEXTRA".to_owned()),
+                "{file}"
+            );
+        }
+        let failed = std::panic::catch_unwind(|| without_settings(|| panic!("in a harness")));
+        assert!(failed.is_err() && c_flags("own/e.c") == own);
     }
 }

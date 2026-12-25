@@ -17,7 +17,9 @@ use crate::auto::vscode::cmake::{configuration_of, Configuration};
 pub(crate) use compile_db::has_compile_command;
 use compile_db::CompileDatabase;
 use editor_flags::{add_missing_flags, all_flags, EDITOR_SETTINGS};
-pub(crate) use editor_flags::{are_flags_supposed, defined_macro, EDITOR_COMPILE_DB_ENV};
+pub(crate) use editor_flags::{
+    are_flags_supposed, defined_macro, watching_settings, without_settings, EDITOR_COMPILE_DB_ENV,
+};
 use harness_gen::build_safety::{is_build_path_usable, is_compile_flag_usable};
 
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";

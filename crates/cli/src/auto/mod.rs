@@ -81,6 +81,7 @@ pub mod rust_build;
 pub mod sanitizer_replay;
 pub mod script_load_roots;
 pub(crate) mod seed_manifest;
+mod settings_fallback;
 pub mod shim_path;
 pub mod sink_oracle;
 mod source_macros;

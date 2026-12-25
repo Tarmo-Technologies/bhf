@@ -6244,7 +6244,7 @@ fn summarize_repairs(repairs: &[crate::auto::repair::Repair]) -> Option<String> 
     Some(parts.join(", "))
 }
 
-fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
+pub(super) fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
     use build_classifier::BuildErrorKind::*;
     match err {
         MissingHeader { path } => format!("missing header '{path}'"),

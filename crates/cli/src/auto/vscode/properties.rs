@@ -19,7 +19,8 @@ use super::variables::Variables;
 use super::workspace::{self, Folder};
 use super::{listed, texts, Host, Platform};
 use crate::auto::msbuild_import::resolve_path;
-use crate::generate_harness::split_command_line;
+use crate::auto::source_macros::is_defined_by_compiler;
+use crate::generate_harness::{defined_macro, split_command_line};
 
 const DEFAULT_PREFIX: &str = "C_Cpp.default.";
 /// The fields this import reads.
@@ -225,16 +226,25 @@ impl Properties {
     }
 
     /// Take the macros that the `entries` define, and say which do not name one
-    /// or cannot be given in a Makefile, and which compiler arguments were
-    /// `left_out`.
+    /// or cannot be given in a Makefile, which are the compiler's to define, and
+    /// which compiler arguments were `left_out`.
     fn set_defines(&mut self, entries: Vec<String>, left_out: Vec<String>) {
-        let mut dropped = Vec::new();
+        let (mut dropped, mut own) = (Vec::new(), Vec::new());
         for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
             let define = definition(entry);
             match define.filter(|define| is_compile_flag_usable(&format!("-D{define}"))) {
+                Some(define) if is_compilers_own_macro(defined_macro(&define)) => {
+                    own.push(defined_macro(&define).to_owned());
+                }
                 Some(define) => self.defines.push(define),
                 None => dropped.push(entry),
             }
+        }
+        if !own.is_empty() {
+            self.note(&format!(
+                "left to the compiler, which defines them by itself: {}",
+                listed(own.iter().map(String::as_str))
+            ));
         }
         dropped.extend(&left_out);
         if !dropped.is_empty() {
@@ -265,12 +275,10 @@ impl Properties {
                 missing.push(entry);
                 continue;
             }
-            dirs.retain(|dir| !is_compilers_own(dir));
+            dirs.retain(|dir| !is_compilers_own(dir) && (recursive || !system.contains(dir)));
             for dir in dirs {
-                if !recursive {
-                    if !system.contains(&dir) {
-                        push_new(&mut self.include_dirs, dir);
-                    }
+                if !recursive && !holds_c_library(&dir) {
+                    push_new(&mut self.include_dirs, dir);
                 } else if tree.root().starts_with(&dir) && tree.root() != dir {
                     self.note(&format!(
                         "{entry} holds more than the scanned tree; only the tree is searched"
@@ -308,6 +316,21 @@ fn other_sdk(host: &Host, wanted: &str) -> Option<String> {
     let bare = |version: &str| version.trim_end_matches('\\').to_owned();
     let used = bare(&(host.env)("WindowsSDKVersion")?);
     (used != bare(wanted)).then_some(used)
+}
+
+/// Whether `dir` holds the headers of a C library. A harness is linked with that
+/// of the system, whose headers go first; what only the other one has is
+/// searched for, as in a directory that ends in `/**`.
+fn holds_c_library(dir: &Path) -> bool {
+    let headers = ["stdio.h", "stdlib.h", "string.h"];
+    headers.iter().all(|header| dir.join(header).is_file())
+}
+
+/// Whether the macro `name` tells one compiler from another, or what its types
+/// are, and so is the compiler's own to define. The `__has_include` family is in
+/// no list of its macros.
+fn is_compilers_own_macro(name: &str) -> bool {
+    name.starts_with("__has_") || (name.starts_with("__") && is_defined_by_compiler(name))
 }
 
 /// Cut `list` to its first `limit` items. Returns what there is to say of it
@@ -675,6 +698,31 @@ mod tests {
             let named = notes.iter().filter(|note| note.ends_with(entry)).count();
             assert_eq!(named, usize::from(define.is_none()), "{entry}: {notes:?}");
         }
+    }
+
+    /// Tools for microcontrollers write all macros of their compiler into the
+    /// settings. Those that the compiler of a harness defines too have another
+    /// value there, and `size_t` or the headers of the system hang on it.
+    #[test]
+    fn what_the_compiler_defines_by_itself_is_left_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = json!({"C_Cpp.default.defines": [
+            "__SIZE_TYPE__=unsigned int", "__has_include(STR)=__has_include__(STR)", "F_CPU=16000000L",
+            "__cplusplus=201103L", "__KERNEL__", "__SAM3X8E__", "_GNU_SOURCE", "__INT_MAX__ 32767",
+        ]});
+        let (properties, notes) = read(temp.path(), Platform::Linux, None, settings, None);
+        assert_eq!(
+            properties.unwrap().defines,
+            [
+                "F_CPU=16000000L",
+                "__KERNEL__",
+                "__SAM3X8E__",
+                "_GNU_SOURCE"
+            ]
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let named = "__SIZE_TYPE__, __has_include, __cplusplus, __INT_MAX__";
+        assert!(notes[0].ends_with(named), "{notes:?}");
     }
 
     /// The editor writes a `cppStandard` into every new configuration, and the

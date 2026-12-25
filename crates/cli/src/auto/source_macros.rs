@@ -103,6 +103,14 @@ pub(super) fn compiler_identity() -> String {
     format!("{}|{}|{}", compilers.cc, compilers.cxx, of_run.join("|"))
 }
 
+/// Whether the compiler of a harness defines the macro `name` by itself, in C
+/// or in C++.
+pub(super) fn is_defined_by_compiler(name: &str) -> bool {
+    let answers = [false, true].map(|is_cpp| predefined(is_cpp, &[]));
+    let mut names = answers.iter().flat_map(|macros| macros.iter());
+    names.any(|(own, _)| own == name)
+}
+
 /// The macros the compiler of a harness defines by itself with the `options` of
 /// a source.
 fn predefined(is_cpp: bool, options: &[String]) -> Predefined {

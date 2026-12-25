@@ -1699,6 +1699,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/settings_fallback.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/shim_path.rs",
       "license": "Apache-2.0"
     },

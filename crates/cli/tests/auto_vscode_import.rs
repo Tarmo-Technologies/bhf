@@ -252,6 +252,47 @@ fn a_cpp_library_is_built_with_the_settings_of_an_older_standard() {
     assert!(make.status.success(), "{log}");
 }
 
+/// The settings of a compiler that has keywords of its own, which are nothing
+/// but in the way of any other: no target is lost that builds without them. The
+/// report of one that builds neither way is that of the build with them.
+#[test]
+fn settings_that_break_a_build_cost_no_target() {
+    if !have_toolchain() {
+        eprintln!("skipping: clang/make not on PATH");
+        return;
+    }
+    let workspace = Workspace::empty();
+    let settings = r#"{"C_Cpp.default.defines": ["data=", "code="]}"#;
+    workspace.write(".vscode/settings.json", settings);
+    let function = |name: &str| {
+        format!(
+            "int {name}(const unsigned char *data, unsigned long size) {{\n\
+             \x20   return size > 1 ? data[1] : 0;\n}}\n"
+        )
+    };
+    let frame = [function("read_frame"), function("read_tail")].concat();
+    workspace.write("src/frame.c", &frame);
+    let broken = format!("#error \"never\"\n{}", function("read_never"));
+    workspace.write("src/broken.c", &broken);
+    let output = workspace.auto(&["--jobs", "1", "--per-target-time", "2"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = std::fs::read(workspace.work().join("auto/run.json")).expect("run.json");
+    let run: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(run["summary"]["built_and_fuzzed"], 2, "{stderr}");
+    assert_eq!(run["summary"]["failed_build"], 1, "{stderr}");
+    let note = "src/frame.c is built without the settings of VS Code";
+    assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+    assert!(!stderr.contains("src/broken.c is built"), "{stderr}");
+    for target in run["targets"].as_array().unwrap() {
+        let harness = target["harness_id"].as_str().unwrap();
+        let harness = workspace.work().join("harnesses").join(harness);
+        let makefile = std::fs::read_to_string(harness.join("Makefile")).unwrap();
+        let has_settings = variable(&makefile, "COMPILE_DB_FLAGS").contains("-Ddata=");
+        let is_broken = target["outcome"]["outcome"] == "failed_build";
+        assert_eq!(has_settings, is_broken, "{target}\n{makefile}");
+    }
+}
+
 /// The same library, described by the task that compiles it and nothing else.
 /// The task names the sources of two directories, takes a macro and an include
 /// directory from a response file, and on Windows starts `cl`.

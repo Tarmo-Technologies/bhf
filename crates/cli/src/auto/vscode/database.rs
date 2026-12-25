@@ -387,6 +387,39 @@ mod tests {
         );
     }
 
+    /// Settings for a microcontroller name the C library of its compiler. A
+    /// harness is linked with the one of this system, so its headers go first,
+    /// and the other library gives those that only it has.
+    #[test]
+    fn another_c_library_does_not_hide_the_one_of_the_system() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            ".vscode/c_cpp_properties.json",
+            r#"{"configurations": [{
+                "name": "Linux",
+                "includePath": ["${workspaceFolder}/inc", "${workspaceFolder}/sdk/avr/include"]
+            }]}"#,
+        );
+        write(root, "inc/stdio.h", "");
+        for header in ["stdio.h", "stdlib.h", "string.h", "avr/io.h"] {
+            write(root, &format!("sdk/avr/include/{header}"), "");
+        }
+        write(root, "src/a.c", "#include <avr/io.h>\n");
+        write(root, "src/b.c", "");
+        let import = import_on(Platform::Linux, root);
+        let flags = |file| arguments(root, &import, file);
+        assert_eq!(
+            flags("src/a.c").as_deref(),
+            Some("clang -IROOT/inc -idirafter ROOT/sdk/avr/include -c ROOT/src/a.c")
+        );
+        assert_eq!(
+            flags("src/b.c").as_deref(),
+            Some("clang -IROOT/inc -c ROOT/src/b.c")
+        );
+    }
+
     /// The settings hold for headers too. One that a source includes itself is
     /// built with the entry of the source.
     #[test]
