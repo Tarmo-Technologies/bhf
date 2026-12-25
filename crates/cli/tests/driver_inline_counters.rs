@@ -9,6 +9,7 @@
 
 #![cfg(any(unix, windows))]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1406,6 +1407,115 @@ fn the_hooks_are_called_for_the_inputs_that_are_recorded() {
     assert!(looped.run(b"inputs"));
     assert!(looped.run(b"inputs"));
     assert_eq!(calls(), "22");
+}
+
+/// How many pairs each site has in the ring.
+fn pairs_by_site(pairs: &[Pair]) -> HashMap<u32, usize> {
+    let mut by_site = HashMap::new();
+    for pair in pairs {
+        *by_site.entry(pair.site).or_default() += 1;
+    }
+    by_site
+}
+
+/// A comparison records its first eight pairs, whatever others the program
+/// makes: one of a large program's is not left out for those of another.
+#[test]
+fn each_comparison_of_a_large_program_records_its_first_pairs() {
+    if !have("clang") {
+        return;
+    }
+    const COMPARISONS: u32 = 1500;
+    let compares: String = (0..COMPARISONS)
+        .map(|n| format!("if (word * {}u == other + {n}u) sink++;\n", 2 * n + 3))
+        .collect();
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        &format!(
+            "#include <string.h>\nstatic volatile int sink;\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             uint32_t word, other; if (size < 8) return 0;\n\
+             memcpy(&word, data, 4); memcpy(&other, data + 4, 4);\n\
+             for (int i = 0; i < 20; i++, word += 0x01010101u) {{\n{compares}}}\n\
+             return 0; }}\n"
+        ),
+    );
+    let mut command = harness.command();
+    command.env("BHF_CMP_SHM", harness.map("ring"));
+    let mut looped = Loop::start(command);
+    for _ in 0..2 {
+        harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(looped.run(b"somebody"));
+        let by_site = pairs_by_site(&ring(&harness.read("ring")));
+        assert!(by_site.values().all(|pairs| *pairs <= 8), "{by_site:?}");
+        let whole = by_site.values().filter(|pairs| **pairs == 8).count();
+        // Two that share a place in the driver's count share their eight.
+        assert!(whole > COMPARISONS as usize * 97 / 100, "{whole}");
+    }
+}
+
+/// A switch is a comparison with each of its labels, all of them recorded and
+/// learnt, however often a loop comes to it, and so is one after it.
+#[test]
+fn a_switch_records_each_of_its_labels() {
+    if !have("clang") {
+        return;
+    }
+    let labels = |first: u32| (0..12).map(move |n| first + n * 0x0101_0101);
+    let cases = |first: u32| -> String {
+        labels(first)
+            .map(|label| format!("case {label}u: on({label}u); break;\n"))
+            .collect()
+    };
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        &format!(
+            "#include <string.h>\nstatic volatile uint32_t sink;\n\
+             __attribute__((noinline)) static void on(uint32_t label) {{ sink += label; }}\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             uint32_t word;\n\
+             for (size_t i = 0; i + 4 <= size; i += 4) {{\n\
+             memcpy(&word, data + i, 4);\n\
+             switch (word) {{\n{}default: break;\n}}\n}}\n\
+             for (size_t i = 0; i + 4 <= size; i += 4) {{\n\
+             memcpy(&word, data + i, 4);\n\
+             switch (word) {{\n{}default: break;\n}}\n}}\n\
+             return 0; }}\n",
+            cases(0x1122_3344),
+            cases(0x2143_6587),
+        ),
+    );
+    let mut command = harness.command();
+    command
+        .env("BHF_CMP_SHM", harness.map("ring"))
+        .env("BHF_VP_SHM", harness.map("tokens"));
+    let mut looped = Loop::start(command);
+    // Each label once, which is equal and no pair, among many other values.
+    let words: Vec<u8> = labels(0x1122_3344)
+        .chain(labels(0x2143_6587))
+        .chain((0..400).map(|n| 0x6000_0000 + n))
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for _ in 0..2 {
+        harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(looped.run(&words));
+        let pairs = ring(&harness.read("ring"));
+        for label in labels(0x1122_3344).chain(labels(0x2143_6587)) {
+            let of_label = pairs
+                .iter()
+                .filter(|pair| pair.b == label.to_le_bytes() && pair.flags == 1 | 4)
+                .count();
+            assert_eq!(of_label, 8, "{label:#x}");
+        }
+    }
+    let learnt = tokens(&harness.read("tokens"));
+    for label in labels(0x1122_3344).chain(labels(0x2143_6587)) {
+        for token in [label.to_le_bytes(), label.to_be_bytes()] {
+            assert!(learnt.contains(&token.to_vec()), "{token:02x?}");
+        }
+    }
 }
 
 /// A constant is a token once, however often it is compared with among how many

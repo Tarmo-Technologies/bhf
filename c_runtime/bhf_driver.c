@@ -1035,6 +1035,7 @@ BHF_NOCOV static void bhf_cmpp_buf(const unsigned char *s1, const unsigned char 
 #define BHF_CMP_OPMAX 32u
 #define BHF_CMP_PER_SITE 8u
 #define BHF_CMP_SEEN 4096u
+#define BHF_CMP_SITES 65536u
 #define BHF_CMP_IS_INT 1u
 #define BHF_CMP_CONST_A 2u
 #define BHF_CMP_CONST_B 4u
@@ -1042,7 +1043,7 @@ BHF_NOCOV static void bhf_cmpp_buf(const unsigned char *s1, const unsigned char 
 #define BHF_CMP_ADDRESS(v) ((v) >> 40 && !((v) >> 48))
 static unsigned char *bhf_cmp_map = 0;
 static uint32_t bhf_cmp_seen[BHF_CMP_SEEN];
-static unsigned char bhf_cmp_site_pairs[BHF_CMP_SEEN];
+static unsigned char bhf_cmp_site_pairs[BHF_CMP_SITES];
 BHF_NOCOV static void bhf_cmp_open(void) {
     const char *p;
     if (bhf_cmp_map) return;
@@ -1064,6 +1065,11 @@ BHF_NOCOV static void bhf_cmp_begin(void) {
     memset(bhf_cmp_site_pairs, 0, sizeof bhf_cmp_site_pairs);
     BHF_MEMCPY(bhf_cmp_map + 4, &used, 4);
 }
+/* A comparison's site, by the address after the call of its hook, and how many
+ * pairs a site has recorded for this input. */
+#define BHF_CMP_SITE(pc) ((uint32_t)((uintptr_t)(pc) - (uintptr_t)&bhf_cmp_open))
+#define BHF_CMP_PAIRS(site) (&bhf_cmp_site_pairs[(site) * 2654435761u >> 16])
+#define BHF_CMP_FULL(pc) (*BHF_CMP_PAIRS(BHF_CMP_SITE(pc)) >= BHF_CMP_PER_SITE)
 BHF_NOCOV static void bhf_cmp_push(uint32_t site, unsigned flags, const unsigned char *a,
                                    unsigned la, const unsigned char *b, unsigned lb) {
     unsigned char *m = bhf_cmp_map, *r;
@@ -1079,7 +1085,7 @@ BHF_NOCOV static void bhf_cmp_push(uint32_t site, unsigned flags, const unsigned
     if (h == 0) h = 1;
     if (bhf_cmp_seen[h % BHF_CMP_SEEN] == h) return;
     if (site) {
-        unsigned char *pairs = &bhf_cmp_site_pairs[(site * 2654435761u >> 12) % BHF_CMP_SEEN];
+        unsigned char *pairs = BHF_CMP_PAIRS(site);
         if (*pairs >= BHF_CMP_PER_SITE) return;
         ++*pairs;
     }
@@ -1102,8 +1108,9 @@ BHF_NOCOV static void bhf_cmp_push(uint32_t site, unsigned flags, const unsigned
 BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width, unsigned flags,
                                   const void *pc) {
     unsigned char ab[8], bb[8];
-    uint32_t site = (uint32_t)((uintptr_t)pc - (uintptr_t)&bhf_cmp_open);
+    const uint32_t site = BHF_CMP_SITE(pc);
     unsigned i;
+    if (BHF_CMP_FULL(pc)) return;
     /* Equal operands are solved. A zero is found all over an input, so a
      * comparison with one is recorded only for a value of more than one byte,
      * which no small edit makes from it. */
@@ -1223,6 +1230,14 @@ BHF_NOCOV static void bhf_vp_constant(uint64_t value, unsigned width) {
     for (i = 0; i < len; i++) big[i] = little[len - 1 - i];
     bhf_vp_add(big, len);
 }
+/* Whether the constant, or the table of them, that the comparison at `pc` always
+ * has was noted: what is in the log stays there. */
+#define BHF_VP_PLACES 4096u
+static uint64_t bhf_vp_noted[BHF_VP_PLACES];
+#define BHF_VP_PLACE(pc) (&bhf_vp_noted[(uint32_t)((uintptr_t)(pc) * 2654435761u) >> 20])
+#define BHF_VP_KEY(pc, constant) \
+    (((uint64_t)(uintptr_t)(pc) ^ ((uint64_t)(constant) * 0x9e3779b97f4a7c15ull)) | 1u)
+#define BHF_VP_NOTED(pc, constant) (*BHF_VP_PLACE(pc) == BHF_VP_KEY(pc, constant))
 
 /* Set what the hooks record for the next input. The token log and the
  * JSONL log learn what the target compares with, and an input that reaches no
@@ -1614,12 +1629,23 @@ BHF_COLD BHF_NOCOV static void bhf_cmp_record(unsigned kind, uint64_t a, uint64_
     if (on & BHF_CMP_ON_RING) bhf_cmp_int(a, b, width, flags, pc);
     if (on & BHF_CMP_ON_PROGRESS) bhf_cmpp_int(a, b, width, pc);
     if (flags & BHF_EV_CONST_A) {
-        if (on & BHF_CMP_ON_TOKENS) bhf_vp_constant(a, width);
+        if ((on & BHF_CMP_ON_TOKENS) && !BHF_VP_NOTED(pc, a)) {
+            bhf_vp_constant(a, width);
+            *BHF_VP_PLACE(pc) = BHF_VP_KEY(pc, a);
+        }
         if ((on & BHF_CMP_ON_LOG) && width > 1) bhf_cmplog_int(pc, a, width);
     }
 }
+/* Whether the comparison at `pc` has something to record: one in a loop comes
+ * here again and again after its site has all the pairs it may have for this
+ * input. */
+#define BHF_CMP_WANTED(pc, has_constant, constant) \
+    (BHF_RARE(bhf_cmp_on) \
+     && ((bhf_cmp_on & ~(BHF_CMP_ON_RING | BHF_CMP_ON_TOKENS)) || !BHF_CMP_FULL(pc) \
+         || ((bhf_cmp_on & BHF_CMP_ON_TOKENS) && (has_constant) && !BHF_VP_NOTED(pc, constant))))
 #define BHF_CMP_HOOK(kind, a, b, width, flags) do { \
-    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record((kind), (a), (b), (width), (flags), BHF_RA); \
+    if (BHF_CMP_WANTED(BHF_RA, (flags) & BHF_EV_CONST_A, a)) \
+        bhf_cmp_record((kind), (a), (b), (width), (flags), BHF_RA); \
 } while (0)
 BHF_NOCOV void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 1, 0); }
 BHF_NOCOV void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 2, 0); }
@@ -1650,22 +1676,29 @@ BHF_NOCOV void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { BHF_CM
 BHF_COLD BHF_NOCOV static void bhf_cmp_record_switch(uint64_t val, const uint64_t *cases,
                                                      const void *pc) {
     uint64_t n = cases[0], i;
-    unsigned len = (unsigned)(cases[1] / 8), on = bhf_cmp_on;
+    unsigned len = (unsigned)(cases[1] / 8), on = bhf_cmp_on, full = 1;
     if (len < 1) len = 1;
     if (len > 8) len = 8;
-    if (on & BHF_CMP_ON_TOKENS)
+    if ((on & BHF_CMP_ON_TOKENS) && !BHF_VP_NOTED(pc, (uintptr_t)cases)) {
         for (i = 0; i < n; i++) bhf_vp_constant(cases[2 + i], len);
+        *BHF_VP_PLACE(pc) = BHF_VP_KEY(pc, (uintptr_t)cases);
+    }
     for (i = 0; i < n && i < 64; i++) {
         uint64_t label = cases[2 + i];
         if (on & BHF_CMP_ON_EVIDENCE)
             bhf_ev_int(BHF_EV_SWITCH, val, label, len, BHF_EV_CONST_B, pc);
         /* Each label is a comparison of its own. */
-        if (on & BHF_CMP_ON_RING)
-            bhf_cmp_int(val, label, len, BHF_EV_CONST_B, (const char *)pc + ((i + 1) << 20));
+        if (on & BHF_CMP_ON_RING) {
+            const char *const site = (const char *)pc + ((i + 1) << 20);
+            bhf_cmp_int(val, label, len, BHF_EV_CONST_B, site);
+            full &= BHF_CMP_FULL(site);
+        }
     }
+    if ((on & BHF_CMP_ON_RING) && full) *BHF_CMP_PAIRS(BHF_CMP_SITE(pc)) = BHF_CMP_PER_SITE;
 }
 BHF_NOCOV void __sanitizer_cov_trace_switch(uint64_t val, void *cases) {
-    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_switch(val, (const uint64_t *)cases, BHF_RA);
+    if (BHF_CMP_WANTED(BHF_RA, 1, (uintptr_t)cases))
+        bhf_cmp_record_switch(val, (const uint64_t *)cases, BHF_RA);
 }
 /* Division hooks (`trace-div`): a divisor the input controls is compared with
  * zero, which is what makes a division-by-zero reachable. */
