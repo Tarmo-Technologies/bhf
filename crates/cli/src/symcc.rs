@@ -809,6 +809,7 @@ const DRIVER_CHANNELS: &[&str] = &[
     "BHF_COV_CNT_SHM",
     "BHF_COV_MAP_BYTES",
     "BHF_COV_EXTENT_SHM",
+    "BHF_COV_SEEN_SHM",
     "BHF_CMP_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_VP_SHM",

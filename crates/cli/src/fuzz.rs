@@ -1763,6 +1763,8 @@ struct PreparedFuzzRun {
     _local_count_map: Option<shared_map::SharedMapFile>,
     /// Keeps the driver's edge-count word ([`COV_EXTENT_ENV`]) alive for the run.
     _local_extent_map: Option<shared_map::SharedMapFile>,
+    /// Keeps what the run has seen ([`COV_SEEN_ENV`]) for the driver to read.
+    _local_seen_map: Option<shared_map::SharedMapFile>,
     cmplog_log: Option<PathBuf>,
     grammar_file: Option<PathBuf>,
     frame_file: Option<PathBuf>,
@@ -4695,13 +4697,16 @@ fn prepare_with_runner(
     // directory), as `coverage_extent.shm`, a name the runtime oracles know
     // for bhf's own. It starts at zero, so a count an earlier pass's harness
     // left is not taken for this one's.
-    let caller_coverage_map = extra_env
-        .iter()
-        .find(|(key, _)| key == "BHF_COV_SHM")
-        .map(|(_, path)| PathBuf::from(path));
-    let wants_extent = builtin_framed
-        && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV)
-        && !is_interpreter_launcher(&harness_path);
+    let numbers_edges = builtin_framed && !is_interpreter_launcher(&harness_path);
+    let beside_callers_map = if local_coverage_map.is_some() {
+        None
+    } else {
+        extra_env
+            .iter()
+            .find(|(key, _)| key == "BHF_COV_SHM")
+            .and_then(|(_, path)| Path::new(path).parent().map(Path::to_path_buf))
+    };
+    let wants_extent = numbers_edges && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV);
     let local_extent_map = if !wants_extent {
         None
     } else if local_coverage_map.is_some() {
@@ -4709,17 +4714,35 @@ fn prepare_with_runner(
         extra_env.push((COV_EXTENT_ENV.to_owned(), value));
         Some(path)
     } else {
-        let beside = caller_coverage_map
-            .as_deref()
-            .and_then(Path::parent)
-            .map(|dir| dir.join(COV_EXTENT_FILE));
-        if let Some(path) = beside {
+        if let Some(path) = beside_callers_map
+            .as_ref()
+            .map(|dir| dir.join(COV_EXTENT_FILE))
+        {
             // Without the word the maps are read whole, as before.
             if fs::write(&path, [0u8; COV_EXTENT_BYTES]).is_ok() {
                 extra_env.push((COV_EXTENT_ENV.to_owned(), path.display().to_string()));
             }
         }
         None
+    };
+
+    // What the run has seen, for a driver that then tells an input that shows
+    // nothing new. It is where the word above is, and of this run alone: it
+    // begins with nothing and goes when the run does.
+    let wants_seen = numbers_edges && !extra_env.iter().any(|(key, _)| key == COV_SEEN_ENV);
+    let local_seen_map = if !wants_seen {
+        None
+    } else {
+        let bytes = COV_SEEN_CLASSES + map_bytes;
+        let made = match beside_callers_map {
+            None => Some(arm_shared_map(&work_dir, bytes)?),
+            // Without it the maps are read after every input, as before.
+            Some(dir) => shared_map::SharedMapFile::create_at(dir.join(COV_SEEN_FILE), bytes).ok(),
+        };
+        made.map(|(file, path)| {
+            extra_env.push((COV_SEEN_ENV.to_owned(), path));
+            file
+        })
     };
 
     // #220 stack depth: the driver records each exec's deepest stack, and a
@@ -4852,6 +4875,7 @@ fn prepare_with_runner(
         _local_stack_map: local_stack_map,
         _local_count_map: local_count_map,
         _local_extent_map: local_extent_map,
+        _local_seen_map: local_seen_map,
         cmplog_log: args.cmplog_log,
         grammar_file: args.grammar_file,
         frame_file: args.frame_file,
@@ -5237,6 +5261,21 @@ const COV_EXTENT_NO_COUNTS: u32 = 1;
 /// The word's file beside an edge map the caller of `bhf fuzz` named.
 const COV_EXTENT_FILE: &str = "coverage_extent.shm";
 
+/// The variable naming the file in which the driver finds what the engine has
+/// seen (`bhf_seen_open` in `c_runtime/bhf_driver.c`, which has the layout): the
+/// driver leaves the maps as they are for an input that shows nothing new, and
+/// says so in the first word ([`CoverageTracker::nothing_written`]). A harness
+/// that does not know the variable leaves the word zero.
+const COV_SEEN_ENV: &str = "BHF_COV_SEEN_SHM";
+/// The file beside an edge map the caller of `bhf fuzz` named.
+const COV_SEEN_FILE: &str = "coverage_seen.shm";
+/// Where in it the classes of hit counts begin, a byte for each edge.
+const COV_SEEN_CLASSES: usize = 4096;
+#[cfg(test)]
+const COV_SEEN_WRITTEN: u32 = 1;
+#[cfg(any(unix, windows))]
+const COV_SEEN_NOTHING_NEW: u32 = 2;
+
 /// How many executions pass between two looks at the part of the maps the
 /// loop does not read ([`CoverageTracker::rescan_bound`]).
 #[cfg(any(unix, windows))]
@@ -5312,6 +5351,9 @@ struct CoverageTracker {
     cnt_map: *mut u8,
     cnt_len: usize,
     virgin_buckets: Vec<u8>,
+    /// Where they are instead for a harness that reads them too
+    /// ([`COV_SEEN_ENV`]); null for one that does not.
+    seen_map: *mut u8,
     /// #421 laf-intel comparison-progress: a THIRD parallel channel. `cmpp_map` is
     /// the driver's per-exec map of MAX leading-byte-match per hashed compare site
     /// (`BHF_CMP_PROGRESS_SHM`); null when that env is unset (flag off, or the
@@ -5397,7 +5439,12 @@ impl CoverageTracker {
                 cnt_len = bytes;
             }
         }
-        let virgin_buckets = vec![0u8; cnt_len];
+        let seen_map = extra_env
+            .iter()
+            .find(|(k, _)| k == COV_SEEN_ENV && cnt_len > 0)
+            .and_then(|(_, path)| map_shared_file(path, COV_SEEN_CLASSES + cnt_len))
+            .unwrap_or(std::ptr::null_mut());
+        let virgin_buckets = vec![0u8; if seen_map.is_null() { cnt_len } else { 0 }];
         // #421: optionally map the driver's per-exec comparison-progress map (a
         // third parallel channel). Absent (null) when BHF_CMP_PROGRESS_SHM is
         // unset — the flag is off, or a harness without the #421 runtime — leaving
@@ -5448,6 +5495,7 @@ impl CoverageTracker {
             cnt_map,
             cnt_len,
             virgin_buckets,
+            seen_map,
             cmpp_map,
             cmpp_len,
             virgin_progress,
@@ -5457,15 +5505,65 @@ impl CoverageTracker {
         // Start from whatever coverage already exists (so a later pass only counts
         // edges beyond the earlier passes' accumulated bitmap as "new").
         tracker.input_increased_coverage();
+        tracker.say_how_deep_is_new();
         Some(tracker)
     }
 
     /// Clear what a run records of itself alone (its hit counts, its
     /// comparisons' progress, its stack depth), before one.
     fn begin_run(&self) {
-        self.zero_counts();
+        self.begin_run_for(false);
+    }
+
+    /// The same, before a run whose hit counts are wanted, or not, when they show
+    /// nothing new.
+    fn begin_run_for(&self, counts: bool) {
+        if !self.nothing_written() {
+            self.zero_counts();
+        }
+        if !self.seen_map.is_null() {
+            let counts = counts || self.bound_given_up;
+            // SAFETY: `self.seen_map` is our writable mapping of more than a page.
+            unsafe {
+                let words = self.seen_map as *mut u32;
+                std::ptr::write_volatile(words, 0);
+                std::ptr::write_volatile(words.add(1), u32::from(counts));
+            }
+        }
         self.zero_progress();
         self.zero_stack();
+    }
+
+    /// Whether the driver saw that the run since [`Self::begin_run`] showed no
+    /// edge and no class of hit counts that is not known
+    /// ([`Self::virgin_buckets`]), and left the maps as they were. Not known once
+    /// something else writes them too.
+    fn nothing_written(&self) -> bool {
+        if self.seen_map.is_null() || self.bound_given_up {
+            return false;
+        }
+        // SAFETY: `self.seen_map` is a valid mapping of more than a page.
+        let word = unsafe { std::ptr::read_volatile(self.seen_map as *const u32) };
+        word == COV_SEEN_NOTHING_NEW
+    }
+
+    /// Tell the driver from which depth on a stack is deeper than any before.
+    fn say_how_deep_is_new(&self) {
+        if self.seen_map.is_null() {
+            return;
+        }
+        // The least depth of a later bucket. They only grow with the depth.
+        let (mut within, mut beyond) = (0u64, 1u64 << 40);
+        while beyond - within > 1 {
+            let depth = within + (beyond - within) / 2;
+            if stack_depth_bucket(depth) > self.deepest {
+                beyond = depth;
+            } else {
+                within = depth;
+            }
+        }
+        // SAFETY: as in `begin_run_for`; the mapping is page-aligned.
+        unsafe { std::ptr::write_volatile((self.seen_map as *mut u64).add(1), beyond) };
     }
 
     /// What the run since [`Self::begin_run`] showed that none before it did,
@@ -5475,9 +5573,14 @@ impl CoverageTracker {
     fn credit_run(&mut self) -> CoverageNovelty {
         self.rescan_bound();
         self.news = CoverageNews::default();
+        let (mut new_edges, mut new_buckets) = (0, 0);
+        if !self.nothing_written() {
+            new_edges = self.input_increased_coverage();
+            new_buckets = self.input_grew_buckets();
+        }
         CoverageNovelty {
-            new_edges: self.input_increased_coverage(),
-            new_buckets: self.input_grew_buckets(),
+            new_edges,
+            new_buckets,
             comparison_advances: self.input_advanced_comparisons(),
             deeper_stack: self.input_deepened_stack(),
         }
@@ -5498,6 +5601,9 @@ impl CoverageTracker {
     /// would not be if the edge were known.
     fn discard_run(&mut self) {
         self.rescan_bound();
+        if self.nothing_written() {
+            return;
+        }
         for edge in self.edges_not_credited() {
             // SAFETY: the edge was read from the mapping, which is writable,
             // and no run is under way.
@@ -5605,7 +5711,7 @@ impl CoverageTracker {
     /// after [`Self::edges_of_run`]: its re-runs tell what of the news it
     /// shows every time.
     fn begin_rerun(&mut self) {
-        self.begin_run();
+        self.begin_run_for(true);
         self.emptied = !self.counted;
         if self.emptied {
             // SAFETY: `self.map` is our writable mapping, `self.bound` within it.
@@ -5791,10 +5897,19 @@ impl CoverageTracker {
         let counts = unsafe {
             std::slice::from_raw_parts(self.cnt_map as *const u64, self.bound.min(self.cnt_len) / 8)
         };
+        let seen = if self.seen_map.is_null() {
+            &mut self.virgin_buckets
+        } else {
+            // SAFETY: the mapping has `cnt_len` bytes from there on, the driver
+            // reads them while it runs an input, and none is running.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.seen_map.add(COV_SEEN_CLASSES), self.cnt_len)
+            }
+        };
         // count 0 == edge not hit this exec; only bucket edges actually run.
         fold_new_classes(
             counts,
-            &mut self.virgin_buckets,
+            seen,
             |count| BUCKET_BITS[usize::from(count)],
             &mut self.news.buckets,
         )
@@ -5817,7 +5932,10 @@ impl CoverageTracker {
     fn input_deepened_stack(&mut self) -> usize {
         let reached = self.stack_reached();
         self.news.deeper_stack = reached > self.deepest;
-        self.deepest = self.deepest.max(reached);
+        if self.news.deeper_stack {
+            self.deepest = reached;
+            self.say_how_deep_is_new();
+        }
         usize::from(self.news.deeper_stack)
     }
 
@@ -5880,6 +5998,7 @@ impl Drop for CoverageTracker {
         unmap_shared(self.map, self.len);
         unmap_shared(self.extent_map, COV_EXTENT_BYTES);
         unmap_shared(self.cnt_map, self.cnt_len);
+        unmap_shared(self.seen_map, COV_SEEN_CLASSES + self.cnt_len);
         unmap_shared(self.cmpp_map, self.cmpp_len);
         unmap_shared(self.stack_map, BHF_STACK_DEPTH_BYTES);
     }
@@ -14407,6 +14526,7 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
         "BHF_COV_CNT_SHM",
         COV_MAP_BYTES_ENV,
         COV_EXTENT_ENV,
+        COV_SEEN_ENV,
         "BHF_STACK_DEPTH_SHM",
         "BHF_CMP_PROGRESS_SHM",
         "BHF_CMP_SHM",
@@ -14827,6 +14947,7 @@ const DIFFERENTIAL_OWN_CHANNELS: &[&str] = &[
     "BHF_COV_SHM",
     "BHF_COV_CNT_SHM",
     COV_EXTENT_ENV,
+    COV_SEEN_ENV,
     "BHF_STACK_DEPTH_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_TARGET_ENTRY_SHM",
@@ -17356,7 +17477,8 @@ mod resolve_iterations_tests {
 mod coverage_tracker_tests {
     use super::{
         count_nonzero_bytes, count_to_bucket, fold_new_classes, stack_depth_bucket, unseen_bytes,
-        CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS,
+        CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS, COV_SEEN_CLASSES,
+        COV_SEEN_ENV, COV_SEEN_NOTHING_NEW, COV_SEEN_WRITTEN, COV_TAIL_CHECK_EVERY,
     };
     use std::io::{Seek, SeekFrom, Write};
     use std::path::PathBuf;
@@ -17445,6 +17567,144 @@ mod coverage_tracker_tests {
         let mut tracker = CoverageTracker::new(&uncounted.env).unwrap();
         run(&mut tracker, || uncounted.hit(&[(3, 1)]));
         assert_eq!(tracker.path_of_run(), None);
+    }
+
+    /// The maps of a harness whose driver sees for itself when an input shows
+    /// nothing new, and what it knows for that.
+    fn telling(tag: &str) -> Maps {
+        let maps = Maps::new(
+            tag,
+            &[
+                ("BHF_COV_SHM", "cov"),
+                ("BHF_COV_CNT_SHM", "counts"),
+                ("BHF_COV_EXTENT_SHM", "extent"),
+                ("BHF_STACK_DEPTH_SHM", "stack"),
+                (COV_SEEN_ENV, "seen"),
+            ],
+        );
+        std::fs::write(maps.path("extent"), [0u8; 8]).unwrap();
+        maps
+    }
+
+    impl Maps {
+        fn put(&self, file: &str, at: u64, bytes: &[u8]) {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.path(file))
+                .unwrap();
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(bytes).unwrap();
+        }
+
+        /// The driver's word on the run.
+        fn say(&self, word: u32) {
+            self.put("seen", 0, &word.to_ne_bytes());
+        }
+
+        /// The engine's: whether it wants the counts whatever they show, and from
+        /// which depth on a stack is news.
+        fn asked(&self) -> (u32, u64) {
+            let page = std::fs::read(self.path("seen")).unwrap();
+            (
+                u32::from_ne_bytes(page[4..8].try_into().unwrap()),
+                u64::from_ne_bytes(page[8..16].try_into().unwrap()),
+            )
+        }
+
+        fn classes(&self, edge: usize) -> u8 {
+            std::fs::read(self.path("seen")).unwrap()[COV_SEEN_CLASSES + edge]
+        }
+
+        fn count(&self, edge: usize) -> u8 {
+            std::fs::read(self.path("counts")).unwrap()[edge]
+        }
+    }
+
+    /// The driver holds each input's counters against what the engine has seen,
+    /// and the engine reads the maps, and clears them, after an input that shows
+    /// something new.
+    #[test]
+    fn the_maps_are_left_alone_after_a_run_that_showed_nothing_new() {
+        let maps = telling("cov-telling");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let written = |edges: &[(u64, u8)]| {
+            maps.hit(edges);
+            maps.say(COV_SEEN_WRITTEN);
+        };
+        assert_eq!(run(&mut tracker, || written(&[(3, 1), (700, 5)])), (2, 2));
+        assert_eq!((maps.classes(3), maps.classes(700)), (1, 8));
+        assert_eq!(maps.classes(4), 0);
+
+        // Nobody looks at what is there then, or clears it.
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 0, "the run before left something");
+        maps.put("counts", 700, &[200]);
+        maps.say(COV_SEEN_NOTHING_NEW);
+        let novelty = tracker.credit_run();
+        assert!(!novelty.made_progress(), "{novelty:?}");
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 200);
+        tracker.discard_run();
+
+        // A harness that says nothing has written, for all that is known.
+        maps.put("counts", 700, &[200]);
+        assert_eq!(tracker.credit_run().new_buckets, 1);
+        assert_eq!(maps.classes(700), 8 | 128);
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 0);
+
+        // What a crash reached is not seen, and stays news for the driver too.
+        written(&[(70, 1)]);
+        tracker.discard_run();
+        assert_eq!(maps.classes(70), 0);
+        assert_eq!(run(&mut tracker, || written(&[(70, 1)])), (1, 1));
+
+        // The counts of an input that is run again are wanted, new or not.
+        assert_eq!(maps.asked().0, 0);
+        assert!(tracker.edges_of_run().is_some());
+        tracker.begin_rerun();
+        assert_eq!(maps.asked().0, 1);
+        written(&[(70, 1)]);
+        assert_eq!(tracker.end_rerun().unwrap()[70], 1);
+        tracker.begin_run();
+        assert_eq!(maps.asked().0, 0);
+    }
+
+    /// A deeper stack is news as well, and the driver has to know from where on.
+    #[test]
+    fn the_driver_knows_how_deep_a_stack_is_new() {
+        let maps = telling("cov-telling-stack");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(maps.asked().1, 1, "any depth is");
+        for depth in [1u64, 2, 3, 5, 1000, 1024, 1_000_000] {
+            tracker.begin_run();
+            maps.put("stack", 0, &depth.to_ne_bytes());
+            maps.say(COV_SEEN_WRITTEN);
+            assert_eq!(tracker.credit_run().deeper_stack, 1, "{depth}");
+            let from = maps.asked().1;
+            assert_eq!(stack_depth_bucket(from - 1), stack_depth_bucket(depth));
+            assert!(stack_depth_bucket(from) > stack_depth_bucket(depth));
+        }
+    }
+
+    /// Something else writes the maps, so what the driver says of its own part of
+    /// them is not all there is.
+    #[test]
+    fn a_driver_that_is_not_the_only_one_to_write_is_not_asked() {
+        let maps = telling("cov-telling-foreign");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        maps.put("extent", 0, &100u32.to_ne_bytes());
+        let nothing = || maps.say(COV_SEEN_NOTHING_NEW);
+        assert_eq!(run(&mut tracker, nothing), (0, 0));
+        assert_eq!(maps.asked().0, 0);
+        // Past the 100 edges the driver has.
+        maps.hit(&[(9000, 1)]);
+        let new: usize = (0..COV_TAIL_CHECK_EVERY)
+            .map(|_| run(&mut tracker, nothing).0)
+            .sum();
+        assert_eq!(new, 1);
+        tracker.begin_run();
+        assert_eq!(maps.asked().0, 1, "all of the counts, from now on");
     }
 
     /// A crash is not kept in the corpus, so an edge it reached stays news for

@@ -796,6 +796,31 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
     }
     *bhf_cov_extent_map = bhf_cov_hashed ? 0xffffffffu : bhf_cov_next;
 }
+/* What the engine has seen, in a file named by BHF_COV_SEEN_SHM: a page with two
+ * words, then a byte for each byte of the hit-count map, with a bit for each
+ * class of counts that an input the engine kept, or another one that ran, had
+ * there (BHF_CLASSES). Nearly every input shows nothing that is not there. The
+ * driver can tell, for the counters it adds to the maps itself, and leaves such an
+ * input's out: the engine has nothing to read then, and nothing to clear.
+ *   word 0  BHF_SEEN_WRITTEN once there is something in the maps, or
+ *           BHF_SEEN_NOTHING_NEW after an input that added nothing to them; the
+ *           engine clears it before each
+ *   word 1  the engine's: not zero when it wants the counts of the next input
+ *           whatever they are
+ *   words 2 and 3, as one: the engine's, the depth in bytes from which on a stack
+ *           is deeper than any it has seen
+ * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs. */
+#define BHF_SEEN_CLASSES 4096u
+#define BHF_SEEN_WRITTEN 1u
+#define BHF_SEEN_NOTHING_NEW 2u
+#define BHF_SEEN_DEEPER_FROM() (((const volatile uint64_t *)bhf_seen)[1])
+static volatile uint32_t *bhf_seen = 0;
+BHF_NOCOV static void bhf_seen_open(void) {
+    if (bhf_seen) return;
+    const char *p = getenv("BHF_COV_SEEN_SHM");
+    if (!p || !*p) return;
+    bhf_seen = (volatile uint32_t *)bhf_map_shared(p, BHF_SEEN_CLASSES + bhf_cov_bytes());
+}
 /* Stack depth (#220): a FOURTH MAP_SHARED word named by BHF_STACK_DEPTH_SHM,
  * 8 bytes: the deepest this exec's stack reached, in bytes below the frame the
  * framed loop ran the input from. With clang's
@@ -1300,6 +1325,7 @@ BHF_NOCOV static void bhf_maps_open(void) {
     bhf_cov_open();
     bhf_cov_cnt_open();
     bhf_cov_extent_publish();
+    bhf_seen_open();
     bhf_stack_open();
     bhf_cmp_open();
     bhf_cmpp_open();
@@ -1328,6 +1354,7 @@ BHF_UNCHECKED static void bhf_c8_fold(const struct bhf_module *module, int clear
     unsigned char *p = module->counters, *stop = p + module->edges;
     const uint32_t mask = bhf_cov_mask;
     uint32_t edge = module->base + 1u;
+    if (bhf_seen) *bhf_seen = BHF_SEEN_WRITTEN;
     while (p < stop) {
         size_t left = (size_t)(stop - p);
         unsigned step = left < 8 ? (unsigned)left : 8u, i;
@@ -1365,9 +1392,12 @@ BHF_UNCHECKED static void bhf_c8_fold(const struct bhf_module *module, int clear
         edge += step;
     }
 }
+/* Whether there is a map to add the counters to: not in a run of one input, which
+ * is looked at for how it ends. */
+BHF_NOCOV static int bhf_cov_wanted(void) { return bhf_cov_map || bhf_cov_cnt_map; }
 BHF_NOCOV static void bhf_c8_flush(void) {
     unsigned i;
-    if (!bhf_counter_modules) return;
+    if (!bhf_counter_modules || !bhf_cov_wanted()) return;
     bhf_modules_check();
     for (i = 0; i < bhf_module_count; i++)
         if (bhf_modules[i].counters) bhf_c8_fold(&bhf_modules[i], 1);
@@ -1419,7 +1449,9 @@ BHF_NOCOV static void bhf_at_end(void) {
     /* By process: a vfork() child that ends writes to its parent's memory. */
     static volatile pid_t ended = 0;
     unsigned i;
-    if (!bhf_counter_modules || (bhf_framed && !bhf_input_running) || ended == bhf_pid()) return;
+    if (!bhf_counter_modules || !bhf_cov_wanted() || (bhf_framed && !bhf_input_running)
+        || ended == bhf_pid())
+        return;
     ended = bhf_pid();
     for (i = 0; i < bhf_module_count; i++) {
         const struct bhf_module *module = &bhf_modules[i];
@@ -2027,6 +2059,156 @@ BHF_PLAIN_FRAME BHF_COLD static void bhf_stack_wipe(void) {
 }
 #endif
 
+/* The class of a hit count, as one bit: 1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to
+ * 127, 128 and more. MUST be the engine's (BUCKET_BITS in crates/cli/src/fuzz.rs). */
+#define BHF_BLOCK 64u
+#define BHF_BLOCK_EMPTY 0
+#define BHF_BLOCK_KNOWN 1
+#define BHF_BLOCK_NEWS 2
+/* What the counters of BHF_BLOCK edges show beside the classes seen of them. */
+#if !defined(BHF_NO_VECTORS) && defined(__aarch64__) && defined(__ARM_NEON) \
+    && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#define BHF_VECTORS()  1
+#define BHF_VECTOR_CODE
+BHF_VECTOR_CODE BHF_UNCHECKED static inline int bhf_block_vectors(const unsigned char *counters,
+                                                                  const unsigned char *seen) {
+    static const uint8_t to_15[16] = {0, 1, 2, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16};
+    static const uint8_t from_16[16] = {0,   32,  64,  64,  64,  64,  64,  64,
+                                        128, 128, 128, 128, 128, 128, 128, 128};
+    const uint8x16_t low = vld1q_u8(to_15), high = vld1q_u8(from_16);
+    const uint8x16x4_t hits = vld1q_u8_x4(counters);
+    uint8x16_t any = vorrq_u8(vorrq_u8(hits.val[0], hits.val[1]),
+                              vorrq_u8(hits.val[2], hits.val[3]));
+    unsigned i;
+    if (!vmaxvq_u8(any)) return BHF_BLOCK_EMPTY;
+    any = vdupq_n_u8(0);
+    for (i = 0; i < 4; i++) {
+        /* An index past the table gives 0. */
+        uint8x16_t classes = vorrq_u8(vqtbl1q_u8(low, hits.val[i]),
+                                      vqtbl1q_u8(high, vshrq_n_u8(hits.val[i], 4)));
+        any = vorrq_u8(any, vbicq_u8(classes, vld1q_u8(seen + 16u * i)));
+    }
+    return vmaxvq_u8(any) ? BHF_BLOCK_NEWS : BHF_BLOCK_KNOWN;
+}
+#elif !defined(BHF_NO_VECTORS) && (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+#include <cpuid.h>
+#include <tmmintrin.h>
+BHF_NOCOV static int bhf_vectors(void) {
+    static int have = -1;
+    if (have < 0) {
+        unsigned a, b, c, d;
+        have = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) && (d & bit_SSE2);
+    }
+    return have;
+}
+#define BHF_VECTORS() bhf_vectors()
+#define BHF_VECTOR_CODE __attribute__((target("ssse3")))
+BHF_VECTOR_CODE BHF_UNCHECKED static inline int bhf_block_vectors(const unsigned char *counters,
+                                                                  const unsigned char *seen) {
+    const __m128i low = _mm_setr_epi8(0, 1, 2, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16);
+    const __m128i high = _mm_setr_epi8(0, 32, 64, 64, 64, 64, 64, 64, -128, -128, -128, -128, -128,
+                                       -128, -128, -128);
+    const __m128i zero = _mm_setzero_si128(), nibble = _mm_set1_epi8(15);
+    __m128i hits[4], any;
+    unsigned i;
+    for (i = 0; i < 4; i++) hits[i] = _mm_loadu_si128((const __m128i *)(counters + 16u * i));
+    any = _mm_or_si128(_mm_or_si128(hits[0], hits[1]), _mm_or_si128(hits[2], hits[3]));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xffff) return BHF_BLOCK_EMPTY;
+    any = zero;
+    for (i = 0; i < 4; i++) {
+        /* An index with the high bit gives 0, and a count of 16 or more has it
+         * once 0x70 is added. */
+        __m128i classes = _mm_or_si128(
+            _mm_shuffle_epi8(low, _mm_adds_epu8(hits[i], _mm_set1_epi8(0x70))),
+            _mm_shuffle_epi8(high, _mm_and_si128(_mm_srli_epi16(hits[i], 4), nibble)));
+        any = _mm_or_si128(
+            any, _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(seen + 16u * i)), classes));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xffff ? BHF_BLOCK_KNOWN
+                                                                  : BHF_BLOCK_NEWS;
+}
+#endif
+BHF_UNCHECKED static int bhf_block_plain(const unsigned char *counters, const unsigned char *seen) {
+    uint64_t words[BHF_BLOCK / 8];
+    unsigned i;
+    BHF_MEMCPY(words, counters, BHF_BLOCK);
+    if (!(words[0] | words[1] | words[2] | words[3] | words[4] | words[5] | words[6] | words[7]))
+        return BHF_BLOCK_EMPTY;
+    for (i = 0; i < BHF_BLOCK; i++) {
+        const unsigned hits = counters[i];
+        const unsigned classes = !hits        ? 0
+                                 : hits < 4   ? 1u << (hits - 1u)
+                                 : hits < 8   ? 8u
+                                 : hits < 16  ? 16u
+                                 : hits < 32  ? 32u
+                                 : hits < 128 ? 64u
+                                              : 128u;
+        if (classes & ~(unsigned)seen[i]) return BHF_BLOCK_NEWS;
+    }
+    return BHF_BLOCK_KNOWN;
+}
+/* The blocks of the input's counters that are not empty. */
+#define BHF_HIT_BLOCKS 4096u
+static unsigned char *bhf_hit_blocks[BHF_HIT_BLOCKS];
+static unsigned bhf_hit_block_count = 0;
+#define BHF_MODULE_NEWS(name, block)                                                              \
+    BHF_UNCHECKED static int name(const struct bhf_module *module, const unsigned char *seen) {   \
+        unsigned char *counters = module->counters;                                               \
+        size_t left = module->edges;                                                              \
+        for (; left >= BHF_BLOCK;                                                                 \
+             left -= BHF_BLOCK, counters += BHF_BLOCK, seen += BHF_BLOCK) {                       \
+            const int shows = block(counters, seen);                                              \
+            if (shows == BHF_BLOCK_EMPTY) continue;                                               \
+            if (shows == BHF_BLOCK_NEWS || bhf_hit_block_count == BHF_HIT_BLOCKS) return 1;       \
+            bhf_hit_blocks[bhf_hit_block_count++] = counters;                                     \
+        }                                                                                         \
+        if (left) {                                                                               \
+            unsigned char rest[2][BHF_BLOCK] = {{0}, {0}};                                        \
+            memcpy(rest[0], counters, left);                                                      \
+            memcpy(rest[1], seen, left);                                                          \
+            return block(rest[0], rest[1]) == BHF_BLOCK_NEWS;                                     \
+        }                                                                                         \
+        return 0;                                                                                 \
+    }
+BHF_MODULE_NEWS(bhf_module_news_plain, bhf_block_plain)
+#if defined(BHF_VECTORS)
+BHF_VECTOR_CODE BHF_MODULE_NEWS(bhf_module_news_vectors, bhf_block_vectors)
+#define BHF_MODULE_HAS_NEWS(module, seen) \
+    (BHF_VECTORS() ? bhf_module_news_vectors(module, seen) : bhf_module_news_plain(module, seen))
+#else
+#define BHF_MODULE_HAS_NEWS(module, seen) bhf_module_news_plain(module, seen)
+#endif
+/* Whether the engine need not see the counters of the input that just ran, which
+ * are cleared then. It does when there is other news than theirs, to know the edges
+ * of the input it keeps for them: a deeper stack, or, where that is measured, a
+ * comparison that got further. And it does when the input kept memory: which path
+ * that was is what decides whether it is looked into. */
+BHF_UNCHECKED static int bhf_c8_nothing_new(void) {
+    const unsigned char *seen = (const unsigned char *)bhf_seen + BHF_SEEN_CLASSES;
+    unsigned i;
+    if (!bhf_seen || !bhf_framed || bhf_seen[0] == BHF_SEEN_WRITTEN || bhf_seen[1]
+        || !bhf_counter_modules || bhf_counter_modules != bhf_module_count || bhf_cov_hashed
+        || bhf_cov_next > bhf_cov_mask || bhf_cmpp_map
+        || (bhf_stack_map && *bhf_stack_map >= BHF_SEEN_DEEPER_FROM())
+        || bhf_heap_answer() != BHF_RAN)
+        return 0;
+    bhf_modules_check();
+    bhf_hit_block_count = 0;
+    for (i = 0; i < bhf_module_count; i++) {
+        const struct bhf_module *module = &bhf_modules[i];
+        if (module->counters && BHF_MODULE_HAS_NEWS(module, seen + module->base + 1u)) return 0;
+    }
+    for (i = 0; i < bhf_hit_block_count; i++) memset(bhf_hit_blocks[i], 0, BHF_BLOCK);
+    for (i = 0; i < bhf_module_count; i++) {
+        const struct bhf_module *module = &bhf_modules[i];
+        const uint32_t rest = module->edges % BHF_BLOCK;
+        if (module->counters && rest) memset(module->counters + module->edges - rest, 0, rest);
+    }
+    bhf_seen[0] = BHF_SEEN_NOTHING_NEW;
+    return 1;
+}
+
 BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
     int rc;
     BHF_PUBLISH_INPUT(data, size);
@@ -2037,7 +2219,8 @@ BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
     bhf_input_running = 0;
     bhf_cmp_on &= BHF_CMP_ON_EVIDENCE;
     bhf_diff_end(rc);
-    bhf_c8_flush();
+    BHF_STACK_END();
+    if (!bhf_c8_nothing_new()) bhf_c8_flush();
 }
 #ifndef _WIN32
 #include <errno.h>
@@ -2062,7 +2245,6 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     if (!BHF_DESOCKET_ACTIVE()) {
         BHF_STACK_BEGIN();
         bhf_run_one_bytes(input, len);
-        BHF_STACK_END();
         return;
     }
     fflush(NULL);
@@ -2070,7 +2252,6 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     if (pid == 0) {
         BHF_STACK_BEGIN();
         bhf_run_one_bytes(input, len);
-        BHF_STACK_END();
         fflush(NULL);
         _exit(0);
     }
@@ -2092,7 +2273,6 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
 #define bhf_run_framed(input, len) do { \
     BHF_STACK_BEGIN(); \
     bhf_run_one_bytes((input), (len)); \
-    BHF_STACK_END(); \
 } while (0)
 #endif
 /* Returns -1, having run nothing, when `path` cannot be opened. */
@@ -2742,7 +2922,6 @@ BHF_NOCOV static int bhf_zygote_main(void) {
             bhf_heap_begin();
             BHF_STACK_BEGIN();
             bhf_run_one_bytes(input, request[0]);
-            BHF_STACK_END();
             bhf_leaks_ruled_out =
                 counts_heap && (request[3] & BHF_ZYGOTE_LEAK_GATE) && bhf_heap_balances();
             bhf_stack_wipe();

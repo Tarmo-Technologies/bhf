@@ -976,6 +976,7 @@ pub fn is_bhf_owned_resource(path: &str) -> bool {
         "/coverage.shm",
         "/coverage_cnt.shm",
         "/coverage_extent.shm",
+        "/coverage_seen.shm",
         "/vp.shm",
         "/cmp_progress.shm",
     ];
@@ -2885,6 +2886,7 @@ mod tests {
             "/home/u/work/build/H-1/coverage.shm",
             "/home/u/work/build/H-1/coverage_cnt.shm",
             "/home/u/work/build/H-1/coverage_extent.shm",
+            "/home/u/work/build/H-1/coverage_seen.shm",
             "/home/u/work/build/H-1/vp.shm",
             "/home/u/work/fuzz_shm/4242-a1B2c3.shm",
             "/home/u/work/fuzz_scratch/cwd",

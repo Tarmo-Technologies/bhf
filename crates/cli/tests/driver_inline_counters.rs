@@ -56,6 +56,17 @@ struct Harness {
 
 impl Harness {
     fn build(compiler: &str, flags: &[&str], link: &[&str], source: &str) -> Self {
+        Self::with_driver(&[], compiler, flags, link, source)
+    }
+
+    /// With `driver_flags` for the driver alone.
+    fn with_driver(
+        driver_flags: &[&str],
+        compiler: &str,
+        flags: &[&str],
+        link: &[&str],
+        source: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.c");
         std::fs::write(
@@ -66,7 +77,9 @@ impl Harness {
         let object = dir.path().join("driver.o");
         run_checked(
             Command::new(compiler)
-                .args(["-O1", "-g", "-D_GNU_SOURCE", "-c", "-o"])
+                .args(["-O1", "-g", "-D_GNU_SOURCE"])
+                .args(driver_flags)
+                .args(["-c", "-o"])
                 .arg(&object)
                 .arg(driver()),
         );
@@ -667,6 +680,288 @@ fn gcc_edges_have_the_same_numbers_in_every_process() {
         .collect();
     assert!(runs[0].len() >= 3, "{:?}", runs[0]);
     assert!(runs.iter().all(|edges| *edges == runs[0]), "{runs:?}");
+}
+
+/// The engine's side of the file in which it shares what it has seen with the
+/// driver (`BHF_COV_SEEN_SHM`): a word of the driver's, one of its own, the depth
+/// from which on a stack is new, and, from the second page on, the classes of hit
+/// counts it has seen of each edge.
+struct Seen<'a>(&'a Harness);
+
+impl Seen<'_> {
+    const CLASSES: usize = 4096;
+    const WRITTEN: u32 = 1;
+    const NOTHING_NEW: u32 = 2;
+
+    fn command(&self) -> Command {
+        self.0.store("seen", 0, &vec![0; Self::CLASSES + (1 << 16)]);
+        self.deeper_from(u64::MAX);
+        let mut command = self.0.command();
+        command
+            .env("BHF_COV_SEEN_SHM", self.0.map("seen"))
+            .env("BHF_STACK_DEPTH_SHM", self.0.map("depth"));
+        command
+    }
+
+    /// Before a run: whether its hit counts are wanted whatever they show.
+    fn begin(&self, wanted: bool) {
+        let mut words = [0u8; 8];
+        words[4] = u8::from(wanted);
+        self.0.store("seen", 0, &words);
+        self.0.store("depth", 0, &[0; 8]);
+        self.0.clear("cov");
+        self.0.clear("cnt");
+    }
+
+    /// A stack of `depth` bytes or more is one the engine has not seen.
+    fn deeper_from(&self, depth: u64) {
+        self.0.store("seen", 8, &depth.to_ne_bytes());
+    }
+
+    fn said(&self) -> u32 {
+        word(&self.0.read("seen"), 0)
+    }
+
+    /// What the maps hold that was not seen before, by edge. It is from now on,
+    /// if `learn`.
+    fn news(&self, learn: bool) -> Vec<usize> {
+        let class = |hits: u8| match hits {
+            0 => 0u8,
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            4..=7 => 8,
+            8..=15 => 16,
+            16..=31 => 32,
+            32..=127 => 64,
+            128.. => 128,
+        };
+        let mut classes = self.0.read("seen").split_off(Self::CLASSES);
+        let mut news = Vec::new();
+        for (edge, hits) in self.0.read("cnt").into_iter().enumerate() {
+            if class(hits) & !classes[edge] != 0 {
+                news.push(edge);
+                classes[edge] |= class(hits);
+            }
+        }
+        if learn {
+            self.0.store("seen", Self::CLASSES as u64, &classes);
+        }
+        news
+    }
+}
+
+/// The driver as it is built, and without the instructions that look at many
+/// counters at once.
+const VECTORS: [&[&str]; 2] = [&[], &["-DBHF_NO_VECTORS"]];
+
+/// Most inputs show nothing the engine has not seen: no edge, and no edge hit
+/// so often or so seldom. The driver sees that for itself, says so, and leaves
+/// the maps as they were, which the engine then has not to read or to clear.
+#[test]
+fn an_input_that_shows_nothing_new_leaves_nothing_in_the_maps() {
+    if !have("clang") {
+        return;
+    }
+    const TARGET: &str = "#include <stdlib.h>\nstatic volatile int sink;\nvoid *volatile kept;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size < 2) return 0;\n\
+           if (data[0] == 'b') sink += 2;\n\
+           if (data[0] == 'k') kept = malloc(100);\n\
+           for (unsigned i = 0; i < data[1]; i++) sink++;\n\
+           if (data[0] == 'x') abort();\n\
+           return 0;\n\
+         }\n";
+    for driver_flags in VECTORS {
+        let harness = Harness::with_driver(
+            driver_flags,
+            "clang",
+            &[COUNTERS, "-fsanitize=address"],
+            &[],
+            TARGET,
+        );
+        let seen = Seen(&harness);
+        let mut looped = Loop::start(seen.command());
+        let run = |looped: &mut Loop, input: &[u8], wanted: bool| {
+            seen.begin(wanted);
+            let answer = looped.feed(input);
+            (seen.said(), answer)
+        };
+        let empty = |name: &str| harness.read(name).iter().all(|byte| *byte == 0);
+
+        assert_eq!(run(&mut looped, b"a\x01", false), (Seen::WRITTEN, Some(1)));
+        assert!(!harness.take_edges().is_empty());
+        assert_eq!(run(&mut looped, b"a\x01", false), (Seen::WRITTEN, Some(1)));
+        assert!(!seen.news(true).is_empty(), "the engine learns it only now");
+        for _ in 0..3 {
+            let same = run(&mut looped, b"a\x01", false);
+            assert_eq!(same, (Seen::NOTHING_NEW, Some(1)));
+            assert!(empty("cov") && empty("cnt"));
+        }
+        // Another edge.
+        assert_eq!(run(&mut looped, b"b\x01", false).0, Seen::WRITTEN);
+        let news = seen.news(true);
+        let edges = harness.take_edges();
+        assert!(
+            edges.len() > news.len() && !news.is_empty(),
+            "all of it is there"
+        );
+        assert_eq!(run(&mut looped, b"b\x01", false).0, Seen::NOTHING_NEW);
+
+        // Every count an edge can have, and what the engine makes of it.
+        let mut written = 0;
+        for hits in 0..=255 {
+            let input = [b'a', hits];
+            assert_eq!(run(&mut looped, &input, true).0, Seen::WRITTEN, "wanted");
+            let is_news = !seen.news(false).is_empty();
+            let said = run(&mut looped, &input, false).0;
+            let expected = [Seen::NOTHING_NEW, Seen::WRITTEN][usize::from(is_news)];
+            assert_eq!(said, expected, "{hits} rounds, {driver_flags:?}");
+            assert_eq!(seen.news(true).is_empty(), !is_news);
+            written += usize::from(is_news);
+        }
+        assert!((8..=17).contains(&written), "{written}");
+
+        // One that kept memory is looked into by its path.
+        if cfg!(target_os = "linux") {
+            assert_eq!(run(&mut looped, b"k\x01", false), (Seen::WRITTEN, Some(2)));
+            assert!(!seen.news(true).is_empty());
+            assert_eq!(run(&mut looped, b"k\x01", false), (Seen::WRITTEN, Some(2)));
+            assert!(seen.news(true).is_empty());
+        }
+
+        // One that ends the process.
+        assert_eq!(run(&mut looped, b"x\x01", false), (Seen::WRITTEN, None));
+        assert!(!seen.news(false).is_empty());
+    }
+}
+
+/// A deeper stack is news without a new edge, and so is a comparison that got
+/// further. The engine then wants the edges of the input that did it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_input_with_other_news_leaves_its_edges_in_the_maps() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS_AND_STACK],
+        &[],
+        "static volatile int sink;\n\
+         __attribute__((noinline)) static void leaf(void) { sink++; }\n\
+         __attribute__((noinline)) static void there(void) { leaf(); sink++; }\n\
+         __attribute__((noinline)) static void far(unsigned bytes) {\n\
+           volatile char room[bytes + 1];\n\
+           room[bytes] = 1;\n\
+           there();\n\
+           sink += room[bytes];\n\
+         }\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size) far(data[0] * 1000u);\n\
+           return 0;\n\
+         }\n",
+    );
+    let seen = Seen(&harness);
+    let mut looped = Loop::start(seen.command());
+    let run = |looped: &mut Loop, input: &[u8]| {
+        seen.begin(false);
+        assert!(looped.run(input));
+        let depth = u64::from_ne_bytes(harness.read("depth").try_into().unwrap());
+        (seen.said(), depth)
+    };
+    run(&mut looped, &[1]);
+    seen.news(true);
+    let (said, shallow) = run(&mut looped, &[1]);
+    assert_eq!(said, Seen::NOTHING_NEW);
+    let (said, deep) = run(&mut looped, &[50]);
+    assert_eq!(said, Seen::NOTHING_NEW, "as deep as that is known");
+    assert!(
+        shallow >= 1000 && deep >= shallow + 48_000,
+        "{shallow} {deep}"
+    );
+
+    seen.deeper_from(deep);
+    assert_eq!(run(&mut looped, &[1]).0, Seen::NOTHING_NEW);
+    assert_eq!(run(&mut looped, &[50]), (Seen::WRITTEN, deep));
+    assert!(!harness.take_edges().is_empty());
+    seen.deeper_from(deep + 1);
+    assert_eq!(run(&mut looped, &[50]).0, Seen::NOTHING_NEW);
+
+    let mut command = seen.command();
+    command.env("BHF_CMP_PROGRESS_SHM", harness.map("progress"));
+    let mut looped = Loop::start(command);
+    for _ in 0..2 {
+        assert_eq!(run(&mut looped, &[1]).0, Seen::WRITTEN);
+        seen.news(true);
+    }
+}
+
+/// Wherever an edge's counter is among the others, the driver sees it: the first
+/// time each is hit is news, and the second is not.
+#[test]
+fn the_driver_sees_the_counter_of_every_edge() {
+    if !have("clang") {
+        return;
+    }
+    const EDGES: usize = 300;
+    let cases: String = (0..EDGES)
+        .map(|n| format!("case {n}: __asm__ volatile(\"\" : : \"r\"({n})); sink++; break;\n"))
+        .collect();
+    let source = format!(
+        "static volatile int sink;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+           if (size < 2) return 0;\n\
+           switch (data[0] | data[1] << 8) {{\n{cases}}}\n\
+           return 0;\n\
+         }}\n"
+    );
+    for driver_flags in VECTORS {
+        let harness = Harness::with_driver(driver_flags, "clang", &[COUNTERS], &[], &source);
+        let seen = Seen(&harness);
+        let mut looped = Loop::start(seen.command());
+        let mut reached = std::collections::BTreeSet::new();
+        for case in 0..=EDGES as u16 {
+            for expected in [Seen::WRITTEN, Seen::NOTHING_NEW] {
+                seen.begin(false);
+                assert!(looped.run(&case.to_le_bytes()));
+                assert_eq!(seen.said(), expected, "case {case}, {driver_flags:?}");
+                reached.extend(seen.news(true));
+            }
+        }
+        assert!(reached.len() > EDGES, "{}", reached.len());
+    }
+}
+
+/// The driver can only speak for the counters. With edges that come to the maps
+/// another way all is written as ever, and where it knows of none it says nothing.
+#[test]
+fn a_harness_with_other_edges_writes_them_all() {
+    if !have("clang") {
+        return;
+    }
+    for (coverage, expected) in [
+        (&["-fsanitize-coverage=trace-pc-guard"][..], true),
+        (&[], false),
+    ] {
+        let harness = Harness::clang(
+            coverage,
+            &[],
+            "static volatile int sink;\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {\n\
+               if (size && data[0] == 'a') sink++;\n\
+               return 0;\n\
+             }\n",
+        );
+        let seen = Seen(&harness);
+        let mut looped = Loop::start(seen.command());
+        for _ in 0..2 {
+            seen.begin(false);
+            assert!(looped.run(b"a"));
+            assert_ne!(seen.said(), Seen::NOTHING_NEW, "{coverage:?}");
+            seen.news(true);
+            assert_eq!(!harness.take_edges().is_empty(), expected);
+        }
+    }
 }
 
 /// A target with more edges than a 64 KiB map holds: in a map of the size the

@@ -81,6 +81,7 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
         if name == b"coverage.shm"
             || name == b"coverage_cnt.shm"
             || name == b"coverage_extent.shm"
+            || name == b"coverage_seen.shm"
             || name == b"vp.shm"
             || name == b"cmp.shm"
             || name == b"cmp_progress.shm"
@@ -271,6 +272,7 @@ mod tests {
             b"/tmp/fix_cjson/wd/auto/H-C0007/coverage.shm".as_slice(),
             b"/tmp/wd/auto/H-1/coverage_cnt.shm".as_slice(),
             b"/tmp/wd/auto/H-1/coverage_extent.shm".as_slice(),
+            b"/tmp/wd/auto/H-1/coverage_seen.shm".as_slice(),
             // A standalone `bhf fuzz` run's maps, named by the run.
             b"/tmp/wd/fuzz_shm/4242-a1B2c3.shm".as_slice(),
             b"/var/tmp/run/vp.shm".as_slice(),

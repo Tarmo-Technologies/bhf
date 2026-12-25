@@ -8,7 +8,7 @@
 //! or with `bhf clean --all`. They were `.tmp*` files at the top of the work
 //! dir, which an interrupted run left there and `clean --all` did not remove.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The work-dir subdirectory the shared maps live in.
 pub(crate) const SHM_DIR: &str = "fuzz_shm";
@@ -37,15 +37,26 @@ impl SharedMapFile {
         file.as_file()
             .set_len(bytes as u64)
             .map_err(|error| format!("size harness shared map: {error}"))?;
-        let path = file.into_temp_path();
+        Ok(Self::named(file.into_temp_path()))
+    }
+
+    /// The same at `path`, in the place of a file that is there: for a caller
+    /// that keeps a harness's maps in a directory of its own.
+    pub(crate) fn create_at(path: PathBuf, bytes: usize) -> Result<(Self, String), String> {
+        let failed = |error| format!("create harness shared map {}: {error}", path.display());
+        let file = std::fs::File::create(&path).map_err(failed)?;
+        let owned = tempfile::TempPath::try_from_path(&path).map_err(failed)?;
+        file.set_len(bytes as u64).map_err(failed)?;
+        Ok(Self::named(owned))
+    }
+
+    fn named(path: tempfile::TempPath) -> (Self, String) {
         let value = path.to_string_lossy().into_owned();
-        Ok((
-            Self {
-                _stopped: replay_min::interrupt::remove_when_stopped(&path),
-                _path: path,
-            },
-            value,
-        ))
+        let file = Self {
+            _stopped: replay_min::interrupt::remove_when_stopped(&path),
+            _path: path,
+        };
+        (file, value)
     }
 }
 
@@ -104,6 +115,19 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
         drop(map);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_map_in_a_callers_directory_begins_empty_and_goes_when_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("coverage_seen.shm");
+        std::fs::write(&place, b"of the run before, and longer than this one").unwrap();
+        let (map, path) = SharedMapFile::create_at(place.clone(), 16).unwrap();
+        assert_eq!(PathBuf::from(path), place);
+        assert_eq!(std::fs::read(&place).unwrap(), [0; 16]);
+        drop(map);
+        assert!(!place.exists());
+        assert!(SharedMapFile::create_at(dir.path().join("none/such"), 16).is_err());
     }
 
     #[test]
