@@ -14478,18 +14478,28 @@ fn eval_cmake_condition(args: &[String], vars: &HashMap<String, String>) -> Opti
     }
 }
 
+/// What CMake sets the variable `name` to in a build on and for the system `os`
+/// (`linux`, `macos`, `windows`), or `None` when the system does not say.
+fn cmake_system_variable(name: &str, os: &str) -> Option<bool> {
+    let is_windows = os == "windows";
+    match name {
+        // CMake takes cl on Windows unless it is told another compiler.
+        "WIN32" | "MSVC" => Some(is_windows),
+        "UNIX" => Some(!is_windows),
+        "APPLE" => Some(os == "macos"),
+        "MSVC_IDE" | "WINCE" | "WINDOWS_PHONE" | "WINDOWS_STORE" | "MSYS" | "CYGWIN" | "IOS"
+        | "ANDROID" | "BORLAND" | "WATCOM" | "MINGW" | "EMSCRIPTEN" | "QNX" | "VXWORKS" | "ZOS"
+        | "OS390" | "OPENVMS" | "HAIKU" | "SUNOS" => Some(false),
+        _ => None,
+    }
+}
+
 /// Evaluate a single CMake condition token: host platform predicates (the build
-/// context describes the HOST build, so `WIN32`/`APPLE`/… are false and `UNIX` is
-/// true), known variables (by CMake truthiness), and bare boolean constants.
+/// context describes the HOST build), known variables (by CMake truthiness), and
+/// bare boolean constants.
 fn cmake_eval_single(token: &str, vars: &HashMap<String, String>) -> Option<bool> {
-    match token {
-        "WIN32" | "MSVC" | "MSVC_IDE" | "WINCE" | "WINDOWS_PHONE" | "WINDOWS_STORE" | "MSYS"
-        | "CYGWIN" | "APPLE" | "IOS" | "ANDROID" | "BORLAND" | "WATCOM" | "MINGW"
-        | "EMSCRIPTEN" | "QNX" | "VXWORKS" | "ZOS" | "OS390" | "OPENVMS" | "HAIKU" | "SUNOS" => {
-            return Some(false)
-        }
-        "UNIX" => return Some(true),
-        _ => {}
+    if let Some(value) = cmake_system_variable(token, std::env::consts::OS) {
+        return Some(value);
     }
     if let Some(value) = vars.get(token) {
         return Some(cmake_truthy(value));
@@ -24178,11 +24188,22 @@ int parse_record(const unsigned char *data, size_t size) {
     }
 
     #[test]
+    fn a_cmake_condition_on_the_system_is_judged_for_the_host() {
+        let set = |os: &str| {
+            let names = ["WIN32", "UNIX", "APPLE", "MSVC", "MINGW", "QNX", "OTHER"];
+            names.map(|name| super::cmake_system_variable(name, os))
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(set("linux"), [no, yes, no, no, no, no, None]);
+        assert_eq!(set("macos"), [no, yes, yes, no, no, no, None]);
+        assert_eq!(set("windows"), [yes, no, no, yes, no, no, None]);
+    }
+
+    #[test]
     fn infer_cmake_build_context_prunes_foreign_platform_branch() {
-        // A `if(WIN32)` definition block describes a build this host never runs;
-        // collecting its defines (here a Windows-only macro) pollutes the harness
-        // flags. The host-platform predicate must prune it while keeping the
-        // `else()` (UNIX) branch.
+        // The definition block of another system describes a build this host never
+        // runs; collecting its defines pollutes the harness flags. The
+        // host-platform predicate must prune it while keeping the other branch.
         let root = temp_dir("cmake-platform-branch");
         let cmake = root.join("CMakeLists.txt");
         fs::write(
@@ -24191,14 +24212,19 @@ int parse_record(const unsigned char *data, size_t size) {
         )
         .unwrap();
         let ctx = infer_cmake_build_context(&root.join("src/x.cpp"), &cmake);
+        let mut here_and_elsewhere = ["-DUSE_PTHREADS", "-DUSE_WIN32_THREADS"];
+        if cfg!(windows) {
+            here_and_elsewhere.reverse();
+        }
+        let [here, elsewhere] = here_and_elsewhere;
         assert!(
-            ctx.compile_flags.iter().any(|f| f == "-DUSE_PTHREADS"),
-            "host (else/UNIX) branch kept: {:?}",
+            ctx.compile_flags.iter().any(|f| f == here),
+            "host branch kept: {:?}",
             ctx.compile_flags
         );
         assert!(
-            !ctx.compile_flags.iter().any(|f| f == "-DUSE_WIN32_THREADS"),
-            "WIN32 branch must be pruned on a host build: {:?}",
+            !ctx.compile_flags.iter().any(|f| f == elsewhere),
+            "the branch of another system must be pruned on a host build: {:?}",
             ctx.compile_flags
         );
     }
