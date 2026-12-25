@@ -13,7 +13,7 @@
 use super::{crash_input_key, read_seed_file_prefix};
 use corpus::manager::CorpusManager;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -31,12 +31,15 @@ pub(crate) struct SavedCorpusSummary {
     pub(crate) kept: usize,
 }
 
-/// An input that an earlier run saved.
+/// An input that an earlier run found.
 pub(super) struct EarlierInput {
     pub(super) bytes: Vec<u8>,
     /// Its file in the queue, unless that has more bytes than this run's
     /// inputs may.
     pub(super) file: Option<PathBuf>,
+    /// The earlier run had no time to check it in a fresh process. This one did
+    /// ([`EarlierInputs::cleared`]), and it is not in the queue yet.
+    pub(super) cleared: bool,
 }
 
 /// What earlier runs saved in the queue, for this one to start from: each
@@ -47,14 +50,24 @@ pub(super) struct EarlierInput {
 /// They have the first quarter of a run, and from then on one part in four of
 /// it: a saved input shows more than a mutation of one that ran, but a short
 /// run is not to spend all of its time on what is known.
+///
+/// What an earlier run left unchecked has its turn in between, once a fresh
+/// process has cleared it.
 pub(super) struct EarlierInputs {
-    dir: PathBuf,
+    /// `None` when the run is to leave what earlier ones found out.
+    dir: Option<PathBuf>,
     /// The files whose turn is still to come, the next one last.
     left: Vec<OsString>,
+    /// Inputs that are in no file of the queue, which come before those.
+    cleared: VecDeque<Vec<u8>>,
     /// The run's budget, and when it began.
     executions: usize,
     time: Option<Duration>,
     began: Instant,
+    /// The bytes an input of the run may have.
+    max_len: usize,
+    /// How many ran.
+    runs: usize,
     /// What the ones so far took, and since when the last one runs.
     spent: Duration,
     running: Option<Instant>,
@@ -87,10 +100,13 @@ impl EarlierInputs {
                 kept: 0,
             },
             left: files.into_iter().map(|(_, name)| name).collect(),
-            dir: dir.unwrap_or_default(),
+            cleared: VecDeque::new(),
+            dir,
             executions: 0,
             time: None,
             began: Instant::now(),
+            max_len: usize::MAX,
+            runs: 0,
             spent: Duration::ZERO,
             running: None,
             seeds: HashSet::new(),
@@ -98,19 +114,42 @@ impl EarlierInputs {
         }
     }
 
-    /// The run begins now, with this budget. Its `seeds` run anyway.
+    /// The run begins now, with this budget, and for inputs of up to `max_len`
+    /// bytes. Its `seeds` run anyway.
     pub(super) fn begin<'a>(
         &mut self,
         seeds: impl IntoIterator<Item = &'a [u8]>,
         executions: usize,
         time: Option<Duration>,
+        max_len: usize,
     ) {
-        if !self.left.is_empty() {
-            self.seeds = seeds.into_iter().map(crash_input_key).collect();
-        }
+        self.seeds = seeds.into_iter().map(crash_input_key).collect();
         self.executions = executions;
         self.time = time;
+        self.max_len = max_len;
         self.began = Instant::now();
+    }
+
+    /// A fresh process cleared `input`, which an earlier run left unchecked:
+    /// whether it has a turn in this run, and is saved for what it shows there.
+    /// If not, all that is known of it is that it showed something once.
+    pub(super) fn cleared(&mut self, input: &[u8]) -> bool {
+        let key = crash_input_key(input);
+        let has_a_turn = self.dir.is_some()
+            && !input.is_empty()
+            && input.len() <= self.max_len
+            && !self.seeds.contains(&key)
+            && !self.ran.contains(&key);
+        if has_a_turn {
+            self.cleared.push_back(input.to_vec());
+        }
+        has_a_turn
+    }
+
+    /// The run is over: those of the [`Self::cleared`] inputs whose turn has not
+    /// come.
+    pub(super) fn never_ran(&mut self) -> VecDeque<Vec<u8>> {
+        std::mem::take(&mut self.cleared)
     }
 
     /// How many there are.
@@ -118,18 +157,18 @@ impl EarlierInputs {
         self.summary.inputs
     }
 
-    /// The input to run next, up to `max_len` bytes of it, if it is the turn of
-    /// one after `executions` of the run.
-    pub(super) fn next_due(&mut self, executions: usize, max_len: usize) -> Option<EarlierInput> {
+    /// The input to run next, as much of it as the run takes, if it is the turn
+    /// of one after `executions` of the run.
+    pub(super) fn next_due(&mut self, executions: usize) -> Option<EarlierInput> {
         if let Some(since) = self.running.take() {
             self.spent += since.elapsed();
         }
-        if self.left.is_empty() {
+        if self.left.is_empty() && self.cleared.is_empty() {
             return None;
         }
         let now = Instant::now();
         let due = has_a_share(
-            self.summary.run as u128,
+            self.runs as u128,
             executions as u128,
             self.executions as u128,
         ) && self.time.is_none_or(|time| {
@@ -142,10 +181,31 @@ impl EarlierInputs {
         if !due {
             return None;
         }
+        let next = self.next_cleared().or_else(|| self.next_saved())?;
+        self.runs += 1;
+        self.running = Some(now);
+        Some(next)
+    }
+
+    fn next_cleared(&mut self) -> Option<EarlierInput> {
+        while let Some(bytes) = self.cleared.pop_front() {
+            if self.ran.insert(crash_input_key(&bytes)) {
+                return Some(EarlierInput {
+                    bytes,
+                    file: None,
+                    cleared: true,
+                });
+            }
+        }
+        None
+    }
+
+    fn next_saved(&mut self) -> Option<EarlierInput> {
+        let dir = self.dir.as_deref()?;
         while let Some(name) = self.left.pop() {
-            let file = self.dir.join(name);
+            let file = dir.join(name);
             // It may be gone: another worker ran it, and it crashed.
-            let Ok((bytes, len)) = read_seed_file_prefix(&file, max_len) else {
+            let Ok((bytes, len)) = read_seed_file_prefix(&file, self.max_len) else {
                 continue;
             };
             let key = crash_input_key(&bytes);
@@ -153,16 +213,19 @@ impl EarlierInputs {
                 continue;
             }
             self.summary.run += 1;
-            self.running = Some(now);
             let file = (bytes.len() as u64 == len).then_some(file);
-            return Some(EarlierInput { bytes, file });
+            return Some(EarlierInput {
+                bytes,
+                file,
+                cleared: false,
+            });
         }
         None
     }
 
-    /// The last one joined the run's corpus.
-    pub(super) fn kept(&mut self) {
-        self.summary.kept += 1;
+    /// `input`, one of these, joined the run's corpus.
+    pub(super) fn kept(&mut self, input: &EarlierInput) {
+        self.summary.kept += usize::from(!input.cleared);
     }
 
     /// Whether `input` is one of those that ran.
@@ -281,9 +344,9 @@ mod tests {
     /// The inputs that `earlier` has for a run of `executions`, with the
     /// number of the execution each came at.
     fn runs(earlier: &mut EarlierInputs, executions: usize) -> Vec<(usize, Vec<u8>)> {
-        earlier.begin([], executions, None);
+        earlier.begin([], executions, None, 100);
         (0..executions)
-            .filter_map(|at| Some((at, earlier.next_due(at, 100)?.bytes)))
+            .filter_map(|at| Some((at, earlier.next_due(at)?.bytes)))
             .collect()
     }
 
@@ -308,10 +371,14 @@ mod tests {
         );
         assert_eq!(earlier.len(), 7);
         std::fs::remove_file(dir.join("f")).unwrap();
-        earlier.begin([b"seed".as_slice()], 1000, None);
+        earlier.begin([b"seed".as_slice()], 1000, None, 5);
         let mut ran = Vec::new();
-        while let Some(input) = earlier.next_due(ran.len(), 5) {
+        while let Some(input) = earlier.next_due(ran.len()) {
             assert!(earlier.has_run(&input.bytes));
+            assert!(!input.cleared);
+            if input.bytes == b"bb" {
+                earlier.kept(&input);
+            }
             ran.push((input.bytes, input.file));
         }
         let expected: [(&[u8], Option<&str>); 3] =
@@ -321,7 +388,6 @@ mod tests {
             expected.map(|(bytes, file)| (bytes.to_vec(), file.map(|file| dir.join(file))))
         );
         assert!(!earlier.has_run(b"seed"));
-        earlier.kept();
         assert_eq!(
             earlier.summary(),
             Some(SavedCorpusSummary {
@@ -367,25 +433,82 @@ mod tests {
         let mut earlier = queue_of(&dir, &[("a", b"a"), ("b", b"b"), ("c", b"c"), ("d", b"d")]);
         let budget = Duration::from_secs(400);
         let ago = |time: Duration| Instant::now().checked_sub(time).unwrap();
-        earlier.begin([], usize::MAX, Some(budget));
-        assert_eq!(earlier.next_due(0, 9).unwrap().bytes, b"a");
+        earlier.begin([], usize::MAX, Some(budget), 9);
+        assert_eq!(earlier.next_due(0).unwrap().bytes, b"a");
         // All the time so far was theirs: a little less than a quarter of the
         // run's, then a little more.
         earlier.running = None;
         earlier.spent = budget / 4 - Duration::from_secs(1);
         earlier.began = ago(earlier.spent);
-        assert_eq!(earlier.next_due(1, 9).unwrap().bytes, b"b");
+        assert_eq!(earlier.next_due(1).unwrap().bytes, b"b");
         earlier.running = None;
         earlier.spent = budget / 4 + Duration::from_secs(1);
         earlier.began = ago(earlier.spent);
-        assert!(earlier.next_due(2, 9).is_none());
+        assert!(earlier.next_due(2).is_none());
         // Then the run had some for itself.
         earlier.began = ago(earlier.spent + Duration::from_secs(9));
-        assert_eq!(earlier.next_due(3, 9).unwrap().bytes, b"c");
+        assert_eq!(earlier.next_due(3).unwrap().bytes, b"c");
         // How long one takes counts until the next is asked for.
         earlier.running = Some(ago(Duration::from_secs(20)));
-        assert!(earlier.next_due(4, 9).is_none());
+        assert!(earlier.next_due(4).is_none());
         assert!(earlier.spent >= budget / 4 + Duration::from_secs(21));
+    }
+
+    /// What an earlier run left unchecked comes before the queue's files, within
+    /// the same share of the run, and is in no count of the queue's.
+    #[test]
+    fn cleared_inputs_have_a_turn_too() {
+        let dir = TestDir::new("earlier-cleared");
+        let mut earlier = queue_of(&dir, &[("a", b"a"), ("b", b"bb")]);
+        earlier.begin([b"seed".as_slice()], 1000, None, 4);
+        assert_eq!(earlier.next_due(0).unwrap().bytes, b"a");
+        for (input, has_a_turn) in [
+            (b"new".as_slice(), true),
+            // It runs as a seed, ran, is longer than the run's inputs, or runs
+            // in a process of its own anyway.
+            (b"seed", false),
+            (b"a", false),
+            (b"longer", false),
+            (b"", false),
+            (b"bb", true),
+        ] {
+            assert_eq!(earlier.cleared(input), has_a_turn, "{input:?}");
+        }
+        let next = earlier.next_due(1).unwrap();
+        assert_eq!(
+            (next.bytes.as_slice(), next.cleared),
+            (b"new".as_slice(), true)
+        );
+        assert_eq!(next.file, None);
+        earlier.kept(&next);
+        // Not the file of the same bytes after it.
+        assert_eq!(earlier.next_due(2).unwrap().bytes, b"bb");
+        assert!(earlier.next_due(3).is_none());
+        assert_eq!(
+            earlier.summary(),
+            Some(SavedCorpusSummary {
+                inputs: 2,
+                run: 1,
+                kept: 0
+            })
+        );
+
+        // They have no larger part of the run than the queue has.
+        let mut earlier = queue_of(&dir, &[]);
+        earlier.begin([], 40, None, 4);
+        for n in 100..140u32 {
+            assert!(earlier.cleared(n.to_string().as_bytes()));
+        }
+        let ran = (0..40).filter(|at| earlier.next_due(*at).is_some()).count();
+        assert!((10..20).contains(&ran), "{ran}");
+        assert_eq!(earlier.never_ran().len(), 40 - ran);
+        assert!(earlier.never_ran().is_empty());
+
+        // A run that starts from its seeds alone leaves them out as well.
+        let mut earlier = EarlierInputs::in_queue(None);
+        earlier.begin([], 40, None, 4);
+        assert!(!earlier.cleared(b"new"));
+        assert!(earlier.next_due(0).is_none());
     }
 
     #[test]

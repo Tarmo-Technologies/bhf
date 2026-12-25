@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 mod support;
-use support::{build_driver_harness, saved_queue, PATH_TARGET};
+use support::{behind_a_hash, build_driver_harness, leave_unchecked, saved_queue, PATH_TARGET};
 
 #[path = "../src/test_support.rs"]
 mod test_support;
@@ -151,6 +151,53 @@ fn a_saved_input_that_crashes_leaves_the_queue() {
     for kept in [b"p".as_slice(), b"path"] {
         assert!(left.contains(&kept.to_vec()), "{left:?}");
     }
+}
+
+/// What the last run kept and had no time to check is an input to start from
+/// too, once this one has checked it: it is mutated, and saved if it shows
+/// something.
+#[test]
+fn an_input_the_last_run_left_unchecked_is_one_to_start_from() {
+    let root = TestDir::new("fuzz-saved-unchecked");
+    let work = root.join("work");
+    if !build_driver_harness(&work, "H-LEFT", &behind_a_hash(b"sesame!!")) {
+        return;
+    }
+    let left = work.join("corpus/H-LEFT/unchecked");
+    let further = |inputs: &[Vec<u8>]| inputs.iter().any(|input| input.starts_with(b"sesame!!K"));
+
+    // One that starts from its seeds alone only checks them.
+    leave_unchecked(&work, "H-LEFT", &[b"sesame!!x", b"any other"]);
+    let args = ["--iterations", "20000"];
+    let alone = summary(&fuzz(
+        &work,
+        "H-LEFT",
+        &[&args[..], &["--no-saved-corpus"]].concat(),
+    ));
+    assert!(!left.exists(), "both were checked: {alone}");
+    let queue = saved_queue(&work, "H-LEFT");
+    assert!(
+        queue.contains(&b"sesame!!x".to_vec()) && !further(&queue),
+        "{queue:?}"
+    );
+
+    fs::remove_dir_all(work.join("corpus")).unwrap();
+    leave_unchecked(&work, "H-LEFT", &[b"sesame!!x", b"any other"]);
+    let run = summary(&fuzz(&work, "H-LEFT", &args));
+    assert!(!left.exists(), "both were checked: {run}");
+    assert_eq!(run["fresh_reruns"]["unchecked"], 0, "{run}");
+    let queue = saved_queue(&work, "H-LEFT");
+    assert!(queue.contains(&b"sesame!!x".to_vec()), "{queue:?}");
+    assert!(further(&queue), "it was mutated: {queue:?}");
+    assert!(
+        !queue.contains(&b"any other".to_vec()),
+        "it shows nothing: {queue:?}"
+    );
+    assert!(
+        run["coverage"]["edges"].as_u64() > alone["coverage"]["edges"].as_u64(),
+        "{run}\n{alone}"
+    );
+    assert!(run.get("saved_corpus").is_none(), "none was in the queue");
 }
 
 /// A queue that is larger than the run leaves it executions of its own.

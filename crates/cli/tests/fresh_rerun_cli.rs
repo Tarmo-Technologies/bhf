@@ -739,9 +739,12 @@ mod one_core {
         // A mutant of READ that keeps its first two bytes and length crashes
         // in a fresh process too: a later hit of READ's finding, not queued.
         let crashes = |input: &[u8]| input.len() >= 4 && input.starts_with(b"RE");
+        // A clean one joins the queue, unless one with the same first byte had:
+        // the target looks at no more of it.
+        let branch = |input: &[u8]| b"ABCD".iter().position(|byte| input.first() == Some(byte));
         for input in pending.iter().filter(|input| !crashes(input)) {
             assert!(
-                queued.contains(input),
+                queued.iter().any(|other| branch(other) == branch(input)),
                 "clean {:?} joins the queue once checked: {queued:?}",
                 String::from_utf8_lossy(input)
             );

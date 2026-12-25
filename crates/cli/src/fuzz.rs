@@ -6826,6 +6826,8 @@ fn run_builtin_with_progress(
     } else {
         VecDeque::new()
     };
+    let mut earlier =
+        std::mem::replace(&mut prepared.earlier_inputs, EarlierInputs::in_queue(None));
     // The files of the carried-over inputs not settled yet, by input.
     let mut carried_over_files: HashMap<u64, PathBuf> = carried_over
         .iter()
@@ -6893,7 +6895,11 @@ fn run_builtin_with_progress(
                 match &fresh.sanitizer {
                     None => {
                         fresh_rerun_summary.checked += 1;
-                        if saved_queue.checked(&input) {
+                        // One of an earlier pass has its turn in the loop, and
+                        // is saved if it still shows something there.
+                        let runs_yet = carried_over_files.contains_key(&key)
+                            && earlier.cleared(&input);
+                        if saved_queue.checked(&input) && !runs_yet {
                             save!(&input);
                         }
                     }
@@ -6974,12 +6980,11 @@ fn run_builtin_with_progress(
         }
         None => None,
     };
-    let mut earlier =
-        std::mem::replace(&mut prepared.earlier_inputs, EarlierInputs::in_queue(None));
     earlier.begin(
         pool.iter().map(|entry| entry.bytes.as_slice()),
         prepared.iterations,
         prepared.time,
+        prepared.max_len,
     );
     for iteration in 0..prepared.iterations {
         if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -7017,7 +7022,7 @@ fn run_builtin_with_progress(
         let mut codec_made = false;
         // Once the seeds have run, an input that an earlier run saved.
         let mut saved_input = (iteration >= initial_seed_count)
-            .then(|| earlier.next_due(iteration, prepared.max_len))
+            .then(|| earlier.next_due(iteration))
             .flatten();
         // A peer's entry runs as it is, once the seeds have run.
         let imported = match peer_sync.as_mut() {
@@ -7834,7 +7839,8 @@ fn run_builtin_with_progress(
             }
             arrived.extend(fresh_reruns!().submit(input.clone()));
         } else {
-            if keep && !input.is_empty() && !(from_fork_server && driver_harness) {
+            let cleared = saved_input.as_ref().is_some_and(|saved| saved.cleared);
+            if keep && !input.is_empty() && (cleared || !(from_fork_server && driver_harness)) {
                 save!(&input);
             }
             if let Some(reruns) = fresh_reruns.as_mut() {
@@ -7885,8 +7891,8 @@ fn run_builtin_with_progress(
             }
             if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
                 lineage.retain(index, &pool[index].bytes, parents);
-                if saved_input.is_some() {
-                    earlier.kept();
+                if let Some(saved) = &saved_input {
+                    earlier.kept(saved);
                     // This run's inputs may be as long as the earlier one's.
                     effective_max_len = effective_max_len.max(pool[index].bytes.len());
                     current_ceiling = current_ceiling.max(effective_max_len);
@@ -7944,6 +7950,9 @@ fn run_builtin_with_progress(
             cov.discard_run();
         }
         cov.publish();
+    }
+    for input in earlier.never_ran() {
+        save!(&input);
     }
     let mut unchecked_keys = HashSet::new();
     unchecked_inputs.retain(|input| unchecked_keys.insert(crash_input_key(input)));

@@ -14,7 +14,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod support;
-use support::{build_driver_harness, saved_queue as queue, PATH_TARGET};
+use support::{
+    behind_a_hash, build_driver_harness, leave_unchecked, saved_queue as queue, PATH_TARGET,
+};
 
 #[path = "../src/test_support.rs"]
 mod test_support;
@@ -134,6 +136,25 @@ fn a_killed_run_leaves_the_inputs_it_had_checked() {
         !saved.iter().any(|input| input.starts_with(b"path!")),
         "the input that crashes is a finding: {saved:?}"
     );
+}
+
+/// So is one that an earlier run had left unchecked, once this one has checked it
+/// and seen what it reaches.
+#[test]
+fn a_killed_run_leaves_the_inputs_it_checked_for_an_earlier_one() {
+    let root = TestDir::new("fuzz-killed-left");
+    let work = root.join("work");
+    if !build_driver_harness(&work, "H-LEFT", &behind_a_hash(b"sesame!!")) {
+        return;
+    }
+    leave_unchecked(&work, "H-LEFT", &[b"sesame!!x"]);
+    let mut child = start(&work, "H-LEFT", &[]);
+    wait_until("the queue while the run goes on", || {
+        queue(&work, "H-LEFT").contains(&b"sesame!!x".to_vec())
+    });
+    assert_eq!(child.try_wait().unwrap(), None);
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 /// A signal to the campaign alone: its workers end too, what they found is

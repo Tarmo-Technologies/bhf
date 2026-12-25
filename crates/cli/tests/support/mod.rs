@@ -413,6 +413,28 @@ int bhf_run_one(const uint8_t *data, size_t size) {
 }
 "#;
 
+/// A target for [`build_driver_harness`] that lets inputs in which start with
+/// `gate`, by a hash that no mutation comes to. The ninth byte is then compared
+/// with `K`, which one mutation solves.
+pub fn behind_a_hash(gate: &[u8; 8]) -> String {
+    let hash = gate.iter().fold(2_166_136_261_u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(16_777_619)
+    });
+    format!(
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         static volatile unsigned reached;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             if (size < 9) return 0;\n\
+             uint32_t hash = 2166136261u;\n\
+             for (int i = 0; i < 8; i++) hash = (hash ^ data[i]) * 16777619u;\n\
+             if (hash != {hash}u) return 0;\n\
+             reached = 1;\n\
+             if (data[8] == 'K') reached = 2;\n\
+             return 0;\n\
+         }}\n"
+    )
+}
+
 /// Build the C file `target`, which defines `bhf_run_one`, with bhf's driver,
 /// ASan and coverage as the harness `id` of `work`. False when there is no
 /// clang.
@@ -455,4 +477,14 @@ pub fn saved_queue(work: &Path, id: &str) -> Vec<Vec<u8>> {
         .collect();
     inputs.sort();
     inputs
+}
+
+/// Leave `inputs` as a run of harness `id` in `work` does that kept them and
+/// ended before it could check them in a fresh process.
+pub fn leave_unchecked(work: &Path, id: &str, inputs: &[&[u8]]) {
+    let dir = work.join("corpus").join(id).join("unchecked");
+    fs::create_dir_all(&dir).unwrap();
+    for (n, input) in inputs.iter().enumerate() {
+        fs::write(dir.join(format!("{n}.bin")), input).unwrap();
+    }
 }
