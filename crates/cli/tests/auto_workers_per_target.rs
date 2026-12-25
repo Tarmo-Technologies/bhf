@@ -20,8 +20,10 @@ fn on_path(bin: &str) -> bool {
     support::require_tool(present, bin)
 }
 
-/// A record parser with a few branches on its leading bytes, and an overflow
-/// behind a three-byte tag.
+/// A record parser with a few branches on its leading bytes, an overflow behind
+/// a three-byte tag, and, without the tag, a long way to go one byte at a time:
+/// two workers are hardly ever as far as each other, and have entries to trade
+/// for as long as they run.
 const RECORD: &str = "#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -43,6 +45,11 @@ int parse_record(const uint8_t *data, size_t size) {
         memcpy(copy, data, size);
         return copy[3] + kind;
     }
+#define STEP(n) \\
+    if (size <= n || (data[n] * 37u + data[n - 1] * 11u) % 59u != n) return kind; \\
+    kind++;
+#define STEPS(n) STEP(n) STEP(n + 1) STEP(n + 2) STEP(n + 3) STEP(n + 4) STEP(n + 5)
+    STEPS(4) STEPS(10) STEPS(16) STEPS(22) STEPS(28) STEPS(34) STEPS(40) STEPS(46)
     return kind;
 }
 ";
