@@ -334,7 +334,9 @@ pub(crate) fn refresh_from_input_file() {
                         libc::PROT_READ,
                         libc::MAP_PRIVATE,
                         fd,
-                        0,
+                        // As wide as the kernel reads it: a 32-bit zero on the
+                        // stack leaves half of the offset to chance.
+                        0 as libc::off_t,
                     ) as *mut libc::c_void;
                     if mapped != libc::MAP_FAILED {
                         guard.store(std::slice::from_raw_parts(mapped as *const u8, len));

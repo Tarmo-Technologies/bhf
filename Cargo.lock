@@ -276,6 +276,7 @@ dependencies = [
  "cc",
  "libc",
  "runtrace_manifest",
+ "serde_json",
  "tempfile",
 ]
 
