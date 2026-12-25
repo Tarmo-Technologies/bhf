@@ -12,9 +12,9 @@ use serde_json::Value;
 /// editor; one past this size is not a settings file.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The document in `path`, or why it could not be read.
-pub(crate) fn read(path: &Path) -> Result<Value, String> {
-    parse(&read_bounded(path, MAX_FILE_BYTES)?)
+/// The text of the settings file at `path`, or why it could not be read.
+pub(crate) fn read(path: &Path) -> Result<String, String> {
+    read_bounded(path, MAX_FILE_BYTES)
 }
 
 /// The text of the regular file at `path`, refused past `limit` bytes.
@@ -158,7 +158,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         std::fs::write(&path, "[0, 0]").unwrap();
-        assert_eq!(read(&path).unwrap(), json!([0, 0]));
+        assert_eq!(parse(&read(&path).unwrap()), Ok(json!([0, 0])));
         assert!(read_bounded(&path, 5).unwrap_err().contains("larger"));
         assert!(read(temp.path()).unwrap_err().contains("regular file"));
         assert!(read(&temp.path().join("missing.json")).is_err());

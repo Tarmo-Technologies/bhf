@@ -182,8 +182,8 @@ impl Folder {
     }
 }
 
-/// The document in `file`, if it is there. A file that cannot be read earns a
-/// note when it mentions one of `subjects`: the settings of a tree in another
+/// The document in `file`, if it is there. One that is not JSON earns a note
+/// when it mentions one of `subjects`: the settings of a tree in another
 /// language are not this import's business.
 pub(super) fn read(
     tree: &Tree,
@@ -201,17 +201,16 @@ pub(super) fn read(
         ));
         return None;
     }
-    match jsonc::read(file) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            let text = std::fs::read(file).unwrap_or_default();
-            let text = String::from_utf8_lossy(&text);
-            if subjects.iter().any(|subject| text.contains(subject)) {
-                notes.push(format!("{}: not read: {error}", tree.display(file)));
-            }
-            None
-        }
-    }
+    let error = match jsonc::read(file) {
+        Ok(text) => match jsonc::parse(&text) {
+            Ok(document) => return Some(document),
+            Err(_) if !subjects.iter().any(|subject| text.contains(subject)) => return None,
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    notes.push(format!("{}: not read: {error}", tree.display(file)));
+    None
 }
 
 #[cfg(test)]
@@ -315,6 +314,23 @@ mod tests {
         assert!(notes[0].contains("line 1 column"), "{notes:?}");
         assert!(notes.last().unwrap().starts_with("d/"), "{notes:?}");
         assert_eq!(notes.len(), if cfg!(unix) { 3 } else { 2 }, "{notes:?}");
+    }
+
+    /// What such a file is about is not looked up, as it may be of any size.
+    #[test]
+    fn a_settings_file_past_the_limit_is_named() {
+        let temp = tempfile::tempdir().unwrap();
+        write(temp.path(), ".vscode/settings.json", "");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(temp.path().join(".vscode/settings.json"))
+            .unwrap();
+        file.set_len(5 << 20).unwrap();
+        let tree = Tree::new(temp.path(), Path::new("/nowhere"));
+        let mut notes = Vec::new();
+        assert!(open(&tree, &mut notes).folders[0].settings.is_empty());
+        let expected = ".vscode/settings.json: not read: larger than";
+        assert!(notes.concat().starts_with(expected), "{notes:?}");
     }
 
     /// The editor merges a setting that is an object, and replaces others.
