@@ -4,23 +4,23 @@
 //! extension (its `env` block, `${env:NAME}`, a bare `${NAME}`) and the
 //! predefined ones of VS Code (`${workspaceFolder}`, `${config:NAME}`).
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::slice;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::Host;
+use super::workspace::FolderSettings;
+use super::{Host, TEXT_WORK};
 use crate::auto::msbuild_import::slash_text;
 
 /// The longest text one entry may become. A value of the `env` block may name
 /// others, so a small file can describe a huge one.
 const MAX_TEXT: usize = 64 * 1024;
-/// How much the replacements for one folder may cost: a byte of their text
-/// each, and [`REFERENCE_WORK`] for every reference.
-const MAX_WORK: usize = 1 << 27;
-const REFERENCE_WORK: usize = 64;
+/// How much work the replacements for one folder may be: [`TEXT_WORK`] for each
+/// text that is looked through and each reference in it, and their bytes.
+const MAX_WORK: usize = 1 << 22;
 /// How deep values may name each other.
 const MAX_DEPTH: usize = 16;
 
@@ -37,7 +37,7 @@ enum Found<'a> {
     /// Its value.
     Text(String),
     /// What a file of the tree gives it, which may hold references.
-    Nested(Cow<'a, [String]>),
+    Nested(&'a [String]),
 }
 
 /// What the references in one folder's files stand for.
@@ -48,7 +48,7 @@ pub(super) struct Variables<'a> {
     /// Every folder of the workspace: `${workspaceFolder:NAME}`.
     folders: &'a [(String, PathBuf)],
     /// The settings `${config:NAME}` reads.
-    settings: &'a Map<String, Value>,
+    settings: &'a FolderSettings,
     /// Values this module or its caller computed. Final: not expanded again.
     known: BTreeMap<&'static str, String>,
     /// Values the tree's files define, which may hold references themselves.
@@ -65,7 +65,7 @@ impl<'a> Variables<'a> {
         host: &'a Host<'a>,
         root: &Path,
         folders: &'a [(String, PathBuf)],
-        settings: &'a Map<String, Value>,
+        settings: &'a FolderSettings,
     ) -> Self {
         let folder = slash_text(root);
         let separator = host.platform.path_separator().to_string();
@@ -104,9 +104,23 @@ impl<'a> Variables<'a> {
         }
     }
 
+    /// Let the replacements be as much `work` from here on.
+    pub(super) fn allow(&mut self, work: usize) {
+        self.work_left.set(work);
+    }
+
+    pub(super) fn work_left(&self) -> usize {
+        self.work_left.get()
+    }
+
     /// Whether nothing more is replaced, for the work it has been so far.
     pub(super) fn is_exhausted(&self) -> bool {
         self.work_left.get() == 0
+    }
+
+    fn charge(&self, bytes: usize) {
+        let left = self.work_left.get();
+        self.work_left.set(left.saturating_sub(TEXT_WORK + bytes));
     }
 
     /// The references met so far that have no value here.
@@ -192,27 +206,32 @@ impl<'a> Variables<'a> {
     /// `entries` with every reference replaced and the entries that cannot be
     /// left out. An entry that is one reference to a list of the `env` block
     /// becomes the items of the list.
-    pub(super) fn expand_list(&self, entries: &[String]) -> Vec<String> {
-        entries
-            .iter()
-            .flat_map(|entry| match self.list_named_by(entry) {
-                Some(items) => items.iter().filter_map(|item| self.expand(item)).collect(),
-                None => self.expand(entry).into_iter().collect::<Vec<_>>(),
-            })
-            .filter(|entry| !entry.trim().is_empty())
-            .collect()
+    pub(super) fn expand_list<'s>(
+        &'s self,
+        entries: &'s [String],
+    ) -> impl Iterator<Item = String> + 's {
+        let items = entries.iter().flat_map(|entry| {
+            let list = self.list_named_by(entry);
+            list.unwrap_or(slice::from_ref(entry))
+        });
+        items
+            .take_while(|_| !self.is_exhausted())
+            .filter_map(|item| self.expand(item))
+            .filter(|text| !text.trim().is_empty())
     }
 
-    fn list_named_by(&self, entry: &str) -> Option<&Vec<String>> {
+    fn list_named_by(&self, entry: &str) -> Option<&[String]> {
         let name = entry.strip_prefix("${")?.strip_suffix('}')?;
         let name = name
             .strip_prefix("env:")
             .or_else(|| name.strip_prefix("env."))
             .unwrap_or(name);
-        self.defined.get(name).filter(|items| items.len() != 1)
+        let items = self.defined.get(name)?;
+        (items.len() != 1).then_some(items)
     }
 
     fn expand_nested(&self, text: &str, depth: usize) -> Expanded {
+        self.charge(text.len());
         let mut out = Expanded {
             text: String::new(),
             missing: None,
@@ -225,14 +244,11 @@ impl<'a> Variables<'a> {
             };
             let (before, reference) = (&rest[..start], &rest[start..start + end + 3]);
             out.text.push_str(before);
-            let value = self.value(&after[..end], depth).and_then(|value| {
-                let work = self.work_left.get();
-                self.work_left
-                    .set(work.saturating_sub(REFERENCE_WORK + value.len()));
-                match out.text.len() + value.len() > MAX_TEXT {
-                    true => Err(reference.to_owned()),
-                    false => Ok(value),
-                }
+            let value = self.value(&after[..end], depth);
+            self.charge(value.as_ref().map_or(0, String::len));
+            let value = value.and_then(|value| {
+                let fits = out.text.len() + value.len() <= MAX_TEXT;
+                fits.then_some(value).ok_or_else(|| reference.to_owned())
             });
             match value {
                 Ok(value) => out.text.push_str(&value),
@@ -270,15 +286,21 @@ impl<'a> Variables<'a> {
         match found.ok_or_else(missing)? {
             Found::Text(text) => Ok(text),
             Found::Nested(items) => {
-                let mut values = Vec::new();
-                for item in items.iter() {
-                    let value = self.expand_nested(item, depth + 1);
-                    if let Some(missing) = value.missing {
+                let mut value = String::new();
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        value.push_str(self.host.platform.list_separator());
+                    }
+                    let item = self.expand_nested(item, depth + 1);
+                    if let Some(missing) = item.missing {
                         return Err(missing);
                     }
-                    values.push(value.text);
+                    value.push_str(&item.text);
+                    if value.len() > MAX_TEXT || self.is_exhausted() {
+                        return Err(missing());
+                    }
                 }
-                Ok(values.join(self.host.platform.list_separator()))
+                Ok(value)
             }
         }
     }
@@ -286,14 +308,14 @@ impl<'a> Variables<'a> {
     /// A variable of the `env` block, else of the environment bhf runs in.
     fn variable(&self, name: &str) -> Option<Found<'_>> {
         match self.defined.get(name) {
-            Some(items) => Some(Found::Nested(Cow::Borrowed(items))),
+            Some(items) => Some(Found::Nested(items)),
             None => (self.host.env)(name).map(Found::Text),
         }
     }
 
     fn setting(&self, name: &str) -> Option<Found<'_>> {
         match self.settings.get(name)? {
-            Value::String(text) => Some(Found::Nested(Cow::Owned(vec![text.clone()]))),
+            Value::String(text) => Some(Found::Nested(slice::from_ref(text))),
             value @ (Value::Bool(_) | Value::Number(_)) => Some(Found::Text(value.to_string())),
             _ => None,
         }
@@ -336,12 +358,8 @@ mod tests {
             ("Shared Lib".to_owned(), PathBuf::from("/ws/shared")),
         ];
         let settings = json!({"my.version": 3, "my.inc": "${workspaceFolder}/i"});
-        let mut variables = Variables::new(
-            &host,
-            Path::new("/ws/app"),
-            &folders,
-            settings.as_object().unwrap(),
-        );
+        let settings = FolderSettings::from(settings);
+        let mut variables = Variables::new(&host, Path::new("/ws/app"), &folders, &settings);
         variables.define(&json!({
             "dirs": ["${workspaceFolder}/a", "${env:SDK}/b"],
             "one": "${workspaceFolderBasename}-x",
@@ -360,8 +378,10 @@ mod tests {
         ] {
             assert_eq!(variables.expand(text).as_deref(), Some(expected), "{text}");
         }
+        let expand_list =
+            |entries: &[&str]| -> Vec<String> { variables.expand_list(&texts(entries)).collect() };
         assert_eq!(
-            variables.expand_list(&texts(&["${dirs}", "", "${one}", "${env:dirs}"])),
+            expand_list(&["${dirs}", "", "${one}", "${env:dirs}"]),
             texts(&[
                 "/ws/app/a",
                 "/opt/sdk/b",
@@ -373,7 +393,7 @@ mod tests {
         assert!(variables.unresolved().is_empty());
 
         assert_eq!(
-            variables.expand_list(&texts(&["${env:NOPE}/x", "ok", "${command:cpp.x}"])),
+            expand_list(&["${env:NOPE}/x", "ok", "${command:cpp.x}"]),
             texts(&["ok"])
         );
         assert_eq!(variables.expand("${workspaceFolder:other}"), None);
@@ -389,6 +409,29 @@ mod tests {
         );
     }
 
+    /// A few bytes can stand for a long list many times, also for one that has
+    /// no value in the end.
+    #[test]
+    fn every_text_of_a_list_counts_as_work() {
+        let host = Host {
+            platform: Platform::Linux,
+            env: &host_env,
+        };
+        let settings = FolderSettings::default();
+        for (last, expected) in [("a", Some(2_000)), ("${no}", None)] {
+            let mut variables = Variables::new(&host, Path::new("/ws"), &[], &settings);
+            let mut items = vec!["a"; 999];
+            items.push(last);
+            variables.define(&json!({"list": items}));
+            let expand = || variables.expand("x${list}").map(|text| text.len());
+            assert_eq!(expand(), expected);
+            for _ in 0..MAX_WORK / (1_000 * TEXT_WORK) {
+                expand();
+            }
+            assert!(variables.is_exhausted(), "{last}");
+        }
+    }
+
     /// Values that name each other end: in a cycle, and when each doubles the
     /// one before it.
     #[test]
@@ -397,7 +440,7 @@ mod tests {
             platform: Platform::Linux,
             env: &host_env,
         };
-        let settings = Map::new();
+        let settings = FolderSettings::default();
         let mut variables = Variables::new(&host, Path::new("/ws"), &[], &settings);
         let mut env = serde_json::Map::new();
         env.insert("loop".to_owned(), json!("${loop}/x"));

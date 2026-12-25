@@ -5,19 +5,20 @@
 //! `C_Cpp.default.*` setting for each field that is missing there or is
 //! `${default}`.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use harness_gen::build_safety::{harness_cxx_standard, is_compile_flag_usable};
 use harness_gen::compiler_family::{driver_base_name, family_from_name, CompilerFamily};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::arguments::Arguments;
 use super::flags::is_cpp;
 use super::headers::{is_compilers_own, system_dirs};
 use super::tree::{is_wildcard, Tree};
 use super::variables::Variables;
-use super::workspace::{self, Folder};
-use super::{listed, texts, Host, Platform};
+use super::workspace::{self, Folder, FolderSettings};
+use super::{cut, listed, texts, Host, Platform, SHOWN_NAME};
 use crate::auto::msbuild_import::resolve_path;
 use crate::auto::source_macros::is_defined_by_compiler;
 use crate::generate_harness::{defined_macro, split_command_line};
@@ -34,10 +35,13 @@ const FIELDS: [&str; 8] = [
     "compilerArgs",
     "compileCommands",
 ];
+/// How many entries of one field are read, and how many bytes they may have
+/// together. A Makefile hands the shell a command as one argument, which may
+/// have no more on Linux.
+const MAX_ENTRIES: usize = 10_000;
+const MAX_TEXT: usize = 128 * 1024;
 /// How many include directories one configuration may name.
 const MAX_INCLUDE_DIRS: usize = 256;
-/// How many macros, and how many compiler arguments.
-const MAX_FLAGS: usize = 10_000;
 /// How many headers that go before every source.
 const MAX_FORCED_INCLUDES: usize = 64;
 /// How many compile databases.
@@ -97,9 +101,10 @@ impl Properties {
             return None;
         }
         let name = chosen.map(name_of).unwrap_or_default();
+        let shown = cut(name, SHOWN_NAME);
         let origin = match (chosen, folder.settings_files.last()) {
             (None, Some(settings)) => tree.display(settings),
-            _ => format!("{} (configuration {name})", tree.display(&file)),
+            _ => format!("{} (configuration {shown})", tree.display(&file)),
         };
         let made_for = chosen.and_then(platform_of).unwrap_or(host.platform);
         let mut variables = Variables::new(host, &folder.root, folders, &folder.settings);
@@ -130,7 +135,12 @@ impl Properties {
             ));
         }
         let unresolved = variables.unresolved();
-        if !unresolved.is_empty() {
+        if variables.is_exhausted() {
+            properties.note(
+                "its variables stand for too much to work out; what is built on some of them is \
+                 left out",
+            );
+        } else if !unresolved.is_empty() {
             properties.note(&format!(
                 "left out what is built on names with no value here: {} (${{env:NAME}} is an \
                  environment variable: set it, or add the paths with --extra-include)",
@@ -162,54 +172,42 @@ impl Properties {
         fields: &Fields,
         variables: &Variables,
     ) {
-        let list = |key: &str| variables.expand_list(&fields.list(key));
+        let mut lists = Lists {
+            fields,
+            variables,
+            platform: host.platform,
+            notes: Vec::new(),
+        };
         let text = |key: &str| fields.text(key).and_then(|text| variables.expand(text));
         // A folder without the setting is searched as a whole, as it is in
         // the editor.
         let entries = match fields.value("includePath") {
-            Some(_) => list("includePath"),
+            Some(_) => lists.paths("includePath", MAX_ENTRIES),
             None => vec!["**".to_owned()],
         };
         self.set_include_path(&entries, host, tree, root);
-        let paths = |key: &str| -> Vec<String> {
-            let entries = list(key);
-            let entries = entries.iter();
-            entries
-                .flat_map(|entry| split_path_list(entry, host.platform))
-                .collect()
-        };
-        self.forced_includes = paths("forcedInclude");
+        self.forced_includes = lists.paths("forcedInclude", MAX_FORCED_INCLUDES);
         self.c_standard = text("cStandard").as_deref().and_then(c_dialect);
         let cpp_standard = text("cppStandard").as_deref().and_then(cpp_dialect);
         self.cpp_standard = cpp_standard.filter(|standard| raises_cpp_standard(standard));
         let (compiler, mut args) = split_compiler_path(&text("compilerPath").unwrap_or_default());
-        args.splice(0..0, list("compilerArgs"));
+        args.splice(0..0, lists.texts("compilerArgs", MAX_ENTRIES));
         let msvc_mode = || text("intelliSenseMode").is_some_and(|mode| mode.contains("msvc"));
         let speaks_cl = match compiler.is_empty() {
             true => msvc_mode(),
             false => family_from_name(&compiler) == Some(CompilerFamily::Msvc),
         };
         let args = Arguments::read(tree, args, root, speaks_cl);
-        let mut defines = list("defines");
+        let defines = lists.texts("defines", MAX_ENTRIES);
         self.compiler_args = args.options;
         self.compiler_args
             .retain(|arg| match arg.strip_prefix("-std=") {
                 Some(standard) => !standard.contains("++") || raises_cpp_standard(standard),
                 None => true,
             });
-        let mut databases = paths("compileCommands");
-        let cut = [
-            keep_first(
-                &mut self.forced_includes,
-                MAX_FORCED_INCLUDES,
-                "forced includes",
-            ),
-            keep_first(&mut defines, MAX_FLAGS, "macros"),
-            keep_first(&mut self.compiler_args, MAX_FLAGS, "compiler arguments"),
-            keep_first(&mut databases, MAX_DATABASES, "compile databases"),
-        ];
-        for text in cut.iter().flatten() {
-            self.note(text);
+        let databases = lists.paths("compileCommands", MAX_DATABASES);
+        for text in lists.notes {
+            self.note(&text);
         }
         self.set_defines(defines, args.left_out);
         for path in databases {
@@ -258,10 +256,7 @@ impl Properties {
     fn set_include_path(&mut self, entries: &[String], host: &Host, tree: &Tree, root: &Path) {
         let system = system_dirs(host);
         let mut missing = Vec::new();
-        for entry in entries
-            .iter()
-            .flat_map(|entry| split_path_list(entry, host.platform))
-        {
+        for entry in entries {
             let entry = entry.trim().replace('\\', "/");
             let (base, recursive) = split_wildcard(&entry);
             let path = resolve_path(root, base);
@@ -295,13 +290,10 @@ impl Properties {
                 listed(missing.iter().map(String::as_str))
             ));
         }
-        let cut = keep_first(
-            &mut self.include_dirs,
-            MAX_INCLUDE_DIRS,
-            "include directories",
-        );
-        if let Some(text) = cut {
-            self.note(&text);
+        let include_dirs = keep_first(&mut self.include_dirs, MAX_INCLUDE_DIRS);
+        let recursive_dirs = keep_first(&mut self.recursive_dirs, MAX_INCLUDE_DIRS);
+        for kept in include_dirs.into_iter().chain(recursive_dirs) {
+            self.note(&too_many("includePath", kept));
         }
     }
 }
@@ -333,24 +325,71 @@ fn is_compilers_own_macro(name: &str) -> bool {
     name.starts_with("__has_") || (name.starts_with("__") && is_defined_by_compiler(name))
 }
 
-/// Cut `list` to its first `limit` items. Returns what there is to say of it
-/// when it was longer.
-fn keep_first<T>(list: &mut Vec<T>, limit: usize, what: &str) -> Option<String> {
-    let count = list.len();
-    list.truncate(limit);
-    (count > limit).then(|| format!("names {count} {what}; the first {limit} are taken"))
+/// Cut `list` to its first `limit` items, and to [`MAX_TEXT`]. Returns how many
+/// are left when it was longer.
+fn keep_first<T: AsRef<OsStr>>(list: &mut Vec<T>, limit: usize) -> Option<usize> {
+    let mut text = 0;
+    let fits = |item: &&T| {
+        text += item.as_ref().len();
+        text <= MAX_TEXT
+    };
+    let kept = list.iter().take(limit).take_while(fits).count();
+    let is_cut = kept < list.len();
+    list.truncate(kept);
+    is_cut.then_some(kept)
 }
 
+/// What there is to say of the field `key` when only the first `kept` of its
+/// entries are read.
+fn too_many(key: &str, kept: usize) -> String {
+    format!("{key} names too many; the first {kept} are taken")
+}
+
+/// Add `dir`, if there is none like it. One more than are taken is added, to
+/// tell that there are more.
 fn push_new(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
-    if !dirs.contains(&dir) {
+    if dirs.len() <= MAX_INCLUDE_DIRS && !dirs.contains(&dir) {
         dirs.push(dir);
+    }
+}
+
+/// Reads the fields that are lists, as far as they are read.
+struct Lists<'a> {
+    fields: &'a Fields<'a>,
+    variables: &'a Variables<'a>,
+    platform: Platform,
+    /// What there is to say of those that are longer.
+    notes: Vec<String>,
+}
+
+impl Lists<'_> {
+    /// The first `limit` entries of the field `key`.
+    fn texts(&mut self, key: &str, limit: usize) -> Vec<String> {
+        let entries = self.fields.list(key);
+        let texts = self.variables.expand_list(&entries);
+        self.first(key, limit, texts.take(limit + 1).collect())
+    }
+
+    /// The first `limit` paths of the field `key`, of which an entry may hold
+    /// several.
+    fn paths(&mut self, key: &str, limit: usize) -> Vec<String> {
+        let entries = self.fields.list(key);
+        let entries = self.variables.expand_list(&entries);
+        let paths = entries.flat_map(|entry| split_path_list(&entry, self.platform));
+        self.first(key, limit, paths.take(limit + 1).collect())
+    }
+
+    fn first(&mut self, key: &str, limit: usize, mut list: Vec<String>) -> Vec<String> {
+        let kept = keep_first(&mut list, limit);
+        self.notes.extend(kept.map(|kept| too_many(key, kept)));
+        list
     }
 }
 
 /// The fields of a configuration, over the settings that stand in for them.
 struct Fields<'a> {
     configuration: &'a Value,
-    settings: &'a Map<String, Value>,
+    settings: &'a FolderSettings,
 }
 
 impl<'a> Fields<'a> {
@@ -372,14 +411,15 @@ impl<'a> Fields<'a> {
     }
 
     fn list(&self, key: &str) -> Vec<String> {
-        let own = self.value(key).map(texts).unwrap_or_default();
+        let is_default = |text: &String| text == "${default}";
+        let mut default = self.default(key).map(texts).unwrap_or_default();
+        default.retain(|text| !is_default(text));
         let mut list = Vec::new();
-        for text in own {
-            if text == "${default}" {
-                let default = self.default(key).map(texts).unwrap_or_default();
-                list.extend(default.into_iter().filter(|text| text != "${default}"));
-            } else {
-                list.push(text);
+        for text in self.value(key).map(texts).unwrap_or_default() {
+            match is_default(&text) {
+                // A second one would only name the same again.
+                true => list.append(&mut default),
+                false => list.push(text),
             }
         }
         list
@@ -558,7 +598,7 @@ mod tests {
         }
         let folder = Folder {
             root: normalize_lexically(root),
-            settings: settings.as_object().unwrap().clone(),
+            settings: settings.into(),
             settings_files: vec![vscode.join("settings.json")],
             ..Folder::default()
         };
@@ -599,11 +639,59 @@ mod tests {
         });
         let (properties, notes) = read(temp.path(), Platform::Linux, None, settings, None);
         let properties = properties.unwrap();
-        assert_eq!(properties.defines.len(), MAX_FLAGS);
-        assert_eq!(properties.compiler_args.len(), MAX_FLAGS);
+        assert_eq!(properties.defines.len(), MAX_ENTRIES);
+        assert_eq!(properties.compiler_args.len(), MAX_ENTRIES);
         assert_eq!(properties.forced_includes.len(), MAX_FORCED_INCLUDES);
         assert_eq!(notes.len(), 3);
-        assert!(notes[0].contains("names 30000 "));
+        assert!(notes.iter().all(|note| note.contains(" names too many; ")));
+    }
+
+    /// A reference to a list costs a few bytes, and stands for all of it.
+    #[test]
+    fn a_list_that_is_named_many_times_is_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let list: Vec<String> = (0..2_000).map(|index| format!("-DN{index}")).collect();
+        let macros: Vec<&str> = list.iter().map(|option| &option[2..]).collect();
+        let document = json!({
+            "env": {"macros": macros, "paths": list.join(";")},
+            "configurations": [{
+                "name": "Linux",
+                "includePath": vec!["${paths}"; 1_000],
+                "defines": vec!["${macros}"; 1_000],
+                "forcedInclude": vec!["${paths}"; 1_000],
+                "compilerArgs": vec!["${default}"; 1_000],
+            }]
+        });
+        let settings = json!({"C_Cpp.default.compilerArgs": list});
+        let file = document.to_string();
+        let (properties, notes) = read(temp.path(), Platform::Linux, Some(&file), settings, None);
+        let properties = properties.unwrap();
+        assert_eq!(properties.compiler_args, list);
+        assert_eq!(properties.defines.len(), MAX_ENTRIES);
+        assert_eq!(properties.forced_includes.len(), MAX_FORCED_INCLUDES);
+        let cut = notes
+            .iter()
+            .filter(|note| note.contains(" names too many; "));
+        assert_eq!(cut.count(), 3, "{notes:?}");
+    }
+
+    /// The values of one configuration may ask for more work than all else.
+    #[test]
+    fn variables_that_are_too_much_work_are_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut items = vec!["a"; 4_000];
+        items.push("${env:NO_SUCH}");
+        let document = json!({
+            "env": {"list": items},
+            "configurations": [{
+                "name": "Linux", "includePath": [], "defines": vec!["A${list}"; 1_000],
+            }]
+        });
+        let file = document.to_string();
+        let (properties, notes) = read(temp.path(), Platform::Linux, Some(&file), json!({}), None);
+        assert!(properties.unwrap().defines.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("too much to work out"), "{notes:?}");
     }
 
     #[test]

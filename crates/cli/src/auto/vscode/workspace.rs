@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
@@ -50,9 +51,47 @@ pub(super) struct Folder {
     pub root: PathBuf,
     /// The name `${workspaceFolder:NAME}` calls it by.
     pub name: String,
-    pub settings: Map<String, Value>,
+    pub settings: FolderSettings,
     /// The files `settings` came from.
     pub settings_files: Vec<PathBuf>,
+}
+
+/// The settings of a folder, which go before those of the workspace.
+#[derive(Debug, Default)]
+pub(super) struct FolderSettings {
+    own: Map<String, Value>,
+    /// One copy for all folders.
+    workspace: Rc<Map<String, Value>>,
+}
+
+impl FolderSettings {
+    pub(super) fn get(&self, key: &str) -> Option<&Value> {
+        self.own.get(key).or_else(|| self.workspace.get(key))
+    }
+
+    /// The entries of the setting `key`, an object: those of the folder, and
+    /// those of the workspace that they do not replace.
+    pub(super) fn entries(&self, key: &str) -> impl Iterator<Item = (&String, &Value)> {
+        let own = self.own.get(key);
+        let is_merged = own.is_none_or(Value::is_object);
+        let own = own.and_then(Value::as_object);
+        let workspace = self.workspace.get(key).filter(|_| is_merged);
+        let workspace = workspace.and_then(Value::as_object).into_iter().flatten();
+        let is_replaced = move |name: &String| own.is_some_and(|own| own.contains_key(name));
+        let others = workspace.filter(move |(name, _)| !is_replaced(name));
+        own.into_iter().flatten().chain(others)
+    }
+}
+
+#[cfg(test)]
+impl From<Value> for FolderSettings {
+    /// The settings a folder has of its own.
+    fn from(settings: Value) -> Self {
+        Self {
+            own: settings.as_object().unwrap().clone(),
+            workspace: Rc::default(),
+        }
+    }
 }
 
 /// The workspace in `tree`, with a note on each file that could not be used.
@@ -119,6 +158,7 @@ fn add_workspace_file(
     };
     let base = file.parent().unwrap_or(tree.root());
     let settings = workspace.get("settings").and_then(Value::as_object);
+    let settings = settings.cloned().map(Rc::new);
     let listed = workspace.get("folders").and_then(Value::as_array);
     for entry in listed.into_iter().flatten() {
         // A folder on another machine has a `uri` and no `path`.
@@ -135,8 +175,8 @@ fn add_workspace_file(
         }
         folders.entry(root.clone()).or_insert_with(|| {
             let mut folder = Folder::at(root, entry.get("name").and_then(Value::as_str));
-            if let Some(settings) = settings {
-                folder.settings = settings.clone();
+            if let Some(settings) = &settings {
+                folder.settings.workspace = settings.clone();
                 folder.settings_files.push(file.to_path_buf());
             }
             folder
@@ -168,14 +208,7 @@ impl Folder {
     fn with_own_settings(mut self, tree: &Tree, notes: &mut Vec<String>) -> Self {
         let file = self.file("settings.json");
         if let Some(Value::Object(own)) = read(tree, &file, &["C_Cpp.", "cmake."], notes) {
-            for (key, value) in own {
-                match (self.settings.get_mut(&key), value) {
-                    (Some(Value::Object(all)), Value::Object(own)) => all.extend(own),
-                    (_, value) => {
-                        self.settings.insert(key, value);
-                    }
-                }
-            }
+            self.settings.own = own;
             self.settings_files.push(file);
         }
         self
@@ -216,6 +249,7 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn write(root: &Path, file: &str, text: &str) {
         let path = root.join(file);
@@ -287,6 +321,8 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("../outside"), "{notes:?}");
         assert_eq!(folders[1].settings_files.len(), 2);
+        let [app, core] = [0, 1].map(|folder| &folders[folder].settings.workspace);
+        assert!(Rc::ptr_eq(app, core));
     }
 
     /// A broken file is named when it concerns C and C++, and a link out of
@@ -310,7 +346,7 @@ mod tests {
         let mut notes = Vec::new();
         let folders = open(&tree, &mut notes).folders;
         assert_eq!(folders.len(), 4);
-        assert!(folders.iter().all(|folder| folder.settings.is_empty()));
+        assert!(folders.iter().all(|folder| folder.settings.own.is_empty()));
         assert!(notes[0].contains("line 1 column"), "{notes:?}");
         assert!(notes.last().unwrap().starts_with("d/"), "{notes:?}");
         assert_eq!(notes.len(), if cfg!(unix) { 3 } else { 2 }, "{notes:?}");
@@ -328,7 +364,7 @@ mod tests {
         file.set_len(5 << 20).unwrap();
         let tree = Tree::new(temp.path(), Path::new("/nowhere"));
         let mut notes = Vec::new();
-        assert!(open(&tree, &mut notes).folders[0].settings.is_empty());
+        assert!(open(&tree, &mut notes).folders[0].settings.own.is_empty());
         let expected = ".vscode/settings.json: not read: larger than";
         assert!(notes.concat().starts_with(expected), "{notes:?}");
     }
@@ -338,23 +374,36 @@ mod tests {
     fn a_folder_adds_to_the_objects_of_the_workspace_settings() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let settings =
-            |text: &str| format!(r#"{{"cmake.configureSettings": {text}, "list": [{text}]}}"#);
-        let file = format!(
-            r#"{{"folders": [{{"path": "app"}}], "settings": {}}}"#,
-            settings(r#"{"A": "all", "B": "all"}"#)
-        );
-        write(root, "all.code-workspace", &file);
-        write(
-            root,
-            "app/.vscode/settings.json",
-            &settings(r#"{"B": "own"}"#),
-        );
-        let tree = Tree::new(root, Path::new("/nowhere"));
-        let mut folders = open(&tree, &mut Vec::new()).folders;
-        let expected = serde_json::json!({
-            "cmake.configureSettings": {"A": "all", "B": "own"}, "list": [{"B": "own"}]
+        let all = json!({
+            "merged": {"A": "all", "B": "all", "C": "all"}, "list": [1, 2], "off": {"A": 1}, "all": {"A": 1}
         });
-        assert_eq!(Value::Object(folders.remove(0).settings), expected);
+        let own =
+            json!({"merged": {"B": "own", "C": null}, "list": [3], "off": null, "own": {"A": 2}});
+        let workspace = json!({"folders": [{"path": "app"}], "settings": all});
+        write(root, "all.code-workspace", &workspace.to_string());
+        write(root, "app/.vscode/settings.json", &own.to_string());
+        let tree = Tree::new(root, Path::new("/nowhere"));
+        let folders = open(&tree, &mut Vec::new()).folders;
+        let settings = &folders[0].settings;
+        for (key, expected) in [
+            (
+                "merged",
+                vec![("A", json!("all")), ("B", json!("own")), ("C", Value::Null)],
+            ),
+            ("list", vec![]),
+            ("off", vec![]),
+            ("all", vec![("A", json!(1))]),
+            ("own", vec![("A", json!(2))]),
+            ("none", vec![]),
+        ] {
+            let entries = settings
+                .entries(key)
+                .map(|(name, value)| (name.as_str(), value.clone()));
+            let mut entries: Vec<_> = entries.collect();
+            entries.sort_by_key(|(name, _)| *name);
+            assert_eq!(entries, expected, "{key}");
+        }
+        assert_eq!(settings.get("list"), Some(&json!([3])));
+        assert_eq!(settings.get("all"), Some(&json!({"A": 1})));
     }
 }

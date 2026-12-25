@@ -123,6 +123,8 @@ impl Tree {
         found.into_iter().collect()
     }
 
+    /// Add what `parts` name from `at` on, which is `depth` steps below the
+    /// first wildcard. Each call but one for `**` goes down a step.
     fn search(
         &self,
         at: &Path,
@@ -131,24 +133,25 @@ impl Tree {
         depth: usize,
         found: &mut BTreeSet<PathBuf>,
     ) {
+        let fixed = parts.iter().take_while(|part| !is_wildcard(part)).count();
+        let (names, parts) = parts.split_at(fixed);
+        let mut at = at.to_path_buf();
+        at.extend(names);
+        let depth = depth + names.len();
         let Some((part, rest)) = parts.split_first() else {
             if at.exists() {
-                found.insert(at.to_path_buf());
+                found.insert(at);
             }
             return;
         };
-        if !is_wildcard(part) {
-            self.search(&at.join(part), rest, fold_case, depth, found);
-            return;
-        }
         if depth > MAX_DEPTH || self.is_exhausted() {
             return;
         }
         let any_depth = *part == "**";
         if any_depth {
-            self.search(at, rest, fold_case, depth, found);
+            self.search(&at, rest, fold_case, depth, found);
         }
-        for (path, is_dir) in self.entries(at) {
+        for (path, is_dir) in self.entries(&at) {
             if any_depth {
                 if is_dir && self.is_entered(&path) {
                     self.search(&path, parts, fold_case, depth + 1, found);
@@ -255,6 +258,26 @@ mod tests {
         );
         assert_eq!(glob("src/a.c", false), ["src/a.c"]);
         assert!(glob("src/none*.c", false).is_empty());
+    }
+
+    /// A pattern is as long as the file it is in allows.
+    #[test]
+    fn a_pattern_of_many_components_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        write(&root, &["a/a/a/x.c"]);
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        for (repeated, count, found) in [
+            ("a/", 2, 1),
+            ("a/", 20_000, 0),
+            ("**/a/", 2, 1),
+            ("**/a/", 20_000, 0),
+            ("**/?/", 20_000, 0),
+        ] {
+            let pattern = format!("*/{}x.c", repeated.repeat(count));
+            let paths = tree.glob(&root.join(pattern), false);
+            assert_eq!(paths.len(), found, "{repeated} {count}");
+        }
     }
 
     /// Everything one import lists counts against one limit, so a pattern with

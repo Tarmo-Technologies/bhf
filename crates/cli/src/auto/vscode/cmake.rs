@@ -177,7 +177,7 @@ fn source_dirs(
     let settings = &folder.settings;
     let [all, configure] = ENVIRONMENTS;
     let keys = [SOURCE_DIRECTORY, SETTINGS, ARGUMENTS, all, configure];
-    if !keys.iter().any(|key| settings.contains_key(*key)) {
+    if keys.iter().all(|key| settings.get(key).is_none()) {
         return Vec::new();
     }
     let Some(named) = settings.get(SOURCE_DIRECTORY).map(texts) else {
@@ -300,8 +300,7 @@ fn from_settings(
     };
     let arguments = folder.settings.get(ARGUMENTS).map(texts);
     let arguments = definitions(&arguments.unwrap_or_default());
-    let entries = |key: &str| folder.settings.get(key).and_then(Value::as_object);
-    let settings = entries(SETTINGS).into_iter().flatten();
+    let settings = folder.settings.entries(SETTINGS);
     let settings = settings.filter_map(|(name, value)| {
         let list = value.is_array().then(|| (None, texts(value).join(";")));
         let (kind, value) = list.or_else(|| cache_value(value))?;
@@ -313,7 +312,8 @@ fn from_settings(
             configuration.variables.insert(name, variable);
         }
     }
-    for (name, value) in ENVIRONMENTS.iter().filter_map(|key| entries(key)).flatten() {
+    let environment = ENVIRONMENTS.iter();
+    for (name, value) in environment.flat_map(|key| folder.settings.entries(key)) {
         let value = value.as_str().and_then(|value| variables.expand(value));
         if let Some(value) = value.filter(|_| is_variable_name(name)) {
             configuration.environment.insert(name.clone(), value);

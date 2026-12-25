@@ -22,7 +22,7 @@ use super::shell::{Shell, Token};
 use super::tree::{is_wildcard, Tree};
 use super::variables::Variables;
 use super::workspace::{self, Folder};
-use super::{listed, texts, Host, Platform};
+use super::{cut, listed, texts, Host, Platform, SHOWN_NAME, TEXT_WORK};
 use crate::auto::msbuild_import::{resolve_path, slash_text};
 use crate::generate_harness::{
     compile_command_leaf, is_c_or_cpp_translation_unit, is_compiler_launcher_leaf,
@@ -30,12 +30,17 @@ use crate::generate_harness::{
 
 /// How many tasks of one file are read.
 const MAX_TASKS: usize = 500;
-/// How many bytes the command lines of all sources may have together, with
-/// [`COMMAND_WORK`] for each.
+/// How much text all tasks may have together. What a file says for all of its
+/// tasks counts for each.
+const MAX_TEXT: usize = if cfg!(test) { 1 << 22 } else { 1 << 26 };
+/// How much work the command lines of all sources may be: [`COMMAND_WORK`] for
+/// each command, [`TEXT_WORK`] for each of its words and each source it names,
+/// and the bytes of all.
 const MAX_WORK: usize = if cfg!(test) { 1 << 22 } else { 1 << 28 };
-const COMMAND_WORK: usize = 1_000;
-/// How many bytes of environment variables one command line may take in.
-const MAX_ENVIRONMENT: usize = 1 << 20;
+const COMMAND_WORK: usize = 500;
+/// How many bytes one command line may have, with the variables of the
+/// environment in it.
+const MAX_LINE: usize = 1 << 20;
 
 /// The commands that compile the sources of a workspace.
 #[derive(Default)]
@@ -58,9 +63,7 @@ pub(super) struct Compile {
     /// The task, as reports name it.
     pub origin: String,
     options: Vec<String>,
-    files: Vec<String>,
     is_cpp: bool,
-    left_out: Vec<String>,
 }
 
 impl Compile {
@@ -68,10 +71,17 @@ impl Compile {
         let options = self.options.iter();
         options.filter(|flag| fits(flag, source)).cloned().collect()
     }
+}
 
-    fn size(&self) -> usize {
-        self.options.iter().map(String::len).sum()
-    }
+/// A command of a task that runs a compiler.
+struct Run {
+    compile: Compile,
+    /// The files it names.
+    files: Vec<String>,
+    /// The words of it that could not be used.
+    left_out: Vec<String>,
+    /// How much work its words were.
+    work: usize,
 }
 
 impl Commands {
@@ -89,26 +99,31 @@ impl Commands {
             folds_case: host.platform == Platform::Windows,
             by_source: BTreeMap::new(),
         };
+        let mut text_left = MAX_TEXT;
         let mut files: Vec<TaskFile> = folders
             .iter()
-            .filter_map(|folder| TaskFile::read(host, tree, folder, names, notes))
+            .filter_map(|folder| TaskFile::read(host, tree, folder, names, &mut text_left, notes))
             .collect();
         // The tasks of the folder nearest to a source go before others.
         files.sort_by_key(|file| Reverse(file.root.components().count()));
         let mut search = Search {
             tree,
             folds_case: commands.folds_case,
-            globs: HashMap::new(),
+            named: HashMap::new(),
             work_left: MAX_WORK,
+            unfinished: 0,
             not_tried: 0,
             missing: BTreeMap::new(),
             left_out: BTreeMap::new(),
         };
         for file in &files {
             for task in file.tasks.iter().filter(|task| !task.takes_open_file) {
-                for compile in search.compiles(host, file, task) {
-                    commands.add_named(&Rc::new(compile), &mut search);
+                if !search.is_exhausted() {
+                    for run in search.runs(host, file, task) {
+                        commands.add_named(run, &mut search);
+                    }
                 }
+                search.unfinished += usize::from(search.is_exhausted());
             }
         }
         for file in &mut files {
@@ -137,10 +152,15 @@ impl Commands {
         }
     }
 
-    /// Take `compile` for the sources it names that have no command yet.
-    fn add_named(&mut self, compile: &Rc<Compile>, search: &mut Search) {
-        for operand in &compile.files {
+    /// Take `run` for the sources it names that have no command yet.
+    fn add_named(&mut self, run: Run, search: &mut Search) {
+        let compile = Rc::new(run.compile);
+        for operand in &run.files {
+            if search.is_exhausted() {
+                return;
+            }
             let sources = search.sources(&compile.directory, operand);
+            search.spend(sources.len() * TEXT_WORK);
             if sources.is_empty() && may_name_sources(operand) {
                 search.miss(&compile.origin, operand);
             }
@@ -164,15 +184,14 @@ impl Commands {
             return;
         }
         for source in sources {
-            let key = self.key(source);
-            if !is_c_or_cpp_translation_unit(source)
-                || !source.starts_with(file.root)
-                || self.by_source.contains_key(&key)
-                || !search.tree.holds(source)
-            {
+            if !is_c_or_cpp_translation_unit(source) || !source.starts_with(file.root) {
                 continue;
             }
-            if search.work_left == 0 || file.variables.is_exhausted() {
+            let key = self.key(source);
+            if self.by_source.contains_key(&key) || !search.tree.holds(source) {
+                continue;
+            }
+            if search.is_exhausted() {
                 search.not_tried += 1;
                 continue;
             }
@@ -194,10 +213,12 @@ fn may_name_sources(operand: &str) -> bool {
 struct Search<'a> {
     tree: &'a Tree,
     folds_case: bool,
-    /// The sources each pattern names.
-    globs: HashMap<PathBuf, Rc<[PathBuf]>>,
+    /// The sources each path or pattern names, by path.
+    named: HashMap<PathBuf, Rc<[PathBuf]>>,
     /// What is left of [`MAX_WORK`].
     work_left: usize,
+    /// How many tasks that name their sources it did not suffice for.
+    unfinished: usize,
     /// How many sources came after it was used up.
     not_tried: usize,
     /// The sources that are not there, by where they are named.
@@ -207,20 +228,38 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    fn is_exhausted(&self) -> bool {
+        self.work_left == 0
+    }
+
+    fn spend(&mut self, work: usize) {
+        self.work_left = self.work_left.saturating_sub(work);
+    }
+
     /// The runs of a compiler `task` makes.
-    fn compiles(&mut self, host: &Host, file: &TaskFile, task: &Task) -> Vec<Compile> {
+    fn runs(&mut self, host: &Host, file: &TaskFile, task: &Task) -> Vec<Run> {
+        let before = file.variables.work_left();
         let tokens = task.tokens(host, &file.variables);
-        let compiles = task.compiles(self.tree, file, &tokens);
-        let text: usize = tokens.iter().map(Token::len).sum();
-        let options: usize = compiles.iter().map(Compile::size).sum();
-        self.work_left = self.work_left.saturating_sub(COMMAND_WORK + text + options);
-        for compile in &compiles {
-            if !compile.left_out.is_empty() {
-                let left_out = self.left_out.entry(compile.origin.clone()).or_default();
-                left_out.extend(compile.left_out.iter().cloned());
-            }
+        self.spend(COMMAND_WORK + before - file.variables.work_left());
+        let Some(tokens) = tokens else {
+            let line = format!("a command line of more than {MAX_LINE} bytes");
+            self.leave_out(task, vec![line]);
+            return Vec::new();
+        };
+        self.spend(tokens.iter().map(|token| TEXT_WORK + token.len()).sum());
+        let mut runs = task.runs(self.tree, file, &tokens);
+        for run in &mut runs {
+            self.spend(COMMAND_WORK + run.work);
+            self.leave_out(task, std::mem::take(&mut run.left_out));
         }
-        compiles
+        runs
+    }
+
+    fn leave_out(&mut self, task: &Task, words: Vec<String>) {
+        if !words.is_empty() {
+            let left_out = self.left_out.entry(task.origin.clone()).or_default();
+            left_out.extend(words);
+        }
     }
 
     /// The command that compiles `source` when it is the file that is open.
@@ -228,14 +267,15 @@ impl Search<'_> {
     fn compile_of_open(&mut self, host: &Host, file: &TaskFile, source: &Path) -> Option<Compile> {
         let mut second_choice = None;
         for task in file.tasks.iter().filter(|task| task.takes_open_file) {
-            for compile in self.compiles(host, file, task) {
+            for Run { compile, files, .. } in self.runs(host, file, task) {
                 let is_for_source = is_cpp(source) == Some(compile.is_cpp);
                 if compile.is_cpp && !is_for_source {
                     continue;
                 }
-                let names_source = compile.files.iter().any(|operand| {
+                let names_source = files.iter().any(|operand| {
                     let sources = self.sources(&compile.directory, operand);
-                    sources.iter().any(|named| named == source)
+                    let found = sources.binary_search_by(|named| named.as_path().cmp(source));
+                    found.is_ok()
                 });
                 if names_source && is_for_source {
                     return Some(compile);
@@ -249,7 +289,7 @@ impl Search<'_> {
     }
 
     /// The sources of the tree `operand` names in a command run in
-    /// `directory`.
+    /// `directory`, by path.
     fn sources(&mut self, directory: &Path, operand: &str) -> Rc<[PathBuf]> {
         let tree = self.tree;
         let path = resolve_path(directory, operand);
@@ -259,13 +299,13 @@ impl Search<'_> {
         let is_source = |path: &PathBuf| {
             is_c_or_cpp_translation_unit(path) && path.is_file() && tree.holds(path)
         };
-        if !is_wildcard(operand) {
-            return Some(path).filter(is_source).into_iter().collect();
-        }
         let folds_case = self.folds_case;
-        let found = self.globs.entry(path).or_insert_with_key(|pattern| {
-            let paths = tree.glob(pattern, folds_case).into_iter();
-            paths.filter(is_source).collect()
+        let found = self.named.entry(path).or_insert_with_key(|path| {
+            let paths = match is_wildcard(operand) {
+                true => tree.glob(path, folds_case),
+                false => vec![path.clone()],
+            };
+            paths.into_iter().filter(is_source).collect()
         });
         found.clone()
     }
@@ -281,6 +321,13 @@ impl Search<'_> {
             notes.push(format!(
                 "{origin}: no such sources in the scanned tree: {}",
                 listed(sources.iter().map(String::as_str))
+            ));
+        }
+        if self.unfinished > 0 {
+            notes.push(format!(
+                "the VS Code tasks have command lines so long that {} of them are not read to \
+                 the end",
+                self.unfinished
             ));
         }
         if self.not_tried > 0 {
@@ -344,29 +391,38 @@ impl<'a> TaskFile<'a> {
         tree: &Tree,
         folder: &'a Folder,
         names: &'a [(String, PathBuf)],
+        text_left: &mut usize,
         notes: &mut Vec<String>,
     ) -> Option<Self> {
         let file = folder.file("tasks.json");
         let document = workspace::read(tree, &file, &["cppbuild"], notes)?;
         let mut variables = Variables::new(host, &folder.root, names, &folder.settings);
+        variables.allow(MAX_WORK);
         variables.define_inputs(&document["inputs"]);
         // A file of an old version is a task itself.
-        let tasks: Vec<&Value> = match document["tasks"].as_array() {
-            Some(tasks) => tasks.iter().collect(),
-            None => vec![&document],
+        let written = match document["tasks"].as_array() {
+            Some(tasks) => tasks.as_slice(),
+            None => std::slice::from_ref(&document),
         };
-        if tasks.len() > MAX_TASKS {
+        let mut tasks = Vec::new();
+        let mut read = 0;
+        for task in written.iter().take(MAX_TASKS) {
+            let layers = Layers::new(host.platform, &document, task);
+            *text_left = text_left.saturating_sub(layers.size());
+            if *text_left == 0 {
+                break;
+            }
+            tasks.extend(Task::read(host.platform, &tree.display(&file), &layers));
+            read += 1;
+        }
+        if read < written.len() {
             notes.push(format!(
-                "{}: has {} tasks; the first {MAX_TASKS} are read",
+                "{}: has {} tasks; the first {read} are read",
                 tree.display(&file),
-                tasks.len()
+                written.len()
             ));
         }
-        let tasks = tasks.into_iter().take(MAX_TASKS);
-        let mut tasks: Vec<Task> = tasks
-            .filter_map(|task| Task::read(host.platform, &tree.display(&file), &document, task))
-            .collect();
-        tasks.sort_by_key(|task| !task.is_default);
+        tasks.sort_by_key(|task: &Task| !task.is_default);
         Some(Self {
             root: &folder.root,
             variables,
@@ -380,6 +436,23 @@ impl<'a> TaskFile<'a> {
 struct Layers<'v>([&'v Value; 4]);
 
 impl<'v> Layers<'v> {
+    fn new(platform: Platform, document: &'v Value, task: &'v Value) -> Self {
+        let system = platform.task_key();
+        Self([&task[system], task, &document[system], document])
+    }
+
+    /// The task as it is written.
+    fn task(&self) -> &'v Value {
+        self.0[1]
+    }
+
+    /// How much text the task may take in.
+    fn size(&self) -> usize {
+        let keys = ["command", "args", "options"];
+        let values = self.0.iter().flat_map(|layer| keys.map(|key| &layer[key]));
+        values.map(text_size).sum()
+    }
+
     fn get(&self, key: &str) -> &'v Value {
         let mut values = self.0.iter().map(|layer| &layer[key]);
         values
@@ -404,16 +477,17 @@ impl<'v> Layers<'v> {
 }
 
 impl Task {
-    /// The `task` of a `document` in the file `file`, when it runs a command.
-    fn read(platform: Platform, file: &str, document: &Value, task: &Value) -> Option<Self> {
-        let system = platform.task_key();
-        let layers = Layers([&task[system], task, &document[system], document]);
+    /// The task of the file `file` with the properties `layers`, when it runs a
+    /// command.
+    fn read(platform: Platform, file: &str, layers: &Layers) -> Option<Self> {
+        let task = layers.task();
         let command = Text::read(layers.get("command"))?;
         let args = layers.get("args").as_array().into_iter().flatten();
         let args: Vec<Text> = args.filter_map(Text::read).collect();
         let label = task["label"].as_str().or_else(|| task["taskName"].as_str());
+        let label = cut(label.unwrap_or("without a name"), SHOWN_NAME);
         let mut read = Self {
-            origin: format!("{file} (task {})", label.unwrap_or("without a name")),
+            origin: format!("{file} (task {label})"),
             is_default: match &task["group"]["isDefault"] {
                 Value::Bool(is_default) => *is_default,
                 pattern => pattern.is_string(),
@@ -429,7 +503,7 @@ impl Task {
         let is_shell_command = layers.get("isShellCommand").as_bool() == Some(true);
         read.shell = match layers.get("type").as_str() {
             Some("cppbuild") => Some(Shell::Cmd),
-            Some("shell") => Some(windows_shell(&layers)),
+            Some("shell") => Some(windows_shell(layers)),
             _ if is_shell_command => Some(Shell::Cmd),
             _ => None,
         };
@@ -458,25 +532,32 @@ impl Task {
         })
     }
 
-    /// The words of the command line.
-    fn tokens(&self, host: &Host, variables: &Variables) -> Vec<Token> {
-        let left = Cell::new(MAX_ENVIRONMENT);
+    /// The words of the command line, or `None` when it is longer than
+    /// [`MAX_LINE`].
+    fn tokens(&self, host: &Host, variables: &Variables) -> Option<Vec<Token>> {
+        let left = Cell::new(MAX_LINE);
+        let take = |length: usize| left.get().checked_sub(length).map(|less| left.set(less));
         let env = |name: &str| {
             let value = match self.env.get(name) {
                 Some(value) => variables.resolve(value).text,
                 None => (host.env)(name)?,
             };
-            left.set(left.get().checked_sub(value.len())?);
+            take(value.len())?;
             Some(value)
         };
-        let texts = [&self.command].into_iter().chain(&self.args);
-        let values = texts.map(|text| (text.quoting, variables.resolve(&text.value)));
+        let mut values = Vec::new();
+        for text in [&self.command].into_iter().chain(&self.args) {
+            let value = variables.resolve(&text.value);
+            take(value.text.len() + 1)?;
+            values.push((text.quoting, value));
+        }
+        let values = values.into_iter();
         let Some(shell) = self.shell else {
             let words = values.map(|(_, value)| match value.missing {
                 Some(reference) => Token::Unknown(reference),
                 None => Token::Word(value.text),
             });
-            return words.collect();
+            return Some(words.collect());
         };
         let words = values.map(|(quoting, value)| match quoting {
             Some(Quoting::Weak) => format!("\"{}\"", value.text),
@@ -487,11 +568,11 @@ impl Task {
             None => value.text,
         });
         let line = words.collect::<Vec<_>>().join(" ");
-        shell.split(&line, &env)
+        Some(shell.split(&line, &env))
     }
 
     /// The runs of a compiler among the commands of `tokens`.
-    fn compiles(&self, tree: &Tree, file: &TaskFile, tokens: &[Token]) -> Vec<Compile> {
+    fn runs(&self, tree: &Tree, file: &TaskFile, tokens: &[Token]) -> Vec<Run> {
         let cwd = file.variables.resolve(&self.directory);
         // The editor's own default stands in for a directory it cannot name.
         let known = match cwd.missing {
@@ -499,7 +580,7 @@ impl Task {
             Some(_) => "",
         };
         let mut directory = resolve_path(file.root, known);
-        let mut compiles = Vec::new();
+        let mut runs = Vec::new();
         for command in tokens.split(|token| *token == Token::End) {
             let start = command.iter().position(|token| !is_prefix(token));
             let Some((Token::Word(program), words)) =
@@ -508,9 +589,9 @@ impl Task {
                 continue;
             };
             if driver_from_name(program).is_some() {
-                let mut compile = self.compile(tree, &directory, program, words);
-                compile.left_out.extend(cwd.missing.clone());
-                compiles.push(compile);
+                let mut run = self.run(tree, &directory, program, words);
+                run.left_out.extend(cwd.missing.clone());
+                runs.push(run);
             } else if matches!(program.as_str(), "cd" | "chdir" | "pushd" | "Set-Location") {
                 match words.last() {
                     Some(Token::Word(to)) => directory = resolve_path(&directory, to),
@@ -520,28 +601,50 @@ impl Task {
                 }
             }
         }
-        compiles
+        runs
     }
 
-    fn compile(&self, tree: &Tree, directory: &Path, compiler: &str, words: &[Token]) -> Compile {
+    /// The run of `compiler` with `words` in `directory`.
+    fn run(&self, tree: &Tree, directory: &Path, compiler: &str, words: &[Token]) -> Run {
         let driver = driver_from_name(compiler);
         let speaks_cl = driver.is_some_and(|driver| driver.family == CompilerFamily::Msvc);
         let known = words.iter().filter_map(Token::word).collect();
         let arguments = Arguments::read(tree, known, directory, speaks_cl);
         let mut left_out: Vec<String> = words.iter().filter_map(Token::unknown).collect();
         left_out.extend(arguments.left_out);
-        Compile {
+        let compile = Compile {
             directory: directory.to_path_buf(),
             libraries: arguments.libraries,
             is_complete: !self.takes_open_file && left_out.is_empty(),
             is_foreign: self.is_foreign,
             origin: self.origin.clone(),
             options: arguments.options,
-            files: arguments.files,
             is_cpp: driver.is_some_and(|driver| driver.cxx),
+        };
+        Run {
+            compile,
+            files: arguments.files,
             left_out,
+            work: arguments.work,
         }
     }
+}
+
+/// How much text `value` holds: the bytes of the texts in it, and [`TEXT_WORK`]
+/// for each value.
+fn text_size(value: &Value) -> usize {
+    let texts = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(text_size).sum(),
+        Value::Object(entries) => {
+            let entries = entries.iter();
+            entries
+                .map(|(name, value)| name.len() + text_size(value))
+                .sum()
+        }
+        _ => 0,
+    };
+    TEXT_WORK + texts
 }
 
 /// The shell a task of type `shell` runs in on Windows: the one its options
@@ -599,6 +702,7 @@ mod tests {
     use super::super::Platform;
     use crate::auto::msbuild_import::normalize_lexically;
     use harness_gen::build_safety::make_path;
+    use serde_json::{json, Value};
 
     fn write_sources(root: &std::path::Path, files: &[&str]) {
         for file in files {
@@ -974,6 +1078,79 @@ mod tests {
         let left_out = 100 - import.entries.len();
         assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
         assert!(import.notes[0].contains(&format!("applied to {left_out} sources")));
+    }
+
+    /// The words of a response file are read again for each command, those that
+    /// name no source as well, and so is what a file says for all of its tasks.
+    #[test]
+    fn the_work_on_the_words_of_tasks_is_bounded() {
+        const COUNT: usize = 60;
+        let task = |label: usize, args: Value| {
+            let cwd = format!("${{workspaceFolder}}/d{label}");
+            json!({"label": label.to_string(), "type": "process", "command": "gcc",
+                "args": args, "options": {"cwd": cwd}})
+        };
+        let named = |args: Value| -> Vec<Value> {
+            let tasks = 0..COUNT;
+            tasks.map(|label| task(label, args.clone())).collect()
+        };
+        let open = json!(["@../words.rsp", "${file}"]);
+        let shared = [vec!["-DA"; 10_000], vec!["a.c"]].concat();
+        for (words, count, tasks, args) in [
+            ("no.c ", 20_000, vec![task(0, open)], Value::Null),
+            (
+                "-DA ",
+                20_000,
+                named(json!(["@../words.rsp", "a.c"])),
+                Value::Null,
+            ),
+            (
+                "../d0/*.c ",
+                20_000,
+                named(json!(["a.c", "@../words.rsp"])),
+                Value::Null,
+            ),
+            ("", 0, named(Value::Null), json!(shared)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            write(root, "words.rsp", &words.repeat(count));
+            let file = json!({"tasks": tasks, "args": args}).to_string();
+            write(root, ".vscode/tasks.json", &file);
+            for dir in 0..COUNT {
+                write(root, &format!("d{dir}/a.c"), "");
+            }
+            let import = import_on(Platform::Linux, root);
+            let read = import.entries.len();
+            assert!((1..COUNT).contains(&read), "{words}: {read}");
+            let is_named = |note: &String| note.contains(" tasks");
+            assert!(
+                import.notes.iter().any(is_named),
+                "{words}: {:?}",
+                import.notes
+            );
+        }
+    }
+
+    /// A command line is as long as the texts its variables stand for.
+    #[test]
+    fn a_command_line_that_no_system_takes_is_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args = [vec!["${config:words}"; 40], vec!["a.c"]].concat();
+        let task = json!({"label": "b", "type": "shell", "command": "gcc", "args": args});
+        write(
+            root,
+            ".vscode/tasks.json",
+            &json!({"tasks": [task]}).to_string(),
+        );
+        let settings = json!({"words": "-DA ".repeat(10_000)});
+        write(root, ".vscode/settings.json", &settings.to_string());
+        write_sources(root, &["a.c"]);
+        let import = import_on(Platform::Linux, root);
+        assert!(import.entries.is_empty());
+        assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
+        assert!(import.notes[0].contains("(task b): left out a command line of more"));
     }
 
     /// Where a command runs decides which sources its names stand for.

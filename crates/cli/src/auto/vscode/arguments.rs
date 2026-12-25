@@ -9,6 +9,7 @@ use std::path::Path;
 use harness_gen::build_safety::is_compile_flag_usable;
 
 use super::tree::Tree;
+use super::TEXT_WORK;
 use crate::auto::build_probe::decode_response_file;
 use crate::auto::jsonc::read_bytes;
 use crate::auto::msbuild_import::{resolve_path, slash_text};
@@ -16,9 +17,9 @@ use crate::generate_harness::{
     split_windows_command_line, tokenize_response_file, translate_msvc_compile_arguments,
 };
 
-/// How many response files one command line may read.
+/// How many response files one command line may read, and how many bytes they may
+/// have together.
 const MAX_RESPONSE_FILES: usize = 32;
-/// The largest response file read.
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 /// What a compiler command line says.
@@ -34,6 +35,9 @@ pub(super) struct Arguments {
     /// What could not be used: response files that are not in the tree,
     /// options that choose a toolchain, and those no Makefile can hold.
     pub left_out: Vec<String>,
+    /// How much work it was to read: the bytes of its words, and [`TEXT_WORK`]
+    /// for each.
+    pub work: usize,
 }
 
 /// What the operand of an option is.
@@ -103,6 +107,7 @@ impl Arguments {
     pub(super) fn read(tree: &Tree, words: Vec<String>, directory: &Path, speaks_cl: bool) -> Self {
         let mut found = Self::default();
         let mut words = found.read_response_files(tree, words, directory, speaks_cl);
+        found.work = words.iter().map(|word| TEXT_WORK + word.len()).sum();
         if speaks_cl {
             let is_library = |word: &&String| {
                 !word.starts_with(['/', '-']) && word.to_ascii_lowercase().ends_with(".lib")
@@ -122,7 +127,8 @@ impl Arguments {
         directory: &Path,
         speaks_cl: bool,
     ) -> Vec<String> {
-        let mut left = MAX_RESPONSE_FILES;
+        let mut files_left = MAX_RESPONSE_FILES;
+        let mut bytes_left = MAX_RESPONSE_BYTES;
         let mut queue = VecDeque::from(words);
         let mut out = Vec::new();
         while let Some(word) = queue.pop_front() {
@@ -131,13 +137,14 @@ impl Arguments {
                 continue;
             };
             let path = resolve_path(directory, name);
-            let is_read = left > 0 && tree.holds(&path);
-            left = left.saturating_sub(1);
-            let content = is_read.then(|| read_bytes(&path, MAX_RESPONSE_BYTES).ok());
+            let is_read = files_left > 0 && tree.holds(&path);
+            files_left = files_left.saturating_sub(1);
+            let content = is_read.then(|| read_bytes(&path, bytes_left).ok());
             let Some(content) = content.flatten() else {
                 self.left_out.push(word);
                 continue;
             };
+            bytes_left -= content.len() as u64;
             let text = decode_response_file(&content);
             let inner = match speaks_cl {
                 true => split_windows_command_line(&text),
@@ -176,16 +183,16 @@ impl Arguments {
 
     /// Add the option `name` with its `operand`.
     fn add_operand(&mut self, name: &str, kind: Operand, operand: &str, directory: &Path) {
-        let path = resolve_path(directory, operand);
+        let path = || resolve_path(directory, operand);
         match kind {
             Operand::Macro => self.add_option(vec![format!("{name}{operand}")]),
             Operand::Directory if name == "-I" => {
-                self.add_option(vec![format!("-I{}", slash_text(&path))]);
+                self.add_option(vec![format!("-I{}", slash_text(&path()))]);
             }
-            Operand::Directory => self.add_option(vec![name.to_owned(), slash_text(&path)]),
+            Operand::Directory => self.add_option(vec![name.to_owned(), slash_text(&path())]),
             // One that is not there may be a header of the compiler.
-            Operand::Header if path.is_file() => {
-                self.add_option(vec![name.to_owned(), slash_text(&path)]);
+            Operand::Header if path().is_file() => {
+                self.add_option(vec![name.to_owned(), slash_text(&path())]);
             }
             Operand::Header => {
                 self.add_option(vec![name.to_owned(), operand.replace('\\', "/")]);
@@ -386,6 +393,19 @@ mod tests {
         );
         assert_eq!(found.libraries, ["user32.lib", "Ws2_32.LIB"]);
         assert_eq!(found.left_out, [""; 0]);
+    }
+
+    /// A file may be named any number of times.
+    #[test]
+    fn the_response_files_of_a_command_are_bounded_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let count = MAX_RESPONSE_BYTES as usize / 4 / 3;
+        std::fs::write(temp.path().join("a.rsp"), "-DA ".repeat(count)).unwrap();
+        let words = ["@a.rsp", "@a.rsp", "@a.rsp", "@a.rsp", "a.c"];
+        let found = read(temp.path(), false, &words);
+        assert_eq!(found.options.len(), 3 * count);
+        assert_eq!(found.left_out, ["@a.rsp"]);
+        assert_eq!(found.files, ["a.c"]);
     }
 
     #[test]
