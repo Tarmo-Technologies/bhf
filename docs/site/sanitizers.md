@@ -364,6 +364,8 @@ Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A 
 
 For a class listed there, the absence of findings says nothing about the target.
 
+A replay can also miss some of the targets: their build for it failed, or the run was stopped or out of time before it got to them. The class is then listed for those, with their number (`targets`). `summary.corpora_not_replayed` names the harnesses that were not replayed at all, and each target's `lanes` the builds that failed and why.
+
 ## When to use which
 
 | Goal | Use |

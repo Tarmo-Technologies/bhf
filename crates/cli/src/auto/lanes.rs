@@ -136,6 +136,11 @@ pub(crate) fn read(harness_dir: &Path) -> BTreeMap<String, LaneStatus> {
         .unwrap_or_default()
 }
 
+/// Whether `lanes` record that `lane` built.
+pub(crate) fn is_built(lanes: &BTreeMap<String, LaneStatus>, lane: &str) -> bool {
+    lanes.get(lane).is_some_and(|status| status.built)
+}
+
 /// What each lane that did not build cost, one line per lane:
 /// `line coverage unavailable: make main_cov failed: <first error>`. A lane
 /// recorded before `run_started_at` (the current run's start, RFC 3339) says

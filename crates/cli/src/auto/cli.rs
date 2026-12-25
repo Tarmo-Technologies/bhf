@@ -11,7 +11,7 @@ use crate::auto::controls::{self, Controls};
 use crate::auto::decl_index::DeclarationIndex;
 use crate::auto::discovery::DirFilter;
 use crate::auto::permits::{Permits, PARKED};
-use crate::auto::replays::{Lanes, Replays};
+use crate::auto::replays::{Lanes, NotReplayed, Replays};
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
 use crate::auto::sanitizer_replay::{ReplayBounds, ReplayLane};
 use crate::auto::source_names::SourceNames;
@@ -3373,7 +3373,8 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     let replayed = replays.run(&replay_order);
     crate::auto::discovery::bhfprof("auto:replays", _treplays);
     drop(controls);
-    if let Some(not_replayed) = replayed.not_replayed() {
+    let not_replayed = replayed.not_replayed();
+    if let Some(not_replayed) = &not_replayed {
         bhfeprintln!("bhf auto: {not_replayed}");
     }
 
@@ -3705,6 +3706,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         output_budget.exhausted(),
         &options.sanitizers,
         &options.replay_lanes,
+        not_replayed.as_ref(),
     )?;
     crate::auto::discovery::bhfprof("auto:write_reports", _twr);
 
@@ -3753,6 +3755,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         discovered_total,
         stopped_by_operator,
     );
+    let summary = AutoSummary {
+        not_replayed,
+        ..summary
+    };
 
     let mut rendered = summary.render();
     rendered.push_str(&crate::auto::provided::render_summary(&results));
@@ -4715,6 +4721,8 @@ struct AutoSummary {
     /// One line per extra build lane of a target that did not build: `<id>
     /// <name>: line coverage unavailable: make main_cov failed: <error>`.
     lost_lanes: Vec<String>,
+    /// The corpora the replays after the sweep left out, when there are any.
+    not_replayed: Option<NotReplayed>,
     built: usize,
     /// #95: targets that built and ran fuzz passes but whose entry-instrumented
     /// (C/C++/Ada) harness never observed the target-entry checkpoint — the run
@@ -4964,6 +4972,7 @@ impl AutoSummary {
             fuzzed_stub_only,
             fabricated_build_context,
             lost_lanes,
+            not_replayed: None,
             built,
             built_not_entered,
             skipped,
@@ -5145,6 +5154,13 @@ impl AutoSummary {
                 self.lost_lanes.len()
             );
             s.push_str(&first_few(&self.lost_lanes));
+        }
+
+        if let Some(not_replayed) = &self.not_replayed {
+            let _ = writeln!(
+                s,
+                "  ⚠ Replays: {not_replayed} (run.json summary.corpora_not_replayed)"
+            );
         }
 
         let _ = writeln!(s);
@@ -7979,6 +7995,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 171,
@@ -8037,6 +8054,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 5,
@@ -8093,6 +8111,27 @@ mod tests {
     }
 
     #[test]
+    fn render_says_which_corpora_were_not_replayed() {
+        assert!(!empty_summary().render().contains("Replays:"));
+        let summary = AutoSummary {
+            not_replayed: Some(NotReplayed {
+                harness_ids: vec!["H-C0001".to_owned()],
+                because: "the run was stopped".to_owned(),
+                unmeasured_for: vec!["data races".to_owned()],
+            }),
+            ..empty_summary()
+        };
+        let out = summary.render();
+        assert!(
+            out.contains(
+                "Replays: the corpora of 1 target(s) were not replayed after the sweep, because \
+                 the run was stopped; they are UNMEASURED for: data races"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn render_annotates_targets_dropped_by_cap() {
         // #6: when --max-targets / the campaign split dropped lower-ranked
         // candidates, the console line surfaces the pre-cap total + dropped delta.
@@ -8109,6 +8148,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 0,
@@ -8151,6 +8191,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 0,

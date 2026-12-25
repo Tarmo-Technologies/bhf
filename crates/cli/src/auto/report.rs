@@ -13,7 +13,10 @@ use crate::auto::attempt::{
 };
 use crate::auto::candidate::{Candidate, Lang};
 use crate::auto::event_list::NAMES_PER_RUN;
+use crate::auto::lanes;
 use crate::auto::repair::Repair;
+use crate::auto::replays::NotReplayed;
+use crate::auto::sanitizer_replay::ReplayLane;
 use crate::auto::source_names::SourceNames;
 use anyhow::Result;
 use multicore_fuzz::{Sanitizer, SanitizerSelection};
@@ -163,6 +166,10 @@ struct Summary {
     /// C/C++ targets it fuzzed, and what would. Empty when it fuzzed none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unobservable_classes: Vec<UnobservableClass>,
+    /// The corpora the replays after the sweep left out: the run was stopped,
+    /// or its time was up. Absent when none was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpora_not_replayed: Option<NotReplayed>,
     /// Of the targets, how many are harnesses the project ships
     /// (`targets[].provided_harness`). 0 (omitted) when none was.
     #[serde(skip_serializing_if = "is_zero")]
@@ -176,12 +183,57 @@ struct UnobservableClass {
     description: &'static str,
     /// The fuzzed languages it went unobserved in (`c`, `c++`).
     languages: Vec<&'static str>,
+    /// In how many targets, when it was observed in others of the language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<usize>,
     /// What would observe it.
     needs: &'static str,
 }
 
+/// A C or C++ target that was fuzzed.
+#[derive(Debug, Clone)]
+struct FuzzedTarget {
+    language: &'static str,
+    /// The sanitizer lanes its corpus was not replayed through.
+    not_replayed: Vec<&'static str>,
+}
+
+/// The C and C++ targets that `results` fuzzed.
+fn fuzzed_native_targets(
+    results: &[AttemptResult],
+    replay_lanes: &[ReplayLane],
+) -> Vec<FuzzedTarget> {
+    let realtime = replay_lanes.contains(&ReplayLane::Realtime);
+    let fuzzed = results.iter().filter(|r| {
+        matches!(
+            r.outcome,
+            Outcome::BuiltAndFuzzed { .. } | Outcome::BuiltNotEntered { .. }
+        )
+    });
+    fuzzed
+        .filter_map(|r| {
+            let language = match r.candidate.lang {
+                Lang::C => "c",
+                Lang::Cpp => "c++",
+                _ => return None,
+            };
+            let recorded = lanes::read(&r.harness_dir);
+            let mut not_replayed = vec![lanes::MSAN, lanes::TSAN, lanes::CFI];
+            if realtime && crate::auto::rtsan::is_nonblocking(&r.harness_dir) {
+                not_replayed.push(lanes::RTSAN);
+            }
+            not_replayed.retain(|lane| !lanes::is_built(&recorded, lane));
+            Some(FuzzedTarget {
+                language,
+                not_replayed,
+            })
+        })
+        .collect()
+}
+
 /// The bug classes the sanitizer lanes of a run with `selection` and
-/// `replay_lanes` could not detect in C and C++ targets, when it fuzzed them.
+/// `replay_lanes` could not detect in the C and C++ targets it `fuzzed`: in any
+/// target of a language, or in those whose corpus the lane did not replay.
 /// The fuzzed build has ASan and UBSan, plus LeakSanitizer on supported hosts,
 /// unless `--sanitizers` says otherwise; the MemorySanitizer and
 /// ThreadSanitizer replays run by default where their runtimes exist and are
@@ -190,12 +242,10 @@ struct UnobservableClass {
 /// confusion needs the CFI replay.
 fn unobservable_classes(
     selection: &SanitizerSelection,
-    replay_lanes: &[crate::auto::sanitizer_replay::ReplayLane],
-    fuzzed_c: bool,
-    fuzzed_cpp: bool,
+    replay_lanes: &[ReplayLane],
+    fuzzed: &[FuzzedTarget],
     msan_libcxx: bool,
 ) -> Vec<UnobservableClass> {
-    use crate::auto::sanitizer_replay::ReplayLane;
     let selected = |sanitizer: Sanitizer| match selection {
         SanitizerSelection::Default => {
             matches!(sanitizer, Sanitizer::Asan | Sanitizer::Ubsan)
@@ -222,13 +272,17 @@ fn unobservable_classes(
     };
     let cfi = !cfg!(windows) && replay_lanes.contains(&ReplayLane::Cfi);
     let realtime = !cfg!(windows) && replay_lanes.contains(&ReplayLane::Realtime);
-    // (class, description, observed in C, observed in C++, what would)
+    // A selected `msan` or `tsan` is the fuzzed build's: it needs no replay.
+    let by_replay = |lane| matches!(selection, SanitizerSelection::Default).then_some(lane);
+    // (class, description, observed in C, observed in C++, by the replay of
+    // which lane, what would)
     let classes = [
         (
             "memory-errors",
             "out-of-bounds accesses and use after free",
             selected(Sanitizer::Asan),
             selected(Sanitizer::Asan),
+            None,
             "--sanitizers asan",
         ),
         (
@@ -236,6 +290,7 @@ fn unobservable_classes(
             "integer overflow, invalid shifts, misaligned and null accesses",
             selected(Sanitizer::Ubsan),
             selected(Sanitizer::Ubsan),
+            None,
             "--sanitizers ubsan",
         ),
         (
@@ -243,6 +298,7 @@ fn unobservable_classes(
             "memory allocated and never freed",
             selected(Sanitizer::Lsan),
             selected(Sanitizer::Lsan),
+            None,
             "--sanitizers lsan (or asan)",
         ),
         (
@@ -250,6 +306,7 @@ fn unobservable_classes(
             "reads of memory never written",
             replayed(Sanitizer::Msan),
             replayed(Sanitizer::Msan) && msan_libcxx,
+            by_replay(lanes::MSAN),
             "--sanitizers msan (C++ also needs BHF_MSAN_LIBCXX, an MSan-instrumented libc++)",
         ),
         (
@@ -257,6 +314,7 @@ fn unobservable_classes(
             "unsynchronized access to memory shared between threads",
             replayed(Sanitizer::Tsan),
             false,
+            by_replay(lanes::TSAN),
             "--sanitizers tsan (C only)",
         ),
         (
@@ -264,6 +322,7 @@ fn unobservable_classes(
             "casts to the wrong class and calls through a function pointer or vtable of the wrong type",
             cfi,
             cfi,
+            Some(lanes::CFI),
             "--sanitizers cfi",
         ),
         (
@@ -271,28 +330,48 @@ fn unobservable_classes(
             "allocations, locks and blocking calls in an interrupt handler or task that must not block",
             realtime,
             realtime,
+            Some(lanes::RTSAN),
             "--sanitizers realtime (clang 20+), with the nonblocking targets named by --nonblocking",
         ),
     ];
-    classes
-        .into_iter()
-        .filter_map(|(class, description, in_c, in_cpp, needs)| {
-            let mut languages = Vec::new();
-            if fuzzed_c && !in_c {
-                languages.push("c");
+    let mut unobserved = Vec::new();
+    for (class, description, in_c, in_cpp, replay, needs) in classes {
+        let (observed, not_observed): (Vec<_>, Vec<_>) =
+            fuzzed.iter().partition(|target| match target.language {
+                "c" => in_c,
+                _ => in_cpp,
+            });
+        let left_out: Vec<_> = observed
+            .into_iter()
+            .filter(|target| replay.is_some_and(|lane| target.not_replayed.contains(&lane)))
+            .collect();
+        let count = left_out.len();
+        for (targets, count, needs) in [
+            (not_observed, None, needs),
+            (left_out, Some(count), NEEDS_REPLAY),
+        ] {
+            let mut languages: Vec<_> = targets.iter().map(|target| target.language).collect();
+            languages.sort_unstable();
+            languages.dedup();
+            if !languages.is_empty() {
+                unobserved.push(UnobservableClass {
+                    class,
+                    description,
+                    languages,
+                    targets: count,
+                    needs,
+                });
             }
-            if fuzzed_cpp && !in_cpp {
-                languages.push("c++");
-            }
-            (!languages.is_empty()).then_some(UnobservableClass {
-                class,
-                description,
-                languages,
-                needs,
-            })
-        })
-        .collect()
+        }
+    }
+    unobserved
 }
+
+/// What would observe a bug class in targets whose corpus was not replayed for
+/// it.
+const NEEDS_REPLAY: &str = "a replay of their corpora: `bhf auto --resume` with the same work \
+                            directory replays those that were left out, and `targets[].lanes` in \
+                            `run.json` names the builds that failed";
 
 /// CC-1: campaign-level fidelity rollup for `run.json`'s summary. `dimensions`
 /// is the worst case per dimension across every fuzzed target, so a single
@@ -712,27 +791,13 @@ fn effective_sanitizer_names(sel: &SanitizerSelection) -> Vec<String> {
     }
 }
 
-/// CC-1: whether the ThreadSanitizer corpus-replay lane runs for this selection —
-/// mirrors [`crate::auto::cli`]'s replay gate (Default runs the historical
-/// matrix; `Set` runs it only when TSan is selected). The replay is C-only, so
-/// callers additionally gate on dialect.
-fn tsan_replay_runs(sel: &SanitizerSelection) -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    match sel {
-        SanitizerSelection::Default => true,
-        SanitizerSelection::None => false,
-        SanitizerSelection::Set(set) => set.contains(&Sanitizer::Tsan),
-    }
-}
-
 /// CC-1: derive a target's structured [`actionability::Fidelity`] from facts the
 /// report already holds. `None` for a target that never fuzzed — there is no
 /// execution to characterize. The host stub-isolation lane is a NATIVE build (it
 /// keeps host sanitizers), so its sanitizer/concurrency facts come from the run
-/// selection just like a plain native target; only its platform ISA / RTOS /
-/// hardware are faked, which `platform_stub` carries.
+/// selection and the replays of its corpus just like a plain native target's;
+/// only its platform ISA / RTOS / hardware are faked, which `platform_stub`
+/// carries.
 fn target_fidelity(
     r: &AttemptResult,
     sanitizers: &SanitizerSelection,
@@ -745,16 +810,17 @@ fn target_fidelity(
     }
     let mut facts = actionability::FidelityFacts::host();
     facts.platform_stub = r.outcome.platform_stub();
-    // The TSan replay is C-only (the C++ Makefile has no `tsan` target); other
-    // dialects never exercise concurrency, so gate on both the run selection and
-    // the target dialect.
-    let tsan_ran = tsan_replay_runs(sanitizers) && matches!(r.candidate.lang, Lang::C);
     let mut names = effective_sanitizer_names(sanitizers);
-    if tsan_ran && !names.iter().any(|n| n == "tsan") {
-        names.push("tsan".to_owned());
+    let recorded = lanes::read(&r.harness_dir);
+    for lane in [lanes::MSAN, lanes::TSAN] {
+        if lanes::is_built(&recorded, lane) && !names.iter().any(|name| name == lane) {
+            names.push(lane.to_owned());
+        }
     }
+    // Only the C harness has a TSan build.
+    facts.tsan_ran =
+        matches!(r.candidate.lang, Lang::C) && names.iter().any(|name| name == lanes::TSAN);
     facts.sanitizers = names;
-    facts.tsan_ran = tsan_ran;
     facts.fuzzing_build_mode = harness_fuzzing_build_mode(&r.harness_dir);
     // #288: the browser globals the JS driver stood in for.
     facts.environment_shim = std::fs::read_to_string(
@@ -983,17 +1049,19 @@ fn annotate_findings_with_fidelity(
             .copied()
             .unwrap_or(&static_record);
         let mut fidelity = with_discovery_sanitizers(fidelity, obj.get("discovery"));
-        // An MSan corpus-replay finding ran under the harness's MSan build,
-        // not the sanitizers its fuzz passes armed.
-        let msan = obj
-            .get("exception")
-            .and_then(|exception| exception.get("sanitizer"))
-            .and_then(serde_json::Value::as_str)
-            == Some("msan");
-        if msan {
+        // An MSan or TSan corpus-replay finding ran under that build of the
+        // harness, not the sanitizers its fuzz passes armed.
+        let exception = obj.get("exception");
+        let named = |key: &str| exception?.get(key)?.as_str();
+        if named("sanitizer") == Some("msan") {
             fidelity.sanitizers = actionability::FidelityDimension::exercised(
                 "ran under msan (the MSan build replayed the corpus)",
             );
+        }
+        if named("name") == Some("ThreadSanitizer") {
+            let ran = "ran under tsan (the TSan build replayed the corpus)";
+            fidelity.sanitizers = actionability::FidelityDimension::exercised(ran);
+            fidelity.concurrency = actionability::FidelityDimension::exercised(ran);
         }
         // A SEGV on a fixed device-register address is the missing device: an
         // environment result, at low severity, with the peripheral unexercised.
@@ -1515,6 +1583,7 @@ pub fn write_reports(
         false,
         &SanitizerSelection::Default,
         &[],
+        None,
     )
 }
 
@@ -1536,11 +1605,11 @@ pub fn write_reports_with_output_limit(
     stopped_by_operator: bool,
     output_limit_reached: bool,
     // CC-1: the run's sanitizer selection, so each target's fidelity record
-    // reports which sanitizers were actually armed and whether a TSan
-    // (concurrency) pass ran.
+    // reports which sanitizers were actually armed.
     sanitizers: &SanitizerSelection,
     // #297: the sanitizers run only as corpus replays (`cfi`).
-    replay_lanes: &[crate::auto::sanitizer_replay::ReplayLane],
+    replay_lanes: &[ReplayLane],
+    not_replayed: Option<&NotReplayed>,
 ) -> Result<()> {
     let source_root = source_names.root();
     let auto_dir = work_dir.join("auto");
@@ -1588,6 +1657,7 @@ pub fn write_reports_with_output_limit(
         stopped_by_operator,
         output_limit_reached,
         resumed,
+        corpora_not_replayed: not_replayed.cloned(),
         ..Summary::default()
     };
     let mut needed = NeededForBuild::default();
@@ -1974,20 +2044,10 @@ pub fn write_reports_with_output_limit(
         .collect();
     crate::auto::build_fidelity::annotate_findings(work_dir, &fabricated_by_harness);
 
-    let fuzzed = |lang: Lang| {
-        results.iter().any(|r| {
-            r.candidate.lang == lang
-                && matches!(
-                    r.outcome,
-                    Outcome::BuiltAndFuzzed { .. } | Outcome::BuiltNotEntered { .. }
-                )
-        })
-    };
     summary.unobservable_classes = unobservable_classes(
         sanitizers,
         replay_lanes,
-        fuzzed(Lang::C),
-        fuzzed(Lang::Cpp),
+        &fuzzed_native_targets(results, replay_lanes),
         crate::auto::msan::msan_libcxx_available(),
     );
     let run_json = RunJson {
@@ -3791,11 +3851,15 @@ fn render_md(r: &RunJson<'_>) -> String {
              so their absence from the findings says nothing about them."
         );
         for class in &r.summary.unobservable_classes {
+            let targets = class
+                .targets
+                .map(|targets| format!(", {targets} target(s)"));
             let _ = writeln!(
                 s,
-                "- {} ({}): {}; needs {}",
+                "- {} ({}{}): {}; needs {}",
                 class.class,
                 class.languages.join(", "),
+                targets.unwrap_or_default(),
                 class.description,
                 class.needs
             );
@@ -3839,6 +3903,9 @@ fn render_md(r: &RunJson<'_>) -> String {
             "  (of {} ranked; {} {reason})",
             r.summary.discovered_total, r.summary.dropped_by_cap
         );
+    }
+    if let Some(not_replayed) = &r.summary.corpora_not_replayed {
+        let _ = writeln!(s, "Not replayed: {not_replayed}");
     }
     let _ = writeln!(s, "Built:      {}", r.summary.built);
     let _ = writeln!(s, "Failed:     {}", r.summary.failed_build);
@@ -4360,7 +4427,6 @@ mod tests {
 
     #[test]
     fn the_classes_no_lane_could_observe_are_listed() {
-        use crate::auto::sanitizer_replay::ReplayLane;
         let names = |classes: Vec<UnobservableClass>| {
             classes
                 .into_iter()
@@ -4385,12 +4451,16 @@ mod tests {
                 ("realtime-safety", vec!["c", "c++"]),
             ]
         };
+        let fuzzed = |language, not_replayed: &[&'static str]| FuzzedTarget {
+            language,
+            not_replayed: not_replayed.to_vec(),
+        };
+        let both = [fuzzed("c", &[]), fuzzed("c++", &[lanes::TSAN])];
         assert_eq!(
             names(unobservable_classes(
                 &SanitizerSelection::Default,
                 &[],
-                true,
-                true,
+                &both,
                 false,
             )),
             default_without_msan_libcxx
@@ -4416,8 +4486,7 @@ mod tests {
             names(unobservable_classes(
                 &SanitizerSelection::Default,
                 &[],
-                true,
-                true,
+                &both,
                 true,
             )),
             default_with_msan_libcxx
@@ -4442,20 +4511,65 @@ mod tests {
             names(unobservable_classes(
                 &SanitizerSelection::Set(vec![Sanitizer::Asan]),
                 &[ReplayLane::Cfi, ReplayLane::Realtime],
-                true,
-                false,
+                &both[..1],
                 false,
             )),
             asan_with_replay_requests
         );
-        assert!(
-            unobservable_classes(&SanitizerSelection::None, &[], false, false, false).is_empty()
-        );
-        let none = unobservable_classes(&SanitizerSelection::None, &[], true, false, false);
+        assert!(unobservable_classes(&SanitizerSelection::None, &[], &[], false).is_empty());
+        let none = unobservable_classes(&SanitizerSelection::None, &[], &both[..1], false);
         assert_eq!(none.len(), 7);
         assert!(none
             .iter()
             .any(|c| c.class == "type-confusion" && c.needs == "--sanitizers cfi"));
+    }
+
+    /// A class that a replay looks for is unobserved in the targets whose
+    /// corpus it did not run. In a `--sanitizers msan` run the fuzzed build
+    /// looks for uninitialized reads, and no replay has to.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_class_is_unobserved_in_the_targets_that_were_not_replayed() {
+        let fuzzed = |language, not_replayed: &[&'static str]| FuzzedTarget {
+            language,
+            not_replayed: not_replayed.to_vec(),
+        };
+        let targets = [
+            fuzzed("c", &[]),
+            fuzzed("c", &[lanes::MSAN, lanes::TSAN, lanes::CFI]),
+            fuzzed("c", &[lanes::TSAN]),
+            fuzzed("c++", &[lanes::MSAN, lanes::TSAN]),
+        ];
+        let listed = |selection: &SanitizerSelection, msan_libcxx: bool| {
+            unobservable_classes(selection, &[ReplayLane::Cfi], &targets, msan_libcxx)
+                .into_iter()
+                .map(|class| (class.class, class.languages.join("+"), class.targets))
+                .collect::<Vec<_>>()
+        };
+        let entry = |class, languages: &str, targets| (class, languages.to_owned(), targets);
+        assert_eq!(
+            listed(&SanitizerSelection::Default, false),
+            [
+                entry("uninitialized-reads", "c++", None),
+                entry("uninitialized-reads", "c", Some(1)),
+                entry("data-races", "c++", None),
+                entry("data-races", "c", Some(2)),
+                entry("type-confusion", "c", Some(1)),
+                entry("realtime-safety", "c+c++", None),
+            ]
+        );
+        let with_libcxx = listed(&SanitizerSelection::Default, true);
+        assert_eq!(
+            with_libcxx[0],
+            entry("uninitialized-reads", "c+c++", Some(2))
+        );
+        let msan = listed(&SanitizerSelection::Set(vec![Sanitizer::Msan]), true);
+        assert!(
+            !msan
+                .iter()
+                .any(|(class, ..)| *class == "uninitialized-reads"),
+            "{msan:?}"
+        );
     }
 
     use super::*;
@@ -5161,6 +5275,121 @@ mod tests {
             input_reachability: None,
             input_reachability_basis: None,
             dialect: None,
+        }
+    }
+
+    /// Two C targets were fuzzed, and only the corpus of one was replayed: the
+    /// reports say of which sanitizers each target ran under, what was left out
+    /// and what is unmeasured for it. A finding that a replay of the other one
+    /// made in an earlier run still ran under that replay's build.
+    #[test]
+    #[cfg(not(windows))]
+    fn the_reports_say_which_corpora_were_not_replayed() {
+        let work = crate::test_support::TestDir::new("report-left-out");
+        let fuzzed = |harness: &str| AttemptResult {
+            candidate: cand(harness),
+            outcome: Outcome::BuiltAndFuzzed {
+                repairs: vec![],
+                retries: 0,
+                per_pass_budget_secs: 60,
+                total_wall_budget_secs: 60,
+                executions_per_sec: 9.0,
+                passes: vec![],
+                runtrace_events: vec![],
+            },
+            harness_dir: work.join("harnesses").join(harness),
+        };
+        let results = [fuzzed("H-REPLAYED"), fuzzed("H-LEFT")];
+        for result in &results {
+            std::fs::create_dir_all(&result.harness_dir).unwrap();
+        }
+        for lane in [lanes::MSAN, lanes::TSAN] {
+            lanes::record(&results[0].harness_dir, lane, lanes::LaneStatus::built());
+        }
+        let race = corpus::layout::finding_dir(&work, "F-TSAN-0000");
+        std::fs::create_dir_all(&race).unwrap();
+        let finding = serde_json::json!({
+            "id": "F-TSAN-0000",
+            "harness_id": "H-LEFT",
+            "rule_id": "BHF-556",
+            "classification": "unhandled",
+            "exception": { "name": "ThreadSanitizer" },
+        });
+        std::fs::write(race.join("finding.json"), finding.to_string()).unwrap();
+        let not_replayed = NotReplayed {
+            harness_ids: vec!["H-LEFT".to_owned()],
+            because: "the run was stopped".to_owned(),
+            unmeasured_for: vec!["data races".to_owned(), "source coverage".to_owned()],
+        };
+        write_reports_with_output_limit(
+            &SourceNames::new(Path::new("/src"), &work),
+            &results,
+            &work,
+            "T0",
+            "T1",
+            false,
+            actionability::RunMode::Reporting,
+            0,
+            0,
+            false,
+            false,
+            true,
+            false,
+            &SanitizerSelection::Default,
+            &[],
+            Some(&not_replayed),
+        )
+        .unwrap();
+
+        let read = |path: PathBuf| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let run = read(work.join("auto/run.json"));
+        let fidelity = |place: usize| {
+            let fidelity = &run["targets"][place]["fidelity"];
+            let of = |key: &str| fidelity[key].clone();
+            (
+                of("concurrency")["status"].clone(),
+                of("sanitizers")["reason"].clone(),
+            )
+        };
+        assert_eq!(
+            fidelity(0),
+            ("exercised".into(), "ran under asan+ubsan+msan+tsan".into())
+        );
+        assert_eq!(
+            fidelity(1),
+            ("not_exercised".into(), "ran under asan+ubsan".into())
+        );
+        let summary = &run["summary"];
+        assert_eq!(
+            summary["corpora_not_replayed"],
+            serde_json::json!({
+                "harness_ids": ["H-LEFT"],
+                "because": "the run was stopped",
+                "unmeasured_for": ["data races", "source coverage"],
+            })
+        );
+        let races = summary["unobservable_classes"].as_array().unwrap();
+        let races = races.iter().find(|class| class["class"] == "data-races");
+        assert_eq!(races.unwrap()["targets"], 1, "{summary:#}");
+
+        let md = std::fs::read_to_string(work.join("auto/run.md")).unwrap();
+        for line in [
+            "Not replayed: the corpora of 1 target(s) were not replayed after the sweep, because \
+             the run was stopped; they are UNMEASURED for: data races, source coverage",
+            "- data-races (c, 1 target(s)): ",
+        ] {
+            assert!(md.contains(line), "{line}\n{md}");
+        }
+
+        let finding = read(race.join("finding.json"));
+        for ran in ["sanitizers", "concurrency"] {
+            assert_eq!(
+                finding["fidelity"][ran]["reason"],
+                "ran under tsan (the TSan build replayed the corpus)",
+                "{finding:#}"
+            );
         }
     }
 
@@ -6467,6 +6696,7 @@ mod tests {
             true,
             &SanitizerSelection::Default,
             &[],
+            None,
         )
         .unwrap();
         let json: serde_json::Value =

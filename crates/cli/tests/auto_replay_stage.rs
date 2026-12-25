@@ -3,11 +3,13 @@
 #![cfg(target_os = "linux")]
 
 //! After a sweep the corpora of several targets are replayed at the same time.
-//! A run with a `--campaign-time` says for how many it has no time, and the
-//! next run over the work directory begins with those.
+//! Those that a run with a `--campaign-time` has no time for are in its
+//! reports, and the next run over the work directory begins with them.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
+
+use serde_json::{json, Value};
 
 mod support;
 #[path = "../src/test_support.rs"]
@@ -101,14 +103,30 @@ fn target_slow_once(name: &str, dir: &Path) -> String {
     )
 }
 
-/// The harnesses under `work` that have no MemorySanitizer build: their corpus
-/// was not replayed.
-fn not_replayed(work: &Path) -> Vec<PathBuf> {
-    let harnesses = std::fs::read_dir(work.join("harnesses")).unwrap();
-    let harnesses = harnesses.flatten().map(|harness| harness.path());
-    harnesses
-        .filter(|harness| harness.join("main").is_file() && !harness.join("main_msan").exists())
-        .collect()
+/// What `auto/run.json` says of the replays: what they left out, the classes
+/// that only a replay detects and in how many targets it did not, and how many
+/// targets ran under ThreadSanitizer.
+fn replays_in_run_json(work: &Path) -> (Value, Vec<(String, Value)>, usize) {
+    let run = std::fs::read(work.join("auto/run.json")).unwrap();
+    let run: Value = serde_json::from_slice(&run).unwrap();
+    let classes = run["summary"]["unobservable_classes"].as_array().unwrap();
+    let classes = classes
+        .iter()
+        .map(|class| {
+            (
+                class["class"].as_str().unwrap().to_owned(),
+                class["targets"].clone(),
+            )
+        })
+        .filter(|(class, _)| class == "uninitialized-reads" || class == "data-races")
+        .collect();
+    let targets = run["targets"].as_array().unwrap();
+    let raced = targets
+        .iter()
+        .filter(|target| target["fidelity"]["concurrency"]["status"] == "exercised")
+        .count();
+    let left_out = run["summary"]["corpora_not_replayed"].clone();
+    (left_out, classes, raced)
 }
 
 /// Both targets are fuzzed at once, for longer than the campaign and the time
@@ -116,7 +134,7 @@ fn not_replayed(work: &Path) -> Vec<PathBuf> {
 /// has the memory a target may take here, and the first takes the 10 s in which
 /// replays may start.
 #[test]
-fn a_corpus_there_was_no_time_for_is_replayed_by_the_next_run() {
+fn a_corpus_there_was_no_time_for_is_reported_and_replayed_by_the_next_run() {
     if !have_clang() {
         return;
     }
@@ -145,10 +163,26 @@ fn a_corpus_there_was_no_time_for_is_replayed_by_the_next_run() {
     let said = "the corpora of 1 target(s) were not replayed after the sweep, because the \
                 --campaign-time is spent; they are UNMEASURED for: uninitialized reads, data races, ";
     assert!(log.contains(said), "{log}");
-    assert_eq!(not_replayed(&work).len(), 1, "{log}");
+    for report in ["auto/run.md", "auto/summary.txt"] {
+        let text = std::fs::read_to_string(work.join(report)).unwrap();
+        assert!(text.contains(said), "{report}:\n{text}\n{log}");
+    }
+    let (left_out, classes, raced) = replays_in_run_json(&work);
+    let left_out = left_out["harness_ids"].as_array().unwrap();
+    let harness = work.join("harnesses").join(left_out[0].as_str().unwrap());
+    assert!(harness.join("main").is_file(), "{log}");
+    assert!(!harness.join("main_msan").exists(), "{log}");
+    assert_eq!(left_out.len(), 1, "{log}");
+    let in_one = ["uninitialized-reads", "data-races"].map(|class| (class.to_owned(), json!(1)));
+    assert_eq!(classes, in_one, "{log}");
+    assert_eq!(raced, 1, "{log}");
 
     let out = sweep(&root, &[args.as_slice(), ["--resume"].as_slice()].concat());
     let log = String::from_utf8_lossy(&out.stderr);
-    assert!(not_replayed(&work).is_empty(), "{log}");
-    assert!(!log.contains("were not replayed"), "{log}");
+    assert!(harness.join("main_msan").is_file(), "{log}");
+    assert_eq!(
+        replays_in_run_json(&work),
+        (Value::Null, vec![], 2),
+        "{log}"
+    );
 }
