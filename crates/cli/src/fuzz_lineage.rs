@@ -217,13 +217,18 @@ impl QueueLineage {
         }
     }
 
-    /// Record the input about to be appended to the pool.
-    pub(crate) fn retain(&mut self, input: &[u8], parents: InputParents) {
+    /// Record the input the pool has just taken in at `index`: a new one, or
+    /// that of an entry that made room for it.
+    pub(crate) fn retain(&mut self, index: usize, input: &[u8], parents: InputParents) {
         let id = digest(input);
+        // Its parent may be the entry it took the place of.
         if let Some(entry) = self.entry_for(parents) {
             self.index.insert(id, entry);
         }
-        self.ids.push(id);
+        match self.ids.get_mut(index) {
+            Some(place) => *place = id,
+            None => self.ids.push(id),
+        }
     }
 
     /// The lineage of this iteration's input.
@@ -710,6 +715,7 @@ mod tests {
         write_manifest(work.path(), b"seed", "/tree/seed.bin", "mined");
         let mut lineage = start(work.path(), &[], &[b"other", b"seed"]);
         lineage.retain(
+            2,
             b"seed1",
             InputParents::Mutated {
                 base: 1,
@@ -717,6 +723,7 @@ mod tests {
             },
         );
         lineage.retain(
+            3,
             b"seed12",
             InputParents::Mutated {
                 base: 2,
@@ -735,6 +742,30 @@ mod tests {
         let spliced = lineage.of(b"seed12", InputParents::Queued(3));
         assert_eq!(spliced.donor_sha256, Some(hex(&digest(b"other"))));
         assert_eq!(spliced.parent_sha256, Some(hex(&digest(b"seed1"))));
+        // In a full pool a child takes the place of another entry, here of its
+        // own parent, which stays the parent of both of its children.
+        lineage.retain(
+            2,
+            b"seed1-in-place",
+            InputParents::Mutated {
+                base: 2,
+                donor: None,
+            },
+        );
+        let replaced = lineage.of(
+            b"child",
+            InputParents::Mutated {
+                base: 2,
+                donor: None,
+            },
+        );
+        assert_eq!(replaced.depth, Some(3));
+        assert_eq!(
+            replaced.parent_sha256,
+            Some(hex(&digest(b"seed1-in-place")))
+        );
+        let sibling = lineage.of(b"seed12", InputParents::Queued(3));
+        assert_eq!(sibling.parent_sha256, Some(hex(&digest(b"seed1"))));
         // A generated input descends from no entry.
         let generated = lineage.of(b"{\"k\":1}", InputParents::Generated);
         assert_eq!(
@@ -754,6 +785,7 @@ mod tests {
         write_manifest(work.path(), b"seed", "/tree/seed.bin", "mined");
         let mut first = start(work.path(), &[], &[b"seed"]);
         first.retain(
+            1,
             b"seed1",
             InputParents::Mutated {
                 base: 0,

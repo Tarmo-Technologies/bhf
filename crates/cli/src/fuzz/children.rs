@@ -219,7 +219,7 @@ pub(super) fn make_child(
 /// Another entry at random for the one at `base` to take from: one that is not
 /// retired (a known crasher), else the base itself.
 pub(super) fn donor(pool: &[PoolEntry], base: usize, rng: &mut MutationRng) -> usize {
-    let usable = |index: &usize| *index != base && !pool[*index].retired;
+    let usable = |index: &usize| *index != base && !pool[*index].retired();
     let start = rng.choose_index(pool.len()).unwrap_or(base);
     // Nearly always the first: few entries are retired.
     (0..pool.len())
@@ -291,6 +291,7 @@ pub(super) fn mutate(
 mod tests {
     use super::*;
     use crate::fuzz::comparisons::Suggested;
+    use crate::fuzz::pool::{Budget, Pool};
     use cmplog::ring::Record;
 
     const EVERY: [bool; 4] = [true; 4];
@@ -541,7 +542,10 @@ mod tests {
     /// another.
     #[test]
     fn a_donor_is_another_entry_that_is_not_retired() {
-        let mut pool: Vec<PoolEntry> = (0..5).map(|n| PoolEntry::seed(vec![n])).collect();
+        let seeds = (0..5).map(|n| vec![n]).collect();
+        let limits = crate::fuzz::corpus_limits(1);
+        let mut pool = Pool::of_seeds(seeds, limits, Budget::Time);
+        let mut budget = SuggestionBudget::default();
         let mut rng = MutationRng::new(17);
         let mut donors = |pool: &[PoolEntry], base: usize| -> Vec<usize> {
             let mut donors: Vec<usize> = (0..200).map(|_| donor(pool, base, &mut rng)).collect();
@@ -550,11 +554,11 @@ mod tests {
             donors
         };
         assert_eq!(donors(&pool, 1), [0, 2, 3, 4]);
-        pool[2].retired = true;
-        pool[4].retired = true;
+        pool.retire(&[2], &mut budget);
+        pool.retire(&[4], &mut budget);
         assert_eq!(donors(&pool, 1), [0, 3]);
-        pool[0].retired = true;
-        pool[3].retired = true;
+        pool.retire(&[0], &mut budget);
+        pool.retire(&[3], &mut budget);
         assert_eq!(donors(&pool, 1), [1]);
         assert_eq!(donors(&pool[..1], 0), [0]);
     }

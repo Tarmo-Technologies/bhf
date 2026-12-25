@@ -18,6 +18,7 @@ use super::comparisons::CmpShmReader;
 use super::{CoverageTracker, ForkOutcome, ForkServer};
 use cmplog::Splices;
 use serde::Serialize;
+use std::time::{Duration, Instant};
 
 /// The most times an input is re-run, when its runs do not agree.
 const MAX_RERUNS: usize = 4;
@@ -37,6 +38,11 @@ pub(super) struct Rechecked {
     pub(super) suggested: Option<Splices>,
     /// The harness died or hung on a re-run: it has to be started again.
     pub(super) stopped: bool,
+    /// The shortest of the re-runs.
+    pub(super) time: Option<Duration>,
+    /// The edges its last run hit, as [`CoverageTracker::edges_of_run`] gives
+    /// them: without those of what the process did once, in the first of them.
+    pub(super) edges: Option<Vec<u8>>,
 }
 
 /// Re-run `input`, which `cov` has just credited with something new and which
@@ -58,13 +64,16 @@ pub(super) fn recheck(
     let mut runs: Vec<Vec<u8>> = first.into_iter().collect();
     let mut suggested = None;
     let mut stopped = false;
+    let mut time: Option<Duration> = None;
     for rerun in 0..MAX_RERUNS {
         cov.begin_rerun();
         let ring = ring.filter(|_| rerun == 0);
         if let Some(ring) = ring {
             ring.arm();
         }
+        let began = Instant::now();
         let outcome = fork.run_one(input);
+        let took = began.elapsed();
         if let Some(ring) = ring {
             suggested = Some(ring.splices(input, seed));
             ring.disarm();
@@ -73,6 +82,7 @@ pub(super) fn recheck(
             stopped = true;
             break;
         }
+        time = Some(time.map_or(took, |least| least.min(took)));
         let Some(edges) = cov.end_rerun() else {
             break;
         };
@@ -87,6 +97,8 @@ pub(super) fn recheck(
         holds,
         suggested,
         stopped,
+        time,
+        edges: runs.pop(),
     }
 }
 

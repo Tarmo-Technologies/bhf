@@ -35,6 +35,7 @@ mod honggfuzz;
 mod libafl;
 mod libfuzzer;
 mod peer_sync;
+mod pool;
 mod resident;
 pub(crate) mod shared_map;
 pub(crate) mod typed_spans;
@@ -44,6 +45,7 @@ use calibration::{Calibration, StabilitySummary};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
 use fork_server::{ForkOutcome, ForkServer, ServerPlan};
+use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
@@ -5772,29 +5774,6 @@ impl CoverageTracker {
     }
 }
 
-/// One corpus entry in the builtin engine's mutation pool.
-struct PoolEntry {
-    bytes: Vec<u8>,
-    /// #382 entropic energy: coverage novelty this entry contributed.
-    energy: u32,
-    /// #382: how many times this entry has seeded a mutation.
-    selections: u64,
-    /// #400: what is left to try of the replacements its comparisons suggest.
-    suggested: Suggested,
-    /// The spans of the entry's decoded scalar arguments (#299), from the
-    /// harness's `arg-layout.json`; `None` until first selected.
-    typed_spans: Option<Vec<fuzz_engine_builtin::TypedSpan>>,
-    /// It crashes ([`stops_the_harness`]), in its own run or in a
-    /// fresh-process re-run (#416): it is a finding, so it is neither mutated
-    /// from nor saved in the queue. Kept in place so every other entry keeps
-    /// its pool index.
-    retired: bool,
-    /// The `--grammar` derivation tree whose sentence `bytes` is (#329), for
-    /// an input a grammar derivation or tree mutation made: its children are
-    /// mostly tree mutations, which keep them sentences of the grammar.
-    tree: Option<fuzz_engine_builtin::grammar::Derivation>,
-}
-
 /// Quantitative marginal feedback from one execution. Keeping the channel
 /// counts (instead of collapsing them to a boolean) lets the entropic scheduler
 /// distinguish a portfolio lane that opens hundreds of new target edges from a
@@ -5847,20 +5826,6 @@ fn write_live_corpus_entry(dir: &Path, input: &[u8]) {
     let path = dir.join(format!("{name}.bin"));
     if !path.exists() {
         let _ = fs::write(path, input);
-    }
-}
-
-impl PoolEntry {
-    fn seed(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            energy: 1,
-            selections: 0,
-            suggested: Suggested::Unknown,
-            typed_spans: None,
-            retired: false,
-            tree: None,
-        }
     }
 }
 
@@ -6134,15 +6099,17 @@ fn run_builtin_with_progress(
     // Move (rather than clone) seeds into the pool. Large structured seeds used
     // to remain duplicated in `prepared.seeds` for the full campaign.
     let initial_seed_count = prepared.seeds.len();
-    let mut pool: Vec<PoolEntry> = std::mem::take(&mut prepared.seeds)
-        .into_iter()
-        .map(PoolEntry::seed)
-        .collect();
-    let mut pool_bytes: usize = pool.iter().map(|entry| entry.bytes.len()).sum();
-    let mut pool_weights = PoolWeights::of(&pool);
+    let mut pool = Pool::of_seeds(
+        std::mem::take(&mut prepared.seeds),
+        corpus_limits,
+        match prepared.time {
+            Some(_) => pool::Budget::Time,
+            None => pool::Budget::Executions,
+        },
+    );
     let mut suggestions = SuggestionBudget::default();
     let mut makings = Makings::default();
-    // Whether an input was turned away for want of room in the pool.
+    // Whether the pool was said to be full.
     let mut pool_was_full = false;
     // What each pool entry descends from, kept beside the queue.
     let mut lineage = crate::fuzz_lineage::QueueLineage::start(
@@ -6773,12 +6740,7 @@ fn run_builtin_with_progress(
                             if crashing_inputs.len() < finding_dedup_limit {
                                 crashing_inputs.insert(key);
                             }
-                            retire_from_pool(
-                                &mut pool,
-                                &mut pool_weights,
-                                &mut suggestions,
-                                &input,
-                            );
+                            pool.retire(&input, &mut suggestions);
                             forget_queued_input(&prepared.work_dir, &prepared.harness_id, &input);
                         } else if carried_over_files.contains_key(&key) {
                             let _ = corpus
@@ -6870,7 +6832,7 @@ fn run_builtin_with_progress(
             Some(sync) if iteration >= initial_seed_count => {
                 sync.tick(
                     pool.iter()
-                        .map(|entry| (entry.bytes.as_slice(), entry.retired)),
+                        .map(|entry| (entry.bytes.as_slice(), entry.retired())),
                 );
                 sync.next_import()
             }
@@ -6882,7 +6844,7 @@ fn run_builtin_with_progress(
                 stage.tick(
                     Instant::now(),
                     pool.len(),
-                    |index| (pool[index].bytes.as_slice(), pool[index].retired),
+                    |index| (pool[index].bytes.as_slice(), pool[index].retired()),
                     pass_deadline,
                 );
                 stage.next_import()
@@ -6896,11 +6858,10 @@ fn run_builtin_with_progress(
             is_seed = true;
             pool[iteration].bytes.clone()
         } else {
-            // #382: pick a base weighted by coverage energy / under-exploration.
-            let base_index = pool_weights.choose(&mut rng);
+            // #382: pick a base by what it found, how often it was picked and
+            // how long it takes.
+            let base_index = pool.pick(&mut rng);
             let entry = &mut pool[base_index];
-            entry.selections = entry.selections.saturating_add(1);
-            pool_weights.refresh(base_index, entry);
             // #400 RedQueen: an entry whose comparisons were not recorded when
             // it was kept (a seed, or one that ran in a process of its own) is
             // run once more to record them, the first time it is picked.
@@ -7085,9 +7046,15 @@ fn run_builtin_with_progress(
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
+        // How long the target took over it. Not known for an input that ran in
+        // a process started for it where the others do not: most of that is the
+        // start of the process.
+        let mut time = None;
+        let began = Instant::now();
         let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
             match server.run_one(&input) {
                 ForkOutcome::Ran(run) => {
+                    time = Some(began.elapsed());
                     from_fork_server = true;
                     *run
                 }
@@ -7125,13 +7092,16 @@ fn run_builtin_with_progress(
                             prepared.per_input_timeout,
                             prepared.rss_limit_mb,
                         ) {
-                            Some((output, elapsed)) => single_input_outcome(
-                                &prepared.runner,
-                                &output,
-                                elapsed,
-                                prepared.per_input_timeout,
-                                prepared.deadline,
-                            )?,
+                            Some((output, elapsed)) => {
+                                time = Some(elapsed);
+                                single_input_outcome(
+                                    &prepared.runner,
+                                    &output,
+                                    elapsed,
+                                    prepared.per_input_timeout,
+                                    prepared.deadline,
+                                )?
+                            }
                             None => {
                                 drop(fork_server.take());
                                 run_harness_with_protocol(
@@ -7166,6 +7136,9 @@ fn run_builtin_with_progress(
                 empty_input_run = Some(run.clone());
             } else if fork_wanted && speaks_framed {
                 fresh_process_inputs.record();
+            }
+            if !forkserver_started {
+                time = Some(began.elapsed());
             }
             run
         };
@@ -7231,7 +7204,7 @@ fn run_builtin_with_progress(
             None => CoverageNovelty::default(),
         };
         // The edges it hit, to hold its re-runs to.
-        let edges_hit = cov_tracker
+        let mut edges_hit = cov_tracker
             .as_mut()
             .filter(|_| own_novelty.made_progress())
             .and_then(CoverageTracker::edges_of_run);
@@ -7508,29 +7481,13 @@ fn run_builtin_with_progress(
         }
         if stopped {
             if let crate::fuzz_lineage::InputParents::Mutated { base, .. } = parents {
-                // The input took the time of many that end well, and an entry
-                // most of whose children crash as others did before would take
-                // most of the run's.
-                let entry = &mut pool[base];
-                entry.selections = entry.selections.saturating_add(STOPPED_RUN_SELECTIONS);
-                pool_weights.refresh(base, entry);
+                pool.child_stopped(base);
             } else {
                 // A pool entry itself, run as it is.
-                retire_from_pool(&mut pool, &mut pool_weights, &mut suggestions, &input);
+                pool.retire(&input, &mut suggestions);
             }
         }
-        let room = pool.len() < corpus_limits.entries
-            && pool_bytes.saturating_add(input.len()) <= corpus_limits.bytes;
-        let mut keep = made_progress && !stopped && (is_seed || room);
-        if made_progress && !stopped && !keep && !std::mem::replace(&mut pool_was_full, true) {
-            bhfeprintln!(
-                "bhf fuzz: the corpus is full, at {} input(s) and {} MiB: inputs that reach \
-                 something new are no longer kept (BHF_MAX_CORPUS_ENTRIES, \
-                 BHF_MAX_CORPUS_BYTES)",
-                pool.len(),
-                pool_bytes / crate::resource_limits::MIB
-            );
-        }
+        let mut keep = made_progress && !stopped;
         let mut suggested = Suggested::Unknown;
         // #232: run an input the persistent process would enqueue again, and leave
         // it out when what it showed that was new does not come back: that was
@@ -7548,11 +7505,14 @@ fn run_builtin_with_progress(
                 cov,
                 fork,
                 &input,
-                edges_hit,
+                edges_hit.take(),
                 cmp_reader.as_ref(),
                 rng.next_u64(),
                 &mut calibration,
             );
+            // The first run may have been the one that waited for the CPU.
+            time = time.into_iter().chain(rechecked.time).min();
+            edges_hit = rechecked.edges;
             // It was new to the second build, or to the events it raised.
             let other_progress = !new_signatures.is_empty() || peer_novelty.made_progress();
             if !rechecked.holds && other_progress {
@@ -7629,30 +7589,36 @@ fn run_builtin_with_progress(
         if is_seed {
             // It has its place in the pool. One that shows nothing the seeds
             // before it did not is picked less than those that did.
-            let entry = &mut pool[iteration];
-            entry.energy = if keep { input_energy } else { 0 };
+            let energy = if keep { input_energy } else { 0 };
+            let edges = edges_hit.as_deref().filter(|_| keep);
+            pool.seed_ran(iteration, energy, time, edges);
             if !stopped {
-                entry.suggested = suggested;
+                pool[iteration].suggested = suggested;
             }
-            pool_weights.refresh(iteration, entry);
         } else if !input.is_empty() && keep {
-            lineage.retain(&input, parents);
-            pool_bytes = pool_bytes.saturating_add(input.len());
             // The tree is kept while it still derives the input (a `--frame`
-            // repair may have changed it) and fits the pool's byte budget.
-            let tree = input_tree.take().filter(|tree| {
-                grammar.as_ref().is_some_and(|g| g.sentence(tree) == input)
-                    && pool_bytes.saturating_add(tree.footprint()) <= corpus_limits.bytes
-            });
-            pool_bytes = pool_bytes.saturating_add(tree.as_ref().map_or(0, |t| t.footprint()));
-            let entry = PoolEntry {
-                energy: input_energy,
-                suggested,
-                tree,
-                ..PoolEntry::seed(input)
-            };
-            pool_weights.push(pool_entry_weight(&entry));
-            pool.push(entry);
+            // repair may have changed it) and the pool has room for it.
+            let tree = input_tree
+                .take()
+                .filter(|tree| grammar.as_ref().is_some_and(|g| g.sentence(tree) == input));
+            let mut entry = PoolEntry::kept(input, input_energy, time);
+            entry.suggested = suggested;
+            entry.tree = tree;
+            if !pool.has_room_for(&entry) {
+                entry.tree = None;
+                if !pool.has_room_for(&entry) && !std::mem::replace(&mut pool_was_full, true) {
+                    bhfeprintln!(
+                        "bhf fuzz: the corpus is full, at {} input(s) and {} MiB: an input that \
+                         reaches something new takes the place of the one least worth mutating \
+                         (BHF_MAX_CORPUS_ENTRIES, BHF_MAX_CORPUS_BYTES)",
+                        pool.len(),
+                        pool.bytes() / crate::resource_limits::MIB
+                    );
+                }
+            }
+            if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
+                lineage.retain(index, &pool[index].bytes, parents);
+            }
         }
 
         // The re-run results that came in during this iteration, after its own
@@ -7869,7 +7835,7 @@ fn run_builtin_with_progress(
     };
     let queueable = |(index, entry): &(usize, &PoolEntry)| {
         let key = crash_input_key(&entry.bytes);
-        !entry.retired
+        !entry.retired()
             && !unrun_seeds.contains(index)
             && !crashing_inputs.contains(&key)
             && !unchecked_keys.contains(&key)
@@ -10964,149 +10930,6 @@ fn which_executable(name: &str) -> Result<PathBuf, String> {
     Err(format!(
         "'{name}' not found on PATH; install AFL++ (apt install afl++ or build from source) before using --engine afl++"
     ))
-}
-
-/// Entropic seed weight (#382): a seed's selection weight rises with the
-/// coverage novelty it contributed (`energy`) and decays with how many times it
-/// has already been chosen (`selections`), so the mutator pours energy into
-/// high-yield, under-explored seeds and backs off ones it has already mined.
-///
-/// Never less than 1: once every weight had come down to none, after some
-/// millions of executions, the pick was uniform, over the retired entries too.
-fn entropic_weight(energy: u32, selections: u64) -> u64 {
-    ((u64::from(energy) + 1).saturating_mul(1024) / selections.saturating_add(1)).max(1)
-}
-
-/// How many selections of an entry a child that crashed or hung counts as: it
-/// costs a run in a process of its own and a harness start, which is the time
-/// of a hundred runs that end well, and is seldom something new.
-const STOPPED_RUN_SELECTIONS: u64 = 32;
-
-/// A pool entry's selection weight: its [`entropic_weight`], or none once it
-/// is retired. A retired entry (a known crasher) is never picked while
-/// another is left.
-fn pool_entry_weight(entry: &PoolEntry) -> u64 {
-    if entry.retired {
-        0
-    } else {
-        entropic_weight(entry.energy, entry.selections)
-    }
-}
-
-/// Pick a pool index weighted by [`entropic_weight`] (#382). Falls back to
-/// uniform choice when all weights are zero, and 0 for an empty pool.
-///
-/// The pick as it is defined, over the whole pool: the loop picks through
-/// [`PoolWeights`], which the tests hold to this.
-#[cfg(test)]
-fn choose_entropic_index_pool(pool: &[PoolEntry], rng: &mut MutationRng) -> usize {
-    if pool.is_empty() {
-        return 0;
-    }
-    let weights: Vec<u64> = pool.iter().map(pool_entry_weight).collect();
-    let total: u64 = weights.iter().sum();
-    if total == 0 {
-        return rng.choose_index(pool.len()).unwrap_or(0);
-    }
-    let mut r = rng.next_u64() % total;
-    for (index, weight) in weights.iter().enumerate() {
-        if r < *weight {
-            return index;
-        }
-        r -= *weight;
-    }
-    pool.len() - 1
-}
-
-/// The pool's selection weights ([`pool_entry_weight`]) in a Fenwick tree.
-/// Every execution picks a base, and a pick that weighed the whole pool again
-/// cost a division per entry: with tens of thousands of entries, more than
-/// the execution itself. Here a pick, and the update after one, is O(log n),
-/// and draws from the generator exactly as [`choose_entropic_index_pool`]
-/// does, for the same index.
-///
-/// The pool only grows, and an entry's weight changes where its selections
-/// do or it is retired: each of those places updates its weight here.
-#[derive(Default)]
-struct PoolWeights {
-    /// Each entry's weight, by pool index.
-    weights: Vec<u64>,
-    /// `tree[i]` is the sum of the weights of the `lowest_set_bit(i + 1)`
-    /// entries that end at index `i`.
-    tree: Vec<u64>,
-    total: u64,
-}
-
-impl PoolWeights {
-    fn of(pool: &[PoolEntry]) -> Self {
-        let mut weights = Self::default();
-        for entry in pool {
-            weights.push(pool_entry_weight(entry));
-        }
-        weights
-    }
-
-    /// Add the weight of an entry pushed onto the pool.
-    fn push(&mut self, weight: u64) {
-        let node = self.weights.len() + 1;
-        let covered = node & node.wrapping_neg();
-        let mut sum = weight;
-        let mut child = node - 1;
-        while child > node - covered {
-            sum += self.tree[child - 1];
-            child -= child & child.wrapping_neg();
-        }
-        self.weights.push(weight);
-        self.tree.push(sum);
-        self.total += weight;
-    }
-
-    /// Set the weight of the entry at `index`.
-    fn set(&mut self, index: usize, weight: u64) {
-        let old = std::mem::replace(&mut self.weights[index], weight);
-        if old == weight {
-            return;
-        }
-        self.total = self.total - old + weight;
-        let mut node = index + 1;
-        while node <= self.tree.len() {
-            self.tree[node - 1] = self.tree[node - 1] - old + weight;
-            node += node & node.wrapping_neg();
-        }
-    }
-
-    /// Take the weight of the pool entry at `index` again, after its
-    /// selections changed or it was retired.
-    fn refresh(&mut self, index: usize, entry: &PoolEntry) {
-        self.set(index, pool_entry_weight(entry));
-    }
-
-    /// The first index whose weights, summed from the first entry's, exceed
-    /// `r`: an entry of no weight is never it. `r` is below the total.
-    fn index_at(&self, mut r: u64) -> usize {
-        let mut index = 0;
-        let mut step = self.tree.len().next_power_of_two();
-        while step > 0 {
-            let next = index + step;
-            if next <= self.tree.len() && self.tree[next - 1] <= r {
-                index = next;
-                r -= self.tree[next - 1];
-            }
-            step >>= 1;
-        }
-        index
-    }
-
-    /// Pick a pool index as [`choose_entropic_index_pool`] does.
-    fn choose(&self, rng: &mut MutationRng) -> usize {
-        if self.weights.is_empty() {
-            return 0;
-        }
-        if self.total == 0 {
-            return rng.choose_index(self.weights.len()).unwrap_or(0);
-        }
-        self.index_at(rng.next_u64() % self.total)
-    }
 }
 
 /// Load a `--grammar` JSON file into a [`Grammar`]. The file is a JSON object mapping
@@ -14415,23 +14238,6 @@ fn save_unchecked_inputs(dir: &Path, inputs: &[Vec<u8>]) -> std::io::Result<usiz
     Ok(left_out)
 }
 
-/// A pool entry that crashed in a fresh process is a finding, not a mutation
-/// base or a queue entry: mark every copy of `input` in the pool so.
-fn retire_from_pool(
-    pool: &mut [PoolEntry],
-    weights: &mut PoolWeights,
-    suggestions: &mut SuggestionBudget,
-    input: &[u8],
-) {
-    for (index, entry) in pool.iter_mut().enumerate() {
-        if entry.bytes == input {
-            entry.retired = true;
-            suggestions.release(&mut entry.suggested);
-            weights.refresh(index, entry);
-        }
-    }
-}
-
 /// Remove `input` from the harness's saved queue, where an earlier pass (or an
 /// older bhf) may have put it before a fresh run showed that it crashes.
 fn forget_queued_input(work_dir: &Path, harness_id: &str, input: &[u8]) {
@@ -17061,146 +16867,8 @@ mod dedup_seed_tests {
 }
 
 #[cfg(test)]
-mod entropic_tests {
-    use super::comparisons::{Suggested, SuggestionBudget};
-    use super::{
-        choose_entropic_index_pool, entropic_weight, pool_entry_weight, retire_from_pool,
-        CoverageNovelty, PoolEntry, PoolWeights,
-    };
-    use fuzz_engine_builtin::MutationRng;
-
-    /// The loop picks its bases through [`PoolWeights`]. Over a pool that
-    /// grows, is picked from and has entries retired, as the loop's does,
-    /// every pick is the index the pick over the whole pool gives, and the
-    /// two draw from the generator alike.
-    #[test]
-    fn the_weight_tree_picks_what_the_pick_over_the_whole_pool_picks() {
-        for seed in [1u64, 2, 0xC0FFEE] {
-            let mut ops = MutationRng::new(seed);
-            let mut tree_rng = MutationRng::new(seed ^ 0x5eed);
-            let mut pool_rng = tree_rng.clone();
-            let mut pool = vec![PoolEntry::seed(vec![0])];
-            let mut weights = PoolWeights::of(&pool);
-            let mut budget = SuggestionBudget::default();
-            for step in 0..6000usize {
-                match ops.next_u64() % 16 {
-                    // A new entry, of any energy the loop awards (some of none).
-                    0..=4 => {
-                        let mut entry = PoolEntry::seed(step.to_le_bytes().to_vec());
-                        entry.energy = match ops.next_u64() % 4 {
-                            0 => 0,
-                            1 => 1,
-                            2 => (ops.next_u64() % 64) as u32,
-                            _ => 4096,
-                        };
-                        weights.push(pool_entry_weight(&entry));
-                        pool.push(entry);
-                    }
-                    // An entry is retired (sometimes every one that is left).
-                    5 => {
-                        let index = (ops.next_u64() as usize) % pool.len();
-                        let input = pool[index].bytes.clone();
-                        retire_from_pool(&mut pool, &mut weights, &mut budget, &input);
-                    }
-                    6 if step % 1500 == 1499 => {
-                        for index in 0..pool.len() {
-                            let input = pool[index].bytes.clone();
-                            retire_from_pool(&mut pool, &mut weights, &mut budget, &input);
-                        }
-                    }
-                    _ => {}
-                }
-                let picked = weights.choose(&mut tree_rng);
-                assert_eq!(
-                    picked,
-                    choose_entropic_index_pool(&pool, &mut pool_rng),
-                    "seed {seed}, step {step}, pool of {}",
-                    pool.len()
-                );
-                assert_eq!(tree_rng.next_u64(), pool_rng.next_u64(), "same draws");
-                pool[picked].selections = pool[picked].selections.saturating_add(1);
-                weights.refresh(picked, &pool[picked]);
-            }
-            assert!(pool.len() > 1000, "the pool grew: {}", pool.len());
-        }
-        // An empty pool gives index 0, without a draw.
-        let mut rng = MutationRng::new(3);
-        assert_eq!(PoolWeights::default().choose(&mut rng), 0);
-        assert_eq!(rng.next_u64(), MutationRng::new(3).next_u64());
-    }
-
-    #[test]
-    fn entropic_weight_rises_with_energy_and_decays_with_selections() {
-        // Baseline: no novelty, never selected.
-        assert_eq!(entropic_weight(0, 0), 1024);
-        // More coverage novelty -> strictly higher weight.
-        assert_eq!(entropic_weight(4, 0), 5120);
-        assert!(entropic_weight(4, 0) > entropic_weight(1, 0));
-        // Repeated selection decays the weight (entropic back-off): a 4-energy
-        // seed picked 4 times sinks back to the unselected baseline, and a
-        // fresh seed eventually outweighs an over-mined one.
-        assert_eq!(entropic_weight(4, 4), 1024);
-        assert!(entropic_weight(0, 0) > entropic_weight(4, 9));
-        // However often it was selected, an entry keeps a chance: a weight of
-        // none is for the retired ones.
-        assert_eq!(entropic_weight(0, 1_000_000), 1);
-        assert_eq!(entropic_weight(0, u64::MAX), 1);
-    }
-
-    /// A pool entry a fresh re-run showed to crash is a finding: it is never
-    /// picked to mutate from, however much energy it had and however often the
-    /// others were picked, and what its comparisons suggested is let go.
-    #[test]
-    fn a_retired_entry_is_never_a_base() {
-        let mut pool = vec![
-            PoolEntry::seed(b"crash".to_vec()),
-            PoolEntry::seed(b"clean-1".to_vec()),
-            PoolEntry::seed(b"clean-2".to_vec()),
-        ];
-        pool[0].energy = 4096;
-        pool[1].selections = u64::from(u32::MAX);
-        pool[2].selections = u64::from(u32::MAX);
-        let mut budget = SuggestionBudget::default();
-        let record = cmplog::ring::Record {
-            site: 1,
-            integer: false,
-            constant_a: false,
-            constant_b: false,
-            a: b"crash",
-            b: b"other",
-        };
-        pool[0].suggested = budget.admit(cmplog::Splices::of([record], b"crash", 1));
-        assert_eq!(pool[0].suggested.left(), (1, 0));
-        let mut weights = PoolWeights::of(&pool);
-        retire_from_pool(&mut pool, &mut weights, &mut budget, b"crash");
-        assert!(matches!(pool[0].suggested, Suggested::Tried));
-        let mut rng = MutationRng::new(7);
-        for _ in 0..500 {
-            assert_ne!(choose_entropic_index_pool(&pool, &mut rng), 0);
-            assert_ne!(weights.choose(&mut rng), 0);
-        }
-    }
-
-    #[test]
-    fn choose_entropic_index_favors_high_weight_seed() {
-        // A far-rarer/under-explored seed (index 1) must be picked far more
-        // often than a zero-novelty, heavily-mined one (index 0).
-        let mut pool = vec![PoolEntry::seed(vec![0]), PoolEntry::seed(vec![1])];
-        pool[0].energy = 0;
-        pool[0].selections = 50;
-        pool[1].energy = 100;
-        pool[1].selections = 0;
-        let mut rng = MutationRng::new(0xC0FFEE);
-        let weights = PoolWeights::of(&pool);
-        let mut counts = [0usize; 2];
-        for _ in 0..2000 {
-            counts[weights.choose(&mut rng)] += 1;
-        }
-        assert!(
-            counts[1] > counts[0] * 10,
-            "entropic choice should strongly favor the rare seed: {counts:?}"
-        );
-    }
+mod novelty_tests {
+    use super::CoverageNovelty;
 
     #[test]
     fn marginal_coverage_awards_more_energy_than_incidental_progress() {
@@ -17310,10 +16978,9 @@ mod typed_span_tests {
     }
 
     fn mutate(entry: &PoolEntry) -> Vec<Vec<u8>> {
-        let pool = [PoolEntry {
-            typed_spans: entry.typed_spans.clone(),
-            ..PoolEntry::seed(entry.bytes.clone())
-        }];
+        let mut copy = PoolEntry::seed(entry.bytes.clone());
+        copy.typed_spans = entry.typed_spans.clone();
+        let pool = [copy];
         let dictionary = Dictionary::default();
         let with = Materials {
             dictionary: &dictionary,

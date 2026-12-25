@@ -1915,6 +1915,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/pool.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/resident.rs",
       "license": "Apache-2.0"
     },
@@ -3264,6 +3268,10 @@
     },
     {
       "path": "crates/cli/tests/fuzz_progress_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/fuzz_schedule.rs",
       "license": "Apache-2.0"
     },
     {
