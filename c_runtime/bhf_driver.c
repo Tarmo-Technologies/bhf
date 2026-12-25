@@ -45,7 +45,6 @@
 #define BHF_DEVNULL "NUL"
 #define bhf_read _read
 #define bhf_write _write
-#define bhf_dup _dup
 #define bhf_dup2 _dup2
 #define bhf_close _close
 #define bhf_open _open
@@ -62,7 +61,6 @@
 #define BHF_DEVNULL "/dev/null"
 #define bhf_read read
 #define bhf_write write
-#define bhf_dup dup
 #define bhf_dup2 dup2
 #define bhf_close close
 #define bhf_open open
@@ -1362,6 +1360,10 @@ BHF_NOCOV static int bhf_c8_mapped(const struct bhf_module *module) {
  * numbers and a clock that are the same in every run, memory that no process
  * shares, and a record of the files the target opens and closes. */
 BHF_NOCOV static pid_t bhf_pid(void) { return (pid_t)syscall(SYS_getpid); }
+BHF_NOCOV static int bhf_open_own(const char *path, int flags) {
+    return (int)syscall(SYS_openat, AT_FDCWD, path, flags | O_CLOEXEC, 0);
+}
+BHF_NOCOV static void bhf_close_own(int fd) { syscall(SYS_close, fd); }
 /* What the zygote (below) knows of the process that runs one input after
  * another for it; NULL in every other process. */
 struct bhf_watch {
@@ -1446,6 +1448,10 @@ BHF_NOCOV static void bhf_ends_install(void) {
 #else
 #define BHF_AT_END() ((void)0)
 #define BHF_ENDS_INSTALL() ((void)0)
+/* No shim there. */
+#define bhf_pid getpid
+#define bhf_open_own bhf_open
+#define bhf_close_own bhf_close
 #endif
 
 BHF_NOCOV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {
@@ -1982,11 +1988,9 @@ BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
  * loop ends its process at the accept after its one connection. Each framed
  * input then runs in a forked child, so that exit ends the child and the
  * persistent process takes the next input. The child's coverage and events
- * reach the shared maps and the log as before; its stdin is /dev/null so it
- * cannot read the frames. A child that dies of a signal or exits non-zero is
- * passed on as this process's own end, so the engine isolates the input in a
- * fresh process as it does any crash. Kept in step with the copy in
- * direct_harness.c.tera. */
+ * reach the shared maps and the log as before. A child that dies of a signal or
+ * exits non-zero is passed on as this process's own end, so the engine isolates
+ * the input in a fresh process as it does any crash. */
 #if defined(__APPLE__)
 /* No shim on macOS (see BHF_PUBLISH_INPUT), so no desocket mode. */
 #define BHF_DESOCKET_ACTIVE() 0
@@ -2006,11 +2010,6 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     fflush(NULL);
     pid = fork();
     if (pid == 0) {
-        int null_fd = bhf_open(BHF_DEVNULL, O_RDONLY);
-        if (null_fd >= 0 && null_fd != 0) {
-            bhf_dup2(null_fd, 0);
-            bhf_close(null_fd);
-        }
         BHF_STACK_BEGIN();
         bhf_run_one_bytes(input, len);
         BHF_STACK_END();
@@ -2101,6 +2100,33 @@ BHF_WINAFL_EXPORT BHF_NOINLINE int bhf_winafl_fuzz(const char *path) {
     return 0;
 }
 #endif
+/* Take the engine's pipes, stdin and stdout, to descriptors of the driver's own
+ * and put the null device in their place. The target finds an empty stdin, not the
+ * next input, and what it prints neither stands for an answer nor fills a pipe
+ * that nobody empties; the programs it starts do not get the pipes either. Whether
+ * there are such descriptors. */
+BHF_NOCOV static int bhf_take_pipes(int *requests, int *answers) {
+    const int null_fd = bhf_open_own(BHF_DEVNULL, O_RDWR);
+#ifdef _WIN32
+    *requests = _dup(0);
+    *answers = _dup(1);
+#else
+    *requests = fcntl(0, F_DUPFD_CLOEXEC, 3);
+    *answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
+#endif
+    if (*requests < 0 || *answers < 0 || null_fd < 0) return 0;
+#ifdef _WIN32
+    /* Binary: the CRT would translate line ends and take 0x1A for the end. */
+    _setmode(*requests, _O_BINARY);
+    _setmode(*answers, _O_BINARY);
+    SetHandleInformation((HANDLE)_get_osfhandle(*requests), HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation((HANDLE)_get_osfhandle(*answers), HANDLE_FLAG_INHERIT, 0);
+#endif
+    bhf_dup2(null_fd, 0);
+    bhf_dup2(null_fd, 1);
+    bhf_close_own(null_fd);
+    return 1;
+}
 /* bhf_read() that a signal the target handles, such as its own timer's, does not
  * end. */
 BHF_NOCOV static int bhf_read_some(int fd, void *buf, size_t n) {
@@ -2236,10 +2262,6 @@ BHF_NOCOV static uint32_t bhf_now_ms(void) {
 #endif
     return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
 }
-BHF_NOCOV static int bhf_open_own(const char *path, int flags) {
-    return (int)syscall(SYS_openat, AT_FDCWD, path, flags | O_CLOEXEC, 0);
-}
-BHF_NOCOV static void bhf_close_own(int fd) { syscall(SYS_close, fd); }
 /* Memory of its own, or, with MAP_SHARED, that of the processes forked from it
  * too. MAP_FAILED when there is none. */
 BHF_NOCOV static void *bhf_map_own(size_t size, int sharing) {
@@ -2456,18 +2478,12 @@ BHF_NOCOV static int bhf_zygote_main(void) {
     unsigned char *given = NULL;
     size_t room = 0;
     char ready = BHF_ZYGOTE_READY;
-    int null_fd = bhf_open_own(BHF_DEVNULL, O_RDWR);
     int counts_heap;
+    if (!bhf_take_pipes(&zygote.requests, &zygote.answers)) return 1;
     zygote.pid = bhf_pid();
-    zygote.requests = fcntl(0, F_DUPFD_CLOEXEC, 3);
-    zygote.answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
     zygote.start = bhf_open_own(".", O_RDONLY | O_DIRECTORY);
     bhf_watched = (struct bhf_watch *)bhf_map_own(4096, MAP_SHARED);
-    if (zygote.requests < 0 || zygote.answers < 0 || null_fd < 0 || bhf_watched == MAP_FAILED)
-        return 1;
-    dup2(null_fd, 0);
-    dup2(null_fd, 1);
-    bhf_close_own(null_fd);
+    if (bhf_watched == MAP_FAILED) return 1;
     memset(&action, 0, sizeof action);
     action.sa_handler = bhf_zygote_on_child;
     sigemptyset(&action.sa_mask);
@@ -2570,37 +2586,30 @@ BHF_NOCOV int main(int argc, char **argv) {
     BHF_ENDS_INSTALL();
     /* Persistent fork-server framed protocol (BHF_FRAMED=1): write a ready
      * byte, then loop reading {u32 LE length, bytes} and replying one sync byte
-     * per input. #427: redirect the target's stdout to /dev/null and write sync
-     * bytes to the saved control fd so target output can't deadlock the pipe. */
+     * per input (#427). */
     if (getenv("BHF_FRAMED")) {
-        int bhf_ctrl_fd = bhf_dup(1);
-        int bhf_devnull;
-        unsigned char ready = 1;
-        if (bhf_ctrl_fd < 0) return 1;
-#ifdef _WIN32
-        /* Binary mode: stop the CRT translating CRLF / treating 0x1A as EOF in
-         * the framed {u32 len, bytes} protocol on stdin and the control fd. */
-        _setmode(0, _O_BINARY);
-        _setmode(bhf_ctrl_fd, _O_BINARY);
+        const unsigned char sync = 1;
+        int requests, answers;
+#ifndef _WIN32
+        const pid_t self = bhf_pid();
 #endif
-        bhf_devnull = bhf_open(BHF_DEVNULL, O_WRONLY);
-        if (bhf_devnull >= 0) {
-            bhf_dup2(bhf_devnull, 1);
-            if (bhf_devnull != 1) bhf_close(bhf_devnull);
-        }
+        if (!bhf_take_pipes(&requests, &answers)) return 1;
         /* What start-up reached is no input's. */
         bhf_framed = 1;
         bhf_c8_flush();
         bhf_input_running = 0;
-        if (bhf_write(bhf_ctrl_fd, &ready, 1) != 1) return 1;
+        if (bhf_write(answers, &sync, 1) != 1) return 1;
         for (;;) {
-            const unsigned char sync = 1;
             uint32_t len;
-            uint8_t *input = bhf_next_input(0, &len);
+            uint8_t *input = bhf_next_input(requests, &len);
             if (!input) break;
             bhf_run_framed(input, len);
+#ifndef _WIN32
+            /* A target that forked and returned twice: one process goes on. */
+            if (bhf_pid() != self) _exit(0);
+#endif
             free(input);
-            if (bhf_write(bhf_ctrl_fd, &sync, 1) != 1) break;
+            if (bhf_write(answers, &sync, 1) != 1) break;
         }
         return 0;
     }

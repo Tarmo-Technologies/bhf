@@ -346,6 +346,46 @@ fn each_input_in_the_loop_gets_its_own_counts() {
 /// A harness whose end is chosen by the input's first byte, after a branch
 /// only that input takes.
 #[cfg(target_os = "linux")]
+/// The engine's inputs come through the harness's stdin, and are not the
+/// target's: it finds its stdin empty, and a process that it forks and that
+/// returns to the driver too does not go on with them. The answers do not go
+/// where the programs it starts could write either.
+#[cfg(unix)]
+#[test]
+fn the_loop_shares_its_pipes_with_nothing_the_target_starts() {
+    if !have("clang") {
+        return;
+    }
+    let source = "#include <fcntl.h>\n#include <poll.h>\n#include <stdlib.h>\n#include <unistd.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           struct pollfd in = {0, POLLIN, 0}; char byte; pid_t pid = getpid();\n\
+           if (size && data[0] == 'r' && (poll(&in, 1, 0) != 1 || read(0, &byte, 1) != 0)) _exit(3);\n\
+           if (size && data[0] == 'f') fork();\n\
+           if (size && data[0] == 'c')\n\
+             for (int fd = 3; fd < 64; fd++)\n\
+               if (fcntl(fd, F_GETFD) == 0) _exit(4);\n\
+           if (size && data[0] == 'p') {\n\
+             int log = open(\"pids\", O_WRONLY | O_CREAT | O_APPEND, 0600);\n\
+             if (write(log, &pid, sizeof pid) != sizeof pid) _exit(5);\n\
+             close(log);\n\
+           }\n\
+           return 0;\n\
+         }\n";
+    let harness = Harness::clang(&[COUNTERS], &[], source);
+    let mut looped = Loop::start(harness.command());
+    assert!(looped.run(b"read"), "an empty stdin");
+    assert!(
+        looped.run(b"check"),
+        "no descriptor is left to a program that is started"
+    );
+    assert!(looped.run(b"fork"));
+    for _ in 0..8 {
+        assert!(looped.run(b"pid"));
+    }
+    let expected = looped.child.id().to_ne_bytes().repeat(8);
+    assert_eq!(harness.read("pids"), expected, "one process has them all");
+}
+
 const ENDS: &str = "#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n\
      static volatile int sink;\n\
      __attribute__((noinline)) static void only_here(int n) { for (int i = 0; i < n; i++) sink += i; }\n\
