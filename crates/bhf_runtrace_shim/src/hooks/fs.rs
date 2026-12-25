@@ -14,6 +14,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::fd_set::FdSet;
 use crate::jsonl::Builder;
 use crate::policy::should_audit_path;
 use crate::reentrancy::HookGuard;
@@ -221,10 +222,14 @@ fn log_path_miss(event: &[u8], path: &[u8], result: i64, errno: i32) {
     b.emit();
 }
 
+/// The descriptors whose open went to the log and whose close did not yet.
+static LOGGED_OPEN: FdSet = FdSet::new();
+
 fn log_path_open(event: &[u8], path: &[u8], fd: libc::c_int) {
     if fd < 0 || !should_audit_path(path) {
         return;
     }
+    LOGGED_OPEN.insert(fd);
     let mut b = Builder::new(event);
     b.field_str(b"p", path);
     b.field_i64(b"d", fd as i64);
@@ -233,14 +238,25 @@ fn log_path_open(event: &[u8], path: &[u8], fd: libc::c_int) {
     b.emit();
 }
 
-fn log_fd_close(fd: libc::c_int, result: libc::c_int) {
-    if fd < 0 || result != 0 {
+/// What has to happen while `fd` still has its number. As soon as the real
+/// close is done, another thread's `open` can get the same one: in the log it
+/// comes after this close, and if it is a fake device's, the mark it sets
+/// stays. A close is logged only where it ends an open that was. Keeps
+/// `errno`.
+unsafe fn before_close(fd: libc::c_int) {
+    crate::fakes::memfd::clear_fake_fd(fd);
+    let Some(_g) = HookGuard::acquire() else {
         return;
+    };
+    let saved_errno = save_errno();
+    let is_open = || libc::fcntl(fd, libc::F_GETFD) >= 0;
+    if LOGGED_OPEN.remove(fd).unwrap_or_else(is_open) {
+        let mut b = Builder::new(b"close");
+        b.field_i64(b"d", fd as i64);
+        b.field_i64(b"r", 0);
+        b.emit();
     }
-    let mut b = Builder::new(b"close");
-    b.field_i64(b"d", fd as i64);
-    b.field_i64(b"r", result as i64);
-    b.emit();
+    restore_errno(saved_errno);
 }
 
 fn log_path_delete(event: &[u8], path: &[u8], result: libc::c_int) {
@@ -571,9 +587,8 @@ pub(crate) unsafe extern "C" fn fdopen_hook(
 
 /// `fclose`: glibc closes the stream's descriptor internally, never through
 /// the `close` hook, so without this every `fopen`ed file would read as
-/// leaked. The descriptor is read before the stream is freed and logged as a
-/// `close` once `fclose` has released it, which it does even when flushing
-/// failed; a stream that was never valid (`EBADF`) logs nothing.
+/// leaked. It is logged as a `close`, which `fclose` does even when flushing
+/// fails.
 #[no_mangle]
 pub unsafe extern "C" fn fclose(file: *mut libc::FILE) -> libc::c_int {
     fclose_hook(file)
@@ -591,20 +606,18 @@ pub(crate) unsafe extern "C" fn fclose_hook(file: *mut libc::FILE) -> libc::c_in
         return libc::EOF;
     }
     let real: FcloseFn = std::mem::transmute(real);
+    let saved_errno = save_errno();
     let fd = if file.is_null() {
         -1
     } else {
         libc::fileno(file)
     };
+    restore_errno(saved_errno);
+    before_close(fd);
     let result = real(file);
     let saved_errno = save_errno();
     if fd >= 0 && (result == 0 || saved_errno != libc::EBADF) {
-        // The descriptor number is free for reuse now, as after `close`.
-        crate::fakes::memfd::clear_fake_fd(fd);
         crate::hooks::net::desocket_closed(fd);
-        if let Some(_g) = HookGuard::acquire() {
-            log_fd_close(fd, 0);
-        }
     }
     restore_errno(saved_errno);
     result
@@ -844,6 +857,7 @@ pub unsafe extern "C" fn __xstat(
 
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
+    before_close(fd);
     let real = REAL_CLOSE.ptr() as *const ();
     let result = if real.is_null() {
         libc::syscall(libc::SYS_close, fd) as libc::c_int
@@ -853,13 +867,7 @@ pub unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
     };
     let saved_errno = save_errno();
     if result == 0 {
-        // Clear virtual-device provenance before this numeric descriptor can be
-        // reused for an unrelated file or pipe.
-        crate::fakes::memfd::clear_fake_fd(fd);
         crate::hooks::net::desocket_closed(fd);
-        if let Some(_g) = HookGuard::acquire() {
-            log_fd_close(fd, result);
-        }
     }
     restore_errno(saved_errno);
     result

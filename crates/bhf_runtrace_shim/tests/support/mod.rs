@@ -134,6 +134,40 @@ impl Probe {
         command
     }
 
+    /// Compile `source` to a library that, loaded behind the shim, stands
+    /// for the C library in `functions`: they get the version by which the
+    /// shim's hooks ask for the real ones.
+    pub fn library_behind_the_shim(&self, source: &str, functions: &[&str]) -> PathBuf {
+        let library = self.path("behind.so");
+        let versions = self.path("behind.map");
+        let first_glibc = if cfg!(target_arch = "aarch64") {
+            "GLIBC_2.17"
+        } else {
+            "GLIBC_2.2.5"
+        };
+        let functions = functions.join("; ");
+        std::fs::write(self.path("behind.c"), source).unwrap();
+        std::fs::write(&versions, format!("{first_glibc} {{ {functions}; }};\n")).unwrap();
+        let mut build = Command::new(cc().expect("the compiler of the probe"));
+        build
+            .args(["-O1", "-fno-builtin", "-pthread", "-shared", "-fPIC"])
+            .arg(format!("-Wl,--version-script={}", versions.display()))
+            .arg("-o")
+            .arg(&library)
+            .arg(self.path("behind.c"))
+            .arg("-ldl");
+        assert!(
+            build.status().unwrap().success(),
+            "the library must compile"
+        );
+        library
+    }
+
+    /// The shim that is preloaded.
+    pub fn shim(&self) -> &Path {
+        &self.shim
+    }
+
     /// A path in the probe's own directory.
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)

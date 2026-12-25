@@ -1155,6 +1155,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/fd_set.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/fork.rs",
       "license": "Apache-2.0"
     },
@@ -1296,6 +1300,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/cmplog_target.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/descriptor_reuse.rs",
       "license": "Apache-2.0"
     },
     {
