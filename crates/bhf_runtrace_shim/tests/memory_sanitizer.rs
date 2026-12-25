@@ -157,9 +157,8 @@ fn probe() -> Option<Probe> {
     let probe = Probe::compile_with_sanitizer(PROBE, "memory")?;
     // Beside the log everything is bhf's own and leaves no event.
     std::fs::create_dir(probe.path("log")).unwrap();
-    let mut alone = probe.command(&probe.path("log").join("none.jsonl"));
-    alone.env_remove("LD_PRELOAD").arg("start");
-    if !alone.output().unwrap().status.success() {
+    let alone = probe.alone().arg("start").output().unwrap();
+    if !alone.status.success() {
         eprintln!("skipping: MemorySanitizer does not run here");
         return None;
     }

@@ -5,6 +5,7 @@
 // Each test uses a part of it.
 #![allow(dead_code)]
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -75,12 +76,30 @@ fn cc() -> Option<&'static str> {
     })
 }
 
+/// Have `command` start its program at the same addresses in every run; it
+/// does not start at all where a process may not ask for that, as in a
+/// container.
+fn at_fixed_addresses(command: &mut Command) {
+    // SAFETY: the closure makes one system call, which is allowed after a fork.
+    unsafe {
+        command.pre_exec(
+            || match libc::personality(libc::ADDR_NO_RANDOMIZE as libc::c_ulong) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            },
+        );
+    }
+}
+
 /// A compiled C program, the shim to preload into it, and a directory both
 /// may write to. The directory goes when this is dropped.
 pub struct Probe {
     dir: tempfile::TempDir,
     shim: PathBuf,
     program: PathBuf,
+    /// The runtimes of some sanitizers do not start wherever the program and
+    /// its libraries happen to be.
+    at_fixed_addresses: bool,
 }
 
 impl Probe {
@@ -99,9 +118,11 @@ impl Probe {
     }
 
     /// As [`compile`](Self::compile), under `sanitizer`; `None`, with the
-    /// reason on stderr, also where no compiler has that one.
+    /// reason on stderr, also where no compiler has that one, or where it
+    /// would not start in every run.
     pub fn compile_with_sanitizer(source: &str, sanitizer: &str) -> Option<Self> {
-        let probe = Self::new(shim_so()?, source);
+        let mut probe = Self::new(shim_so()?, source);
+        probe.at_fixed_addresses = true;
         let sanitize = format!("-fsanitize={sanitizer}");
         let built = ["clang", "gcc"].iter().any(|cc| {
             let mut build = probe.build(cc, &["-g", &sanitize]);
@@ -110,15 +131,27 @@ impl Probe {
         });
         if !built {
             eprintln!("skipping: no compiler here builds with {sanitize}");
+            return None;
         }
-        built.then_some(probe)
+        let mut any_program = Command::new("true");
+        at_fixed_addresses(&mut any_program);
+        if let Err(error) = any_program.status() {
+            eprintln!("skipping: no program starts at fixed addresses here: {error}");
+            return None;
+        }
+        Some(probe)
     }
 
     fn new(shim: PathBuf, source: &str) -> Self {
         let dir = test_dir();
         std::fs::write(dir.path().join("probe.c"), source).unwrap();
         let program = dir.path().join("probe");
-        Self { dir, shim, program }
+        Self {
+            dir,
+            shim,
+            program,
+            at_fixed_addresses: false,
+        }
     }
 
     /// The command that compiles the probe with `cc`.
@@ -173,9 +206,18 @@ impl Probe {
         self.dir.path().join(name)
     }
 
+    /// The probe without the shim.
+    pub fn alone(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        if self.at_fixed_addresses {
+            at_fixed_addresses(&mut command);
+        }
+        command
+    }
+
     /// The probe with the shim preloaded, writing its events to `log`.
     pub fn command(&self, log: &Path) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = self.alone();
         command
             .env("LD_PRELOAD", &self.shim)
             .env("BHF_RUNTRACE_LOG", log)

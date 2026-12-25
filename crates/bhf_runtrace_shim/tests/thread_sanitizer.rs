@@ -198,7 +198,7 @@ fn reports(probe: &Probe, mut command: Command) -> Option<Vec<String>> {
 /// and its runtime does not start on every kernel.
 fn probe() -> Option<Probe> {
     let probe = Probe::compile_with_sanitizer(PROBE, "thread")?;
-    let mut command = Command::new(probe.path("probe"));
+    let mut command = probe.alone();
     command.arg("race").env("BHF_RUNTRACE_MODE", "none");
     if reports(&probe, command).is_some_and(|reports| !reports.is_empty()) {
         return Some(probe);
