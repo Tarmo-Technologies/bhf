@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+mod support;
 #[path = "../src/test_support.rs"]
 mod test_support;
 use test_support::TestDir;
@@ -54,7 +55,7 @@ fn have_clang() -> bool {
     if !found {
         eprintln!("skipping: no clang for the MemorySanitizer build");
     }
-    found
+    support::require_tool(found, "clang")
 }
 
 #[test]

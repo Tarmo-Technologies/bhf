@@ -109,7 +109,7 @@ impl Lanes {
             (self.rtsan.is_some(), "real-time unsafe calls"),
             (self.cfi, "control-flow integrity"),
             (self.capabilities.is_some(), "capabilities"),
-            (self.coverage, "line coverage"),
+            (self.coverage, "source coverage"),
         ];
         let measured: Vec<&str> = lanes
             .into_iter()

@@ -133,7 +133,7 @@ case "$mode" in
     log="$RUNNER_TEMP/bhf-coverage.log"
     bhf auto "$path" --work-dir "$work" --per-target-time "${INPUT_PER_TARGET_TIME:-30}" \
       "${lang_arg[@]}" 2> "$log" >/dev/null
-    line="$(grep -m1 'line coverage' "$log" | sed 's/^bhf auto: //')"
+    line="$(grep -m1 '^bhf auto: line coverage' "$log" | sed 's/^bhf auto: //')"
     echo "bhf: ${line:-no line coverage was measured}"
     echo "> **bhf**: ${line:-no line coverage was measured}." >> "$summary"
     echo "coverage_dir=$work/results/coverage" >> "$GITHUB_OUTPUT"
