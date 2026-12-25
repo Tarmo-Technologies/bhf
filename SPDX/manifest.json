@@ -1707,6 +1707,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/source_names.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/static_scans.rs",
       "license": "Apache-2.0"
     },

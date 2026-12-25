@@ -10,6 +10,7 @@ use crate::auto::candidate::Lang;
 use crate::auto::decl_index::DeclarationIndex;
 use crate::auto::discovery::DirFilter;
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
+use crate::auto::source_names::SourceNames;
 use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -1313,8 +1314,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // discovery. Later passes replace it with progressively richer evidence.
     // Even an early error or OOM therefore leaves a stable file and terminal
     // path instead of no handoff artifact at all.
+    let source_names = SourceNames::new(&path, &work);
     let empty_dependency_seed = crate::auto::dep_manifest::DependencyManifest::new();
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &empty_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &empty_dependency_seed,
+        &[],
+    )?;
     bhfeprintln!(
         "bhf auto: checkpointing offline requirements to {}",
         work.join("auto/missing-deps.txt").display()
@@ -1705,7 +1712,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         &work,
         false,
     );
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &early_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &early_dependency_seed,
+        &[],
+    )?;
     let probe_requested = args.probe_build || args.run_untrusted || args.build_command.is_some();
     // The Visual Studio solution/configuration to import, for both the default
     // project import and the `--probe-build` MSBuild tier (which reads them
@@ -1844,7 +1856,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     } else {
         early_dependency_seed.clone()
     };
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &project_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &project_dependency_seed,
+        &[],
+    )?;
 
     // Auto-generate CORBA/IDL scaffolding from any `.idl` files in the tree so an
     // Ada CORBA project's harnesses build without a manual `fake-corba` step.
@@ -2107,8 +2124,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     crate::auto::discovery::bhfprof("auto:requirements", _tr);
     dependency_seed.mark_checkpoint(0, false);
     let _tdc = std::time::Instant::now();
-    let mut dependency_checkpoint =
-        crate::auto::report::write_dependency_checkpoint(&path, &work, &dependency_seed, &[])?;
+    let mut dependency_checkpoint = crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &dependency_seed,
+        &[],
+    )?;
     crate::auto::discovery::bhfprof("auto:dependency_checkpoint", _tdc);
     let _tmid = std::time::Instant::now();
 
@@ -2743,7 +2764,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // the new run's manifest before any remaining target starts.
     if !resumed_results.is_empty() {
         dependency_checkpoint = crate::auto::report::write_dependency_checkpoint(
-            &path,
+            &source_names,
             &work,
             &dependency_seed,
             &resumed_results,
@@ -3068,7 +3089,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                     // `--resume` run (or one after an interrupt mid-sweep) reloads it.
                     crate::auto::report::persist_target_result(&work, &result, forced_phase);
                     crate::auto::report::checkpoint_dependency_result(
-                        &path,
+                        &source_names,
                         &work,
                         dependency_checkpoint,
                         &result,
@@ -3079,9 +3100,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                             result.candidate.harness_id
                         )
                     })?;
+                    let harness_id = result.candidate.harness_id.clone();
                     results.push(result);
                     if output_budget
-                        .checkpoint(&work)
+                        .checkpoint(&work, &harness_id)
                         .with_context(|| format!("measure work directory {}", work.display()))?
                     {
                         console.println(&format!(
@@ -3103,7 +3125,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                     phase_options,
                     campaign_deadline,
                     already_fuzzed,
-                    &path,
+                    &source_names,
                     dependency_checkpoint,
                     &status,
                     &console,
@@ -3637,7 +3659,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     crate::auto::discovery::bhfprof("auto:post_sweep", _tpost);
     let _twr = std::time::Instant::now();
     write_reports_with_output_limit(
-        &path,
+        &source_names,
         &results,
         &work,
         &started_at,
@@ -4321,7 +4343,7 @@ fn run_parallel_sweep(
     // it is reached and the in-flight ones finish. `initial_successes` seeds the
     // counter with resumed successes.
     initial_successes: usize,
-    source_root: &Path,
+    source_names: &SourceNames,
     checkpoint_base: &crate::auto::dep_manifest::DependencyManifest,
     // The concurrency level lives here rather than in a parameter: `+`/`-` retune
     // it mid-sweep, so it is read per candidate, not once at spawn.
@@ -4595,7 +4617,7 @@ fn run_parallel_sweep(
                         crate::auto::report::persist_target_result(work, completed, options.force);
                         let mut checkpoint = dependency_checkpoint.lock().unwrap();
                         dependency_result = crate::auto::report::checkpoint_dependency_result(
-                            source_root,
+                            source_names,
                             work,
                             &mut checkpoint,
                             completed,
@@ -4614,7 +4636,7 @@ fn run_parallel_sweep(
                     }
                     if result.is_ok() {
                         let was_exhausted = output_budget.exhausted();
-                        match output_budget.checkpoint(work) {
+                        match output_budget.checkpoint(work, &completed_id) {
                             Ok(true) => {
                                 stopped.store(true, Ordering::SeqCst);
                                 if !was_exhausted {

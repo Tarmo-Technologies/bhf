@@ -14,6 +14,7 @@ use crate::auto::attempt::{
 use crate::auto::candidate::{Candidate, Lang};
 use crate::auto::event_list::NAMES_PER_RUN;
 use crate::auto::repair::Repair;
+use crate::auto::source_names::SourceNames;
 use anyhow::Result;
 use multicore_fuzz::{Sanitizer, SanitizerSelection};
 use serde::{Deserialize, Serialize};
@@ -1499,7 +1500,7 @@ pub fn write_reports(
     stopped_by_operator: bool,
 ) -> Result<()> {
     write_reports_with_output_limit(
-        source_root,
+        &SourceNames::new(source_root, work_dir),
         results,
         work_dir,
         started_at,
@@ -1519,7 +1520,7 @@ pub fn write_reports(
 
 #[allow(clippy::too_many_arguments)]
 pub fn write_reports_with_output_limit(
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
     work_dir: &Path,
     started_at: &str,
@@ -1541,6 +1542,7 @@ pub fn write_reports_with_output_limit(
     // #297: the sanitizers run only as corpus replays (`cfi`).
     replay_lanes: &[crate::auto::sanitizer_replay::ReplayLane],
 ) -> Result<()> {
+    let source_root = source_names.root();
     let auto_dir = work_dir.join("auto");
     std::fs::create_dir_all(&auto_dir)?;
 
@@ -2173,7 +2175,7 @@ pub fn write_reports_with_output_limit(
     // marked stubbed (build continued) or still-blocking, with an acquisition
     // hint. One trip instead of build-hit-copy-repeat.
     let mut manifest =
-        build_dependency_manifest(&run_json.needed_for_build, source_root, &failed_error_text);
+        build_dependency_manifest(&run_json.needed_for_build, source_names, &failed_error_text);
     // #418: guarantee no opaque `failed_build`. Fold every failed target's final
     // unresolved diagnostics into the manifest as still-blocking entries (with
     // remediation), and ensure each failed target contributes at least one entry.
@@ -2181,13 +2183,13 @@ pub fn write_reports_with_output_limit(
         &mut manifest,
         &failed_targets,
         &failed_std_preludes,
-        source_root,
+        source_names,
     );
     // Targets that SKIPPED on an opaque IDL type never reached the build, so their
     // missing CORBA stub headers aren't in the ledger. Scan skipped targets'
     // sources for unresolved `*C.h`/`*S.h` includes and record the missing IDL —
     // turning a silent skip into "bring bank.idl".
-    add_idl_deps_from_skipped_targets(&mut manifest, source_root, results);
+    add_idl_deps_from_skipped_targets(&mut manifest, source_names, results);
     // Merge the early declaration/toolchain seed and every incrementally
     // checkpointed semantic requirement. The run-start checkpoint overwrites any
     // prior run, so this cannot resurrect stale entries from an older campaign.
@@ -2200,7 +2202,7 @@ pub fn write_reports_with_output_limit(
             .retain(|entry| !entry.kind.is_asked_for_at_run_time());
         manifest.merge_from(&checkpoint);
     }
-    add_semantic_requirements_from_results(&mut manifest, source_root, results);
+    add_semantic_requirements_from_results(&mut manifest, source_names, results);
     manifest.mark_checkpoint(results.len(), true);
     write_dependency_manifest_files(work_dir, &manifest)?;
     let source_errors = manifest.source_error_count();
@@ -2268,7 +2270,7 @@ pub(crate) fn disk_only_finding_ids(work_dir: &Path) -> Vec<String> {
 /// continued) or it is still blocking (the user must supply the real thing).
 fn build_dependency_manifest(
     needed: &NeededForBuild,
-    source_root: &Path,
+    source_names: &SourceNames,
     failed_error_text: &str,
 ) -> crate::auto::dep_manifest::DependencyManifest {
     use crate::auto::dep_manifest::{DepKind, DependencyManifest};
@@ -2307,7 +2309,7 @@ fn build_dependency_manifest(
     // Build-time env vars the project's GPR requires via `external("VAR")` with
     // no default (gprbuild errors without them) — recorded so they travel with
     // the rest of the missing-dependency set.
-    for var in required_gpr_externals(source_root) {
+    for var in required_gpr_externals(source_names.root()) {
         m.push(
             DepKind::EnvVar,
             var,
@@ -2334,7 +2336,7 @@ fn build_dependency_manifest(
             // template is found, push_merge_with_hint falls back to the per-kind
             // default (which still special-cases generated-header *names*).
             None => {
-                let hint = configure_template_hint(source_root, &a.name);
+                let hint = configure_template_hint(source_names, &a.name);
                 let kind = if hint.is_some()
                     || crate::auto::dep_manifest::is_configure_generated_header(&a.name)
                 {
@@ -2441,7 +2443,7 @@ fn record_failed_build_blockers(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     failed_targets: &[(String, Vec<build_classifier::BuildErrorKind>)],
     std_preludes: &StdPreludes,
-    source_root: &Path,
+    source_names: &SourceNames,
 ) {
     use crate::auto::dep_manifest::DepKind;
     use build_classifier::BuildErrorKind as E;
@@ -2465,7 +2467,9 @@ fn record_failed_build_blockers(
                 had_codegen = true;
                 continue;
             }
-            if let Some(error) = source_error(err, source_root).filter(|_| standard.is_empty()) {
+            if let Some(error) =
+                source_error(err, source_names.root()).filter(|_| standard.is_empty())
+            {
                 manifest.push_merge_with_hint(
                     DepKind::SourceError,
                     error,
@@ -2492,7 +2496,7 @@ fn record_failed_build_blockers(
                     // point at the configure step. Otherwise the default per-kind
                     // hint (which already special-cases generated-header names)
                     // applies.
-                    let hint = configure_template_hint(source_root, path);
+                    let hint = configure_template_hint(source_names, path);
                     let kind = if hint.is_some()
                         || crate::auto::dep_manifest::is_configure_generated_header(path)
                     {
@@ -2914,49 +2918,15 @@ fn first_error_line(tail: &str) -> String {
 /// return a remediation naming that template and the configure step. `None` when
 /// no template is found — the caller then falls back to the per-kind default
 /// hint (which still special-cases generated-header *names*).
-fn configure_template_hint(source_root: &Path, header: &str) -> Option<String> {
+fn configure_template_hint(source_names: &SourceNames, header: &str) -> Option<String> {
     let leaf = header.rsplit(['/', '\\']).next().unwrap_or(header);
-    let template = find_generation_template(source_root, leaf)?;
+    let template = source_names.template_of(leaf)?;
     Some(format!(
         "configure-generated: run the project's configure step (`./configure` / `cmake` / \
          `autoreconf -i && ./configure`) to produce '{leaf}' from '{}', then re-run bhf with \
          --probe-build / --consent-build; or copy the generated '{leaf}' into the tree",
         template.display()
     ))
-}
-
-/// Bounded walk for a generation template named after `leaf` (`<leaf>.in`,
-/// `<leaf>.dist`, `<leaf>.cmake`, `<leaf>.cmake.in`). Returns the first match
-/// relative to `root` when possible.
-fn find_generation_template(root: &Path, leaf: &str) -> Option<std::path::PathBuf> {
-    let candidates = [
-        format!("{leaf}.in"),
-        format!("{leaf}.dist"),
-        format!("{leaf}.cmake"),
-        format!("{leaf}.cmake.in"),
-    ];
-    let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > 200_000 {
-                return None;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if candidates.iter().any(|c| c == name) {
-                    return Some(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Record missing IDL interfaces for targets that were SKIPPED (e.g. an opaque
@@ -2968,11 +2938,10 @@ fn find_generation_template(root: &Path, leaf: &str) -> Option<std::path::PathBu
 /// not a missing IDL) is not flagged.
 fn add_idl_deps_from_skipped_targets(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
 ) {
     use crate::auto::dep_manifest::{corba_generated_idl, DepKind};
-    let present = header_basenames_present(source_root);
     let mut ordered: Vec<&AttemptResult> = results.iter().collect();
     ordered.sort_by(|a, b| a.candidate.harness_id.cmp(&b.candidate.harness_id));
     for r in ordered {
@@ -2984,17 +2953,18 @@ fn add_idl_deps_from_skipped_targets(
         };
         for include in scan_include_targets(&text) {
             let leaf = include.rsplit(['/', '\\']).next().unwrap_or(&include);
-            if present.contains(leaf) {
+            let Some(idl) = corba_generated_idl(leaf) else {
+                continue;
+            };
+            if source_names.has_header(leaf) {
                 continue; // header is in the tree — not a missing-IDL case
             }
-            if let Some(idl) = corba_generated_idl(leaf) {
-                manifest.push_merge(
-                    DepKind::IdlInterface,
-                    idl,
-                    vec![r.candidate.harness_id.clone()],
-                    false,
-                );
-            }
+            manifest.push_merge(
+                DepKind::IdlInterface,
+                idl,
+                vec![r.candidate.harness_id.clone()],
+                false,
+            );
         }
     }
 }
@@ -3004,7 +2974,7 @@ fn add_idl_deps_from_skipped_targets(
 /// small manifest from completed results makes the checkpoint deterministic and
 /// avoids keeping mutable dependency state in worker threads.
 pub fn write_dependency_checkpoint(
-    source_root: &Path,
+    source_names: &SourceNames,
     work_dir: &Path,
     seed: &crate::auto::dep_manifest::DependencyManifest,
     results: &[AttemptResult],
@@ -3014,9 +2984,9 @@ pub fn write_dependency_checkpoint(
     let mut ordered: Vec<&AttemptResult> = results.iter().collect();
     ordered.sort_by(|a, b| a.candidate.harness_id.cmp(&b.candidate.harness_id));
     for result in ordered {
-        add_checkpoint_result(&mut manifest, source_root, result);
+        add_checkpoint_result(&mut manifest, source_names, result);
     }
-    add_idl_deps_from_skipped_targets(&mut manifest, source_root, results);
+    add_idl_deps_from_skipped_targets(&mut manifest, source_names, results);
     manifest.mark_checkpoint(results.len(), false);
     write_dependency_manifest_files(work_dir, &manifest)?;
     Ok(manifest)
@@ -3038,13 +3008,13 @@ pub fn finalize_dependency_checkpoint(
 /// target while preserving the same merge semantics as a reconstructed resume
 /// checkpoint.
 pub fn checkpoint_dependency_result(
-    source_root: &Path,
+    source_names: &SourceNames,
     work_dir: &Path,
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     result: &AttemptResult,
 ) -> Result<()> {
-    add_checkpoint_result(manifest, source_root, result);
-    add_idl_deps_from_skipped_targets(manifest, source_root, std::slice::from_ref(result));
+    add_checkpoint_result(manifest, source_names, result);
+    add_idl_deps_from_skipped_targets(manifest, source_names, std::slice::from_ref(result));
     manifest.mark_checkpoint(manifest.completed_targets.saturating_add(1), false);
     write_dependency_manifest_files(work_dir, manifest)
 }
@@ -3125,10 +3095,10 @@ fn missing_language_package(outcome: &Outcome) -> Option<String> {
 
 fn add_checkpoint_result(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     result: &AttemptResult,
 ) {
-    add_build_requirements(manifest, source_root, result);
+    add_build_requirements(manifest, source_names, result);
     add_runtrace_requirements(
         manifest,
         &result.candidate.harness_id,
@@ -3140,7 +3110,7 @@ fn add_checkpoint_result(
 /// while it ran.
 fn add_build_requirements(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     result: &AttemptResult,
 ) {
     use crate::auto::dep_manifest::{DepKind, RequirementBasis};
@@ -3182,14 +3152,14 @@ fn add_build_requirements(
     for repair in repairs {
         match repair {
             Repair::HeaderPlaceholder { virtual_path } => {
-                add_missing_header_requirement(manifest, source_root, virtual_path, &id, true)
+                add_missing_header_requirement(manifest, source_names, virtual_path, &id, true)
             }
             Repair::ConfigHeaderSynth { virtual_path } => manifest.push_merge_detailed(
                 DepKind::GeneratedSource,
                 virtual_path.clone(),
                 vec![id.clone()],
                 true,
-                configure_template_hint(source_root, virtual_path),
+                configure_template_hint(source_names, virtual_path),
                 RequirementBasis::Observed,
                 Some("BHF synthesized a minimal configuration header".to_owned()),
             ),
@@ -3384,7 +3354,7 @@ fn add_build_requirements(
                 manifest,
                 &[(id.clone(), last_errors.clone())],
                 &preludes,
-                source_root,
+                source_names,
             );
         }
         Outcome::UnrecoverableLink { missing, .. } => {
@@ -3428,7 +3398,7 @@ fn add_build_requirements(
 
 fn add_missing_header_requirement(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     header: &str,
     id: &str,
     stubbed: bool,
@@ -3448,7 +3418,7 @@ fn add_missing_header_requirement(
         );
         return;
     }
-    let generated_hint = configure_template_hint(source_root, header);
+    let generated_hint = configure_template_hint(source_names, header);
     if generated_hint.is_some() || is_configure_generated_header(header) {
         manifest.push_merge_detailed(
             DepKind::GeneratedSource,
@@ -3490,39 +3460,12 @@ fn add_runtrace_requirements(
 /// merge by kind+name.
 fn add_semantic_requirements_from_results(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
 ) {
     for result in results {
-        add_build_requirements(manifest, source_root, result);
+        add_build_requirements(manifest, source_names, result);
     }
-}
-
-/// Set of header file basenames present anywhere under `root` (bounded walk).
-fn header_basenames_present(root: &Path) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > 200_000 {
-                return out;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".h") || name.ends_with(".hpp") || name.ends_with(".hxx") {
-                    out.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Extract the targets of `#include "x"` / `#include <x>` directives from C/C++
@@ -4809,7 +4752,7 @@ mod tests {
             ..Default::default()
         };
         let failed = "MissingType { name: \"utf8_iterator\" }\n";
-        let m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), failed);
+        let m = build_dependency_manifest(&needed, &no_source(), failed);
         let entry = |n: &str| m.entries.iter().find(|e| e.name == n).unwrap();
         assert!(
             !entry("utf8_iterator").stubbed,
@@ -4826,8 +4769,8 @@ mod tests {
     #[test]
     fn an_nu1101_failure_is_a_missing_sharpfuzz_package() {
         use build_classifier::BuildErrorKind;
-        let root = tempfile::tempdir().unwrap();
-        let mut m = build_dependency_manifest(&NeededForBuild::default(), root.path(), "");
+        let names = no_source();
+        let mut m = build_dependency_manifest(&NeededForBuild::default(), &names, "");
         let failed = vec![(
             "H-S0001".to_owned(),
             vec![BuildErrorKind::MissingPackage {
@@ -4835,7 +4778,7 @@ mod tests {
                 version: Some("2.3.0".to_owned()),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), root.path());
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let entry = m
             .entries
             .iter()
@@ -4871,9 +4814,10 @@ mod tests {
         assert_eq!(source_error(&error("/w/harnesses/H-1/main.c"), root), None);
         assert_eq!(source_error(&error("/usr/include/stdio.h"), root), None);
 
-        let mut m = build_dependency_manifest(&NeededForBuild::default(), root, "");
+        let names = SourceNames::new(root, &root.join("work"));
+        let mut m = build_dependency_manifest(&NeededForBuild::default(), &names, "");
         let failed = vec![("H-BAD".to_owned(), vec![in_tree])];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), root);
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let entries: Vec<_> = m
             .entries
             .iter()
@@ -4894,15 +4838,15 @@ mod tests {
         use build_classifier::BuildErrorKind;
         let temp = tempfile::tempdir().unwrap();
         let needed = NeededForBuild::default();
-        let project_root = temp.path();
-        let mut m = build_dependency_manifest(&needed, project_root, "");
+        let names = SourceNames::new(temp.path(), &temp.path().join("work"));
+        let mut m = build_dependency_manifest(&needed, &names, "");
         let failed = vec![(
             "H-CARES".to_owned(),
             vec![BuildErrorKind::MissingHeader {
                 path: "ares_build.h".to_owned(),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), project_root);
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let e = m
             .entries
             .iter()
@@ -4941,7 +4885,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![
             (
                 "H-OTHER".to_owned(),
@@ -4967,7 +4911,7 @@ mod tests {
             // still must not be silent.
             ("H-EMPTY".to_owned(), vec![]),
         ];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         for id in ["H-OTHER", "H-SYM", "H-LIB", "H-EMPTY"] {
             assert!(
                 manifest_reference_count(&m, id) >= 1,
@@ -5011,7 +4955,7 @@ mod tests {
     fn extra_member_qualification_names_the_declaration_and_the_flags() {
         use build_classifier::BuildErrorKind;
         let needed = NeededForBuild::default();
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![(
             "H-WIDGET".to_owned(),
             vec![BuildErrorKind::ExtraQualification {
@@ -5020,7 +4964,7 @@ mod tests {
                 member: "name".to_owned(),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         let text = m.render_text();
         assert!(text.contains("src/widget.h:136"), "{text}");
         assert!(text.contains("member 'name'"), "{text}");
@@ -5039,7 +4983,7 @@ mod tests {
         // the missing-dependency manifest with an acquire hint.
         use build_classifier::BuildErrorKind;
         let needed = NeededForBuild::default();
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![
             (
                 "H-YAML".to_owned(),
@@ -5054,7 +4998,7 @@ mod tests {
                 }],
             ),
         ];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         assert_eq!(
             manifest_reference_count(&m, "H-YAML"),
             0,
@@ -5121,12 +5065,12 @@ mod tests {
     fn configure_template_hint_names_in_tree_template() {
         let dir = crate::test_support::TestDir::new("tmpl");
         std::fs::write(dir.join("ares_build.h.in"), "/* template */\n").unwrap();
-        let hint = configure_template_hint(&dir, "ares_build.h").expect("template found");
+        let names = SourceNames::new(&dir, &dir.join("work"));
+        let hint = configure_template_hint(&names, "ares_build.h").expect("template found");
         assert!(hint.contains("ares_build.h.in"), "{hint}");
         assert!(hint.contains("configure"), "{hint}");
         // No template -> fall back to the per-kind default (None here).
-        assert!(configure_template_hint(&dir, "totally_unrelated.h").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(configure_template_hint(&names, "totally_unrelated.h").is_none());
     }
 
     #[test]
@@ -5197,6 +5141,11 @@ mod tests {
             "defaulted external is not needed: {vars:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tree without files.
+    fn no_source() -> SourceNames {
+        SourceNames::new(Path::new("/no-such-tree"), Path::new("/no-such-work-dir"))
     }
 
     fn cand(id: &str) -> Candidate {
@@ -5942,7 +5891,8 @@ mod tests {
             vec!["preflight: C".to_owned()],
             false,
         );
-        let mut durable = write_dependency_checkpoint(&source, &work, &seed, &[]).unwrap();
+        let names = SourceNames::new(&source, &work);
+        let mut durable = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
         let initial = load_dependency_manifest(&work).expect("initial checkpoint");
         assert_eq!(initial.completed_targets, 0);
         assert!(!initial.complete);
@@ -5957,7 +5907,7 @@ mod tests {
             },
             harness_dir: work.join("harnesses/H-C-CHECKPOINT"),
         };
-        checkpoint_dependency_result(&source, &work, &mut durable, &result).unwrap();
+        checkpoint_dependency_result(&names, &work, &mut durable, &result).unwrap();
         let checkpoint = load_dependency_manifest(&work).expect("target checkpoint");
         assert_eq!(checkpoint.completed_targets, 1);
         assert!(
@@ -5985,6 +5935,46 @@ mod tests {
             .flatten()
             .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp-")));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A skipped target that includes a generated CORBA stub the tree lacks
+    /// needs its IDL. The tree is read for the first such include, not for the
+    /// targets before it nor again for those after it.
+    #[test]
+    fn the_tree_is_read_once_for_the_includes_of_skipped_targets() {
+        let work = crate::test_support::TestDir::new("skipped-includes");
+        let source = work.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let names = SourceNames::new(&source, &work);
+        let seed = crate::auto::dep_manifest::DependencyManifest::new();
+        let mut manifest = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
+        let mut skip = |id: &str, include: &str| {
+            let mut candidate = cand(id);
+            candidate.source_path = work.join(id);
+            std::fs::write(&candidate.source_path, format!("#include \"{include}\"\n")).unwrap();
+            let result = AttemptResult {
+                candidate,
+                outcome: Outcome::UnsupportedParams {
+                    reason: "opaque type".to_owned(),
+                },
+                harness_dir: work.join("harnesses").join(id),
+            };
+            checkpoint_dependency_result(&names, &work, &mut manifest, &result).unwrap();
+            manifest
+                .entries
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.referenced_by.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(skip("H-1", "stdio.h"), []);
+        std::fs::write(source.join("presentC.h"), "").unwrap();
+        assert_eq!(skip("H-2", "gen/presentC.h"), []);
+        let bank = ("bank.idl".to_owned(), vec!["H-3".to_owned()]);
+        assert_eq!(skip("H-3", "bankC.h"), std::slice::from_ref(&bank));
+        std::fs::write(source.join("lateS.h"), "").unwrap();
+        let late = ("late.idl".to_owned(), vec!["H-4".to_owned()]);
+        assert_eq!(skip("H-4", "lateS.h"), [bank, late]);
     }
 
     #[test]
@@ -6167,14 +6157,15 @@ mod tests {
         );
 
         let work = temp.path().join("checkpoint");
+        let names = SourceNames::new(&source, &work);
         let mut durable = write_dependency_checkpoint(
-            &source,
+            &names,
             &work,
             &crate::auto::dep_manifest::DependencyManifest::new(),
             &[],
         )
         .unwrap();
-        checkpoint_dependency_result(&source, &work, &mut durable, &result).unwrap();
+        checkpoint_dependency_result(&names, &work, &mut durable, &result).unwrap();
         check(
             &load_dependency_manifest(&work).expect("checkpoint manifest"),
             "checkpoint",
@@ -6461,7 +6452,7 @@ mod tests {
         let work_guard = crate::test_support::TestDir::new("report-output-cap");
         let work = work_guard.join("work");
         write_reports_with_output_limit(
-            Path::new("/src"),
+            &SourceNames::new(Path::new("/src"), &work),
             std::slice::from_ref(&result),
             &work,
             "T0",
@@ -6739,9 +6730,10 @@ mod tests {
             })
             .collect();
         let seed = crate::auto::dep_manifest::DependencyManifest::new();
-        let mut durable = write_dependency_checkpoint(&source, &work, &seed, &[]).unwrap();
+        let names = SourceNames::new(&source, &work);
+        let mut durable = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
         for result in &results {
-            checkpoint_dependency_result(&source, &work, &mut durable, result).unwrap();
+            checkpoint_dependency_result(&names, &work, &mut durable, result).unwrap();
         }
         let left_out = 2 * 40_000 + 3001 - NAMES_PER_RUN;
         let checkpoint = load_dependency_manifest(&work).expect("checkpoint");

@@ -7,6 +7,7 @@
 //! harness has been linked, retaining a private Cargo `target/` tree per target can
 //! consume hundreds of MiB for every Rust candidate.
 
+use super::layout::harness_dir;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -26,14 +27,48 @@ impl CompactResult {
     }
 }
 
-/// A campaign-wide output ceiling. The check is serialized because parallel
-/// workers finish concurrently; without the lock they would all walk the same
-/// potentially large work tree at once.
+/// A campaign-wide output ceiling.
+///
+/// Walking the whole work directory takes longer with every target that has
+/// written to it, so between two walks the directories of the finished targets
+/// are added up instead. The check is serialized because parallel workers finish
+/// concurrently; without the lock they would all walk the same potentially large
+/// work tree at once.
 pub(crate) struct WorkDirBudget {
     max_bytes: u64,
     exhausted: AtomicBool,
     last_bytes: AtomicU64,
-    check_lock: Mutex<()>,
+    growth: Mutex<Growth>,
+}
+
+/// What finished targets have added since the work directory was last measured.
+struct Growth {
+    /// The bytes that were left up to the ceiling then.
+    room: u64,
+    bytes: u64,
+    targets: usize,
+}
+
+impl Growth {
+    /// The most targets that finish between two measurements.
+    const MAX_TARGETS: usize = 100;
+
+    fn since(measured: u64, max_bytes: u64) -> Self {
+        Self {
+            room: max_bytes.saturating_sub(measured),
+            bytes: 0,
+            targets: 0,
+        }
+    }
+
+    /// Count a finished target, and say whether the directory has to be measured
+    /// again. The sum leaves out what a target writes elsewhere (its findings)
+    /// and the targets still running, so it may use up only half of the room.
+    fn add(&mut self, bytes: u64) -> bool {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.targets += 1;
+        self.bytes >= self.room / 2 || self.targets >= Self::MAX_TARGETS
+    }
 }
 
 impl WorkDirBudget {
@@ -44,21 +79,28 @@ impl WorkDirBudget {
             max_bytes,
             exhausted: AtomicBool::new(max_bytes > 0 && bytes >= max_bytes),
             last_bytes: AtomicU64::new(bytes),
-            check_lock: Mutex::new(()),
+            growth: Mutex::new(Growth::since(bytes, max_bytes)),
         })
     }
 
-    /// Re-measure the work directory after a target has been persisted. Returns
-    /// true once the ceiling has been reached. A value of zero disables the cap.
-    pub(crate) fn checkpoint(&self, work_dir: &Path) -> std::io::Result<bool> {
+    /// Count what a target wrote after it has been persisted, and re-measure the
+    /// work directory when it is time to. Returns true once the ceiling has been
+    /// reached. A value of zero disables the cap.
+    pub(crate) fn checkpoint(&self, work_dir: &Path, harness_id: &str) -> std::io::Result<bool> {
         if self.max_bytes == 0 || self.exhausted() {
             return Ok(self.exhausted());
         }
-        let _guard = self.check_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let harness = work_dir_size_bytes(&harness_dir(work_dir, harness_id))?;
+        let corpus = work_dir_size_bytes(&work_dir.join("corpus").join(harness_id))?;
+        let mut growth = self.growth.lock().unwrap_or_else(|p| p.into_inner());
         if self.exhausted() {
             return Ok(true);
         }
+        if !growth.add(harness.saturating_add(corpus)) {
+            return Ok(false);
+        }
         let bytes = work_dir_size_bytes(work_dir)?;
+        *growth = Growth::since(bytes, self.max_bytes);
         self.last_bytes.store(bytes, Ordering::SeqCst);
         if bytes >= self.max_bytes {
             self.exhausted.store(true, Ordering::SeqCst);
@@ -70,6 +112,7 @@ impl WorkDirBudget {
         self.exhausted.load(Ordering::SeqCst)
     }
 
+    /// The size of the work directory when it was last measured.
     pub(crate) fn last_bytes(&self) -> u64 {
         self.last_bytes.load(Ordering::SeqCst)
     }
@@ -260,9 +303,72 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("large"), vec![0_u8; 2 * 1024 * 1024]).unwrap();
         let disabled = WorkDirBudget::new(temp.path(), 0).unwrap();
-        assert!(!disabled.checkpoint(temp.path()).unwrap());
+        assert!(!disabled.checkpoint(temp.path(), "H-1").unwrap());
         let bounded = WorkDirBudget::new(temp.path(), 1).unwrap();
         assert!(bounded.exhausted());
+    }
+
+    /// Run a sweep under a ceiling of `max_mib` whose targets each write
+    /// `files` (a path, `ID` standing for the target, and KiB). Returns how many
+    /// targets it took to reach the ceiling, how often the whole directory was
+    /// measured, and the size it had in the end.
+    fn sweep_to_the_ceiling(max_mib: u64, files: &[(&str, usize)]) -> (usize, usize, u64) {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let budget = WorkDirBudget::new(work, max_mib).unwrap();
+        let mut measured = 0;
+        for target in 1..10_000 {
+            let id = format!("H-{target}");
+            for (path, kib) in files {
+                let path = work.join(path.replace("ID", &id));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, vec![1_u8; kib * 1024]).unwrap();
+            }
+            let before = budget.last_bytes();
+            let full = budget.checkpoint(work, &id).unwrap();
+            measured += usize::from(budget.last_bytes() != before);
+            assert_eq!(full, budget.exhausted());
+            if full {
+                assert_eq!(budget.last_bytes(), work_dir_size_bytes(work).unwrap());
+                return (target, measured, budget.last_bytes());
+            }
+        }
+        panic!("the ceiling was not noticed");
+    }
+
+    /// A sweep stops at its ceiling although the whole directory is measured
+    /// only a few times on the way.
+    #[test]
+    fn the_ceiling_is_kept_without_measuring_everything_for_each_target() {
+        let (targets, measured, bytes) = sweep_to_the_ceiling(
+            16,
+            &[
+                ("harnesses/ID/main", 48),
+                ("corpus/ID/queue/1", 12),
+                ("results/findings/F-ID/finding.json", 8),
+            ],
+        );
+        assert!(targets > 150, "{targets}");
+        assert!(measured < 20, "measured {measured} times");
+        let ceiling = 16 * 1024 * 1024;
+        assert!(
+            (ceiling..ceiling + ceiling / 50).contains(&bytes),
+            "{bytes}"
+        );
+    }
+
+    /// What targets write outside their own directories counts too, a hundred
+    /// targets later at the most.
+    #[test]
+    fn output_outside_the_target_directories_reaches_the_ceiling() {
+        let (targets, measured, _) =
+            sweep_to_the_ceiling(8, &[("results/findings/F-ID/finding.json", 64)]);
+        let ceiling_reached_at = 8 * 1024 / 72;
+        assert!(
+            (ceiling_reached_at..=ceiling_reached_at + 100).contains(&targets),
+            "{targets}"
+        );
+        assert!(measured <= 2, "measured {measured} times");
     }
 
     #[cfg(unix)]

@@ -275,7 +275,7 @@ bhf deletes each Rust Cargo `target/` tree as soon as the final replay harness i
 bhf clean bhf_work --compact
 ```
 
-At startup, `auto` also removes the private Cargo target trees older releases left behind, and at the end of a run it compacts scratch data. The work-directory ceiling (`--max-work-dir-mb`, 4096 MiB by default) counts allocated filesystem blocks, does not follow symlinks, and stops admitting new targets instead of deleting evidence. Targets already running finish, so parallel runs can overshoot it by their final artifacts. The report records when the ceiling stopped the campaign; `--max-work-dir-mb 0` disables it.
+At startup, `auto` also removes the private Cargo target trees older releases left behind, and at the end of a run it compacts scratch data. The work-directory ceiling (`--max-work-dir-mb`, 4096 MiB by default) counts allocated filesystem blocks, does not follow symlinks, and stops admitting new targets instead of deleting evidence. `auto` measures the whole directory once the harness and corpus directories of the targets finished since the last measurement fill half of the room that was left, and at the latest after 100 targets. Targets already running finish, so parallel runs can overshoot it by their final artifacts. The report records when the ceiling stopped the campaign; `--max-work-dir-mb 0` disables it.
 
 ## Harness setup
 
