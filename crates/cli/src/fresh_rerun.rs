@@ -532,12 +532,15 @@ mod tests {
     fn quick_reruns_may_wait_in_greater_number() {
         let release = Arc::new(AtomicBool::new(false));
         let held = release.clone();
+        let holding = Arc::new(AtomicBool::new(false));
+        let holds = holding.clone();
         let most_waiting = Arc::new(AtomicUsize::new(0));
         let seen = most_waiting.clone();
         let mut reruns = FreshReruns::start(
             move |input: &[u8], context: &RerunContext<'_>| {
                 std::thread::sleep(Duration::from_millis(20));
                 let give_up = Instant::now() + Duration::from_secs(30);
+                holds.fetch_or(input == b"holds", Ordering::SeqCst);
                 while input == b"holds" && !held.load(Ordering::SeqCst) && Instant::now() < give_up
                 {
                     std::thread::sleep(Duration::from_millis(1));
@@ -567,6 +570,11 @@ mod tests {
         // At 20 ms each, or some more on a busy machine, half a second is worth
         // up to 25.
         assert!(reruns.submit(b"holds".to_vec()).is_empty());
+        // Until its turn has come it would count the others behind it too.
+        while !holding.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(holding.load(Ordering::SeqCst));
         let mut waiting = 0;
         while reruns.has_room_for(1) {
             assert!(reruns.submit(vec![waiting]).is_empty(), "no wait");

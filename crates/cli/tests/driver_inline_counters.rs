@@ -240,6 +240,38 @@ fn inline_counters_reach_the_edge_and_hit_count_maps() {
 
 /// Each input's edges are its own: what start-up reached is no input's, and
 /// nothing is left over from the input before.
+/// A harness built by hand in one command has the driver compiled with the
+/// target's flags. Its edges are the target's all the same: the driver's own
+/// would be coverage that says nothing of the target, and differ between the
+/// ways an input is run.
+#[test]
+fn the_driver_has_no_edges_of_its_own() {
+    if !have("clang") {
+        return;
+    }
+    let source = "int bhf_run_one(const uint8_t *data, size_t size) {\n\
+                      if (size > 1 && data[0] == 'A') return data[1];\n\
+                      return 0;\n\
+                  }\n";
+    for flags in [COUNTERS, "-fsanitize-coverage=trace-pc-guard,trace-cmp"] {
+        let apart = Harness::clang(&[flags], &[], source);
+        let together = Harness::clang(&[flags], &[], source);
+        run_checked(
+            Command::new("clang")
+                .args(["-O1", "-g", "-D_GNU_SOURCE", flags, "-o"])
+                .arg(&together.binary)
+                .arg(together.dir.path().join("target.c"))
+                .arg(driver()),
+        );
+        let [apart, together] = [apart, together].map(|harness| {
+            assert!(harness.run_file(b"AB").status.success());
+            (harness.take_edges().len(), word(&harness.read("extent"), 0))
+        });
+        assert!(apart.0 > 0, "{flags}: {apart:?}");
+        assert_eq!(together, apart, "{flags}");
+    }
+}
+
 #[test]
 fn each_input_in_the_loop_gets_its_own_counts() {
     if !have("clang") {

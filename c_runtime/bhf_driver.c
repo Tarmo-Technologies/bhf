@@ -8,7 +8,7 @@
  * `harness_gen/src/templates/direct_harness.c.tera` (the default, non-AFL block):
  * it provides `main` (the persistent framed fork-server loop the builtin engine
  * drives via BHF_FRAMED, a fork of an unused process per input via
- * BHF_FRESH_FORKS, plus an argv[1]-file per-spawn isolation path), the
+ * BHF_ZYGOTE, plus an argv[1]-file per-spawn isolation path), the
  * SanitizerCoverage edge bitmap (BHF_COV_SHM; inline 8-bit counters,
  * trace-pc-guard or trace-pc), AFL-style hit-count buckets (BHF_COV_CNT_SHM),
  * the laf-intel comparison-progress map (BHF_CMP_PROGRESS_SHM), the
@@ -139,27 +139,6 @@ extern void bhf_shim_set_fuzz_input(const uint8_t *data, size_t size) __attribut
 } while (0)
 #endif
 
-/* AddressSanitizer calls `__asan_on_error` at the start of every report. The
- * report's symbolizer opens objects and debug files by name, and the runtrace
- * shim, in a faking pass, would hand it a fake file for each one it misses
- * (GCC's libasan then aborts with a nested error and the finding loses its
- * stack), so tell the shim, when it is loaded, to stop faking. Linux only,
- * like the shim, and for the reason BHF_PUBLISH_INPUT gives.
- *
- * The definition is strong on purpose: the sanitizer runtime's own (empty,
- * weak) one is linked ahead of every object when the runtime is static (clang,
- * gcc -static-libasan), and the first of two weak definitions wins, so a weak
- * one here would never run. A target that defines `__asan_on_error` itself
- * builds the driver with -DBHF_NO_ASAN_ON_ERROR (toolchain.cflags reach the
- * driver's -D words); its own hook then runs and the shim keeps its other
- * report-time protections (the symbolizer's paths are never faked). */
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(BHF_NO_ASAN_ON_ERROR)
-extern void bhf_shim_sanitizer_reporting(void) __attribute__((weak));
-void __asan_on_error(void) {
-    if (bhf_shim_sanitizer_reporting) bhf_shim_sanitizer_reporting();
-}
-#endif
-
 /* The coverage/cmplog runtime functions must NOT be instrumented themselves: a
  * compare inside a trace-cmp callback would re-enter it and recurse forever, and
  * self-edges would pollute the bitmap. GCC (incl. mingw) spells the opt-out
@@ -185,6 +164,28 @@ void __asan_on_error(void) {
 #ifndef BHF_NOCOV
 #define BHF_NOCOV
 #endif
+
+/* AddressSanitizer calls `__asan_on_error` at the start of every report. The
+ * report's symbolizer opens objects and debug files by name, and the runtrace
+ * shim, in a faking pass, would hand it a fake file for each one it misses
+ * (GCC's libasan then aborts with a nested error and the finding loses its
+ * stack), so tell the shim, when it is loaded, to stop faking. Linux only,
+ * like the shim, and for the reason BHF_PUBLISH_INPUT gives.
+ *
+ * The definition is strong on purpose: the sanitizer runtime's own (empty,
+ * weak) one is linked ahead of every object when the runtime is static (clang,
+ * gcc -static-libasan), and the first of two weak definitions wins, so a weak
+ * one here would never run. A target that defines `__asan_on_error` itself
+ * builds the driver with -DBHF_NO_ASAN_ON_ERROR (toolchain.cflags reach the
+ * driver's -D words); its own hook then runs and the shim keeps its other
+ * report-time protections (the symbolizer's paths are never faked). */
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(BHF_NO_ASAN_ON_ERROR)
+extern void bhf_shim_sanitizer_reporting(void) __attribute__((weak));
+BHF_NOCOV void __asan_on_error(void) {
+    if (bhf_shim_sanitizer_reporting) bhf_shim_sanitizer_reporting();
+}
+#endif
+
 /* For the functions that read a module's counters as one array: a build that
  * compiles this file with the target's own flags must not check them. */
 #if defined(__clang__)
@@ -1335,6 +1336,29 @@ BHF_NOCOV static int bhf_c8_mapped(const struct bhf_module *module) {
         if (mincore((void *)at, 1, &resident) != 0) return 0;
     return 1;
 }
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+/* This process's number, and what else the driver asks the system for itself
+ * (bhf_now_ms, bhf_open_own). By system call: the runtrace shim, preloaded into
+ * the target's process, stands in for the libc functions, with numbers and a
+ * clock that are the same in every run, and a record of the files the target
+ * opens. */
+BHF_NOCOV static pid_t bhf_pid(void) { return (pid_t)syscall(SYS_getpid); }
+/* What the zygote (below) knows of the process that runs one input after
+ * another for it; NULL in every other process. */
+struct bhf_watch {
+    volatile uint32_t started; /* when the input under way was, in ms; 0 between two */
+    volatile uint32_t done;    /* the inputs it ran */
+    volatile uint32_t exited;  /* the target called exit() or _exit() */
+    volatile uint32_t renewed; /* it ended itself, for another one to go on */
+};
+static struct bhf_watch *bhf_watched = 0;
+static pid_t bhf_watched_pid = 0;
+/* A process of the target's own, forked or vforked, that ends does not count. */
+BHF_NOCOV static void bhf_watch_exit(int exited) {
+    if (bhf_watched && bhf_watched->started && bhf_pid() == bhf_watched_pid)
+        bhf_watched->exited = (uint32_t)exited;
+}
 /* The process is ending: if that is in the middle of an input, what it reached
  * so far is still only in the counters. Runs in a signal handler and under a
  * sanitizer's report, so it takes no lock (bhf_modules_check does) and leaves
@@ -1343,20 +1367,40 @@ BHF_NOCOV static void bhf_at_end(void) {
     /* By process: a vfork() child that ends writes to its parent's memory. */
     static volatile pid_t ended = 0;
     unsigned i;
-    if (!bhf_counter_modules || (bhf_framed && !bhf_input_running) || ended == getpid()) return;
-    ended = getpid();
+    if (!bhf_counter_modules || (bhf_framed && !bhf_input_running) || ended == bhf_pid()) return;
+    ended = bhf_pid();
     for (i = 0; i < bhf_module_count; i++) {
         const struct bhf_module *module = &bhf_modules[i];
         if (module->counters && (!module->library || bhf_c8_mapped(module)))
             bhf_c8_fold(module, 0);
     }
 }
-#define BHF_AT_END() bhf_at_end()
-__attribute__((destructor)) BHF_NOCOV static void bhf_at_exit(void) { bhf_at_end(); }
-/* An abort() no sanitizer reports. The signal still ends the process: raised
- * again here, it is delivered with its default action as the handler returns. */
-BHF_NOCOV static void bhf_on_abort(int sig) {
+#define BHF_AT_END() do { \
+    bhf_watch_exit(1); \
+    bhf_at_end(); \
+} while (0)
+__attribute__((destructor)) BHF_NOCOV static void bhf_at_exit(void) { BHF_AT_END(); }
+/* Whether a crash may dump core. Where the kernel hands a dump to a program
+ * (Ubuntu's apport, systemd-coredump) one takes a tenth of a second or more,
+ * whatever RLIMIT_CORE says: most of the time of a run that aborts, and bhf
+ * reads the report, never the dump. */
+static int bhf_dumps_core = 1;
+/* The process is about to die of a signal. Not said before then: one that may
+ * not be dumped cannot open its own /proc/self/environ or mem either. */
+BHF_NOCOV static void bhf_on_crash(void) {
     bhf_at_end();
+    if (!bhf_dumps_core) prctl(PR_SET_DUMPABLE, 0);
+}
+/* A sanitizer's report ends the process, in an exit handler too. */
+BHF_NOCOV static void bhf_on_death(void) {
+    bhf_watch_exit(0);
+    bhf_on_crash();
+}
+/* An abort(), or a trap, no sanitizer reports. The signal still ends the
+ * process: raised again here, it is delivered with its default action as the
+ * handler returns. */
+BHF_NOCOV static void bhf_on_abort(int sig) {
+    bhf_on_crash();
     raise(sig);
 }
 extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__((weak));
@@ -1364,17 +1408,21 @@ extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__
  * sanitizer's report, abort(), exit() (the destructor above) and _exit()
  * (__wrap__exit below). */
 BHF_NOCOV static void bhf_ends_install(void) {
+    static const int signals[] = {SIGABRT, SIGILL, SIGTRAP};
     struct sigaction action, previous;
-    if (!bhf_counter_modules) return;
-    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(bhf_at_end);
-    if (sigaction(SIGABRT, NULL, &previous) != 0 || (previous.sa_flags & SA_SIGINFO)
-        || previous.sa_handler != SIG_DFL)
-        return;
+    unsigned i;
+    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(bhf_on_death);
+    if (!bhf_counter_modules && bhf_dumps_core) return;
     memset(&action, 0, sizeof action);
     action.sa_handler = bhf_on_abort;
     action.sa_flags = SA_RESETHAND;
     sigemptyset(&action.sa_mask);
-    sigaction(SIGABRT, &action, NULL);
+    for (i = 0; i < sizeof signals / sizeof signals[0]; i++) {
+        if (sigaction(signals[i], NULL, &previous) != 0 || (previous.sa_flags & SA_SIGINFO)
+            || previous.sa_handler != SIG_DFL)
+            continue;
+        sigaction(signals[i], &action, NULL);
+    }
 }
 #define BHF_ENDS_INSTALL() bhf_ends_install()
 #else
@@ -1739,7 +1787,7 @@ BHF_NOCOV static void bhf_fs_handler(int sig, siginfo_t *info, void *context) {
     if (write(2, line, n) < 0) {
         /* Nothing more can be reported. */
     }
-    bhf_at_end();
+    bhf_on_crash();
     /* SA_RESETHAND restored the default action: the raised signal kills the
      * process as soon as the handler returns (a fault would re-fault too). */
     raise(sig);
@@ -1820,7 +1868,7 @@ BHF_NOCOV static int bhf_heap_balances(void) {
 /* LeakSanitizer asks the program, as the process ends, whether to look for
  * leaks. Weak: a target's own answer stands. */
 static int bhf_leaks_ruled_out = 0;
-__attribute__((weak)) int __lsan_is_turned_off(void) {
+__attribute__((weak)) BHF_NOCOV int __lsan_is_turned_off(void) {
     return bhf_leaks_ruled_out;
 }
 #endif
@@ -1978,56 +2026,122 @@ BHF_WINAFL_EXPORT BHF_NOINLINE int bhf_winafl_fuzz(const char *path) {
     return 0;
 }
 #endif
-static int bhf_read_n(int fd, void *buf, size_t n) {
-    size_t got = 0;
-    unsigned char *b = (unsigned char *)buf;
-    while (got < n) {
-        int r = (int)bhf_read(fd, b + got, (unsigned)(n - got));
+/* bhf_read() that a signal the target handles, such as its own timer's, does not
+ * end. */
+BHF_NOCOV static int bhf_read_some(int fd, void *buf, size_t n) {
+    for (;;) {
+        int r = (int)bhf_read(fd, buf, (unsigned)n);
 #ifndef _WIN32
-        /* A signal the target handles, such as its own timer's. */
         if (r < 0 && errno == EINTR) continue;
 #endif
+        return r;
+    }
+}
+BHF_NOCOV static int bhf_read_n(int fd, void *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        int r = bhf_read_some(fd, (unsigned char *)buf + got, n - got);
         if (r <= 0) return 0;
         got += (size_t)r;
     }
     return 1;
 }
+#define BHF_FRAME_MAX (1u << 20)
+#define BHF_NO_MORE 0xffffffffu /* instead of a size: no more inputs for this process */
+/* The next framed input, {u32 length, bytes}, in a heap allocation of exactly
+ * its size, as libFuzzer passes it and as a file replay does: a read one past a
+ * buffer that views the input is reported here too. An empty input gets one
+ * byte (ASan's malloc(0) is one as well). NULL when there is no more. The engine
+ * sends an input once the one before it was answered, so what is there to read
+ * is one frame, and most often all of it. */
+BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
+    static unsigned char chunk[4 + 16 * 1024];
+    size_t got = 0, first;
+    uint8_t *input;
+    while (got < 4) {
+        int r = bhf_read_some(fd, chunk + got, sizeof chunk - got);
+        if (r <= 0) return NULL;
+        got += (size_t)r;
+    }
+    memcpy(size, chunk, 4);
+    if (*size == BHF_NO_MORE) return NULL;
+    if (*size > BHF_FRAME_MAX) *size = BHF_FRAME_MAX;
+    input = (uint8_t *)malloc(*size ? *size : 1);
+    if (!input) return NULL;
+    first = got - 4 < *size ? got - 4 : *size;
+    if (first) memcpy(input, chunk + 4, first);
+    if (first < *size && !bhf_read_n(fd, input + first, *size - first)) {
+        free(input);
+        return NULL;
+    }
+    return input;
+}
 #if defined(__linux__) && !defined(_WIN32)
 #include <limits.h>
 #include <poll.h>
-#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <time.h>
-/* Fresh runs (BHF_FRESH_FORKS=1, no BHF_FRAMED and no input file): every input
- * in a process no input ran in before it, without a process start for each.
- * This process has done the target's start-up and nothing else, and forks a
- * child for each input it is given. The child runs it as a process started on
- * the input's file does: in the directory the engine names, which is its
- * TMPDIR too, with an empty stdin, no descriptor of the engine's and a process
- * group of its own, and out through exit(), where LeakSanitizer looks for
- * leaks. This process does not allocate, so each child gets the heap the first
- * one got. It ends, and the run it is waiting for with it, when the engine
- * closes its end of the requests.
+/* The zygote (BHF_ZYGOTE=1, no BHF_FRAMED and no input file): a process that has
+ * done the target's start-up and runs no input itself. It forks the processes
+ * that do, which costs a fraction of a process start, and in a sandbox a small
+ * one. There are two kinds:
+ *   - A fresh run: one input in a process none ran in before it, which runs it
+ *     as a process started on the input's file does: in the directory the engine
+ *     names, which is its TMPDIR too, with an empty stdin, no descriptor of the
+ *     engine's and a process group of its own, and out through exit(), where
+ *     LeakSanitizer looks for leaks.
+ *   - A persistent process: framed inputs one after another, as a harness
+ *     started with BHF_FRAMED=1 takes them, from the engine's requests, until
+ *     it ends.
+ * The zygote does not allocate, so each of them gets the heap the first one got.
+ * It ends, and what it forked with it, when the engine closes its end of the
+ * requests.
  *
- * It says 'F' when it is ready, or 'N' and ends when the target's start-up
- * left a second thread running, which a forked child would not have. Then, in
- * host byte order, each request is five u32 and two runs of bytes:
+ * It says 'Z' when it is ready, or 'N' and ends when the target's start-up left
+ * a second thread running, which a forked process would not have. Then, in host
+ * byte order, each request is five u32 and two runs of bytes:
  *   [input size][time limit, ms][memory limit, MiB, 0 for none][flags]
- *   [size of the directory's path, 0 for the one this process started in]
- *   [the path]
- *   [the input]
- * and each answer two u32: how it went and a value. The child's stderr is this
- * process's, and all of it is written before the answer. Kept in step with
- * crates/cli/src/fuzz/fresh_forks.rs. */
-#define BHF_FRESH_READY 'F'
-#define BHF_FRESH_REFUSED 'N'
-#define BHF_FRESH_LOWERED 1u     /* flag: run at a lower priority (nice +10) */
-#define BHF_FRESH_LEAK_GATE 2u   /* flag: no leak check when the heap balances */
-#define BHF_FRESH_ENDED 0u       /* value: the wait status */
-#define BHF_FRESH_TIMED_OUT 2u
-#define BHF_FRESH_TOO_BIG 3u     /* value: its resident size, MiB */
-#define BHF_FRESH_NOT_RUN 4u     /* no directory, or no process, to run it in */
-/* How often a run with a memory limit is held to it. */
-#define BHF_FRESH_RSS_MS 20
+ *   [size of the directory's path, 0 for the one the zygote started in]
+ *   [the path][the input]
+ * and is answered with two u32, how it went and a value. For a persistent
+ * process the first is the time limit of its first input, and no path or input
+ * follows but the frames. It answers each input with a byte, 1; when it has
+ * ended, which a frame of size BHF_NO_MORE has it do, the zygote sends a byte, 0,
+ * and the answer. The stderr of a fresh run is
+ * the zygote's, and all of it is written before the answer; of what a persistent
+ * process writes there, only a sanitizer's report is. Kept in step with
+ * crates/cli/src/fuzz/zygote.rs. */
+#define BHF_ZYGOTE_READY 'Z'
+#define BHF_ZYGOTE_REFUSED 'N'
+#define BHF_ZYGOTE_LOWERED 1u    /* flag: run at a lower priority (nice +10) */
+#define BHF_ZYGOTE_LEAK_GATE 2u  /* flag: no leak check when the heap balances */
+#define BHF_ZYGOTE_PERSISTENT 4u /* flag: a persistent process */
+#define BHF_ZYGOTE_KEPT 8u       /* flag: one that is not renewed when it has grown */
+#define BHF_ZYGOTE_ENDED 0u      /* value: the wait status */
+#define BHF_ZYGOTE_EXITED 1u     /* persistent: the target exited; value: the wait status */
+#define BHF_ZYGOTE_TIMED_OUT 2u
+#define BHF_ZYGOTE_TOO_BIG 3u    /* value: its resident size, MiB */
+#define BHF_ZYGOTE_NOT_RUN 4u    /* no directory, or no process, to run it in */
+#define BHF_ZYGOTE_DISMISSED 5u  /* persistent: the engine sent BHF_NO_MORE */
+#define BHF_ZYGOTE_IDLE_END 6u   /* persistent: ended between two inputs, and the zygote with it */
+/* How often a process with a memory limit is held to it. */
+#define BHF_ZYGOTE_RSS_MS 20
+
+extern void __sanitizer_set_report_fd(void *fd) __attribute__((weak));
+extern int __sanitizer_get_module_and_offset_for_pc(void *pc, char *path, size_t room,
+                                                    void **offset) __attribute__((weak));
+extern pid_t _Fork(void) __attribute__((weak));
+
+struct bhf_zygote {
+    pid_t pid;
+    int requests, answers, start;
+    /* The target's own, for the processes it runs in. */
+    struct sigaction on_child;
+    sigset_t mask;
+    /* The mask to wait with: SIGCHLD is let in only then, so one that comes
+     * before the wait is not lost. */
+    sigset_t waiting;
+};
 
 /* /proc/self/task has two links and one for each thread. 0 when unknown. */
 BHF_NOCOV static unsigned bhf_threads(void) {
@@ -2036,10 +2150,20 @@ BHF_NOCOV static unsigned bhf_threads(void) {
     return (unsigned)(tasks.st_nlink - 2);
 }
 
-BHF_NOCOV static int64_t bhf_now_ms(void) {
+/* Milliseconds, of a clock that moves a few at a time and never back. */
+BHF_NOCOV static uint32_t bhf_now_ms(void) {
+#if defined(SYS_clock_gettime)
+    long now[2] = {0, 0}; /* the kernel's own struct timespec */
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC_COARSE, now);
+    return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
+#else
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+#endif
+}
+BHF_NOCOV static int bhf_open_own(const char *path, int flags) {
+    return (int)syscall(SYS_openat, AT_FDCWD, path, flags | O_CLOEXEC, 0);
 }
 
 /* The resident size of `pid`, in MiB; 0 when unknown. */
@@ -2049,7 +2173,7 @@ BHF_NOCOV static uint32_t bhf_resident_mb(pid_t pid) {
     ssize_t got;
     int fd;
     snprintf(text, sizeof text, "/proc/%ld/statm", (long)pid);
-    fd = open(text, O_RDONLY | O_CLOEXEC);
+    fd = bhf_open_own(text, O_RDONLY);
     if (fd < 0) return 0;
     got = read(fd, text, sizeof text - 1);
     close(fd);
@@ -2060,20 +2184,33 @@ BHF_NOCOV static uint32_t bhf_resident_mb(pid_t pid) {
 }
 
 /* Only there for SIGCHLD to end a wait: one that is ignored does not. */
-BHF_NOCOV static void bhf_fresh_on_child(int sig) { (void)sig; }
+BHF_NOCOV static void bhf_zygote_on_child(int sig) { (void)sig; }
 
-/* Wait for the run in `pid` to end, or end it at its limits, and with it
- * whatever it started and left in its process group. SIGCHLD is let in, by
- * `waiting`, only while this waits, so one that comes before that is not lost.
- * Whether the engine is still there to be answered. */
-BHF_NOCOV static int bhf_fresh_wait(pid_t pid, const sigset_t *waiting, int requests,
-                                    uint32_t timeout_ms, uint32_t rss_mb, uint32_t *answer) {
-    const int64_t end = bhf_now_ms() + timeout_ms;
+/* What is left, in ms, of the time limit of the input under way: `persistent`
+ * has one that started when it says, any other run at `begun`. */
+BHF_NOCOV static int64_t bhf_time_left(const uint32_t *request, uint32_t begun, int persistent) {
+    uint32_t limit = request[1];
+    if (persistent) {
+        begun = bhf_watched->started;
+        /* Between two inputs. One that starts now has all of it. */
+        if (!begun) return limit;
+        if (!bhf_watched->done) limit = request[0];
+    }
+    return (int64_t)limit - (int64_t)(uint32_t)(bhf_now_ms() - begun);
+}
+
+/* Wait for the process `pid` of `request` to end, or end it at its limits, and
+ * with it whatever it started and left in its process group. Whether the engine
+ * is still there to be answered. */
+BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
+                                     const uint32_t *request, uint32_t *answer) {
+    const int persistent = (request[3] & BHF_ZYGOTE_PERSISTENT) != 0;
+    const uint32_t begun = bhf_now_ms(), rss_mb = request[2];
     int status = 0, engine = 1;
-    answer[0] = BHF_FRESH_ENDED;
+    answer[0] = BHF_ZYGOTE_ENDED;
     for (;;) {
         /* No event asked for: that the other end is closed is always told. */
-        struct pollfd hangup = {requests, 0, 0};
+        struct pollfd hangup = {zygote->requests, 0, 0};
         siginfo_t info;
         struct timespec wait;
         int64_t left;
@@ -2081,23 +2218,23 @@ BHF_NOCOV static int bhf_fresh_wait(pid_t pid, const sigset_t *waiting, int requ
         if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 && errno != EINTR)
             break;
         if (info.si_pid == pid) break;
-        left = end - bhf_now_ms();
+        left = bhf_time_left(request, begun, persistent);
         if (left <= 0) {
-            answer[0] = BHF_FRESH_TIMED_OUT;
+            answer[0] = BHF_ZYGOTE_TIMED_OUT;
             break;
         }
         if (rss_mb) {
             uint32_t resident = bhf_resident_mb(pid);
             if (resident > rss_mb) {
-                answer[0] = BHF_FRESH_TOO_BIG;
+                answer[0] = BHF_ZYGOTE_TOO_BIG;
                 answer[1] = resident;
                 break;
             }
-            if (left > BHF_FRESH_RSS_MS) left = BHF_FRESH_RSS_MS;
+            if (left > BHF_ZYGOTE_RSS_MS) left = BHF_ZYGOTE_RSS_MS;
         }
         wait.tv_sec = (time_t)(left / 1000);
         wait.tv_nsec = (long)(left % 1000) * 1000000;
-        if (ppoll(&hangup, 1, &wait, waiting) > 0) {
+        if (ppoll(&hangup, 1, &wait, &zygote->waiting) > 0) {
             engine = 0;
             break;
         }
@@ -2107,99 +2244,221 @@ BHF_NOCOV static int bhf_fresh_wait(pid_t pid, const sigset_t *waiting, int requ
     kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
-    if (answer[0] == BHF_FRESH_ENDED) answer[1] = (uint32_t)status;
+    if (answer[0] == BHF_ZYGOTE_ENDED) answer[1] = (uint32_t)status;
     return engine;
 }
 
-/* Returns, in a child, once the input ran. */
-BHF_NOCOV static int bhf_fresh_forks(void) {
+/* Fork a process to run inputs in: with a process group of its own, the signal
+ * state the target's start-up left, and an end no later than the zygote's.
+ * Nothing is run that was registered to run at a fork: the target has made
+ * none, and what AddressSanitizer does there for other threads, which there are
+ * none of, takes as long as the fork. */
+BHF_NOCOV static pid_t bhf_zygote_fork(const struct bhf_zygote *zygote) {
+    pid_t pid = _Fork ? _Fork() : fork();
+    if (pid > 0) setpgid(pid, pid);
+    if (pid != 0) return pid;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if ((pid_t)syscall(SYS_getppid) != zygote->pid) _exit(1);
+    setpgid(0, 0);
+    sigaction(SIGCHLD, &zygote->on_child, NULL);
+    sigprocmask(SIG_SETMASK, &zygote->mask, NULL);
+    close(zygote->start);
+    return 0;
+}
+
+/* Whether this process holds so much more than it did at first that it had
+ * better be renewed: a target that keeps memory or descriptors of every input
+ * runs out of them. */
+BHF_NOCOV static int bhf_has_grown(void) {
+    static long first_kib = 0;
+    struct rusage used;
+    struct rlimit files;
+    int lowest;
+    if (getrusage(RUSAGE_SELF, &used) == 0) {
+        if (!first_kib) first_kib = used.ru_maxrss;
+        if (used.ru_maxrss > 2 * first_kib + (512L << 10)) return 1;
+    }
+    lowest = fcntl(0, F_DUPFD_CLOEXEC, 0);
+    if (lowest < 0) return 1;
+    close(lowest);
+    return getrlimit(RLIMIT_NOFILE, &files) == 0 && (rlim_t)lowest >= files.rlim_cur / 2;
+}
+/* How often it is asked, in inputs. */
+#define BHF_GROWN_EVERY 64
+
+/* A persistent process: runs the framed inputs, and does not return. */
+__attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct bhf_zygote *zygote,
+                                                                  uint32_t flags) {
+    const unsigned char sync = 1;
+    /* A word that a process forked from this one finds cleared. */
+    volatile int *own = (volatile int *)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int report;
+    if (own == MAP_FAILED) _exit(1);
+#if defined(MADV_WIPEONFORK)
+    madvise((void *)own, 4096, MADV_WIPEONFORK);
+#endif
+    *own = 1;
+    bhf_watched_pid = bhf_pid();
+    setenv("BHF_FRAMED", "1", 1);
+    report = fcntl(2, F_DUPFD_CLOEXEC, 3);
+    dup2(0, 2);
+    if (report >= 0 && __sanitizer_set_report_fd)
+        __sanitizer_set_report_fd((void *)(uintptr_t)report);
+    /* What all its inputs left behind is no one input's leak. */
+    bhf_leaks_ruled_out = 1;
+    for (;;) {
+        uint32_t size = 0, now;
+        uint8_t *input = bhf_next_input(zygote->requests, &size);
+        if (!input) _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
+        now = bhf_now_ms();
+        bhf_watched->started = now ? now : 1;
+        bhf_run_framed(input, size);
+        /* A target that forked and returned twice: one process goes on. */
+        if (!*own) _exit(0);
+        bhf_watched->started = 0;
+        bhf_watched->done++;
+        free(input);
+        if (write(zygote->answers, &sync, 1) != 1) _exit(0);
+        if (bhf_watched->done % BHF_GROWN_EVERY == 0 && !(flags & BHF_ZYGOTE_KEPT)
+            && bhf_has_grown()) {
+            bhf_watched->renewed = 1;
+            _exit(0);
+        }
+    }
+}
+
+/* Have a persistent process run what the engine sends, and another one go on for
+ * it when it has grown. Whether the zygote is still of use. */
+BHF_NOCOV static int bhf_zygote_persist(const struct bhf_zygote *zygote, const uint32_t *request) {
+    unsigned char end[1 + 2 * sizeof(uint32_t)] = {0};
+    uint32_t answer[2] = {BHF_ZYGOTE_NOT_RUN, 0};
+    do {
+        pid_t pid;
+        memset((void *)bhf_watched, 0, sizeof *bhf_watched);
+        pid = bhf_zygote_fork(zygote);
+        if (pid == 0) bhf_zygote_framed(zygote, request[3]);
+        if (pid < 0) break;
+        if (!bhf_zygote_wait(zygote, pid, request, answer)) return 0;
+    } while (bhf_watched->renewed);
+    if (answer[0] == BHF_ZYGOTE_ENDED) {
+        if (!bhf_watched->started)
+            answer[0] = WIFEXITED((int)answer[1])
+                    && WEXITSTATUS((int)answer[1]) == BHF_ZYGOTE_DISMISSED
+                ? BHF_ZYGOTE_DISMISSED : BHF_ZYGOTE_IDLE_END;
+        else if (bhf_watched->exited && WIFEXITED((int)answer[1])) answer[0] = BHF_ZYGOTE_EXITED;
+    }
+    memcpy(end + 1, answer, sizeof answer);
+    if (write(zygote->answers, end, sizeof end) != (ssize_t)sizeof end) return 0;
+    /* The next frame may be in the pipe already, where the next request was to
+     * be. */
+    return answer[0] != BHF_ZYGOTE_IDLE_END && answer[0] != BHF_ZYGOTE_NOT_RUN;
+}
+
+/* Returns, in a fresh run, once the input ran. */
+BHF_NOCOV static int bhf_zygote_main(void) {
     static char dir[PATH_MAX];
-    const pid_t self = getpid();
-    struct sigaction action, own_action;
-    sigset_t child, own_mask, waiting;
+    struct bhf_zygote zygote;
+    struct sigaction action;
+    sigset_t child;
     unsigned char *given = NULL;
     size_t room = 0;
-    char ready = BHF_FRESH_READY;
-    int requests = fcntl(0, F_DUPFD_CLOEXEC, 3), answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
-    int null_fd = open(BHF_DEVNULL, O_RDWR | O_CLOEXEC);
-    int start = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char ready = BHF_ZYGOTE_READY;
+    int null_fd = bhf_open_own(BHF_DEVNULL, O_RDWR);
     int counts_heap;
-    if (requests < 0 || answers < 0 || null_fd < 0) return 1;
+    zygote.pid = bhf_pid();
+    zygote.requests = fcntl(0, F_DUPFD_CLOEXEC, 3);
+    zygote.answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
+    zygote.start = bhf_open_own(".", O_RDONLY | O_DIRECTORY);
+    bhf_watched = (struct bhf_watch *)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (zygote.requests < 0 || zygote.answers < 0 || null_fd < 0 || bhf_watched == MAP_FAILED)
+        return 1;
     dup2(null_fd, 0);
     dup2(null_fd, 1);
     close(null_fd);
     memset(&action, 0, sizeof action);
-    action.sa_handler = bhf_fresh_on_child;
+    action.sa_handler = bhf_zygote_on_child;
     sigemptyset(&action.sa_mask);
     sigemptyset(&child);
     sigaddset(&child, SIGCHLD);
-    sigaction(SIGCHLD, &action, &own_action);
-    sigprocmask(SIG_BLOCK, &child, &own_mask);
-    waiting = own_mask;
-    sigdelset(&waiting, SIGCHLD);
+    sigaction(SIGCHLD, &action, &zygote.on_child);
+    sigprocmask(SIG_BLOCK, &child, &zygote.mask);
+    zygote.waiting = zygote.mask;
+    sigdelset(&zygote.waiting, SIGCHLD);
     counts_heap = bhf_heap_count();
     /* What start-up reached is no input's, as in the framed loop. */
     bhf_framed = 1;
     bhf_c8_flush();
     bhf_input_running = 0;
     /* What the start-up left in a stream's buffer is written once, not by
-     * every child. */
+     * every process. */
     fflush(NULL);
-    if (bhf_threads() != 1) ready = BHF_FRESH_REFUSED;
-    if (write(answers, &ready, 1) != 1 || ready != BHF_FRESH_READY) _exit(0);
+    if (bhf_threads() != 1) ready = BHF_ZYGOTE_REFUSED;
+    /* A sanitizer reads the list of the loaded modules for its first report, and
+     * so once for all that are forked from here. */
+    if (__sanitizer_get_module_and_offset_for_pc) {
+        void *offset;
+        __sanitizer_get_module_and_offset_for_pc((void *)(uintptr_t)bhf_run_one_bytes, dir,
+                                                 sizeof dir, &offset);
+    }
+    if (write(zygote.answers, &ready, 1) != 1 || ready != BHF_ZYGOTE_READY) _exit(0);
     for (;;) {
-        uint32_t head[5], answer[2] = {BHF_FRESH_NOT_RUN, 0};
+        uint32_t request[5], answer[2] = {BHF_ZYGOTE_NOT_RUN, 0};
         pid_t pid;
-        if (!bhf_read_n(requests, head, sizeof head)) break;
-        if (head[4] >= sizeof dir || !bhf_read_n(requests, dir, head[4])) break;
-        dir[head[4]] = 0;
-        if (head[0] > room) {
+        if (!bhf_read_n(zygote.requests, request, sizeof request)) break;
+        if (request[3] & BHF_ZYGOTE_PERSISTENT) {
+            if (fchdir(zygote.start) != 0 || !bhf_zygote_persist(&zygote, request)) break;
+            continue;
+        }
+        if (request[4] >= sizeof dir || !bhf_read_n(zygote.requests, dir, request[4])) break;
+        dir[request[4]] = 0;
+        if (request[0] > room) {
             if (given) munmap(given, room);
-            room = ((size_t)head[0] + 0xffff) & ~(size_t)0xffff;
+            room = ((size_t)request[0] + 0xffff) & ~(size_t)0xffff;
             given = (unsigned char *)mmap(NULL, room, PROT_READ | PROT_WRITE,
                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (given == MAP_FAILED) break;
         }
-        if (!bhf_read_n(requests, given, head[0])) break;
-        pid = (dir[0] ? chdir(dir) : fchdir(start)) == 0 ? fork() : -1;
+        if (!bhf_read_n(zygote.requests, given, request[0])) break;
+        pid = (dir[0] ? chdir(dir) : fchdir(zygote.start)) == 0 ? bhf_zygote_fork(&zygote) : -1;
         if (pid == 0) {
             uint8_t *input;
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
-            if (getppid() != self) _exit(1);
-            setpgid(0, 0);
-            if ((head[3] & BHF_FRESH_LOWERED) && nice(10) == -1) {
+            bhf_watched = NULL;
+            if ((request[3] & BHF_ZYGOTE_LOWERED) && nice(10) == -1) {
                 /* As it is, then. */
             }
-            sigaction(SIGCHLD, &own_action, NULL);
-            sigprocmask(SIG_SETMASK, &own_mask, NULL);
-            close(requests);
-            close(answers);
-            close(start);
+            close(zygote.requests);
+            close(zygote.answers);
             if (dir[0]) setenv("TMPDIR", dir, 1);
-            input = (uint8_t *)malloc(head[0] ? head[0] : 1);
+            input = (uint8_t *)malloc(request[0] ? request[0] : 1);
             if (!input) _exit(1);
-            if (head[0]) memcpy(input, given, head[0]);
+            if (request[0]) memcpy(input, given, request[0]);
             if (given) munmap(given, room);
             bhf_heap_begin();
             BHF_STACK_BEGIN();
-            bhf_run_one_bytes(input, head[0]);
+            bhf_run_one_bytes(input, request[0]);
             BHF_STACK_END();
             bhf_leaks_ruled_out =
-                counts_heap && (head[3] & BHF_FRESH_LEAK_GATE) && bhf_heap_balances();
+                counts_heap && (request[3] & BHF_ZYGOTE_LEAK_GATE) && bhf_heap_balances();
             bhf_stack_wipe();
             free(input);
             return 0;
         }
-        if (pid > 0) {
-            setpgid(pid, pid);
-            if (!bhf_fresh_wait(pid, &waiting, requests, head[1], head[2], answer)) break;
-        }
-        if (write(answers, answer, sizeof answer) != (ssize_t)sizeof answer) break;
+        if (pid > 0 && !bhf_zygote_wait(&zygote, pid, request, answer)) break;
+        if (write(zygote.answers, answer, sizeof answer) != (ssize_t)sizeof answer) break;
     }
     _exit(0);
 }
 #endif
-int main(int argc, char **argv) {
+/* Not instrumented either: the driver's functions that are inlined here would
+ * be, whatever they are marked. */
+BHF_NOCOV int main(int argc, char **argv) {
+#if defined(__linux__) && !defined(_WIN32)
+    /* As bhf runs a harness: it reads the report, never the dump. */
+    const char *dumps = getenv("BHF_CORE_DUMPS");
+    bhf_dumps_core = !dumps || strcmp(dumps, "0") != 0;
+#endif
     BHF_FATAL_SIGNAL_INSTALL();
     BHF_FUZZER_INITIALIZE(&argc, &argv);
 #ifdef _WIN32
@@ -2244,29 +2503,21 @@ int main(int argc, char **argv) {
         bhf_c8_flush();
         bhf_input_running = 0;
         if (bhf_write(bhf_ctrl_fd, &ready, 1) != 1) return 1;
-        size_t cap = 1u << 20;
         for (;;) {
+            const unsigned char sync = 1;
             uint32_t len;
-            if (!bhf_read_n(0, &len, 4)) break;
-            if ((size_t)len > cap) len = (uint32_t)cap;
-            /* Each input in a heap allocation of exactly its size, read straight
-             * into it, as libFuzzer passes it and as a file replay does: a read
-             * one past a buffer that views the input is reported here too. An
-             * empty input gets one byte (ASan's malloc(0) is one as well). */
-            uint8_t *input = (uint8_t *)malloc(len ? (size_t)len : 1);
-            if (!input) return 1;
-            if (len && !bhf_read_n(0, input, len)) { free(input); break; }
+            uint8_t *input = bhf_next_input(0, &len);
+            if (!input) break;
             bhf_run_framed(input, len);
             free(input);
-            unsigned char sync = 1;
             if (bhf_write(bhf_ctrl_fd, &sync, 1) != 1) break;
         }
         return 0;
     }
     if (argc < 2) {
 #if defined(__linux__) && !defined(_WIN32)
-        const char *fresh = getenv("BHF_FRESH_FORKS");
-        if (fresh && strcmp(fresh, "1") == 0) return bhf_fresh_forks();
+        const char *zygote = getenv("BHF_ZYGOTE");
+        if (zygote && strcmp(zygote, "1") == 0) return bhf_zygote_main();
 #endif
         return 0;
     }

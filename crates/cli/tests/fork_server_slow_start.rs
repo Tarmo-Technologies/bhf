@@ -34,15 +34,17 @@ fn clang_runs() -> bool {
     support::require_tool(present, "clang")
 }
 
-/// A target whose fork-server process (the one bhf starts with
-/// `BHF_FRAMED` set) runs `startup` before `main`, so before the driver
-/// sends its ready byte. A fresh process for one input skips it.
+/// A target whose fork-server process (the one bhf starts with `BHF_FRAMED`
+/// set, or with `BHF_ZYGOTE=1` to fork it from) runs `startup` before `main`,
+/// so before the driver sends its ready byte. A fresh process for one input
+/// skips it.
 fn target(startup: &str) -> String {
     format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\
          #ifdef _WIN32\n#include <windows.h>\n#else\n#include <time.h>\n#endif\n\
          __attribute__((constructor)) static void fork_server_start(void) {{\n\
-             if (!getenv(\"BHF_FRAMED\")) return;\n\
+             const char *forks = getenv(\"BHF_ZYGOTE\");\n\
+             if (!getenv(\"BHF_FRAMED\") && (!forks || strcmp(forks, \"1\"))) return;\n\
              {startup}\n\
          }}\n\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\

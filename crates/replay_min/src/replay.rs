@@ -345,7 +345,7 @@ impl HarnessRunner {
             command.envs(launch.env.iter().map(|(key, value)| (key, value)));
             return Ok(command);
         }
-        if let Some(qemu_user) = &self.qemu_user {
+        let mut command = if let Some(qemu_user) = &self.qemu_user {
             let mut command = wrap_command(
                 sandbox,
                 &qemu_user.program,
@@ -359,9 +359,9 @@ impl HarnessRunner {
             // A crash under the emulator must not make it dump its own
             // address space.
             crate::process::disable_core_dumps(&mut command);
-            Ok(command)
+            command
         } else {
-            Ok(wrap_command(
+            wrap_command(
                 sandbox,
                 &self.harness_path,
                 std::iter::empty::<&str>(),
@@ -370,8 +370,10 @@ impl HarnessRunner {
                 &self.extra_ro_binds,
                 &self.extra_rw_binds,
                 &self.sandbox_env,
-            ))
-        }
+            )
+        };
+        crate::process::dump_no_core(&mut command);
+        Ok(command)
     }
 }
 

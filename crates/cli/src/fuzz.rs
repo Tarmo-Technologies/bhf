@@ -30,7 +30,7 @@ mod children;
 mod collector_replay;
 mod comparisons;
 mod extension_stage;
-mod fresh_forks;
+mod fork_server;
 mod honggfuzz;
 mod libafl;
 mod libfuzzer;
@@ -39,9 +39,11 @@ mod resident;
 pub(crate) mod shared_map;
 pub(crate) mod typed_spans;
 mod winafl;
+mod zygote;
 use calibration::{Calibration, StabilitySummary};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
+use fork_server::{ForkOutcome, ForkServer, ServerPlan};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
@@ -53,6 +55,11 @@ pub use winafl::{WinaflInstrumentation, WinaflSettings};
 ///    workers behind.
 /// 2. `RLIMIT_CPU = 600s` — each harness gets at most 10 minutes of
 ///    CPU time before the kernel reaps it.
+///
+/// And `BHF_CORE_DUMPS=0`, with which bhf's driver has a crash dump no core:
+/// bhf reads the report, never the dump, and handing one to the kernel's crash
+/// collector takes a hundred times as long as the run. An operator who wants
+/// them sets it.
 ///
 /// RLIMIT_AS and RLIMIT_NPROC were applied here historically but
 /// were removed: AddressSanitizer reserves ~128 TiB of shadow
@@ -73,6 +80,7 @@ fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
     // and helpers; a timeout must reap those descendants too, especially when
     // one inherited a captured stdout/stderr pipe that a drain thread joins.
     cmd.process_group(0);
+    replay_min::process::dump_no_core(cmd);
     unsafe {
         cmd.pre_exec(|| {
             #[cfg(target_os = "linux")]
@@ -1613,6 +1621,9 @@ pub(crate) struct ExecutionRunSummary {
     pub(crate) forkserver: bool,
     pub(crate) persistent: bool,
     pub(crate) persistent_iterations: Option<u32>,
+    /// How many inputs ended the builtin loop's persistent process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) process_ends: Option<fork_server::ProcessEnds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1640,6 +1651,8 @@ pub(crate) struct EnvVarSummary {
 }
 
 struct PreparedFuzzRun {
+    /// What ended the persistent processes of the builtin loop so far.
+    process_ends: Arc<fork_server::Ends>,
     work_dir: PathBuf,
     harness_id: String,
     harness_path: PathBuf,
@@ -1725,7 +1738,7 @@ struct PreparedFuzzRun {
     differential: Option<DifferentialPlan>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct HarnessRun {
     events: Vec<Event>,
     testcases: Vec<Testcase>,
@@ -2815,6 +2828,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             forkserver: flag("/execution/forkserver"),
             persistent: flag("/execution/persistent"),
             persistent_iterations: None,
+            process_ends: None,
         },
         cmplog: CmpLogRunSummary {
             enabled: flag("/cmplog/enabled"),
@@ -4682,6 +4696,7 @@ fn prepare_with_runner(
         None
     };
     Ok(PreparedFuzzRun {
+        process_ends: Arc::default(),
         work_dir,
         harness_id: args.harness,
         harness_path,
@@ -6369,8 +6384,7 @@ fn run_builtin_with_progress(
     let fork_wanted = prepared.fork_server && !c_libfuzzer_harness;
     let starting = Instant::now();
     let mut fork_server = if fork_wanted {
-        start_fork_server(&prepared, handshake_timeout, speaks_framed)
-            .map(|server| server.followed(followed))
+        start_fork_server(&prepared, handshake_timeout, speaks_framed, followed)
     } else {
         None
     };
@@ -6930,9 +6944,9 @@ fn run_builtin_with_progress(
                 // The entry ended the process it ran in before without harm:
                 // it runs again, as this iteration's input, and is reported if
                 // it does so in a new process.
-                drop(fork_server.take());
                 fork_server = restart_fork_server(
                     &prepared,
+                    fork_server.take(),
                     pass_deadline,
                     handshake_timeout,
                     speaks_framed,
@@ -7038,9 +7052,9 @@ fn run_builtin_with_progress(
             // the end of the pass.
             let peer_handshake = handshake_within(pass_deadline, handshake_timeout);
             if peer.follow(fork_server.as_mut(), None, &prepared, peer_handshake) {
-                drop(fork_server.take());
                 fork_server = restart_fork_server(
                     &prepared,
+                    fork_server.take(),
                     pass_deadline,
                     handshake_timeout,
                     speaks_framed,
@@ -7071,20 +7085,13 @@ fn run_builtin_with_progress(
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
-        let mut run = if !input.is_empty() && fork_server.is_some() {
-            match fork_server
-                .as_mut()
-                .expect("fork_server checked is_some")
-                .run_one(&input)
-            {
+        let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
+            match server.run_one(&input) {
                 ForkOutcome::Ran(run) => {
                     from_fork_server = true;
                     *run
                 }
-                ended @ (ForkOutcome::Died | ForkOutcome::TimedOut) => {
-                    // Drop (kill/reap) the dead server, isolate the crash via the
-                    // proven per-spawn path, then respawn for subsequent inputs.
-                    drop(fork_server.take());
+                ended => {
                     server_ended = true;
                     // What the process recorded before it ended is not what the
                     // input does on its own.
@@ -7092,28 +7099,53 @@ fn run_builtin_with_progress(
                         cov.discard_run();
                         cov.begin_run();
                     }
-                    match ended {
+                    let counted = match &ended {
+                        // A seed is left out of the saved queue once it crashed,
+                        // so whether it does on its own is always asked.
+                        ForkOutcome::Crashed(output) if !is_seed => {
+                            in_loop_symbolization.counted(output, &sanitizer_dedup)
+                        }
+                        _ => None,
+                    };
+                    match (counted, ended) {
+                        (Some(run), _) => run,
                         // Whether it hangs on its own is asked below, with twice
                         // the time. A `--deadline` report comes from a run that
                         // was timed.
-                        ForkOutcome::TimedOut if prepared.deadline.is_none() => HarnessRun {
-                            events: Vec::new(),
-                            testcases: Vec::new(),
-                            sanitizer: None,
-                            stderr: None,
-                            rejected: false,
-                            hung: Some(prepared.per_input_timeout),
-                        },
-                        _ => run_harness_with_protocol(
-                            &prepared.runner,
-                            &prepared.work_dir,
+                        (None, ForkOutcome::TimedOut) if prepared.deadline.is_none() => {
+                            HarnessRun {
+                                hung: Some(prepared.per_input_timeout),
+                                ..HarnessRun::default()
+                            }
+                        }
+                        // In a process of its own: one more fork, or one started
+                        // for it, with the persistent one gone before it.
+                        _ => match server.run_alone(
                             &input,
-                            &prepared.loop_env,
                             prepared.per_input_timeout,
                             prepared.rss_limit_mb,
-                            protocol,
-                            prepared.deadline,
-                        )?,
+                        ) {
+                            Some((output, elapsed)) => single_input_outcome(
+                                &prepared.runner,
+                                &output,
+                                elapsed,
+                                prepared.per_input_timeout,
+                                prepared.deadline,
+                            )?,
+                            None => {
+                                drop(fork_server.take());
+                                run_harness_with_protocol(
+                                    &prepared.runner,
+                                    &prepared.work_dir,
+                                    &input,
+                                    &prepared.loop_env,
+                                    prepared.per_input_timeout,
+                                    prepared.rss_limit_mb,
+                                    protocol,
+                                    prepared.deadline,
+                                )?
+                            }
+                        },
                     }
                 }
             }
@@ -7206,6 +7238,7 @@ fn run_builtin_with_progress(
         if server_ended {
             fork_server = restart_fork_server(
                 &prepared,
+                fork_server.take(),
                 pass_deadline,
                 handshake_timeout,
                 speaks_framed,
@@ -7533,9 +7566,9 @@ fn run_builtin_with_progress(
             }
             learn_tokens = true;
             if rechecked.stopped {
-                drop(fork_server.take());
                 fork_server = restart_fork_server(
                     &prepared,
+                    fork_server.take(),
                     pass_deadline,
                     handshake_timeout,
                     speaks_framed,
@@ -7932,7 +7965,10 @@ fn run_builtin_with_progress(
         corpus_new,
         corpus_duplicates,
         corpus_persisted,
-        execution: builtin_execution_summary(protocol, forkserver_started),
+        execution: builtin_execution_summary(
+            protocol,
+            forkserver_started.then(|| prepared.process_ends.so_far()),
+        ),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
         coverage,
@@ -8120,9 +8156,14 @@ impl SanitizerClusterDedup {
         corpus::finding::sanitizer_dedupe_key_scoped(report, &self.scope)
     }
 
-    /// Count a hit of `key` when its root cause is settled: reported (or
-    /// pre-seeded) or given up. `false` when it is neither, so the hit still
-    /// needs its confirmation.
+    /// Whether the root cause `key` is settled: reported (or pre-seeded) or
+    /// given up.
+    fn is_settled(&self, key: &str) -> bool {
+        self.seen.contains_key(key) || self.abandoned.contains_key(key)
+    }
+
+    /// Count a hit of `key` when its root cause [is settled](Self::is_settled).
+    /// `false` when it is not, so the hit still needs its confirmation.
     fn note_settled_hit(&mut self, key: &str) -> bool {
         if let Some(count) = self.seen.get_mut(key) {
             *count = count.saturating_add(1);
@@ -10416,9 +10457,10 @@ fn load_cmplog_for_run(
     }
 }
 
+/// `process_ends` is `None` for a run without a persistent process.
 fn builtin_execution_summary(
     protocol: HarnessProtocol,
-    forkserver_started: bool,
+    process_ends: Option<fork_server::ProcessEnds>,
 ) -> ExecutionRunSummary {
     let harness_protocol = match protocol {
         HarnessProtocol::BhfFramed => "bhf_framed",
@@ -10427,9 +10469,10 @@ fn builtin_execution_summary(
     };
     ExecutionRunSummary {
         harness_protocol: harness_protocol.to_owned(),
-        forkserver: forkserver_started,
-        persistent: forkserver_started,
+        forkserver: process_ends.is_some(),
+        persistent: process_ends.is_some(),
         persistent_iterations: None,
+        process_ends,
     }
 }
 
@@ -10439,6 +10482,7 @@ fn afl_execution_summary() -> ExecutionRunSummary {
         forkserver: true,
         persistent: true,
         persistent_iterations: Some(10_000),
+        process_ends: None,
     }
 }
 
@@ -10788,6 +10832,29 @@ impl InLoopSymbolization {
             report.kind,
             top.join(",")
         ))
+    }
+
+    /// The run of an input that crashed the persistent process, which left
+    /// `output`, when its report is a duplicate by [`Self::classify`]: then all
+    /// there is to do about the input is count it, and it needs no run of its own.
+    fn counted(
+        &self,
+        output: &std::process::Output,
+        dedup: &SanitizerClusterDedup,
+    ) -> Option<HarnessRun> {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report = corpus::parse_sanitizer_report(&stderr)?;
+        let signature = Self::signature(&report, Some(&stderr))?;
+        let settled = dedup.is_settled(&signature)
+            || self
+                .keys
+                .get(&signature)
+                .is_some_and(|key| dedup.is_settled(key));
+        settled.then(|| HarnessRun {
+            sanitizer: Some(report),
+            stderr: Some(stderr.into_owned()),
+            ..HarnessRun::default()
+        })
     }
 
     fn classify(
@@ -13088,11 +13155,11 @@ fn resolve_fork_server(force_on: bool, force_off: bool) -> bool {
     std::env::var("BHF_FORK_SERVER").as_deref() != Ok("0")
 }
 
-/// A persistent harness process driven one input at a time over the framed
-/// stdin protocol. Used only for the common clean path; a hard crash falls back
-/// to per-spawn `run_harness` (which isolates and reports it precisely) and the
-/// caller respawns the server.
-struct ForkServer {
+/// A harness started for the loop and driven one input at a time over the
+/// framed stdin protocol ([`fork_server`]). Used only for the common clean
+/// path; a hard crash falls back to per-spawn `run_harness` (which isolates and
+/// reports it precisely) and the caller starts another one.
+struct StartedHarness {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
@@ -13124,28 +13191,6 @@ struct ForkServer {
     first_input_timeout: Option<Duration>,
     /// The harness asked for hex frames ([`TEXT_FRAMES_READY`]).
     text_frames: bool,
-    /// Which of the run's persistent processes this is: a new one has run
-    /// no input yet (#345).
-    serial: u64,
-    /// The inputs sent to it since [`Self::take_sent`] last took them, when a
-    /// second build's process follows this one
-    /// (`bhf fuzz --differential-harness`, [`Self::followed`]); `None`
-    /// otherwise.
-    sent: Option<Vec<Vec<u8>>>,
-}
-
-/// The serial of the next [`ForkServer`] a run starts.
-static NEXT_FORK_SERVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-enum ForkOutcome {
-    /// Boxed: a run result carries the parsed sanitizer report.
-    Ran(Box<HarnessRun>),
-    /// The process exited, crashed or grew past `--rss-limit-mb` handling
-    /// this input; respawn + re-run.
-    Died,
-    /// The process was still running this input when `--timeout` was up, and
-    /// was stopped.
-    TimedOut,
 }
 
 /// How long a harness that may not speak the framed protocol gets to write its
@@ -13353,7 +13398,7 @@ fn announce_deadline_finding(overrun: &str) {
     bhfeprintln!("bhf: input {overrun} - recording BHF-555 finding");
 }
 
-/// How long `ForkServer::spawn` waits for the ready byte. A harness known to
+/// How long the start of a [`ForkServer`] waits for the ready byte. A harness known to
 /// speak the framed protocol gets the `--timeout` asked for
 /// (`requested_timeout`, before the loop caps it at the pass), but at least
 /// [`FORK_STARTUP_FLOOR`], however short the pass is (#432): cut to a pass
@@ -13873,7 +13918,7 @@ fn start_fresh_reruns(
             std::env::var("LSAN_OPTIONS").ok().as_deref(),
         ),
         forks: std::sync::Mutex::new(ForkedReruns {
-            forks: fresh_forks::Forks::of(
+            forks: zygote::Forks::of(
                 &prepared.runner,
                 &prepared.work_dir,
                 env.clone(),
@@ -13917,9 +13962,9 @@ struct FreshRerunJob {
     forks: std::sync::Mutex<ForkedReruns>,
 }
 
-/// The re-runs that are forks of one harness process ([`fresh_forks`]).
+/// The re-runs that are forks of one harness process ([`zygote`]).
 struct ForkedReruns {
-    forks: fresh_forks::Forks,
+    forks: zygote::Forks,
     /// The directory they run in, one after the other, empty before each.
     dir: Option<PathBuf>,
     /// How many there were.
@@ -14167,7 +14212,7 @@ impl FreshRerunJob {
         let started = Instant::now();
         let ended = reruns.forks.run(
             input,
-            &fresh_forks::ForkedRun {
+            &zygote::ForkedRun {
                 dir: Some(&dir),
                 timeout,
                 rss_limit_mb: self.limits.rss_limit_mb,
@@ -14182,7 +14227,7 @@ impl FreshRerunJob {
             reruns.dir = Some(dir);
         }
         match ended {
-            fresh_forks::Forked::Ran(output) => {
+            zygote::Forked::Ran(output) => {
                 reruns.forked += 1;
                 Some(single_input_outcome(
                     &self.runner,
@@ -14192,8 +14237,8 @@ impl FreshRerunJob {
                     self.limits.deadline,
                 ))
             }
-            fresh_forks::Forked::Cancelled => Some(Err("the re-run was cancelled".to_owned())),
-            fresh_forks::Forked::NotRun => None,
+            zygote::Forked::Cancelled => Some(Err("the re-run was cancelled".to_owned())),
+            zygote::Forked::NotRun => None,
         }
     }
 
@@ -14394,11 +14439,13 @@ fn forget_queued_input(work_dir: &Path, harness_id: &str, input: &[u8]) {
     let _ = fs::remove_file(unchecked_input_path(&queue, input));
 }
 
-/// Start the run's fork-server again after it was stopped, `followed` by a
-/// second build's process when the run has one (#345), and never waiting past
-/// the end of the pass (`pass_deadline`) for it.
+/// Have a process that has run nothing in place of the one of the run's fork
+/// `server`, `followed` by a second build's when the run has one (#345), and
+/// never waiting past the end of the pass (`pass_deadline`) for a start of the
+/// harness.
 fn restart_fork_server(
     prepared: &PreparedFuzzRun,
+    server: Option<ForkServer>,
     pass_deadline: Option<Instant>,
     handshake_timeout: Duration,
     speaks_framed: bool,
@@ -14408,8 +14455,10 @@ fn restart_fork_server(
     if left.is_zero() {
         return None;
     }
-    start_fork_server(prepared, left, speaks_framed && left == handshake_timeout)
-        .map(|server| server.followed(followed))
+    server.and_then(ForkServer::start_over).or_else(|| {
+        let told = speaks_framed && left == handshake_timeout;
+        start_fork_server(prepared, left, told, followed)
+    })
 }
 
 /// How long a fork-server started now may wait for its ready byte:
@@ -14447,16 +14496,20 @@ fn start_fork_server(
     prepared: &PreparedFuzzRun,
     handshake_timeout: Duration,
     speaks_framed: bool,
+    followed: bool,
 ) -> Option<ForkServer> {
-    match ForkServer::spawn(
-        &prepared.runner,
-        &prepared.work_dir,
-        &prepared.loop_env,
-        prepared.rss_limit_mb,
-        prepared.per_input_timeout,
-        handshake_timeout,
-    ) {
-        Ok(server) => Some(server.first_input_within(prepared.first_input_timeout)),
+    let plan = ServerPlan {
+        runner: &prepared.runner,
+        work_dir: &prepared.work_dir,
+        env: &prepared.loop_env,
+        rss_limit_mb: prepared.rss_limit_mb,
+        run_timeout: prepared.per_input_timeout,
+        first_input_timeout: prepared.first_input_timeout,
+        in_step: followed,
+        ends: &prepared.process_ends,
+    };
+    match ForkServer::start(&plan, handshake_timeout) {
+        Ok(server) => Some(server.followed(followed)),
         Err(error) => {
             if speaks_framed {
                 bhfeprintln!(
@@ -14469,7 +14522,12 @@ fn start_fork_server(
     }
 }
 
-impl ForkServer {
+/// The error of a harness that did not get ready in time.
+fn no_ready_byte(handshake_timeout: Duration) -> String {
+    format!("fork-server: harness sent no ready byte within {handshake_timeout:?}")
+}
+
+impl StartedHarness {
     fn spawn(
         runner: &replay_min::HarnessRunner,
         work_dir: &Path,
@@ -14531,9 +14589,7 @@ impl ForkServer {
                 let _ = child.wait();
                 let _ = fs::remove_file(&events_path);
                 return Err(match outcome {
-                    SyncByte::TimedOut => format!(
-                        "fork-server: harness sent no ready byte within {handshake_timeout:?}"
-                    ),
+                    SyncByte::TimedOut => no_ready_byte(handshake_timeout),
                     _ => "fork-server: harness exited before completing the protocol handshake"
                         .to_owned(),
                 });
@@ -14557,8 +14613,6 @@ impl ForkServer {
             run_timeout,
             first_input_timeout: None,
             text_frames: ready == TEXT_FRAMES_READY,
-            serial: NEXT_FORK_SERVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            sent: None,
         })
     }
 
@@ -14567,21 +14621,6 @@ impl ForkServer {
     fn first_input_within(mut self, timeout: Duration) -> Self {
         self.first_input_timeout = Some(timeout);
         self
-    }
-
-    /// This process, keeping the inputs it is sent for a second build's
-    /// process to run too (#345), when `followed`.
-    fn followed(mut self, followed: bool) -> Self {
-        if followed {
-            self.sent = Some(Vec::new());
-        }
-        self
-    }
-
-    /// The inputs sent to this process since the last call, in order, when
-    /// it is [`Self::followed`].
-    fn take_sent(&mut self) -> Vec<Vec<u8>> {
-        self.sent.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Whether the persistent child's RSS now exceeds the configured ceiling.
@@ -14597,9 +14636,6 @@ impl ForkServer {
     }
 
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
-        if let Some(sent) = self.sent.as_mut() {
-            sent.push(input.to_vec());
-        }
         // Write the framed input, then await the harness's sync byte (sent from
         // its next Load_From_Stdin once it has flushed this input's events). A
         // broken pipe / EOF means the process died, and the input is run on its
@@ -14719,7 +14755,7 @@ impl ForkServer {
     }
 }
 
-impl Drop for ForkServer {
+impl Drop for StartedHarness {
     fn drop(&mut self) {
         // Closing stdin is the EOF that ends the harness loop; then reap.
         kill_process_group(&mut self.child);
@@ -14995,17 +15031,19 @@ impl DifferentialPeer {
             return None;
         }
         if self.fork.is_none() {
-            match ForkServer::spawn(
-                &self.plan.runner,
-                &prepared.work_dir,
-                &self.loop_env,
-                prepared.rss_limit_mb,
-                prepared.per_input_timeout,
-                handshake_timeout,
-            ) {
-                Ok(server) => {
-                    self.fork = Some(server.first_input_within(prepared.first_input_timeout));
-                }
+            let plan = ServerPlan {
+                runner: &self.plan.runner,
+                work_dir: &prepared.work_dir,
+                env: &self.loop_env,
+                rss_limit_mb: prepared.rss_limit_mb,
+                run_timeout: prepared.per_input_timeout,
+                first_input_timeout: prepared.first_input_timeout,
+                in_step: true,
+                // The run's are the fuzzed build's.
+                ends: &Arc::default(),
+            };
+            match ForkServer::start(&plan, handshake_timeout) {
+                Ok(server) => self.fork = Some(server),
                 Err(error) => {
                     bhfeprintln!(
                         "bhf fuzz: --differential-harness: {error}; running a fresh process \
@@ -15035,10 +15073,10 @@ impl DifferentialPeer {
         prepared: &PreparedFuzzRun,
         handshake_timeout: Duration,
     ) -> bool {
-        let serial = primary.as_ref().map(|server| server.serial);
+        let serial = primary.as_ref().map(|server| server.serial());
         let mut sent = primary.map(ForkServer::take_sent).unwrap_or_default();
         if serial != self.following {
-            self.fork = None;
+            self.fork = self.fork.take().and_then(ForkServer::start_over);
             self.following = serial;
             self.lost_step = false;
         }
@@ -15062,7 +15100,7 @@ impl DifferentialPeer {
                 cov.discard_run();
             }
             if !ran {
-                self.fork = None;
+                self.fork = self.fork.take().and_then(ForkServer::start_over);
                 self.lost_step = true;
                 break;
             }
@@ -15100,8 +15138,7 @@ impl DifferentialPeer {
             if let Some(server) = self.fork_server(prepared, handshake_timeout) {
                 match server.run_one(input) {
                     ForkOutcome::Ran(run) => ran = Some(*run),
-                    ForkOutcome::Died | ForkOutcome::TimedOut => {
-                        self.fork = None;
+                    ForkOutcome::Crashed(_) | ForkOutcome::Died | ForkOutcome::TimedOut => {
                         self.lost_step = true;
                     }
                 }
@@ -15117,20 +15154,12 @@ impl DifferentialPeer {
                     cov.discard_run();
                     cov.begin_run();
                 }
-                // No response deadline: a run's timing is not what the builds
-                // are compared on.
-                run_harness_with_protocol(
-                    &self.plan.runner,
-                    &prepared.work_dir,
-                    input,
-                    &self.loop_env,
-                    prepared.per_input_timeout,
-                    prepared.rss_limit_mb,
-                    self.protocol,
-                    None,
-                )?
+                self.run_alone(input, prepared)?
             }
         };
+        if self.lost_step {
+            self.fork = self.fork.take().and_then(ForkServer::start_over);
+        }
         let stopped = run.hung.is_some() || run.sanitizer.as_ref().is_some_and(stops_the_harness);
         let novelty = match self.coverage.as_mut() {
             Some(cov) if stopped => {
@@ -15141,6 +15170,36 @@ impl DifferentialPeer {
             None => CoverageNovelty::default(),
         };
         Ok((exec_observed(&run, &self.plan.peer_record), novelty))
+    }
+
+    /// Run `input` through the second build in a process of its own: a fork when
+    /// it has no persistent one that goes on, or else one started for it. No
+    /// response deadline: a run's timing is not what the builds are compared on.
+    fn run_alone(
+        &mut self,
+        input: &[u8],
+        prepared: &PreparedFuzzRun,
+    ) -> Result<HarnessRun, String> {
+        let (timeout, rss_limit_mb) = (prepared.per_input_timeout, prepared.rss_limit_mb);
+        let forked = self
+            .fork
+            .as_mut()
+            .and_then(|server| server.run_alone(input, timeout, rss_limit_mb));
+        match forked {
+            Some((output, elapsed)) => {
+                single_input_outcome(&self.plan.runner, &output, elapsed, timeout, None)
+            }
+            None => run_harness_with_protocol(
+                &self.plan.runner,
+                &prepared.work_dir,
+                input,
+                &self.loop_env,
+                timeout,
+                rss_limit_mb,
+                self.protocol,
+                None,
+            ),
+        }
     }
 
     /// The kind of disagreement ([`in_loop::finding_key`]) of the builds'
@@ -15468,7 +15527,7 @@ mod exec_wait_tests {
         let runner = replay_min::HarnessRunner::direct(harness);
         let run_timeout = Duration::from_secs(10);
         let handshake = fork_handshake_timeout(run_timeout, None, true);
-        let server = ForkServer::spawn(&runner, &work, &[], 0, run_timeout, handshake);
+        let server = StartedHarness::spawn(&runner, &work, &[], 0, run_timeout, handshake);
         assert!(
             server.is_ok(),
             "a slow framed start must not fail the handshake: {:?}",
@@ -15486,7 +15545,7 @@ mod exec_wait_tests {
         let harness = script(&work, "#!/bin/sh\n# BHF_FRAMED\nexec sleep 30\n");
         let runner = replay_min::HarnessRunner::direct(harness);
         let started = Instant::now();
-        let error = ForkServer::spawn(
+        let error = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -15513,7 +15572,7 @@ mod exec_wait_tests {
             "#!/bin/sh\n# BHF_FRAMED\nprintf '\\001'\nexec sleep 30\n",
         );
         let runner = replay_min::HarnessRunner::direct(harness);
-        let mut server = ForkServer::spawn(
+        let mut server = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -15541,7 +15600,7 @@ mod exec_wait_tests {
             "#!/bin/sh\n# BHF_FRAMED\nprintf '\\001'\nsleep 1\nprintf '\\001'\nexec sleep 30\n",
         );
         let start = || {
-            ForkServer::spawn(
+            StartedHarness::spawn(
                 &replay_min::HarnessRunner::direct(harness.clone()),
                 &work,
                 &[],
@@ -15578,7 +15637,7 @@ mod exec_wait_tests {
             ),
         );
         let runner = replay_min::HarnessRunner::direct(harness);
-        let mut server = ForkServer::spawn(
+        let mut server = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -18852,6 +18911,71 @@ mod auto_path_tests {
         );
     }
 
+    /// A crash of the persistent process whose root cause is settled is counted
+    /// from its own report. Any other one needs a run of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_with_a_settled_signature_is_counted_without_a_run() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let (report, stderr) = unsymbolized(&["0x12b1b2", "0x13f001"]);
+        assert!(symbolization.counted(&output(&stderr), &dedup).is_none());
+        let InLoopCrash::Symbolize(signature) =
+            symbolization.classify(&report, Some(&stderr), &mut dedup)
+        else {
+            panic!("a new signature is symbolized");
+        };
+        let symbolized = sanitizer_report("BHF-201", vec!["copy_record", "bhf_run_one"]);
+        let key = dedup.first_sighting(&symbolized).unwrap();
+        symbolization.symbolized(signature, key.clone());
+        // Seen, and not reported yet.
+        assert!(symbolization.counted(&output(&stderr), &dedup).is_none());
+        dedup.consumed(key.clone());
+        let run = symbolization.counted(&output(&stderr), &dedup).unwrap();
+        assert_eq!(run.stderr.as_deref(), Some(stderr.as_str()));
+        assert_eq!(
+            dedup.duplicate_hits().get(&key),
+            None,
+            "counted once, below"
+        );
+        let report = run.sanitizer.expect("the report it was counted by");
+        assert_eq!(
+            symbolization.classify(&report, run.stderr.as_deref(), &mut dedup),
+            InLoopCrash::Duplicate
+        );
+        assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+
+        // Another call path, a report that names its functions, which has no
+        // such signature, and a signal without a report.
+        let (_, other) = unsymbolized(&["0x12b1b2", "0x140aa0"]);
+        assert!(symbolization.counted(&output(&other), &dedup).is_none());
+        let named = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+                     WRITE of size 9 at 0x1 thread T0\n\
+                     \x20   #0 0x55d0c3a1b2c4 in copy_record /w/target.c:9:3\n\n\
+                     SUMMARY: AddressSanitizer: heap-buffer-overflow /w/target.c:9:3\n";
+        assert!(corpus::parse_sanitizer_report(named).is_some_and(|named| !named.stack.is_empty()));
+        assert!(symbolization.counted(&output(named), &dedup).is_none());
+        assert!(symbolization.counted(&output(""), &dedup).is_none());
+
+        // One that was given up is settled too.
+        let InLoopCrash::Symbolize(signature) = ({
+            let (report, _) = unsymbolized(&["0x12b1b2", "0x140aa0"]);
+            symbolization.classify(&report, Some(&other), &mut dedup)
+        }) else {
+            panic!("a new signature is symbolized");
+        };
+        for _ in 0..MAX_UNCONFIRMED_SANITIZER_ATTEMPTS {
+            dedup.unconfirmed(signature.clone());
+        }
+        assert!(symbolization.counted(&output(&other), &dedup).is_some());
+    }
+
     /// The read part of an event log is given back to the file system without
     /// the log changing for its reader or its writer: the same length, the
     /// unread bytes where they were, and an append lands at the end as before.
@@ -21773,7 +21897,7 @@ exit 0
             HarnessProtocol::BhfFramed
         );
         assert_eq!(
-            builtin_execution_summary(HarnessProtocol::BhfFramed, true).harness_protocol,
+            builtin_execution_summary(HarnessProtocol::BhfFramed, None).harness_protocol,
             "bhf_framed"
         );
     }

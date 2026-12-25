@@ -965,7 +965,7 @@ mod forked {
             .arg(&work)
             .args(["--harness", "H-FORKED", "--engine", "builtin"])
             .args(["--fork-server", "--iterations", "50", "--sandbox", "none"])
-            .env_remove("BHF_FRESH_FORKS")
+            .env_remove("BHF_ZYGOTE")
             .envs(env.iter().copied());
         for seed in seeds(&root, seed_names) {
             command.arg("--seed-file").arg(seed);
@@ -997,7 +997,7 @@ mod forked {
     const SEEDS: [&str; 5] = ["A1", "B2", "C3", "D4", "E5"];
 
     /// The re-runs of a pass are forks of one process that has run no input,
-    /// started once for all of them.
+    /// started once for all of them. The loop has another one to fork from.
     #[test]
     fn the_reruns_of_a_pass_take_one_process_start() {
         if !clang_runs() || !several_cpus() {
@@ -1008,7 +1008,7 @@ mod forked {
         assert!(pass.count("checked") >= 5, "{}", pass.summary);
         assert_eq!(pass.count("forked"), pass.count("checked"));
         assert_eq!(pass.count("unchecked"), 0);
-        assert_eq!(pass.starts, 1);
+        assert_eq!(pass.starts, 2);
         assert!(pass.found.is_empty(), "{:?}", pass.found);
     }
 
@@ -1026,7 +1026,7 @@ mod forked {
             &SEEDS,
             &[],
         );
-        let asked_for = pass("no-forks", "", &SEEDS, &[("BHF_FRESH_FORKS", "0")]);
+        let asked_for = pass("no-forks", "", &SEEDS, &[("BHF_ZYGOTE", "0")]);
         // The threaded one was started once more, to be asked.
         for (pass, asked) in [(threaded, 1), (asked_for, 0)] {
             let checked = pass.count("checked");

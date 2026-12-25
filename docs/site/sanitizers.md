@@ -183,11 +183,26 @@ Releases up to 0.3.0 keyed a frame-less crash on its signature, then only on the
 | `check` | UBSan's check name from its `SUMMARY:` line |
 | `access` | ASan's access: `direction` (`read`/`write`/`unknown`), `size`, `address`, `address_hint` (`zero-page`, `high-value-address`), `region` (`kind` `heap`/`stack`/`global`, `size`, `offset` from the object's start, `relation` `after`/`before`/`inside`, `distance`, `variable`, `frame_offset`), `alloc_stack`, `free_stack` |
 
+### The process the loop runs inputs in
+
+The builtin engine runs a C/C++ harness in a fork-server: a persistent process that runs input after input. On Linux that process is a fork. bhf starts the harness with `BHF_ZYGOTE=1`: it does the target's start-up (`LLVMFuzzerInitialize`, constructors), runs no input itself, and forks the processes that do, under the pass's `--sandbox`. A process start costs 6 to 13 ms of CPU time for a sanitized harness and hundreds of milliseconds inside firejail; a fork costs 1 to 3 ms, and that is all these take:
+
+- **A crash.** An input that crashes the process runs once more in a fork of its own, and what that run reports counts. One whose crash has been reported before, by the same stack, is only counted. The next input runs in another fork. The report of a new crash is symbolized in a process started for it.
+- **A hang**, or a process that outgrows `--rss-limit-mb`: the same.
+- **`exit()`** or `_exit()`, called by the target. The input has run, what it reached counts, and an exit status other than 0 rejects it. Only the process is replaced.
+- **Growth.** A target that keeps memory or descriptors of every input gets a new process between two inputs, once its peak resident size is 512 MiB more than twice what it was after 64 inputs, or half of the descriptors it may open are taken. A pass with `--differential-harness` keeps its processes: both builds are to have run the same inputs.
+
+`execution.process_ends` in `fuzz_runs/<harness>-latest.json` counts the inputs that ended the process: `crashed`, `exited`, `timed_out`, and `died` for one that outgrew its limit or whose end was not told apart. When there are many, the target runs that much slower.
+
+A target whose start-up leaves a second thread running cannot be forked, a harness built before bhf had the mode does not know it, and neither do harnesses run through an emulator or a launch specification. Those are started for the loop, again after each end, and for each run in a fresh process, and so is every harness when `BHF_ZYGOTE=0` is set.
+
+bhf reads the report of a crash, never its core, so its driver has the kernel dump none: where `kernel.core_pattern` pipes cores to a collector, as Ubuntu's apport and systemd-coredump have it, a dump holds the crashed process for a tenth of a second or more, whatever `ulimit -c` says. Set `BHF_CORE_DUMPS=1` for harnesses that dump core as the system is set up to.
+
 ### Fresh-process re-runs of kept inputs
 
-The builtin engine runs a C/C++ harness in a fork-server: a persistent process that runs input after input. State that process keeps from earlier inputs can hide a crash, so the fork-server runs every input it keeps in its corpus once more in a fresh process. When the fresh-process re-run catches a crash the fork-server missed, that run's stderr is the finding's `sanitizer.log`.
+State the persistent process keeps from earlier inputs can hide a crash, so the fork-server runs every input it keeps in its corpus once more in a fresh process. When the fresh-process re-run catches a crash the fork-server missed, that run's stderr is the finding's `sanitizer.log`.
 
-On Linux those fresh processes are forked, not started. bhf starts the harness once more with `BHF_FRESH_FORKS=1`: it does the target's start-up (`LLVMFuzzerInitialize`, constructors), runs no input itself, and forks a child for every re-run, which then runs its input as a process started on that input's file would, up to the leak check at its exit. A process start costs 6 to 13 ms of CPU time for a sanitized harness and hundreds of milliseconds inside firejail; a fork costs 1 to 3 ms. The harness runs under the pass's `--sandbox`. A target whose start-up leaves a second thread running cannot be forked, a harness built before bhf had the mode does not know it, and neither do harnesses run through an emulator or a launch specification: those get a process started for each re-run, and so does every harness when `BHF_FRESH_FORKS=0` is set. `fresh_reruns.forked` in the run summary counts the forked ones.
+On Linux those fresh processes are forks too, of a second harness process that has run no input. Each runs its input as a process started on that input's file would, up to the leak check at its exit. `fresh_reruns.forked` in the run summary counts them.
 
 These re-runs happen on a background thread, so the fuzz loop does not wait for them on a loaded host. Where a re-run runs, and at what priority, depends on the CPUs bhf may use (its affinity and CPU quota) and on `--deadline`:
 

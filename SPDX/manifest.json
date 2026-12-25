@@ -1895,7 +1895,7 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "crates/cli/src/fuzz/fresh_forks.rs",
+      "path": "crates/cli/src/fuzz/fork_server.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1932,6 +1932,10 @@
     },
     {
       "path": "crates/cli/src/fuzz/winafl/page_heap.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/zygote.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3111,11 +3115,11 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "crates/cli/tests/driver_fresh_forks.rs",
+      "path": "crates/cli/tests/driver_inline_counters.rs",
       "license": "Apache-2.0"
     },
     {
-      "path": "crates/cli/tests/driver_inline_counters.rs",
+      "path": "crates/cli/tests/driver_zygote.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3440,6 +3444,10 @@
     },
     {
       "path": "crates/cli/tests/pack_import_osv.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/persistent_process_cli.rs",
       "license": "Apache-2.0"
     },
     {

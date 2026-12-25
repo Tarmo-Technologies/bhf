@@ -276,10 +276,10 @@ pub(crate) fn takes_edge_map_bytes(harness: &Path) -> bool {
     embedded_markers(harness).map_bytes
 }
 
-/// Whether the driver in `harness` can fork a child for each input from a
-/// process that has run none (`BHF_FRESH_FORKS`).
-pub(crate) fn forks_fresh_runs(harness: &Path) -> bool {
-    embedded_markers(harness).fresh_forks
+/// Whether the driver in `harness` can fork the processes that run inputs from
+/// one that runs none (`BHF_ZYGOTE`).
+pub(crate) fn has_a_zygote(harness: &Path) -> bool {
+    embedded_markers(harness).zygote
 }
 
 /// Directories that can hold the harness's `main.c` / `main.cpp`: its own
@@ -353,8 +353,8 @@ pub(crate) struct EmbeddedMarkers {
     libfuzzer: bool,
     /// `BHF_COV_MAP_BYTES`: the driver takes the size of its edge maps.
     map_bytes: bool,
-    /// `BHF_FRESH_FORKS`: the driver forks fresh runs.
-    fresh_forks: bool,
+    /// `BHF_ZYGOTE`: the driver can fork its runs.
+    zygote: bool,
     /// Not a string: the binary sits at `<id>/obj/main`, where Ada harnesses
     /// are built.
     ada_layout: bool,
@@ -375,7 +375,7 @@ const EVENTS_MARKER: &[u8] = b"BHF_EVENTS_PATH";
 const GNAT_MARKER: &[u8] = b"GNAT Version: ";
 const LIBFUZZER_MARKER: &[u8] = b"libFuzzer ignores flags";
 const MAP_BYTES_MARKER: &[u8] = b"BHF_COV_MAP_BYTES";
-const FRESH_FORKS_MARKER: &[u8] = b"BHF_FRESH_FORKS";
+const ZYGOTE_MARKER: &[u8] = b"BHF_ZYGOTE";
 
 type MarkerCache = Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, EmbeddedMarkers)>>;
 
@@ -413,7 +413,7 @@ fn scan_markers(path: &Path) -> std::io::Result<EmbeddedMarkers> {
         GNAT_MARKER,
         LIBFUZZER_MARKER,
         MAP_BYTES_MARKER,
-        FRESH_FORKS_MARKER,
+        ZYGOTE_MARKER,
     ]
     .iter()
     .map(|marker| marker.len())
@@ -435,7 +435,7 @@ fn scan_markers(path: &Path) -> std::io::Result<EmbeddedMarkers> {
         markers.gnat |= contains(&buffer, GNAT_MARKER);
         markers.libfuzzer |= contains(&buffer, LIBFUZZER_MARKER);
         markers.map_bytes |= contains(&buffer, MAP_BYTES_MARKER);
-        markers.fresh_forks |= contains(&buffer, FRESH_FORKS_MARKER);
+        markers.zygote |= contains(&buffer, ZYGOTE_MARKER);
         let keep = buffer.len().min(overlap);
         buffer.drain(..buffer.len() - keep);
     }

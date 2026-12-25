@@ -30,7 +30,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 ```
 
 - In C++, declare it `extern "C"`.
-- Return 0 and do not call `exit()`: the same process runs many inputs.
+- Return 0 and do not call `exit()`: the same process runs many inputs. An input on which the target itself calls `exit()` counts as run, but each takes another process (a fork on Linux, a start of the harness elsewhere).
 - Do not define `main`. bhf supplies the driver.
 - Keep it deterministic, and reset any global state the code under test keeps between calls.
 

@@ -11,7 +11,7 @@ The builtin fuzz engine has to know how a harness binary takes its input before 
 | libFuzzer single input | `libfuzzer_single_input` | A libFuzzer-style binary run on one input file per process. |
 | stdin event log | `stdin_event_log` | The Ada runtime: input on stdin, results in an event log. |
 
-The run summary `<work-dir>/fuzz_runs/<harness-id>-latest.json` records the chosen protocol as `execution.harness_protocol`, and whether the fork server started as `execution.forkserver`.
+The run summary `<work-dir>/fuzz_runs/<harness-id>-latest.json` records the chosen protocol as `execution.harness_protocol`, and whether the fork server started as `execution.forkserver`. With a fork server, `execution.process_ends` counts the inputs that ended its process, each of which took another one: `crashed`, `exited` (the target called `exit()`), `timed_out`, and `died` for one that outgrew `--rss-limit-mb` or whose end was not told apart.
 
 ## Resolution order
 

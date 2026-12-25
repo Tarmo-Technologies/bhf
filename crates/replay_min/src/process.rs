@@ -54,6 +54,21 @@ pub fn disable_core_dumps(command: &mut Command) {
 #[cfg(not(unix))]
 pub fn disable_core_dumps(_command: &mut Command) {}
 
+/// Have a harness with bhf's C/C++ driver dump no core when it crashes, unless
+/// the operator's environment says which (`BHF_CORE_DUMPS`). bhf reads the
+/// report, never the dump, and a core pattern that pipes dumps to a collector,
+/// as most distributions set, holds a crashed process for a tenth of a second
+/// or more. The limit on a dump's size does not apply to a pipe.
+pub fn dump_no_core(command: &mut Command) {
+    dump_no_core_unless(command, std::env::var_os("BHF_CORE_DUMPS").as_deref());
+}
+
+fn dump_no_core_unless(command: &mut Command, operator: Option<&std::ffi::OsStr>) {
+    if operator.is_none() {
+        command.env("BHF_CORE_DUMPS", "0");
+    }
+}
+
 /// SIGKILL `child`'s process group (it must have been started with
 /// [`isolate_process_group`]), then the child itself.
 #[cfg(unix)]
@@ -571,6 +586,24 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// A harness dumps no core, unless the operator says what it does.
+    #[test]
+    fn a_harness_is_told_not_to_dump_core() {
+        let told = |operator: Option<&std::ffi::OsStr>| {
+            let mut command = Command::new("true");
+            dump_no_core_unless(&mut command, operator);
+            let told = command
+                .get_envs()
+                .find(|(name, _)| *name == "BHF_CORE_DUMPS")
+                .and_then(|(_, value)| value.map(ToOwned::to_owned));
+            told
+        };
+        assert_eq!(told(None).as_deref(), Some("0".as_ref()));
+        // The harness inherits it.
+        assert_eq!(told(Some("1".as_ref())), None);
+        assert_eq!(told(Some("0".as_ref())), None);
     }
 
     /// Waiting blocks until the child exits instead of waking on a sleep tick:
