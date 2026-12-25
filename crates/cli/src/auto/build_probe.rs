@@ -1423,16 +1423,11 @@ fn probe_coverage_hooks_flag(
     if !instrumentation.uses_gcc_coverage() {
         return None;
     }
-    let plain = |path: &Path| {
-        path.to_str().is_some_and(|path| {
-            !path.contains(',') && harness_gen::build_safety::is_build_input_safe(path)
-        })
-    };
-    let (dir, stem) = if plain(probe_dir) {
+    let (dir, stem) = if is_one_linker_word(probe_dir) {
         (probe_dir.to_path_buf(), "bhf-coverage-hooks".to_owned())
     } else {
-        let shared = std::env::temp_dir().join("bhf-coverage-hooks");
-        if !plain(&shared) {
+        let shared = shared_coverage_hooks_dir();
+        if !is_one_linker_word(&shared) {
             bhfeprintln!(
                 "bhf auto: --probe-build: note: GCC's coverage hooks need a directory whose \
                  path has no spaces or commas, and neither {} nor {} qualifies; the programs \
@@ -1469,6 +1464,26 @@ fn probe_coverage_hooks_flag(
         return None;
     }
     Some(format!("-Wl,{}", object.display()))
+}
+
+/// Whether `path` stays one word in the linker flags of CMake and make and in a
+/// `-Wl,` option.
+fn is_one_linker_word(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        !path.contains(',') && harness_gen::build_safety::is_build_input_safe(path)
+    })
+}
+
+/// Where the coverage hooks go when the probe directory is no such word.
+fn shared_coverage_hooks_dir() -> PathBuf {
+    std::env::temp_dir().join("bhf-coverage-hooks")
+}
+
+/// The directory with the coverage hooks a probe build in `cwd` links, when a
+/// sandbox that shows the build its probe directory `home` does not show it.
+fn coverage_hooks_to_show(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let shared = shared_coverage_hooks_dir();
+    (!is_one_linker_word(home.unwrap_or(cwd)) && shared.is_dir()).then_some(shared)
 }
 
 fn request_cmake_file_api(probe_dir: &Path) {
@@ -4313,6 +4328,8 @@ fn build_command(
     env: &[(String, String)],
     sandbox_program: Option<&Path>,
 ) -> Command {
+    let home = writable_probe_home(cwd);
+    let hooks = coverage_hooks_to_show(cwd, home.as_deref());
     match sandbox_program {
         Some(program) if program.file_name().and_then(|n| n.to_str()) == Some("bwrap") => {
             let mut c = Command::new(program);
@@ -4322,7 +4339,7 @@ fn build_command(
             // the tree), and the tree is read-only. Without a probe home the
             // tree itself is the read-write area; everything else stays
             // read-only.
-            match writable_probe_home(cwd) {
+            match home {
                 Some(home) => {
                     if !cwd.starts_with(&home) {
                         c.arg("--ro-bind").arg(cwd).arg(cwd);
@@ -4332,6 +4349,9 @@ fn build_command(
                 None => {
                     c.arg("--bind").arg(cwd).arg(cwd);
                 }
+            }
+            if let Some(hooks) = hooks {
+                c.arg("--ro-bind").arg(&hooks).arg(&hooks);
             }
             c.arg("--chdir").arg(cwd);
             for (key, value) in env {
@@ -4345,8 +4365,12 @@ fn build_command(
             let mut c = Command::new(program);
             c.args(["--quiet", "--net=none", "--private-tmp"]);
             c.arg(format!("--whitelist={}", cwd.display()));
-            if let Some(home) = writable_probe_home(cwd) {
+            if let Some(home) = home {
                 c.arg(format!("--whitelist={}", home.display()));
+            }
+            if let Some(hooks) = hooks {
+                c.arg(format!("--whitelist={}", hooks.display()));
+                c.arg(format!("--read-only={}", hooks.display()));
             }
             // A setuid Firejail launcher strips LD_PRELOAD before it starts the
             // sandboxed command. Reintroduce the probe's preload value after
@@ -5610,6 +5634,28 @@ mod tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "CXX" && v == "/p/intercept/c++"));
+    }
+
+    /// The programs that a build links need the coverage hooks, and a sandbox
+    /// has a temporary directory of its own.
+    #[test]
+    fn a_sandbox_shows_the_coverage_hooks_of_a_tree_whose_path_has_a_space() {
+        let hooks = shared_coverage_hooks_dir();
+        fs::create_dir_all(&hooks).unwrap();
+        let hooks = hooks.display();
+        let has = |sandbox: &str, tree: &str, wanted: &str| {
+            let sandbox = Some(Path::new(sandbox));
+            let command = build_command(Path::new(tree), &["true".to_owned()], &[], sandbox);
+            let args = command.get_args().map(|arg| arg.to_string_lossy());
+            args.collect::<Vec<_>>().join(" ").contains(wanted)
+        };
+        let firejail = format!("--whitelist={hooks} --read-only={hooks}");
+        let bwrap = format!("--ro-bind {hooks} {hooks}");
+        assert!(has("/usr/bin/firejail", "/my tree", &firejail));
+        assert!(has("/usr/bin/bwrap", "/my tree", &bwrap));
+        // Those of any other tree are in its probe directory.
+        assert!(!has("/usr/bin/firejail", "/tree", &hooks.to_string()));
+        assert!(!has("/usr/bin/bwrap", "/tree", &hooks.to_string()));
     }
 
     #[test]
