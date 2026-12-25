@@ -97,6 +97,10 @@ pub struct ProcessGroupGuard {
     slot: Option<usize>,
 }
 
+/// How often [`ProcessGroupGuard::wait_then_kill_unless`] asks its watchdog.
+#[cfg(unix)]
+const WATCH_INTERVAL: Duration = Duration::from_millis(10);
+
 /// How a guarded run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -155,8 +159,13 @@ impl ProcessGroupGuard {
         child: &mut Child,
         timeout: Duration,
     ) -> std::io::Result<(Option<ExitStatus>, bool)> {
-        let (status, ended) = self.wait_then_kill_unless(child, timeout, |_| false)?;
-        Ok((status, ended == Ended::TimedOut))
+        let timed_out = !leader_exits_within(child, timeout)?;
+        self.kill_and_release();
+        if timed_out {
+            let _ = child.kill();
+            return Ok((child.wait().ok(), true));
+        }
+        child.wait().map(|status| (Some(status), false))
     }
 
     #[cfg(not(unix))]
@@ -169,34 +178,43 @@ impl ProcessGroupGuard {
     }
 
     /// [`Self::wait_then_kill`], also ending the run early when `stop`, asked
-    /// with the child's pid every few milliseconds while it runs, says so (a
+    /// with the child's pid every [`WATCH_INTERVAL`] while it runs, says so (a
     /// memory watchdog). Returns how the run ended.
     #[cfg(unix)]
     pub fn wait_then_kill_unless(
         &mut self,
         child: &mut Child,
         timeout: Duration,
+        stop: impl FnMut(u32) -> bool,
+    ) -> std::io::Result<(Option<ExitStatus>, Ended)> {
+        self.wait_watched(child, timeout, WATCH_INTERVAL, stop)
+    }
+
+    #[cfg(unix)]
+    fn wait_watched(
+        &mut self,
+        child: &mut Child,
+        timeout: Duration,
+        every: Duration,
         mut stop: impl FnMut(u32) -> bool,
     ) -> std::io::Result<(Option<ExitStatus>, Ended)> {
         let deadline = Instant::now() + timeout;
-        let ended = loop {
-            if leader_exited(child)? {
-                break Ended::Exited;
-            }
-            if Instant::now() >= deadline {
-                break Ended::TimedOut;
-            }
+        while !leader_exits_within(child, every.min(time_left(deadline)))? {
             if stop(child.id()) {
-                break Ended::Stopped;
+                let (status, _) = self.wait_then_kill(child, Duration::ZERO)?;
+                return Ok((status, Ended::Stopped));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        self.kill_and_release();
-        if ended != Ended::Exited {
-            let _ = child.kill();
-            return Ok((child.wait().ok(), ended));
+            if time_left(deadline).is_zero() {
+                break;
+            }
         }
-        child.wait().map(|status| (Some(status), Ended::Exited))
+        let (status, timed_out) = self.wait_then_kill(child, Duration::ZERO)?;
+        let ended = if timed_out {
+            Ended::TimedOut
+        } else {
+            Ended::Exited
+        };
+        Ok((status, ended))
     }
 
     /// [`Self::wait_then_kill`]; `stop` is not consulted on this platform.
@@ -340,25 +358,87 @@ pub fn wait_exit_within(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ExitStatus>> {
-    if let Some(status) = child.try_wait()? {
-        return Ok(Some(status));
+    wait_until(child, timeout, Child::try_wait)
+}
+
+/// Wait at most `timeout` for `child` to exit, as [`wait_exit_within`] does:
+/// whether it has. See [`leader_exited`] for whether it is reaped.
+#[cfg(unix)]
+fn leader_exits_within(child: &mut Child, timeout: Duration) -> std::io::Result<bool> {
+    wait_until(child, timeout, |child| {
+        Ok(leader_exited(child)?.then_some(()))
+    })
+    .map(|exited| exited.is_some())
+}
+
+/// Wait at most `timeout` for `child`, the leader of its own process group, and
+/// return the resources it used. `None` when it was still running: its group is
+/// killed then. The child is reaped with `wait4`, which std does not see, so its
+/// handle is not given back.
+#[cfg(target_os = "linux")]
+pub fn wait_for_usage(
+    mut child: Child,
+    timeout: Duration,
+) -> std::io::Result<Option<libc::rusage>> {
+    let exited = leader_exits_within(&mut child, timeout);
+    if !matches!(exited, Ok(true)) {
+        kill_process_group(&mut child);
+    }
+    let usage = reap_with_usage(&child)?;
+    Ok(exited?.then_some(usage))
+}
+
+/// Reap `child`, waiting for it to end, and return the resources it used.
+#[cfg(target_os = "linux")]
+fn reap_with_usage(child: &Child) -> std::io::Result<libc::rusage> {
+    let pid = libc::pid_t::try_from(child.id()).map_err(std::io::Error::other)?;
+    loop {
+        // SAFETY: wait4 writes only into `status` and `usage`, both owned here.
+        let (reaped, usage) = unsafe {
+            let mut status: libc::c_int = 0;
+            let mut usage: libc::rusage = std::mem::zeroed();
+            (libc::wait4(pid, &mut status, 0, &mut usage), usage)
+        };
+        if reaped == pid {
+            return Ok(usage);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Ask `ended` about `child` now and once it has exited or `timeout` has
+/// passed, and return the last answer.
+fn wait_until<T>(
+    child: &mut Child,
+    timeout: Duration,
+    mut ended: impl FnMut(&mut Child) -> std::io::Result<Option<T>>,
+) -> std::io::Result<Option<T>> {
+    if let Some(end) = ended(child)? {
+        return Ok(Some(end));
     }
     if timeout.is_zero() {
         return Ok(None);
     }
     let deadline = Instant::now() + timeout;
     match block_until_exit(child, deadline) {
-        Some(_) => child.try_wait(),
-        None => poll_until_exit(child, deadline),
+        Some(_) => ended(child),
+        None => poll_until(child, deadline, ended),
     }
+}
+
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 /// Milliseconds left until `deadline`, rounded up so a sub-millisecond
 /// remainder still waits, and capped at `max`. Only the blocking waits use it.
 #[cfg(any(target_os = "linux", windows))]
 fn millis_until(deadline: Instant, max: u32) -> u32 {
-    let left = deadline.saturating_duration_since(Instant::now());
-    left.as_nanos().div_ceil(1_000_000).min(u128::from(max)) as u32
+    let left = time_left(deadline).as_nanos();
+    left.div_ceil(1_000_000).min(u128::from(max)) as u32
 }
 
 /// Block until `child` exits (`Some(true)`) or `deadline` passes
@@ -418,18 +498,22 @@ fn block_until_exit(_child: &Child, _deadline: Instant) -> Option<bool> {
     None
 }
 
-/// The fallback wait: poll, sleeping 0.1 ms at first and at most 5 ms.
-fn poll_until_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+/// The fallback wait: ask, sleeping 0.1 ms at first and at most 5 ms.
+fn poll_until<T>(
+    child: &mut Child,
+    deadline: Instant,
+    mut ended: impl FnMut(&mut Child) -> std::io::Result<Option<T>>,
+) -> std::io::Result<Option<T>> {
     let mut nap = Duration::from_micros(100);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+        if let Some(end) = ended(child)? {
+            return Ok(Some(end));
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let left = time_left(deadline);
+        if left.is_zero() {
             return Ok(None);
         }
-        std::thread::sleep(nap.min(deadline - now));
+        std::thread::sleep(nap.min(left));
         nap = (nap * 2).min(Duration::from_millis(5));
     }
 }
@@ -547,6 +631,18 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
+    /// How often this thread has given up its CPU to wait for something.
+    #[cfg(target_os = "linux")]
+    fn voluntary_switches() -> libc::c_long {
+        // SAFETY: `usage` is a valid out-pointer for the duration of the call.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+            0
+        );
+        usage.ru_nvcsw
+    }
+
     /// A launcher whose own child keeps running: the timeout kills both, and
     /// the drain of the pipe they share returns once the grace has passed.
     #[test]
@@ -578,25 +674,116 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_wait_blocks_until_the_child_exits() {
-        let switches = || {
-            // SAFETY: `usage` is a valid out-pointer for the duration of the call.
-            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-            assert_eq!(
-                unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
-                0
-            );
-            usage.ru_nvcsw
-        };
         let mut child = Command::new("sh")
             .args(["-c", "sleep 0.4"])
             .spawn()
             .unwrap();
-        let before = switches();
+        let before = voluntary_switches();
         let (status, timed_out) = wait_with_timeout(&mut child, Duration::from_secs(10)).unwrap();
-        let woke = switches() - before;
+        let woke = voluntary_switches() - before;
         assert!(!timed_out);
         assert!(status.is_some_and(|status| status.success()));
         assert!(woke <= 4, "a 400 ms child took {woke} wakeups to wait for");
+    }
+
+    /// Waiting through the guard blocks too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guarded_wait_blocks_until_the_child_exits() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.4"]);
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut group = guard_process_group(&child);
+        let before = voluntary_switches();
+        let (status, timed_out) = group
+            .wait_then_kill(&mut child, Duration::from_secs(10))
+            .unwrap();
+        let woke = voluntary_switches() - before;
+        assert!(!timed_out);
+        assert!(status.is_some_and(|status| status.success()));
+        assert!(woke <= 4, "a 400 ms child took {woke} wakeups to wait for");
+    }
+
+    /// A watched wait ends when the child exits, not when the watchdog is next
+    /// asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watched_wait_ends_when_the_child_exits() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.2; exit 5"]);
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut group = guard_process_group(&child);
+        let started = Instant::now();
+        let (status, ended) = group
+            .wait_watched(
+                &mut child,
+                Duration::from_secs(40),
+                Duration::from_secs(20),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(ended, Ended::Exited);
+        assert_eq!(status.and_then(|status| status.code()), Some(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The watchdog is asked while the child runs, and its word ends the run.
+    #[test]
+    fn a_watchdog_stops_a_run() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let mut group = guard_process_group(&child);
+        let mut asked = 0;
+        let started = Instant::now();
+        let (status, ended) = group
+            .wait_then_kill_unless(&mut child, Duration::from_secs(20), |asked_about| {
+                assert_eq!(asked_about, pid);
+                asked += 1;
+                asked == 3
+            })
+            .unwrap();
+        assert_eq!(ended, Ended::Stopped);
+        assert!(status.is_some_and(|status| !status.success()));
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    /// A child's resource usage comes back once it has exited, for one wait; a
+    /// child that outlives the timeout is killed with its group and has none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_childs_usage_is_read_when_it_exits() {
+        let group = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stdout(Stdio::null());
+            isolate_process_group(&mut command);
+            command.spawn().unwrap()
+        };
+        // Page faults, unlike the peak memory, are the child's alone: the
+        // kernel starts a child's peak at its parent's size.
+        let child = group("i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; sleep 0.4");
+        let before = voluntary_switches();
+        let usage = wait_for_usage(child, Duration::from_secs(20))
+            .unwrap()
+            .expect("it exited");
+        let woke = voluntary_switches() - before;
+        assert!(usage.ru_maxrss > 0 && usage.ru_minflt > 0);
+        assert!(woke <= 4, "a 400 ms child took {woke} wakeups to wait for");
+
+        let started = Instant::now();
+        let child = group("sleep 30 & sleep 30");
+        assert!(wait_for_usage(child, Duration::from_millis(200))
+            .unwrap()
+            .is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A child that outlives the timeout is still killed at it.

@@ -150,45 +150,19 @@ fn run_and_peak_rss_kb(bin: &Path, input: &Path) -> Option<u64> {
 fn run_and_peak_rss_kb_with_timeout(bin: &Path, input: &Path, timeout: Duration) -> Option<u64> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    use std::time::Instant;
 
-    let mut command = Command::new(bin);
-    command
+    let child = Command::new(bin)
         .arg(input)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // A sanitizer symbolizer or another descendant must not outlive a timed-out
         // replay, so isolate the entire invocation in its own process group.
-        .process_group(0);
-    let child = command.spawn().ok()?;
-    let pid = child.id() as libc::pid_t;
-    // Reap via wait4 to read rusage; std's Child does not reap on drop, so there is no
-    // double-reap. Keep the Child alive until after wait4 so its pid can't be reused.
-    let mut status: libc::c_int = 0;
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let deadline = Instant::now() + timeout;
-    loop {
-        let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
-        if reaped == pid {
-            drop(child);
-            return Some(usage.ru_maxrss.max(0) as u64);
-        }
-        if reaped < 0 {
-            drop(child);
-            return None;
-        }
-        if Instant::now() >= deadline {
-            // A negative pid addresses the process group created above.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::wait4(pid, &mut status, 0, &mut usage);
-            }
-            drop(child);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let usage = replay_min::process::wait_for_usage(child, timeout).ok()??;
+    Some(usage.ru_maxrss.max(0) as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -327,6 +301,20 @@ mod tests {
             "profile replay exceeded its wall-clock timeout: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A replay is measured as soon as the harness exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_profiled_replay_blocks_until_the_harness_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.sh");
+        std::fs::write(&input, "sleep 0.4\n").unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let peak = run_and_peak_rss_kb(Path::new("/bin/sh"), &input);
+            assert!(peak.is_some_and(|kb| kb > 0), "{peak:?}");
+        });
+        assert!(waits <= 8, "a 400 ms replay took {waits} waits to measure");
     }
 
     /// The memory finding's testcase is the queue entry it profiled, and its

@@ -1777,26 +1777,19 @@ impl<'a> Runner<'a> {
             .stderr
             .take()
             .map(|pipe| replay_min::process::drain(pipe, MAX_REPORT_BYTES));
-        let started = Instant::now();
         let limit = RUN_TIMEOUT.min(
             self.replay
                 .deadline
-                .saturating_duration_since(started)
+                .saturating_duration_since(Instant::now())
                 .max(Duration::from_secs(1)),
         );
         // The exit status of a run that ended on its own, not on the limit.
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if started.elapsed() >= limit => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(error) => return Err(format!("wait for the harness: {error}")),
-            }
-        };
+        let status = replay_min::process::wait_exit_within(&mut child, limit)
+            .map_err(|error| format!("wait for the harness: {error}"))?;
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = std::fs::remove_file(&input_path);
         // A descendant of the harness may still hold the pipe open.
         let report = report_reader

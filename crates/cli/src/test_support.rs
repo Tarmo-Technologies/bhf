@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Scratch directories for tests that clean up after themselves.
+//! Scratch directories for tests that clean up after themselves, and a count
+//! of how often a thread waits.
 //!
 //! A test that builds `temp_dir()/bhf-<name>-<nanos>` by hand removes it, at
 //! best, as its last statement, so every failing test, and every test that
@@ -100,6 +101,24 @@ impl TestDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// How often the calling thread gave up its CPU to wait for something while it
+/// ran `work`. Blocking until a child exits counts once, however long the child
+/// runs; a loop that sleeps between looks counts once per sleep.
+#[cfg(target_os = "linux")]
+pub fn waits_during(work: impl FnOnce()) -> u64 {
+    fn waits_so_far() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .expect("read the thread's status")
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+            .and_then(|count| count.trim().parse().ok())
+            .expect("the status counts voluntary context switches")
+    }
+    let before = waits_so_far();
+    work();
+    waits_so_far() - before
 }
 
 /// Whether a `BHF_KEEP_TEST_DIRS` value asks to keep the directories.

@@ -298,22 +298,16 @@ impl SessionServer {
 
     /// Whether the service has exited, waiting up to `grace` for it to.
     pub(crate) fn exited_within(&mut self, grace: Duration) -> Option<ServerExit> {
-        let deadline = Instant::now() + grace;
-        loop {
-            let running = self.child.as_mut()?;
-            if let Ok(Some(status)) = running.child.try_wait() {
-                let stderr = read_capped(&running.log);
-                self.child = None;
-                return Some(ServerExit {
-                    status: describe_status(status),
-                    stderr,
-                });
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let running = self.child.as_mut()?;
+        let status = replay_min::process::wait_exit_within(&mut running.child, grace)
+            .ok()
+            .flatten()?;
+        let stderr = read_capped(&running.log);
+        self.child = None;
+        Some(ServerExit {
+            status: describe_status(status),
+            stderr,
+        })
     }
 
     /// Stop the service (and everything it started) if it runs.

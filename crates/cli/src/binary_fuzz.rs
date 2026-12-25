@@ -2118,20 +2118,9 @@ fn run_binary_once(
     let writer = (mode == BinaryInputMode::Stdin)
         .then(|| replay_min::process::feed_stdin(&mut child, input.to_vec()))
         .flatten();
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait()? {
-            Some(_) => break,
-            None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
+    let timed_out = replay_min::process::wait_exit_within(&mut child, timeout)?.is_none();
+    if timed_out {
+        let _ = child.kill();
     }
     // A target that exits before reading all of its input closes the pipe;
     // its exit status, not the write, is the result.
@@ -3123,6 +3112,33 @@ mod tests {
             "signature distinguishes the signal, got {}",
             run.signature
         );
+    }
+
+    /// An execution of a black-box target ends when the target exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binary_run_blocks_until_the_target_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let invocation = TargetInvocation {
+            binary: PathBuf::from("/bin/sh"),
+            runner: None,
+            runner_args: Vec::new(),
+            target_args: Vec::new(),
+        };
+        let waits = crate::test_support::waits_during(|| {
+            let run = run_binary_once(
+                &invocation,
+                BinaryInputMode::File,
+                b"echo said >&2; sleep 0.4; exit 3\n",
+                &BTreeMap::new(),
+                Duration::from_secs(20),
+                dir.path(),
+                None,
+            )
+            .expect("run the target");
+            assert_eq!((run.exit_code, run.stderr.as_str()), (Some(3), "said\n"));
+        });
+        assert!(waits <= 8, "a 400 ms run took {waits} waits");
     }
 
     /// A stdin target that never reads an input larger than the pipe buffer

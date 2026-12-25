@@ -4,6 +4,7 @@
 //! stdout or stderr. Source-controlled build/import code can print forever, so
 //! `Command::output` is not safe at this trust boundary.
 
+use replay_min::process;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -24,36 +25,6 @@ pub(crate) struct BoundedOutput {
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
     pub(crate) timed_out: bool,
-}
-
-#[cfg(unix)]
-fn prepare_child(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn prepare_child(_command: &mut Command) {}
-
-#[cfg(unix)]
-fn kill_child_tree(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_child_tree(child: &mut std::process::Child) {
-    let _ = child.kill();
 }
 
 /// Read `reader` to the end, keeping at most `cap` bytes (its head and tail),
@@ -360,7 +331,7 @@ fn capture_impl(
     tee: bool,
 ) -> io::Result<BoundedOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    prepare_child(command);
+    process::isolate_process_group(command);
     let mut child = spawn_riding_out_transients(command)?;
     let stdout = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
@@ -372,23 +343,19 @@ fn capture_impl(
             read_head_tail_forwarding(pipe, max_stream_bytes, tee.then(io::stderr))
         })
     });
-    let deadline = Instant::now() + timeout;
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Err(error) => {
-                kill_child_tree(&mut child);
-                let _ = child.wait();
-                // Reaping closes the pipes so the readers cannot remain blocked.
-                let _ = stdout.and_then(|reader| reader.join().ok());
-                let _ = stderr.and_then(|reader| reader.join().ok());
-                return Err(error);
-            }
-            Ok(Some(status)) => break (status, false),
-            Ok(None) if Instant::now() >= deadline => {
-                kill_child_tree(&mut child);
-                break (child.wait()?, true);
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+    let (status, timed_out) = match process::wait_exit_within(&mut child, timeout) {
+        Ok(Some(status)) => (status, false),
+        Ok(None) => {
+            process::kill_process_group(&mut child);
+            (child.wait()?, true)
+        }
+        Err(error) => {
+            process::kill_process_group(&mut child);
+            let _ = child.wait();
+            // Reaping closes the pipes so the readers cannot remain blocked.
+            let _ = stdout.and_then(|reader| reader.join().ok());
+            let _ = stderr.and_then(|reader| reader.join().ok());
+            return Err(error);
         }
     };
     let (stdout, stdout_truncated) = stdout
@@ -557,6 +524,22 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
+    }
+
+    /// Waiting blocks until the child exits: a sleep between looks adds its
+    /// length to every replay.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_capture_blocks_until_the_child_exits() {
+        let waits = crate::test_support::waits_during(|| {
+            let output = output_with_timeout(
+                Command::new("sh").args(["-c", "echo said; sleep 0.4"]),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            assert_eq!(output.stdout, b"said\n");
+        });
+        assert!(waits <= 8, "a 400 ms child took {waits} waits to capture");
     }
 
     #[test]

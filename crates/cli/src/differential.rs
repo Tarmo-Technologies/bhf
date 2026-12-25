@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{Error, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, clap::Args)]
 pub struct DifferentialArgs {
@@ -644,29 +644,20 @@ fn run_harness(bin: &Path, input: &Path, timeout: Duration) -> HarnessOutput {
             };
         }
     };
-    let start = Instant::now();
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => break,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    timed_out = true;
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                return HarnessOutput {
-                    stdout: Vec::new(),
-                    stderr: format!("wait failed: {error}").into_bytes(),
-                    exit_code: -1,
-                    timed_out: false,
-                };
-            }
+    let timed_out = match replay_min::process::wait_exit_within(&mut child, timeout) {
+        Ok(status) => status.is_none(),
+        Err(error) => {
+            return HarnessOutput {
+                stdout: Vec::new(),
+                stderr: format!("wait failed: {error}").into_bytes(),
+                exit_code: -1,
+                timed_out: false,
+            };
         }
+    };
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -1527,6 +1518,27 @@ mod tests {
         let div = compare_outputs(&a, &b).expect("divergent");
         assert!(div.stdout_equal);
         assert!(!div.exit_equal);
+    }
+
+    /// Each input is compared as soon as the harness exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_harness_run_blocks_until_the_harness_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.sh");
+        std::fs::write(&input, "echo ran; sleep 0.4; exit 3\n").unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let output = super::run_harness(
+                Path::new("/bin/sh"),
+                &input,
+                std::time::Duration::from_secs(20),
+            );
+            assert_eq!(
+                (output.stdout.as_slice(), output.exit_code),
+                (&b"ran\n"[..], 3)
+            );
+        });
+        assert!(waits <= 8, "a 400 ms run took {waits} waits");
     }
 
     #[test]

@@ -32,7 +32,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -965,32 +965,13 @@ fn spawn_capture(mut cmd: Command, input: &[u8], timeout: Duration) -> Option<Ru
         })
     });
 
-    let start = Instant::now();
-    let mut timed_out = false;
-    let mut errored = false;
-    let mut exit_status = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    timed_out = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                errored = true;
-                break;
-            }
-        }
+    // `None` for a case that timed out or could not be waited for.
+    let exit_status = replay_min::process::wait_exit_within(&mut child, timeout)
+        .ok()
+        .flatten();
+    if exit_status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     // The child has exited or been killed, so every pipe end is now closed: the
@@ -1006,12 +987,10 @@ fn spawn_capture(mut cmd: Command, input: &[u8], timeout: Duration) -> Option<Ru
         let _ = drain.join();
     }
 
-    let exit_code = if timed_out || errored {
-        None
-    } else {
-        exit_status.and_then(|status| status.code())
-    };
-    Some(RunOutcome { exit_code, stdout })
+    Some(RunOutcome {
+        exit_code: exit_status.and_then(|status| status.code()),
+        stdout,
+    })
 }
 
 /// Read the coverage bitmap back (byte-per-edge, non-zero == hit), capped at the
