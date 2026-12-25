@@ -65,7 +65,7 @@ const EXPECTATION_RUNS: f64 = 512.0;
 const FINDS_REMEMBERED: f64 = 128.0;
 
 /// What each way of making children has made and found.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Makings {
     runs: [f64; Making::ALL.len()],
     finds: [f64; Making::ALL.len()],

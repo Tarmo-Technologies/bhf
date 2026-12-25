@@ -350,6 +350,7 @@ fn run_with(prepared: PreparedFuzzRun, honggfuzz: &Path) -> Result<FuzzRunSummar
             forkserver: false,
             persistent: true,
             persistent_iterations: None,
+            persistent_runs: None,
             process_ends: None,
         },
         cmplog: cmplog_summary,

@@ -192,6 +192,11 @@ impl Calibration {
         Some((steady as f64 * 1000.0 / observed as f64).round() / 10.0)
     }
 
+    /// How often an input ran again.
+    pub(super) fn reruns(&self) -> usize {
+        self.reruns
+    }
+
     pub(super) fn summary(&self) -> Option<StabilitySummary> {
         Some(StabilitySummary {
             stability_pct: self.stability_pct()?,

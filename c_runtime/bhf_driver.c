@@ -809,8 +809,15 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
  *           whatever they are
  *   words 2 and 3, as one: the engine's, the depth in bytes from which on a stack
  *           is deeper than any it has seen
- * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs. */
+ *   words 4 to 6  for bhf_run_ahead(): which of the inputs made ahead runs, or ran
+ *           last; how many there are; and for how many milliseconds to go on
+ *           with them. From word 8 on: where each of them ends in the bytes that
+ *           come after the classes
+ * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs and
+ * crates/cli/src/fuzz/ahead.rs. */
 #define BHF_SEEN_CLASSES 4096u
+#define BHF_AHEAD_MOST 64u
+#define BHF_AHEAD_BYTES (256u << 10)
 #define BHF_SEEN_WRITTEN 1u
 #define BHF_SEEN_NOTHING_NEW 2u
 #define BHF_SEEN_DEEPER_FROM() (((const volatile uint64_t *)bhf_seen)[1])
@@ -819,7 +826,8 @@ BHF_NOCOV static void bhf_seen_open(void) {
     if (bhf_seen) return;
     const char *p = getenv("BHF_COV_SEEN_SHM");
     if (!p || !*p) return;
-    bhf_seen = (volatile uint32_t *)bhf_map_shared(p, BHF_SEEN_CLASSES + bhf_cov_bytes());
+    bhf_seen = (volatile uint32_t *)bhf_map_shared(
+        p, BHF_SEEN_CLASSES + bhf_cov_bytes() + BHF_AHEAD_BYTES);
 }
 /* Stack depth (#220): a FOURTH MAP_SHARED word named by BHF_STACK_DEPTH_SHM,
  * 8 bytes: the deepest this exec's stack reached, in bytes below the frame the
@@ -869,6 +877,7 @@ BHF_NOCOV static void bhf_stack_open(void) {
             *bhf_stack_map = bhf_depth_; \
     } \
 } while (0)
+#define BHF_STACK_FORGET() do { if (bhf_stack_map) *bhf_stack_map = 0; } while (0)
 /* Differential observation (#345): a 16-byte MAP_SHARED record named by
  * BHF_DIFF_SHM, which `bhf fuzz --differential-harness` reads after every exec
  * of each of the two builds it compares:
@@ -1436,6 +1445,15 @@ struct bhf_watch {
 };
 static struct bhf_watch *bhf_watched = 0;
 static pid_t bhf_watched_pid = 0;
+#define BHF_WATCH_BEGIN(now) do { \
+    if (bhf_watched) bhf_watched->started = (now) ? (now) : 1; \
+} while (0)
+#define BHF_WATCH_END() do { \
+    if (bhf_watched) { \
+        bhf_watched->started = 0; \
+        bhf_watched->done++; \
+    } \
+} while (0)
 /* A process of the target's own, forked or vforked, that ends does not count. */
 BHF_NOCOV static void bhf_watch_exit(int exited) {
     if (bhf_watched && bhf_watched->started && bhf_pid() == bhf_watched_pid)
@@ -2385,6 +2403,19 @@ BHF_NOCOV static int bhf_read_n(int fd, void *buf, size_t n) {
     }
     return 1;
 }
+/* Milliseconds, of a clock that moves a few at a time and never back. */
+#if defined(_WIN32)
+#define bhf_now_ms() ((uint32_t)GetTickCount())
+#else
+#include <time.h>
+#endif
+#if !defined(_WIN32) && !defined(__linux__)
+BHF_NOCOV static uint32_t bhf_now_ms(void) {
+    struct timespec now = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+}
+#endif
 #if defined(__linux__)
 /* /proc/self/task has two links and one for each thread. 0 when unknown. */
 BHF_NOCOV static unsigned bhf_threads(void) {
@@ -2403,6 +2434,17 @@ BHF_NOCOV static void *bhf_map_own(size_t size, int sharing) {
 #endif
     return (void *)syscall(call, NULL, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS, -1,
                            0L);
+}
+BHF_NOCOV static uint32_t bhf_now_ms(void) {
+    /* The kernel's own struct timespec. */
+#if defined(SYS_clock_gettime)
+    long now[2] = {0, 0};
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC_COARSE, now);
+#else
+    int64_t now[2] = {0, 0};
+    syscall(SYS_clock_gettime64, CLOCK_MONOTONIC_COARSE, now);
+#endif
+    return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
 }
 #endif
 
@@ -2543,12 +2585,13 @@ BHF_NOCOV static void bhf_calls_put(int back) { (void)back; }
 #endif
 #define BHF_FRAME_MAX (1u << 20)
 #define BHF_NO_MORE 0xffffffffu /* instead of a size: no more inputs for this process */
+#define BHF_AHEAD 0xfffffffeu   /* instead of a size: those of bhf_run_ahead() */
 /* The next framed input, {u32 length, bytes}, in a heap allocation of exactly
  * its size, as libFuzzer passes it and as a file replay does: a read one past a
  * buffer that views the input is reported here too. An empty input gets one
- * byte (ASan's malloc(0) is one as well). NULL when there is no more. The engine
- * sends an input once the one before it was answered, so what is there to read
- * is one frame, and most often all of it. */
+ * byte (ASan's malloc(0) is one as well). NULL when there is no more, and when
+ * `size` is BHF_AHEAD. The engine sends an input once the one before it was
+ * answered, so what is there to read is one frame, and most often all of it. */
 BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
     static unsigned char chunk[4 + 16 * 1024];
     size_t got = 0, first;
@@ -2559,7 +2602,7 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
         got += (size_t)r;
     }
     memcpy(size, chunk, 4);
-    if (*size == BHF_NO_MORE) return NULL;
+    if (*size == BHF_NO_MORE || *size == BHF_AHEAD) return NULL;
     if (*size > BHF_FRAME_MAX) *size = BHF_FRAME_MAX;
     input = (uint8_t *)malloc(*size ? *size : 1);
     if (!input) return NULL;
@@ -2571,10 +2614,82 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
     }
     return input;
 }
+#ifndef BHF_WATCH_BEGIN
+#define BHF_WATCH_BEGIN(now) ((void)(now))
+#define BHF_WATCH_END() ((void)0)
+#endif
+
+/* The process that runs the framed inputs: a target that forks and returns twice
+ * leaves two, and one goes on. */
+#if defined(__linux__)
+/* A word that a process forked from this one finds cleared. */
+static volatile int *bhf_own = 0;
+#endif
+#ifndef _WIN32
+static pid_t bhf_loop_pid = 0;
+#endif
+BHF_NOCOV static int bhf_is_a_fork(void) {
+#if defined(__linux__)
+    /* No system call for each input. */
+    if (bhf_own) return !*bhf_own;
+#endif
+#ifdef _WIN32
+    return 0;
+#else
+    return bhf_pid() != bhf_loop_pid;
+#endif
+}
+/* Run `input`, a framed one that is freed after it, from `now` on: what to answer
+ * it with. */
+BHF_NOCOV static unsigned char bhf_run_answered(uint8_t *input, uint32_t size, uint32_t now) {
+    unsigned char ran;
+    BHF_WATCH_BEGIN(now);
+    bhf_heap_begin();
+    bhf_run_framed(input, size);
+    if (bhf_is_a_fork()) _exit(0);
+    ran = bhf_heap_answer();
+    BHF_WATCH_END();
+    free(input);
+    return ran;
+}
+/* Run the inputs the engine made ahead (`bhf_seen` has where they are), from the
+ * one it names on, until one shows something, and answer for that one. A round
+ * trip to the engine takes longer than most targets take for an input, and after
+ * nearly all of them all it has to say is what the next one is. An input that
+ * crashes, hangs or exits ends this process as any other does: which it was is in
+ * the shared memory. */
+BHF_NOCOV static unsigned char bhf_run_ahead(void) {
+    volatile uint32_t *const words = bhf_seen;
+    const unsigned char *const bytes =
+        (const unsigned char *)bhf_seen + BHF_SEEN_CLASSES + bhf_cov_bytes();
+    const uint32_t began = bhf_now_ms();
+    uint32_t now = began, at, count, limit;
+    unsigned char ran = BHF_RAN;
+    if (!words) return ran;
+    count = words[5] < BHF_AHEAD_MOST ? words[5] : BHF_AHEAD_MOST;
+    limit = words[6];
+    for (at = words[4]; at < count; at++) {
+        const uint32_t begin = at ? words[8 + at - 1] : 0, end = words[8 + at];
+        uint8_t *input;
+        /* The target can write there too. */
+        if (begin > end || end > BHF_AHEAD_BYTES) break;
+        input = (uint8_t *)malloc(end > begin ? end - begin : 1);
+        if (!input) break;
+        if (end > begin) memcpy(input, bytes + begin, end - begin);
+        /* As the engine clears them before any other input. */
+        words[4] = at;
+        words[0] = 0;
+        BHF_STACK_FORGET();
+        ran = bhf_run_answered(input, end - begin, now);
+        if (words[0] != BHF_SEEN_NOTHING_NEW) break;
+        now = bhf_now_ms();
+        if (now - began >= limit) break;
+    }
+    return ran;
+}
 #if defined(__linux__) && !defined(_WIN32)
 #include <limits.h>
 #include <sys/resource.h>
-#include <time.h>
 /* The zygote (BHF_ZYGOTE=1, no BHF_FRAMED and no input file): a process that has
  * done the target's start-up and runs no input itself. It forks the processes
  * that do, which costs a fraction of a process start, and in a sandbox a small
@@ -2600,10 +2715,11 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
  * and is answered with two u32, how it went and a value. For a persistent
  * process the first is the time limit of its first input, and no path or input
  * follows but the frames. It answers each input with a byte, BHF_RAN or
- * BHF_RAN_AND_KEPT; when it has ended, which a frame of size BHF_NO_MORE has it
- * do, the zygote sends a byte, 0, and the answer. The stderr of a fresh run is
- * the zygote's, and all of it is written before the answer; of what a persistent
- * process writes there, only a sanitizer's report is. Kept in step with
+ * BHF_RAN_AND_KEPT, and a frame of size BHF_AHEAD with one for the last input
+ * that bhf_run_ahead() ran; when it has ended, which a frame of size BHF_NO_MORE
+ * has it do, the zygote sends a byte, 0, and the answer. The stderr of a fresh
+ * run is the zygote's, and all of it is written before the answer; of what a
+ * persistent process writes there, only a sanitizer's report is. Kept in step with
  * crates/cli/src/fuzz/zygote.rs. */
 #define BHF_ZYGOTE_READY 'Z'
 #define BHF_ZYGOTE_REFUSED 'N'
@@ -2637,18 +2753,6 @@ struct bhf_zygote {
     sigset_t waiting;
 };
 
-/* Milliseconds, of a clock that moves a few at a time and never back. */
-BHF_NOCOV static uint32_t bhf_now_ms(void) {
-    /* The kernel's own struct timespec. */
-#if defined(SYS_clock_gettime)
-    long now[2] = {0, 0};
-    syscall(SYS_clock_gettime, CLOCK_MONOTONIC_COARSE, now);
-#else
-    int64_t now[2] = {0, 0};
-    syscall(SYS_clock_gettime64, CLOCK_MONOTONIC_COARSE, now);
-#endif
-    return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
-}
 /* /proc/<pid>/statm, open; negative when it cannot be. */
 BHF_NOCOV static int bhf_open_statm(pid_t pid) {
     char path[40] = "/proc/", digits[24];
@@ -2779,15 +2883,18 @@ BHF_NOCOV static int bhf_has_grown(void) {
 /* A persistent process: runs the framed inputs, and does not return. */
 __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct bhf_zygote *zygote,
                                                                   uint32_t flags) {
-    /* A word that a process forked from this one finds cleared. */
-    volatile int *own = (volatile int *)bhf_map_own(4096, MAP_PRIVATE);
+    uint32_t looked = 0;
     int report;
-    if (own == MAP_FAILED) _exit(1);
+    bhf_watched_pid = bhf_loop_pid = bhf_pid();
 #if defined(MADV_WIPEONFORK)
-    madvise((void *)own, 4096, MADV_WIPEONFORK);
+    {
+        volatile int *own = (volatile int *)bhf_map_own(4096, MAP_PRIVATE);
+        if (own != MAP_FAILED && madvise((void *)own, 4096, MADV_WIPEONFORK) == 0) {
+            *own = 1;
+            bhf_own = own;
+        }
+    }
 #endif
-    *own = 1;
-    bhf_watched_pid = bhf_pid();
     setenv("BHF_FRAMED", "1", 1);
     report = fcntl(2, F_DUPFD_CLOEXEC, 3);
     dup2(0, 2);
@@ -2796,23 +2903,16 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
     /* What all its inputs left behind is no one input's leak. */
     bhf_leaks_ruled_out = 1;
     for (;;) {
-        uint32_t size = 0, now;
+        uint32_t size = 0;
         unsigned char ran;
         uint8_t *input = bhf_next_input(zygote->requests, &size);
-        if (!input) _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
-        now = bhf_now_ms();
-        bhf_watched->started = now ? now : 1;
-        bhf_heap_begin();
-        bhf_run_framed(input, size);
-        /* A target that forked and returned twice: one process goes on. */
-        if (!*own) _exit(0);
-        ran = bhf_heap_answer();
-        bhf_watched->started = 0;
-        bhf_watched->done++;
-        free(input);
+        if (input) ran = bhf_run_answered(input, size, bhf_now_ms());
+        else if (size == BHF_AHEAD) ran = bhf_run_ahead();
+        else _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
         if (write(zygote->answers, &ran, 1) != 1) _exit(0);
-        if (bhf_watched->done % BHF_GROWN_EVERY == 0 && !(flags & BHF_ZYGOTE_KEPT)
-            && bhf_has_grown()) {
+        if ((flags & BHF_ZYGOTE_KEPT) || bhf_watched->done - looked < BHF_GROWN_EVERY) continue;
+        looked = bhf_watched->done;
+        if (bhf_has_grown()) {
             bhf_watched->renewed = 1;
             _exit(0);
         }
@@ -2968,7 +3068,7 @@ BHF_NOCOV int main(int argc, char **argv) {
         const unsigned char ready = BHF_RAN;
         int requests, answers;
 #ifndef _WIN32
-        const pid_t self = bhf_pid();
+        bhf_loop_pid = bhf_pid();
 #endif
         if (!bhf_take_pipes(&requests, &answers)) return 1;
         /* What start-up reached is no input's. */
@@ -2979,18 +3079,12 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_calls_find();
         if (bhf_write(answers, &ready, 1) != 1) return 1;
         for (;;) {
-            uint32_t len;
+            uint32_t len = 0;
             unsigned char ran;
             uint8_t *input = bhf_next_input(requests, &len);
-            if (!input) break;
-            bhf_heap_begin();
-            bhf_run_framed(input, len);
-#ifndef _WIN32
-            /* A target that forked and returned twice: one process goes on. */
-            if (bhf_pid() != self) _exit(0);
-#endif
-            ran = bhf_heap_answer();
-            free(input);
+            if (input) ran = bhf_run_answered(input, len, 0);
+            else if (len == BHF_AHEAD) ran = bhf_run_ahead();
+            else break;
             if (bhf_write(answers, &ran, 1) != 1) break;
         }
         return 0;

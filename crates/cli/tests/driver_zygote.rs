@@ -11,7 +11,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -343,16 +343,24 @@ impl Zygote {
         }
     }
 
+    /// The same for the inputs the engine made ahead ([`Harness::lay_out`]).
+    fn go_on(&mut self) -> Option<Run> {
+        match self.answered(&(u32::MAX - 1).to_ne_bytes()) {
+            RAN => None,
+            0 => Some(self.answer()),
+            other => panic!("{other} is neither"),
+        }
+    }
+
     /// Run `input` in that process, and what byte it is answered with.
     fn fed(&mut self, input: &[u8]) -> u8 {
         let mut frame = u32::try_from(input.len()).unwrap().to_ne_bytes().to_vec();
         frame.extend_from_slice(input);
-        self.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(&frame)
-            .unwrap();
+        self.answered(&frame)
+    }
+
+    fn answered(&mut self, frame: &[u8]) -> u8 {
+        self.child.stdin.as_mut().unwrap().write_all(frame).unwrap();
         let mut sync = [0u8];
         self.read_exact(&mut sync);
         sync[0]
@@ -1074,6 +1082,113 @@ fn a_persistent_process_runs_one_input_after_another_until_it_ends() {
             "1 two of 3 framed=1 stdin=0"
         ]
     );
+}
+
+/// The file in which the engine leaves inputs for the driver, after what it has
+/// seen of the target (`BHF_COV_SEEN_SHM`).
+const SEEN_BYTES: usize = 4096 + (1 << 16) + (256 << 10);
+
+impl Harness {
+    fn seen(&self) -> PathBuf {
+        self.dir.path().join("seen")
+    }
+
+    /// With every edge known, whatever its count: no input shows anything.
+    fn start_all_seen(&self) -> Zygote {
+        let mut seen = vec![0u8; SEEN_BYTES];
+        seen[4096..4096 + (1 << 16)].fill(0xff);
+        std::fs::write(self.seen(), seen).unwrap();
+        let file = |name: &str| self.dir.path().join(name).to_str().unwrap().to_owned();
+        self.try_start_with(&[
+            ("BHF_COV_SHM", &file("cov")),
+            ("BHF_COV_CNT_SHM", &file("cnt")),
+            ("BHF_COV_SEEN_SHM", &file("seen")),
+        ])
+        .unwrap()
+    }
+
+    fn lay_out(&self, inputs: &[&[u8]], from: usize) {
+        let mut words = vec![from, inputs.len(), 60_000, 0];
+        let mut end = 0;
+        words.extend(inputs.iter().map(|input| {
+            end += input.len();
+            end
+        }));
+        let mut seen = std::fs::File::options()
+            .write(true)
+            .open(self.seen())
+            .unwrap();
+        seen.seek(SeekFrom::Start(16)).unwrap();
+        for word in words {
+            let word = u32::try_from(word).unwrap();
+            seen.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        seen.seek(SeekFrom::Start(4096 + (1 << 16))).unwrap();
+        seen.write_all(&inputs.concat()).unwrap();
+    }
+
+    fn ran_last(&self) -> u32 {
+        let seen = std::fs::read(self.seen()).unwrap();
+        u32::from_ne_bytes(seen[16..20].try_into().unwrap())
+    }
+}
+
+/// The inputs made ahead of the answers to those before them are inputs like
+/// any other: each has the time an input may take, and one that ends the
+/// process is known by its place.
+#[test]
+fn each_of_the_inputs_made_ahead_is_held_to_its_limits() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &["-fsanitize-coverage=inline-8bit-counters"],
+        &format!(
+            "{NOTE}\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+               note(\"%.*s\\n\", (int)size, data);\n\
+               if (data[0] == 's') usleep(400000);\n\
+               if (data[0] == 'h') for (;;) pause();\n\
+               if (data[0] == 'e') exit(3);\n\
+               if (data[0] == 'a') abort();\n\
+               return 0;\n\
+             }}\n"
+        ),
+    );
+    let mut zygote = harness.start_all_seen();
+    let limits = Limits {
+        timeout: Duration::from_millis(1000),
+        ..Limits::default()
+    };
+    // Longer in all than one of them may take.
+    let slow: [&[u8]; 6] = [b"1", b"s", b"s", b"s", b"s", b"6"];
+    harness.lay_out(&slow, 0);
+    zygote.persist(WAIT, limits);
+    assert!(zygote.go_on().is_none());
+    assert_eq!(harness.ran_last(), 5);
+    assert_eq!(harness.notes(), ["1", "s", "s", "s", "s", "6"]);
+
+    let ends: [&[u8]; 7] = [b"1", b"2", b"hang", b"4", b"exit", b"abort", b"7"];
+    harness.lay_out(&ends, 0);
+    let hung = zygote.go_on().expect("it was stopped");
+    assert_eq!((hung.how, harness.ran_last()), (TIMED_OUT, 2));
+    // The next process has those that come after it.
+    for (from, how, at) in [(3, EXITED, 4), (5, ENDED, 5)] {
+        zygote.persist(WAIT, limits);
+        harness.lay_out(&ends, from);
+        let ended = zygote.go_on().expect("it ended");
+        assert_eq!((ended.how, harness.ran_last()), (how, at));
+    }
+    zygote.persist(WAIT, limits);
+    harness.lay_out(&ends, 6);
+    assert!(zygote.go_on().is_none());
+    assert_eq!(
+        harness.notes(),
+        ["1", "2", "hang", "4", "exit", "abort", "7"]
+    );
+    // And then one that comes by itself.
+    assert!(zygote.feed(b"8").is_none());
+    assert_eq!(harness.notes(), ["8"]);
 }
 
 /// What the target's start-up wrote to a stream and did not flush is written

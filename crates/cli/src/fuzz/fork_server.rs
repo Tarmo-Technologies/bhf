@@ -197,37 +197,79 @@ impl ForkServer {
         if let Some(sent) = self.sent.as_mut() {
             sent.push(input.to_vec());
         }
-        let outcome = match &mut self.process {
-            Process::Started(harness) => harness.run_one(input),
-            Process::Forked(process) => match process.feed(input) {
-                zygote::Fed::Ran { kept_memory } => ForkOutcome::Ran(Box::new(HarnessRun {
-                    kept_memory,
-                    ..HarnessRun::default()
-                })),
-                zygote::Fed::Exited(status) => {
-                    self.ends.exited.fetch_add(1, Ordering::Relaxed);
-                    if self.in_step {
-                        return ForkOutcome::Died;
-                    }
-                    // The next one is forked while the caller looks at this run.
+        match &mut self.process {
+            Process::Started(harness) => {
+                let outcome = harness.run_one(input);
+                self.counted(outcome)
+            }
+            Process::Forked(process) => {
+                let fed = process.feed(input);
+                self.outcome_of(fed)
+            }
+        }
+    }
+
+    /// Whether it can run the inputs left for it in a file ([`super::ahead`]),
+    /// each held to the limits of one.
+    pub(super) fn runs_ahead(&self) -> bool {
+        match &self.process {
+            Process::Started(harness) => harness.runs_ahead(),
+            // The process that forked it watches it as it runs.
+            Process::Forked(_) => true,
+        }
+    }
+
+    /// Run those, `count` at most, up to the first that shows something: what
+    /// became of that one, or of the last.
+    pub(super) fn run_ahead(&mut self, count: usize) -> ForkOutcome {
+        match &mut self.process {
+            Process::Started(harness) => {
+                let outcome = harness.run_ahead();
+                self.counted(outcome)
+            }
+            Process::Forked(process) => {
+                let fed = process.feed_ahead(count);
+                self.outcome_of(fed)
+            }
+        }
+    }
+
+    fn outcome_of(&mut self, fed: zygote::Fed) -> ForkOutcome {
+        let outcome = match fed {
+            zygote::Fed::Ran { kept_memory } => ForkOutcome::Ran(Box::new(HarnessRun {
+                kept_memory,
+                ..HarnessRun::default()
+            })),
+            zygote::Fed::Exited(status) => {
+                self.ends.exited.fetch_add(1, Ordering::Relaxed);
+                if self.in_step {
+                    return ForkOutcome::Died;
+                }
+                // The next one is forked while the caller looks at this run.
+                if let Process::Forked(process) = &mut self.process {
                     process.start_over();
-                    ForkOutcome::Ran(Box::new(HarnessRun {
-                        rejected: !status.success(),
-                        ..HarnessRun::default()
-                    }))
                 }
-                // A sanitizer ends the process so, and its report is lost when
-                // the target closed the descriptor it goes to.
-                zygote::Fed::Crashed(output)
-                    if output.status.code().is_some() && output.stderr.is_empty() =>
-                {
-                    ForkOutcome::Died
-                }
-                zygote::Fed::Crashed(output) => ForkOutcome::Crashed(output),
-                zygote::Fed::TimedOut => ForkOutcome::TimedOut,
-                zygote::Fed::TooBig | zygote::Fed::Gone => ForkOutcome::Died,
-            },
+                ForkOutcome::Ran(Box::new(HarnessRun {
+                    rejected: !status.success(),
+                    ..HarnessRun::default()
+                }))
+            }
+            // A sanitizer ends the process so, and its report is lost when
+            // the target closed the descriptor it goes to.
+            zygote::Fed::Crashed(output)
+                if output.status.code().is_some() && output.stderr.is_empty() =>
+            {
+                ForkOutcome::Died
+            }
+            zygote::Fed::Crashed(output) => ForkOutcome::Crashed(output),
+            zygote::Fed::TimedOut => ForkOutcome::TimedOut,
+            zygote::Fed::TooBig | zygote::Fed::Gone => ForkOutcome::Died,
         };
+        self.counted(outcome)
+    }
+
+    /// `outcome`, with an end of the process counted.
+    fn counted(&self, outcome: ForkOutcome) -> ForkOutcome {
         let ended = match &outcome {
             ForkOutcome::Ran(_) => return outcome,
             ForkOutcome::Crashed(_) => &self.ends.crashed,

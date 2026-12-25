@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const COUNTERS: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
 #[cfg(target_os = "linux")]
@@ -213,12 +214,16 @@ impl Loop {
     fn feed(&mut self, input: &[u8]) -> Option<u8> {
         let mut frame = u32::try_from(input.len()).unwrap().to_ne_bytes().to_vec();
         frame.extend_from_slice(input);
-        self.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(&frame)
-            .unwrap();
+        self.send(&frame)
+    }
+
+    /// The same for the inputs that [`Seen::lay_out`] left for it.
+    fn go_on(&mut self) -> Option<u8> {
+        self.send(&(u32::MAX - 1).to_ne_bytes())
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Option<u8> {
+        self.child.stdin.as_mut().unwrap().write_all(frame).unwrap();
         self.answer()
     }
 }
@@ -685,17 +690,25 @@ fn gcc_edges_have_the_same_numbers_in_every_process() {
 /// The engine's side of the file in which it shares what it has seen with the
 /// driver (`BHF_COV_SEEN_SHM`): a word of the driver's, one of its own, the depth
 /// from which on a stack is new, and, from the second page on, the classes of hit
-/// counts it has seen of each edge.
+/// counts it has seen of each edge. After them come the inputs it made ahead.
 struct Seen<'a>(&'a Harness);
 
 impl Seen<'_> {
     const CLASSES: usize = 4096;
+    const AHEAD: usize = Self::CLASSES + (1 << 16);
+    const AHEAD_BYTES: usize = 256 << 10;
     const WRITTEN: u32 = 1;
     const NOTHING_NEW: u32 = 2;
 
     fn command(&self) -> Command {
-        self.0.store("seen", 0, &vec![0; Self::CLASSES + (1 << 16)]);
+        self.0
+            .store("seen", 0, &vec![0; Self::AHEAD + Self::AHEAD_BYTES]);
         self.deeper_from(u64::MAX);
+        self.again()
+    }
+
+    /// For another process that goes on with what was seen so far.
+    fn again(&self) -> Command {
         let mut command = self.0.command();
         command
             .env("BHF_COV_SEEN_SHM", self.0.map("seen"))
@@ -722,6 +735,28 @@ impl Seen<'_> {
         word(&self.0.read("seen"), 0)
     }
 
+    /// Leave `inputs` for the driver to run one after another from the one at
+    /// `from` on, and to stop at the end of one once it took `within` with them.
+    fn lay_out(&self, inputs: &[&[u8]], from: usize, within: Duration) {
+        let mut words = [from, inputs.len(), within.as_millis() as usize, 0].to_vec();
+        let mut end = 0;
+        words.extend(inputs.iter().map(|input| {
+            end += input.len();
+            end
+        }));
+        let words: Vec<u8> = words
+            .into_iter()
+            .flat_map(|word| u32::try_from(word).unwrap().to_ne_bytes())
+            .collect();
+        self.0.store("seen", 16, &words);
+        self.0.store("seen", Self::AHEAD as u64, &inputs.concat());
+    }
+
+    /// Which of them it ran last.
+    fn ran_last(&self) -> usize {
+        word(&self.0.read("seen"), 16) as usize
+    }
+
     /// What the maps hold that was not seen before, by edge. It is from now on,
     /// if `learn`.
     fn news(&self, learn: bool) -> Vec<usize> {
@@ -736,7 +771,7 @@ impl Seen<'_> {
             32..=127 => 64,
             128.. => 128,
         };
-        let mut classes = self.0.read("seen").split_off(Self::CLASSES);
+        let mut classes = self.0.read("seen")[Self::CLASSES..Self::AHEAD].to_vec();
         let mut news = Vec::new();
         for (edge, hits) in self.0.read("cnt").into_iter().enumerate() {
             if class(hits) & !classes[edge] != 0 {
@@ -834,6 +869,115 @@ fn an_input_that_shows_nothing_new_leaves_nothing_in_the_maps() {
         assert_eq!(run(&mut looped, b"x\x01", false), (Seen::WRITTEN, None));
         assert!(!seen.news(false).is_empty());
     }
+}
+
+/// The engine makes several inputs before it knows what became of the first of
+/// them, since nearly all show nothing. The driver runs them one after another
+/// without a word, up to one that does show something, or keeps memory, or ends
+/// the process: which one that was it leaves in the file.
+#[test]
+fn inputs_made_ahead_run_until_one_shows_something() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS, "-fsanitize=address"],
+        &[],
+        "#include <stdio.h>\n#include <stdlib.h>\n\
+         #if defined(_WIN32)\n#include <windows.h>\n#define usleep(us) Sleep((us) / 1000)\n\
+         #else\n#include <unistd.h>\n#endif\n\
+         static volatile int sink;\nvoid *volatile kept;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           FILE *ran = fopen(\"ran\", \"a\");\n\
+           fprintf(ran, \"%.*s \", (int)size, (const char *)data);\n\
+           fclose(ran);\n\
+           if (!size) return 0;\n\
+           if (data[0] == 'n') sink += 2;\n\
+           if (data[0] == 'k') kept = malloc(100);\n\
+           if (data[0] == 's') usleep(60000);\n\
+           if (data[0] == 'e') exit(3);\n\
+           if (data[0] == 'o') sink += data[size];\n\
+           return 0;\n\
+         }\n",
+    );
+    let seen = Seen(&harness);
+    let ran = || {
+        let ran = String::from_utf8(harness.read("ran")).unwrap();
+        let _ = std::fs::remove_file(harness.map("ran"));
+        let ran: Vec<String> = ran.split_terminator(' ').map(str::to_owned).collect();
+        ran
+    };
+    let long = Duration::from_secs(60);
+    let mut looped = Loop::start(seen.command());
+    let go_on = |looped: &mut Loop, inputs: &[&[u8]], from: usize, within: Duration| {
+        seen.lay_out(inputs, from, within);
+        seen.begin(false);
+        let answer = looped.go_on();
+        (answer, seen.ran_last(), seen.said())
+    };
+    // What is known: these, each run on its own.
+    for input in [&b"a"[..], b"k", b"s", b""] {
+        seen.begin(false);
+        looped.run(input);
+        seen.news(true);
+    }
+    seen.begin(false);
+    looped.run(b"n");
+    let edges_of_n = harness.take_edges();
+    ran();
+
+    let inputs: [&[u8]; 6] = [b"a", b"", b"aa", b"n", b"a4", b"a5"];
+    let stopped = go_on(&mut looped, &inputs, 0, long);
+    assert_eq!(stopped, (Some(1), 3, Seen::WRITTEN));
+    assert_eq!(ran(), ["a", "", "aa", "n"]);
+    assert!(!seen.news(true).is_empty());
+    assert_eq!(
+        harness.take_edges(),
+        edges_of_n,
+        "those before it left none"
+    );
+    // The rest, when the engine has looked at that one.
+    let rest = go_on(&mut looped, &inputs, 4, long);
+    assert_eq!(rest, (Some(1), 5, Seen::NOTHING_NEW));
+    assert_eq!(ran(), ["a4", "a5"]);
+    assert!(harness.take_edges().is_empty());
+
+    // Time is up: the engine has other things to do too.
+    let within = Duration::from_millis(20);
+    let late = go_on(&mut looped, &[b"a", b"s", b"a"], 0, within);
+    assert_eq!(late, (Some(1), 1, Seen::NOTHING_NEW));
+
+    if cfg!(target_os = "linux") {
+        let kept = go_on(&mut looped, &[b"a", b"k", b"a"], 0, long);
+        assert_eq!(kept, (Some(2), 1, Seen::WRITTEN));
+    }
+    ran();
+
+    // Each has a block of its own size: this one reads the byte after it.
+    let crash: [&[u8]; 4] = [b"a", b"a", b"over", b"a"];
+    let crashed = go_on(&mut looped, &crash, 0, long);
+    assert_eq!((crashed.0, crashed.1), (None, 2));
+    assert_eq!(ran(), ["a", "a", "over"]);
+    // Another process has the rest.
+    let mut looped = Loop::start(seen.again());
+    let rest = go_on(&mut looped, &crash, 3, long);
+    assert_eq!((rest.0, rest.1), (Some(1), 3));
+    let exited = go_on(&mut looped, &[b"a", b"exit", b"a"], 0, long);
+    assert_eq!((exited.0, exited.1), (None, 1));
+    ran();
+
+    // What the target wrote over is not run, nor is what there is no file for.
+    let mut looped = Loop::start(seen.again());
+    harness.store("seen", 16, &[0; 8]);
+    seen.lay_out(&[b"a", b"a"], 0, long);
+    harness.store("seen", 32 + 4, &u32::MAX.to_ne_bytes());
+    seen.begin(false);
+    assert_eq!((looped.go_on(), seen.ran_last()), (Some(1), 0));
+    assert_eq!(ran(), ["a"]);
+    let mut looped = Loop::start(harness.command());
+    assert_eq!(looped.go_on(), Some(1));
+    assert!(looped.run(b"b"));
+    assert_eq!(ran(), ["b"]);
 }
 
 /// A deeper stack is news without a new edge, and so is a comparison that got

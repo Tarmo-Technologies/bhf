@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, PASS_BOUNDS};
 
+mod ahead;
 mod calibration;
 mod children;
 mod collector_replay;
@@ -34,6 +35,7 @@ mod extension_stage;
 mod fork_server;
 mod heap_watch;
 mod honggfuzz;
+mod input_length;
 mod libafl;
 mod libfuzzer;
 mod peer_sync;
@@ -44,11 +46,13 @@ pub(crate) mod shared_map;
 pub(crate) mod typed_spans;
 mod winafl;
 mod zygote;
+use ahead::{Ahead, Made};
 use calibration::{Calibration, StabilitySummary};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
 use fork_server::{ForkOutcome, ForkServer, ServerPlan};
 use heap_watch::HeapWatch;
+use input_length::InputLength;
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
@@ -996,6 +1000,12 @@ fn initial_length(seeds: impl Iterator<Item = usize>, max_len: usize) -> usize {
 /// logged, beside the executions that recorded their comparisons.
 const LEARN_EVERY: usize = 2048;
 
+/// When to look next after `executions`: more often at first.
+fn learn_after(executions: usize) -> usize {
+    let regular = (executions / LEARN_EVERY + 1) * LEARN_EVERY;
+    regular.min((executions + 1).next_power_of_two())
+}
+
 /// The most operands of an earlier run's comparison log the dictionary takes
 /// that nothing in the log shows to be the target's constants.
 const UNPROVEN_LOGGED_TOKENS: usize = 256;
@@ -1680,9 +1690,23 @@ pub(crate) struct ExecutionRunSummary {
     pub(crate) forkserver: bool,
     pub(crate) persistent: bool,
     pub(crate) persistent_iterations: Option<u32>,
-    /// How many inputs ended the builtin loop's persistent process.
+    /// What the builtin loop's persistent process ran.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) persistent_runs: Option<PersistentRuns>,
+    /// How many inputs ended it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) process_ends: Option<fork_server::ProcessEnds>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PersistentRuns {
+    /// How many of the run's `executions` were in a round with others
+    /// ([`ahead`]).
+    run_ahead: usize,
+    /// The runs beside those, each of an input that had run before: to record its
+    /// comparisons, to see that it does the same each time, or whether it keeps
+    /// memory each time.
+    run_again: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2914,6 +2938,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             forkserver: flag("/execution/forkserver"),
             persistent: flag("/execution/persistent"),
             persistent_iterations: None,
+            persistent_runs: None,
             process_ends: None,
         },
         cmplog: CmpLogRunSummary {
@@ -4733,7 +4758,7 @@ fn prepare_with_runner(
     let local_seen_map = if !wants_seen {
         None
     } else {
-        let bytes = COV_SEEN_CLASSES + map_bytes;
+        let bytes = COV_SEEN_CLASSES + map_bytes + ahead::BYTES;
         let made = match beside_callers_map {
             None => Some(arm_shared_map(&work_dir, bytes)?),
             // Without it the maps are read after every input, as before.
@@ -5442,7 +5467,7 @@ impl CoverageTracker {
         let seen_map = extra_env
             .iter()
             .find(|(k, _)| k == COV_SEEN_ENV && cnt_len > 0)
-            .and_then(|(_, path)| map_shared_file(path, COV_SEEN_CLASSES + cnt_len))
+            .and_then(|(_, path)| map_shared_file(path, COV_SEEN_CLASSES + cnt_len + ahead::BYTES))
             .unwrap_or(std::ptr::null_mut());
         let virgin_buckets = vec![0u8; if seen_map.is_null() { cnt_len } else { 0 }];
         // #421: optionally map the driver's per-exec comparison-progress map (a
@@ -5545,6 +5570,17 @@ impl CoverageTracker {
         // SAFETY: `self.seen_map` is a valid mapping of more than a page.
         let word = unsafe { std::ptr::read_volatile(self.seen_map as *const u32) };
         word == COV_SEEN_NOTHING_NEW
+    }
+
+    /// Where to leave inputs for the harness to run one after another, when its
+    /// driver can tell the first that shows something ([`ahead`]).
+    fn area_for_inputs(&self) -> Option<ahead::Area<'_>> {
+        if self.seen_map.is_null() || self.bound_given_up {
+            return None;
+        }
+        // SAFETY: `self.seen_map` is our mapping of the classes and, after them,
+        // the inputs, and goes when `self` does.
+        Some(unsafe { ahead::Area::in_file(self.seen_map, COV_SEEN_CLASSES + self.cnt_len) })
     }
 
     /// Tell the driver from which depth on a stack is deeper than any before.
@@ -5998,7 +6034,10 @@ impl Drop for CoverageTracker {
         unmap_shared(self.map, self.len);
         unmap_shared(self.extent_map, COV_EXTENT_BYTES);
         unmap_shared(self.cnt_map, self.cnt_len);
-        unmap_shared(self.seen_map, COV_SEEN_CLASSES + self.cnt_len);
+        unmap_shared(
+            self.seen_map,
+            COV_SEEN_CLASSES + self.cnt_len + ahead::BYTES,
+        );
         unmap_shared(self.cmpp_map, self.cmpp_len);
         unmap_shared(self.stack_map, BHF_STACK_DEPTH_BYTES);
     }
@@ -6451,6 +6490,7 @@ fn run_builtin_with_progress(
     // Whether a run recorded its comparisons since the dictionary took in what
     // the harness logs of them.
     let mut learn_tokens = false;
+    let mut learn_at = 1;
     // #256: `BHF_LIVE_CORPUS_DIR` gets each input as the pool keeps it, so a
     // harness that watches the corpus over a campaign (the engine trade
     // study's coverage-over-time snapshots) sees it grow, also by those that
@@ -6564,29 +6604,11 @@ fn run_builtin_with_progress(
     // harness couldn't actually fuzz (a magic/format gate with no valid seed, or a
     // broken harness), reported as built-not-fuzzed rather than silent success.
     let mut rejected_count = 0_usize;
-    // Adaptive length control (libFuzzer `-len_control`): start as long as the
-    // longest seed, and double the length children may grow to toward
-    // `--max-len` after a plateau of executions with no new corpus signature.
-    // `len_control == 0` disables it.
-    let mut effective_max_len = if prepared.len_control == 0 {
-        prepared.max_len
-    } else {
-        initial_length(pool.iter().map(|entry| entry.bytes.len()), prepared.max_len)
-    };
-    // Adaptive ceiling: the effective length grows toward `current_ceiling`, which
-    // itself only rises past the default (4096) when the target is length-sensitive.
-    // Below AUTO_SOFT_CEILING the raise is free (covers most large-object formats);
-    // above it, the ceiling rises only while a prior rise produced new coverage, so a
-    // small-format target is never grown into huge inputs pointlessly. When
-    // `prepared.max_len == DEFAULT_MAX_LEN` (the `fuzz` default and every existing
-    // test) this never triggers — behavior is identical to before.
-    let mut current_ceiling = if prepared.len_control == 0 {
-        prepared.max_len
-    } else {
-        DEFAULT_MAX_LEN.min(prepared.max_len).max(effective_max_len)
-    };
-    let mut productive_since_ceiling_raise = false;
-    let mut execs_since_new_signature = 0_usize;
+    let mut input_length = InputLength::from_seeds(
+        pool.iter().map(|entry| entry.bytes.len()),
+        prepared.len_control,
+        prepared.max_len,
+    );
     let mut runtrace_cursor = if prepared.runtrace_oracles {
         RuntraceLogCursor::from_extra_env(&prepared.extra_env)
     } else {
@@ -7105,7 +7127,18 @@ fn run_builtin_with_progress(
         prepared.time,
         prepared.max_len,
     );
-    for iteration in 0..prepared.iterations {
+    // The inputs made ahead of the answers to those before them, where there is
+    // nothing to look at after each but what the driver sees itself.
+    let mut ahead = Ahead::for_run();
+    let mut persistent_runs = PersistentRuns::default();
+    let looks_at_each = differential.is_some()
+        || extension_stage.is_some()
+        || prepared.deadline.is_some()
+        || runtrace_cursor.reads_a_log();
+    let mut next_iteration = 0;
+    while next_iteration < prepared.iterations {
+        let iteration = next_iteration;
+        next_iteration += 1;
         if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || interrupt::requested()
         {
@@ -7137,8 +7170,10 @@ fn run_builtin_with_progress(
         let mut making = None;
         // The derivation tree of a grammar-made child (#329).
         let mut input_tree = None;
-        // `--frame`: whether the codec made this input, as a frame.
-        let mut codec_made = false;
+        // `--frame`: whether this input is a frame already.
+        let mut is_a_frame = false;
+        // It ran with others that were made ahead, and this is what became of it.
+        let mut has_run: Option<ForkOutcome> = None;
         // Once the seeds have run, an input that an earlier run saved.
         let mut saved_input = (iteration >= initial_seed_count)
             .then(|| earlier.next_due(iteration))
@@ -7178,138 +7213,193 @@ fn run_builtin_with_progress(
             is_seed = true;
             pool[iteration].bytes.clone()
         } else {
-            // #382: pick a base by what it found, how often it was picked and
-            // how long it takes.
-            let base_index = pool.pick(&mut rng);
-            let entry = &mut pool[base_index];
-            // #400 RedQueen: an entry whose comparisons were not recorded when
-            // it was kept (a seed, or one that ran in a process of its own) is
-            // run once more to record them, the first time it is picked.
-            let mut stopped = false;
-            if let (Some(ring), Some(fork), true) = (
-                cmp_reader.as_ref(),
-                fork_server.as_mut(),
-                matches!(entry.suggested, Suggested::Unknown) && !entry.bytes.is_empty(),
-            ) {
-                if let Some(cov) = cov_tracker.as_ref() {
-                    cov.begin_run();
-                }
-                ring.arm();
-                stopped = !matches!(fork.run_one(&entry.bytes), ForkOutcome::Ran(_));
-                ring.disarm();
-                entry.suggested = if stopped {
-                    Suggested::Tried
-                } else {
-                    suggestions.admit(ring.splices(&entry.bytes, rng.next_u64()))
-                };
-                learn_tokens = true;
-                if let Some(cov) = cov_tracker.as_mut() {
-                    if stopped {
-                        cov.discard_run();
+            // The children made ahead, and once those have run, the next ones.
+            // One round has the loop run at most one base, to record its
+            // comparisons.
+            let wanted = if !ahead.is_empty() {
+                0
+            } else if looks_at_each || !fork_server.as_ref().is_some_and(ForkServer::runs_ahead) {
+                1
+            } else {
+                ahead.wanted().min(prepared.iterations - iteration)
+            };
+            let mut ran_a_base = false;
+            while ahead.len() < wanted && !ahead.is_full() && !ran_a_base {
+                // #382: pick a base by what it found, how often it was picked and
+                // how long it takes.
+                let base_index = pool.pick(&mut rng);
+                let entry = &mut pool[base_index];
+                // #400 RedQueen: an entry whose comparisons were not recorded when
+                // it was kept (a seed, or one that ran in a process of its own) is
+                // run once more to record them, the first time it is picked.
+                let mut stopped = false;
+                if let (Some(ring), Some(fork), true) = (
+                    cmp_reader.as_ref(),
+                    fork_server.as_mut(),
+                    matches!(entry.suggested, Suggested::Unknown) && !entry.bytes.is_empty(),
+                ) {
+                    ran_a_base = true;
+                    persistent_runs.run_again += 1;
+                    if let Some(cov) = cov_tracker.as_ref() {
+                        cov.begin_run();
+                    }
+                    ring.arm();
+                    stopped = !matches!(fork.run_one(&entry.bytes), ForkOutcome::Ran(_));
+                    ring.disarm();
+                    entry.suggested = if stopped {
+                        Suggested::Tried
                     } else {
-                        cov.note_run();
+                        suggestions.admit(ring.splices(&entry.bytes, rng.next_u64()))
+                    };
+                    learn_tokens = true;
+                    if let Some(cov) = cov_tracker.as_mut() {
+                        if stopped {
+                            cov.discard_run();
+                        } else {
+                            cov.note_run();
+                        }
                     }
                 }
-            }
-            if let (Some(layout), None) = (arg_layout.as_ref(), &entry.typed_spans) {
-                let spans = typed_spans::arg_layout_typed_spans(layout, &entry.bytes);
-                entry.typed_spans = Some(spans);
-            }
-            // One child in four is an extension stage's, when the extension
-            // has one (#314, #373).
-            let from_extension = match extension_stage.as_mut() {
-                Some(stage) if !stopped => stage.child(&entry.bytes, &mut rng),
-                _ => None,
-            };
-            if stopped {
-                // The entry ended the process it ran in before without harm:
-                // it runs again, as this iteration's input, and is reported if
-                // it does so in a new process.
-                fork_server = restart_fork_server(
-                    &prepared,
-                    fork_server.take(),
-                    pass_deadline,
-                    handshake_timeout,
-                    speaks_framed,
-                    followed,
-                );
-                parents = crate::fuzz_lineage::InputParents::Queued(base_index);
-                pool[base_index].bytes.clone()
-            } else if let Some(bytes) = from_extension {
-                parents = crate::fuzz_lineage::InputParents::Mutated {
+                if let (Some(layout), None) = (arg_layout.as_ref(), &entry.typed_spans) {
+                    let spans = typed_spans::arg_layout_typed_spans(layout, &entry.bytes);
+                    entry.typed_spans = Some(spans);
+                }
+                // One child in four is an extension stage's, when the extension
+                // has one (#314, #373).
+                let from_extension = match extension_stage.as_mut() {
+                    Some(stage) if !stopped => stage.child(&entry.bytes, &mut rng),
+                    _ => None,
+                };
+                let of_the_base = crate::fuzz_lineage::InputParents::Mutated {
                     base: base_index,
                     donor: None,
                 };
-                bytes
-            } else {
-                let materials = Materials {
-                    dictionary: &dictionary,
-                    // A harness that records its own comparisons does not need
-                    // an earlier run's.
-                    cmplog: cmplog_log.as_ref().filter(|_| cmp_reader.is_none()),
-                    grammar: grammar.as_ref(),
-                    sequence: sequence_geometry,
-                    structured: prepared.structured_inputs,
-                    grow_to: effective_max_len,
-                    max_len: prepared.max_len,
-                };
-                let framed_base = frame
-                    .as_ref()
-                    .map(|codec| (codec, pool[base_index].bytes.clone()));
-                let mut made = None;
-                let mut make = |rng: &mut MutationRng| {
-                    let child = children::make_child(
-                        &mut pool,
-                        base_index,
-                        &materials,
-                        &makings,
-                        &mut suggestions,
-                        rng,
+                let made = if stopped {
+                    // The entry ended the process it ran in before without harm:
+                    // it runs again, as an input of its own, and is reported if
+                    // it does so in a new process.
+                    fork_server = restart_fork_server(
+                        &prepared,
+                        fork_server.take(),
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
                     );
-                    made = Some((child.parents, child.tree, child.making));
-                    child.bytes
-                };
-                let bytes = match framed_base {
-                    None => make(&mut rng),
-                    Some((codec, base)) => {
-                        codec_made = true;
-                        let limit = effective_max_len.max(base.len());
-                        let (bytes, field_edit) = frame_child(codec, &base, limit, &mut rng, make);
-                        if field_edit {
-                            made = None;
+                    Made {
+                        bytes: pool[base_index].bytes.clone(),
+                        parents: crate::fuzz_lineage::InputParents::Queued(base_index),
+                        tree: None,
+                        making: None,
+                    }
+                } else if let Some(bytes) = from_extension {
+                    Made {
+                        // An extension knows nothing of `--frame`.
+                        bytes: frame
+                            .as_ref()
+                            .map_or_else(|| bytes.clone(), |codec| codec.repair(&bytes)),
+                        parents: of_the_base,
+                        tree: None,
+                        making: None,
+                    }
+                } else {
+                    let materials = Materials {
+                        dictionary: &dictionary,
+                        // A harness that records its own comparisons does not need
+                        // an earlier run's.
+                        cmplog: cmplog_log.as_ref().filter(|_| cmp_reader.is_none()),
+                        grammar: grammar.as_ref(),
+                        sequence: sequence_geometry,
+                        structured: prepared.structured_inputs,
+                        grow_to: input_length.now(),
+                        max_len: prepared.max_len,
+                    };
+                    let framed_base = frame
+                        .as_ref()
+                        .map(|codec| (codec, pool[base_index].bytes.clone()));
+                    let mut from_pool = None;
+                    let mut make = |rng: &mut MutationRng| {
+                        let child = children::make_child(
+                            &mut pool,
+                            base_index,
+                            &materials,
+                            &makings,
+                            &mut suggestions,
+                            rng,
+                        );
+                        from_pool = Some((child.parents, child.tree, child.making));
+                        child.bytes
+                    };
+                    let bytes = match framed_base {
+                        None => make(&mut rng),
+                        Some((codec, base)) => {
+                            let limit = input_length.now().max(base.len());
+                            let (bytes, field_edit) =
+                                frame_child(codec, &base, limit, &mut rng, make);
+                            if field_edit {
+                                from_pool = None;
+                            }
+                            bytes
                         }
-                        bytes
+                    };
+                    let (parents, tree, making) = match from_pool {
+                        Some((parents, tree, making)) => (parents, tree, making),
+                        None => (of_the_base, None, children::Making::Edit),
+                    };
+                    Made {
+                        bytes,
+                        parents,
+                        tree,
+                        making: Some(making),
                     }
                 };
-                (parents, input_tree, making) = match made {
-                    Some((parents, tree, making)) => (parents, tree, Some(making)),
-                    None => (
-                        crate::fuzz_lineage::InputParents::Mutated {
-                            base: base_index,
-                            donor: None,
-                        },
-                        None,
-                        Some(children::Making::Edit),
-                    ),
-                };
-                bytes
+                ahead.push(made);
             }
+            // Making them can take an execution or a harness start. Do not start
+            // another one after that has consumed the pass budget.
+            let over = pass_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let round = match (cov_tracker.as_ref(), fork_server.as_mut()) {
+                (Some(cov), Some(server)) if !over && !looks_at_each => {
+                    ahead.run(cov, server, prepared.iterations - iteration)
+                }
+                _ => None,
+            };
+            if let Some((quiet, outcome)) = round {
+                executions += quiet.len();
+                next_iteration += quiet.len();
+                persistent_runs.run_ahead += quiet.len() + 1;
+                ahead::showed_nothing(&quiet, &mut input_length, &mut makings);
+                if let (Some(geometry), Some(lanes)) =
+                    (sequence_geometry, portfolio_feedback.as_mut())
+                {
+                    for lane in quiet
+                        .iter()
+                        .filter_map(|made| geometry.portfolio_lane(&made.bytes))
+                    {
+                        lanes[lane].ran(CoverageNovelty::default(), 1);
+                    }
+                }
+                has_run = Some(outcome);
+            }
+            let Some(made) = ahead.next() else {
+                break;
+            };
+            is_a_frame = frame.is_some();
+            (parents, input_tree, making) = (made.parents, made.tree, made.making);
+            made.bytes
         };
-        // `--frame`: an input from another worker or an extension stage is
-        // repaired too. A frame comes back unchanged, so the child the codec
-        // has just made is not decoded, encoded and summed a second time.
+        // `--frame`: an input from another worker is repaired too. A frame comes
+        // back unchanged, so the child the codec has just made is not decoded,
+        // encoded and summed a second time.
         let input = match frame.as_ref() {
-            Some(codec) if !codec_made => codec.repair(&input),
+            Some(codec) if !is_a_frame => codec.repair(&input),
             Some(codec) => {
-                debug_assert_eq!(codec.repair(&input), input, "the codec's child is a frame");
+                debug_assert_eq!(codec.repair(&input), input, "a child is a frame");
                 input
             }
             None => input,
         };
-        // Making the input can take an execution (of its base, to record its
-        // comparisons) or a harness start. Do not start another one after that
-        // has consumed the pass budget.
-        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if has_run.is_none() && pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
         let portfolio_lane = sequence_geometry.and_then(|geometry| geometry.portfolio_lane(&input));
@@ -7350,7 +7440,7 @@ fn run_builtin_with_progress(
         // depth (#220) are read after each execution as that execution's own:
         // the harness only ever raises them, so they are cleared here, after
         // whatever ran since the last input.
-        if let Some(cov) = cov_tracker.as_ref() {
+        if let Some(cov) = cov_tracker.as_ref().filter(|_| has_run.is_none()) {
             cov.begin_run();
         }
         // The empty input's one run is reused: it ran nothing now.
@@ -7368,13 +7458,15 @@ fn run_builtin_with_progress(
         }
         // How long the target took over it. Not known for an input that ran in
         // a process started for it where the others do not: most of that is the
-        // start of the process.
+        // start of the process. Nor for one that ran with others: its re-runs
+        // tell.
         let mut time = None;
+        let ran_with_others = has_run.is_some();
         let began = Instant::now();
         let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
-            match server.run_one(&input) {
+            match has_run.unwrap_or_else(|| server.run_one(&input)) {
                 ForkOutcome::Ran(run) => {
-                    time = Some(began.elapsed());
+                    time = (!ran_with_others).then(|| began.elapsed());
                     from_fork_server = true;
                     *run
                 }
@@ -7538,6 +7630,12 @@ fn run_builtin_with_progress(
             Some(cov) => cov.credit_run(),
             None => CoverageNovelty::default(),
         };
+        ahead.ran(
+            !stopped
+                && cov_tracker
+                    .as_ref()
+                    .is_some_and(CoverageTracker::nothing_written),
+        );
         // The edges it hit, to hold its re-runs to.
         let mut edges_hit = cov_tracker
             .as_mut()
@@ -7579,8 +7677,10 @@ fn run_builtin_with_progress(
         // comparisons, and as the run goes on for a harness that logs them in
         // every run.
         if let Some(log) = vp_log.as_mut() {
-            let due = executions.is_multiple_of(LEARN_EVERY)
-                || (executions < LEARN_EVERY && executions.is_power_of_two());
+            let due = executions >= learn_at;
+            if due {
+                learn_at = learn_after(executions);
+            }
             if due || std::mem::take(&mut learn_tokens) {
                 let mut tokens = log.new_tokens();
                 tokens.retain(|token| known_tokens.insert(token.clone()));
@@ -7641,52 +7741,12 @@ fn run_builtin_with_progress(
                 .as_mut()
                 .and_then(|stats| stats.get_mut(lane))
         }) {
-            lane.executions = lane.executions.saturating_add(1);
-            lane.new_edges = lane.new_edges.saturating_add(input_novelty.new_edges);
-            lane.new_buckets = lane.new_buckets.saturating_add(input_novelty.new_buckets);
-            lane.comparison_advances = lane
-                .comparison_advances
-                .saturating_add(input_novelty.comparison_advances);
-            lane.scheduling_energy_awarded = lane
-                .scheduling_energy_awarded
-                .saturating_add(u64::from(input_energy));
+            lane.ran(input_novelty, input_energy);
         }
 
-        // New coverage found while fuzzing in the EXTENDED zone (past the default cap)
-        // proves this target is length-sensitive, so the last ceiling raise paid off.
         // What a saved input shows says nothing about the inputs this run makes.
-        let of_this_run = saved_input.is_none();
-        if of_this_run && made_progress && effective_max_len > DEFAULT_MAX_LEN {
-            productive_since_ceiling_raise = true;
-        }
-        // Length control: progress (a new signature or new edge coverage) resets the
-        // plateau; otherwise, after `len_control` flat executions, double the effective
-        // length toward the current ceiling.
-        if of_this_run {
-            (effective_max_len, execs_since_new_signature) = len_control_step(
-                effective_max_len,
-                current_ceiling,
-                prepared.len_control,
-                execs_since_new_signature,
-                made_progress,
-            );
-        }
-        // Adaptive ceiling: stuck at the current ceiling with room below the hard cap.
-        // Raise it when still in the free zone (below AUTO_SOFT_CEILING) or when the
-        // last raise produced new coverage; otherwise stay capped — the target does not
-        // benefit from longer inputs.
-        if of_this_run
-            && prepared.len_control != 0
-            && effective_max_len >= current_ceiling
-            && current_ceiling < prepared.max_len
-            && execs_since_new_signature >= prepared.len_control
-            && (current_ceiling < AUTO_SOFT_CEILING.min(prepared.max_len)
-                || productive_since_ceiling_raise)
-        {
-            current_ceiling = current_ceiling.saturating_mul(2).min(prepared.max_len);
-            effective_max_len = current_ceiling;
-            productive_since_ceiling_raise = false;
-            execs_since_new_signature = 0; // fresh plateau window at the larger length
+        if saved_input.is_none() {
+            input_length.ran(made_progress);
         }
 
         let findings_before = finding_ids.len();
@@ -7898,6 +7958,7 @@ fn run_builtin_with_progress(
         ) {
             if heap_watch.worth_another_run(executions, || cov.path_of_run()) {
                 cov.begin_run();
+                persistent_runs.run_again += 1;
                 let again = fork.run_one(&input);
                 // What it reached now and not before is no news of an input.
                 cov.discard_run();
@@ -8008,13 +8069,16 @@ fn run_builtin_with_progress(
                     );
                 }
             }
+            let entries = pool.len();
             if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
+                if index < entries {
+                    ahead.replaced(index);
+                }
                 lineage.retain(index, &pool[index].bytes, parents);
                 if let Some(saved) = &saved_input {
                     earlier.kept(saved);
                     // This run's inputs may be as long as the earlier one's.
-                    effective_max_len = effective_max_len.max(pool[index].bytes.len());
-                    current_ceiling = current_ceiling.max(effective_max_len);
+                    input_length.at_least(pool[index].bytes.len());
                 }
             }
         }
@@ -8351,7 +8415,10 @@ fn run_builtin_with_progress(
         rng_seed: Some(prepared.rng_seed),
         execution: builtin_execution_summary(
             protocol,
-            forkserver_started.then(|| prepared.process_ends.so_far()),
+            forkserver_started.then(|| {
+                persistent_runs.run_again += calibration.reruns();
+                (persistent_runs, prepared.process_ends.so_far())
+            }),
         ),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
@@ -8425,6 +8492,11 @@ impl RuntraceLogCursor {
             offset,
             delta_limit: max_event_delta_bytes(),
         }
+    }
+
+    /// Whether there is a log, and what an input left in it is asked after each.
+    fn reads_a_log(&self) -> bool {
+        self.log.is_some()
     }
 
     fn read_new_events(&mut self) -> Vec<crate::auto::runtrace::RuntraceEvent> {
@@ -10822,11 +10894,12 @@ fn load_cmplog_for_run(
     }
 }
 
-/// `process_ends` is `None` for a run without a persistent process.
+/// `persistent` is `None` for a run without a persistent process.
 fn builtin_execution_summary(
     protocol: HarnessProtocol,
-    process_ends: Option<fork_server::ProcessEnds>,
+    persistent: Option<(PersistentRuns, fork_server::ProcessEnds)>,
 ) -> ExecutionRunSummary {
+    let (persistent_runs, process_ends) = persistent.unzip();
     let harness_protocol = match protocol {
         HarnessProtocol::BhfFramed => "bhf_framed",
         HarnessProtocol::LibFuzzerSingleInput => "libfuzzer_single_input",
@@ -10837,6 +10910,7 @@ fn builtin_execution_summary(
         forkserver: process_ends.is_some(),
         persistent: process_ends.is_some(),
         persistent_iterations: None,
+        persistent_runs,
         process_ends,
     }
 }
@@ -10847,6 +10921,7 @@ fn afl_execution_summary() -> ExecutionRunSummary {
         forkserver: true,
         persistent: true,
         persistent_iterations: Some(10_000),
+        persistent_runs: None,
         process_ends: None,
     }
 }
@@ -11688,6 +11763,21 @@ struct PortfolioLaneFeedback {
     new_buckets: usize,
     comparison_advances: usize,
     scheduling_energy_awarded: u64,
+}
+
+impl PortfolioLaneFeedback {
+    /// An input of the lane ran, showed this, and is worth that much energy.
+    fn ran(&mut self, novelty: CoverageNovelty, energy: u32) {
+        self.executions = self.executions.saturating_add(1);
+        self.new_edges = self.new_edges.saturating_add(novelty.new_edges);
+        self.new_buckets = self.new_buckets.saturating_add(novelty.new_buckets);
+        self.comparison_advances = self
+            .comparison_advances
+            .saturating_add(novelty.comparison_advances);
+        self.scheduling_energy_awarded = self
+            .scheduling_energy_awarded
+            .saturating_add(u64::from(energy));
+    }
 }
 
 pub(crate) fn expand_sequence_portfolio_seeds(harness_dir: &Path, seeds: &mut Vec<Vec<u8>>) {
@@ -14804,20 +14894,38 @@ impl StartedHarness {
     }
 
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
-        // Write the framed input, then await the harness's sync byte (sent from
-        // its next Load_From_Stdin once it has flushed this input's events). A
-        // broken pipe / EOF means the process died, and the input is run on its
-        // own via the per-spawn path; a timeout means this input hung the
-        // persistent process.
         let framed = if self.text_frames {
             write_hex_frame(&mut self.stdin, &mut self.frame, input)
         } else {
             write_input_frame(&mut self.stdin, &mut self.frame, input)
         };
+        self.outcome_of_frame(framed, Duration::ZERO)
+    }
+
+    /// Whether what a harness does with one input is known once it has run
+    /// others after it: not how much memory it took, which is looked at when the
+    /// answer is there.
+    fn runs_ahead(&self) -> bool {
+        self.resident.is_none() && !self.text_frames
+    }
+
+    /// Have it run the inputs left for it in a file ([`ahead`]).
+    fn run_ahead(&mut self) -> ForkOutcome {
+        let framed = self.stdin.write_all(&ahead::FRAME.to_le_bytes());
+        // It begins none after that time, so the last has had its own by then.
+        self.outcome_of_frame(framed, ahead::TIME + ahead::TIME_STEP)
+    }
+
+    /// The frame was written, or not: await the harness's sync byte (sent from
+    /// its next Load_From_Stdin once it has flushed this input's events), for
+    /// `longer` than an input's time. A broken pipe / EOF means the process died,
+    /// and the input is run on its own via the per-spawn path; a timeout means
+    /// this input hung the persistent process.
+    fn outcome_of_frame(&mut self, framed: std::io::Result<()>, longer: Duration) -> ForkOutcome {
         if framed.and_then(|()| self.stdin.flush()).is_err() {
             return ForkOutcome::Died;
         }
-        let ran = match self.await_sync_within_rss_limit() {
+        let ran = match self.await_sync_within_rss_limit(longer) {
             Ok(byte) => byte,
             Err(NoSyncByte::Closed) => return ForkOutcome::Died,
             Err(NoSyncByte::TimedOut) => {
@@ -14849,12 +14957,12 @@ impl StartedHarness {
         }
     }
 
-    /// Wait for the harness's sync byte. With no RSS limit this is a single
-    /// bounded wait; with a limit it waits in short slices, giving up
-    /// (`TimedOut`) if the child's RSS breaches the ceiling or the whole-input
-    /// timeout elapses, so the caller can isolate it.
-    fn await_sync_within_rss_limit(&mut self) -> Result<u8, NoSyncByte> {
-        let run_timeout = self.first_input_timeout.take().unwrap_or(self.run_timeout);
+    /// Wait for the harness's sync byte, for `longer` than an input has. With no
+    /// RSS limit this is a single bounded wait; with a limit it waits in short
+    /// slices, giving up (`TimedOut`) if the child's RSS breaches the ceiling or
+    /// the whole-input timeout elapses, so the caller can isolate it.
+    fn await_sync_within_rss_limit(&mut self, longer: Duration) -> Result<u8, NoSyncByte> {
+        let run_timeout = self.first_input_timeout.take().unwrap_or(self.run_timeout) + longer;
         if self.rss_limit_mb == 0 {
             return read_sync_byte(&mut self.stdout, run_timeout);
         }

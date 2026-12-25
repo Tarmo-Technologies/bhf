@@ -406,6 +406,7 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
             forkserver: false,
             persistent: true,
             persistent_iterations: None,
+            persistent_runs: None,
             process_ends: None,
         },
         cmplog: cmplog_summary,

@@ -92,6 +92,7 @@ pub(super) fn run(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String> {
             forkserver: false,
             persistent: false,
             persistent_iterations: None,
+            persistent_runs: None,
             process_ends: None,
         },
         cmplog: cmplog_summary,

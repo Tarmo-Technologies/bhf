@@ -202,6 +202,13 @@ pub(super) struct PersistentLimits {
     pub(super) renews: bool,
 }
 
+/// What a persistent process is sent to run.
+enum Frame<'a> {
+    Input(&'a [u8]),
+    /// The inputs left for it in a file.
+    Ahead,
+}
+
 /// What became of an input a persistent process was fed.
 pub(super) enum Fed {
     Ran {
@@ -273,15 +280,29 @@ impl Persistent {
 
     /// Run `input` in the process, or in a new one if there is none.
     pub(super) fn feed(&mut self, input: &[u8]) -> Fed {
-        let had = self.process.replace(HasRun::Something);
-        let limit = match had {
+        let limit = match self.process {
             Some(HasRun::Something) => self.limits.each,
             _ => self.limits.first,
         };
+        self.send(Frame::Input(input), limit, 1)
+    }
+
+    /// The same for the inputs left for it in a file ([`super::ahead`]), `count`
+    /// at most.
+    pub(super) fn feed_ahead(&mut self, count: usize) -> Fed {
+        // The process that forked it holds each of them to its limit.
+        let limit =
+            self.limits.first + self.limits.each + super::ahead::TIME + super::ahead::TIME_STEP;
+        self.send(Frame::Ahead, limit, count)
+    }
+
+    /// Send it a frame, that is answered within `limit`, to run `count` inputs.
+    fn send(&mut self, frame: Frame<'_>, limit: Duration, count: usize) -> Fed {
+        let had = self.process.replace(HasRun::Something);
         let new = had.is_none().then_some(&self.limits);
-        let fed = self.zygote.feed(new, input, limit);
+        let fed = self.zygote.feed(new, frame, limit);
         match fed {
-            Fed::Ran { .. } => self.runs += 1,
+            Fed::Ran { .. } => self.runs += count as u64,
             Fed::Gone => {
                 self.process = None;
                 self.standing.ended(self.runs);
@@ -410,7 +431,12 @@ impl Zygote {
         match self.0 {}
     }
 
-    fn feed(&mut self, _new: Option<&PersistentLimits>, _input: &[u8], _limit: Duration) -> Fed {
+    fn feed(
+        &mut self,
+        _new: Option<&PersistentLimits>,
+        _frame: Frame<'_>,
+        _limit: Duration,
+    ) -> Fed {
         match self.0 {}
     }
 
@@ -429,10 +455,10 @@ use linux::Zygote;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::{
-        apply_runaway_rlimits, fork_server::RAN_AND_KEPT, kill_process_group,
+        ahead, apply_runaway_rlimits, fork_server::RAN_AND_KEPT, kill_process_group,
         max_captured_stderr_bytes, sandbox_loader_env, BoundedText, SCRATCH_TEMP_VARS,
     };
-    use super::{Answer, Fed, ForkedRun, PersistentLimits, Place, Start};
+    use super::{Answer, Fed, ForkedRun, Frame, PersistentLimits, Place, Start};
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -700,17 +726,21 @@ mod linux {
             self.write_request()
         }
 
-        /// Run `input`, which may take `limit`, in that process, or in one to fork
-        /// first, with the limits `new`.
+        /// Run what is in `frame`, which may take `limit`, in that process, or in
+        /// one to fork first, with the limits `new`.
         pub(super) fn feed(
             &mut self,
             new: Option<&PersistentLimits>,
-            input: &[u8],
+            frame: Frame<'_>,
             limit: Duration,
         ) -> Fed {
             self.running = true;
-            let Ok(size) = u32::try_from(input.len()) else {
-                return Fed::Gone;
+            let (size, input) = match frame {
+                Frame::Ahead => (ahead::FRAME, &[][..]),
+                Frame::Input(input) => match u32::try_from(input.len()) {
+                    Ok(size) if size < ahead::FRAME => (size, input),
+                    _ => return Fed::Gone,
+                },
             };
             self.request.clear();
             if let Some(limits) = new {

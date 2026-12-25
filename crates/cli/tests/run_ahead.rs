@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The builtin loop makes several inputs ahead of the answers to those before
+//! them, and the harness runs them one after another until one shows something.
+//! What a pass keeps, reports and counts is of the input that did it, wherever
+//! in such a round that one was.
+#![cfg(target_os = "linux")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+mod support;
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+use test_support::TestDir;
+
+fn clang_runs() -> bool {
+    let present = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    support::require_tool(present, "clang")
+}
+
+/// A target that has a function of its own for each digit an input begins with,
+/// and notes for every input of the loop how many were made with it: `run` is what
+/// it does beside that, for an input that is not empty.
+fn build_into(dir: &Path, rounds: &Path, run: &str) {
+    // A `switch` that only adds would be one table and no branch.
+    let functions: String = (0..10)
+        .map(|digit| {
+            format!(
+                "__attribute__((noinline)) static void on_{digit}(void) {{ sink += {digit} + 1; }}\n"
+            )
+        })
+        .collect();
+    let digits: String = (0..10)
+        .map(|digit| format!("case '{digit}': on_{digit}(); break;\n"))
+        .collect();
+    let source = format!(
+        "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+         #include <string.h>\n#include <unistd.h>\n\
+         static volatile int sink;\n{functions}\
+         __attribute__((no_sanitize(\"coverage\"))) static void note_round(void) {{\n\
+             static int log = -1, seen = -1;\n\
+             uint32_t made = 0;\n\
+             const char *file = getenv(\"BHF_COV_SEEN_SHM\");\n\
+             if (!getenv(\"BHF_FRAMED\") || !file) return;\n\
+             if (log < 0) log = open(\"{rounds}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
+             if (seen < 0) seen = open(file, O_RDONLY);\n\
+             if (pread(seen, &made, 4, 20) == 4 && made > 1 && write(log, \"r\", 1) < 0) _exit(9);\n\
+         }}\n\
+         __attribute__((noinline)) static int past_the_end(const uint8_t *data, size_t size) {{\n\
+             volatile uint8_t *copy = malloc(size);\n\
+             int past = copy[size + 1];\n\
+             free((void *)copy);\n\
+             return past + data[0];\n\
+         }}\n\
+         __attribute__((noinline)) static int spin(void) {{ volatile int on = 1; while (on) {{}} return on; }}\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             (void)past_the_end; (void)spin;\n\
+             note_round();\n\
+             if (size == 0) return 0;\n\
+             switch (data[0]) {{\n{digits}default: break;\n}}\n\
+             {run}\n\
+             return sink;\n\
+         }}\n",
+        rounds = rounds.display()
+    );
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("target.c"), source).unwrap();
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
+    let compiled = |args: &[&str]| {
+        let built = Command::new("clang")
+            .current_dir(dir)
+            .args(["-O1", "-g"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{stderr}");
+    };
+    compiled(&["-c", "-o", "driver.o", driver.to_str().unwrap()]);
+    compiled(&[
+        "-fsanitize=address",
+        "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+        "-o",
+        "main",
+        "target.c",
+        "driver.o",
+        "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose",
+    ]);
+}
+
+struct Pass {
+    root: TestDir,
+    summary: serde_json::Value,
+    /// How many runs were of a round of more than one, as the target saw it.
+    in_rounds: usize,
+}
+
+impl Pass {
+    fn number(&self, field: &str) -> u64 {
+        let mut value = &self.summary;
+        for part in field.split('.') {
+            value = &value[part];
+        }
+        value
+            .as_u64()
+            .unwrap_or_else(|| panic!("no {field}: {:#}", self.summary))
+    }
+
+    /// The saved queue, by name.
+    fn queue(&self) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(self.root.join("work/corpus/H-LOOP/queue"))
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    /// The rule of each finding, with the first byte of its input.
+    fn found(&self) -> BTreeSet<(String, char)> {
+        let Ok(entries) = fs::read_dir(self.root.join("work/results/findings")) else {
+            return BTreeSet::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let finding = fs::read(entry.path().join("finding.json")).ok()?;
+                let finding: serde_json::Value = serde_json::from_slice(&finding).unwrap();
+                let input = fs::read(entry.path().join("input.bin"))
+                    .or_else(|_| fs::read(entry.path().join("testcase.bin")))
+                    .unwrap_or_else(|_| panic!("no input in {}", entry.path().display()));
+                let rule = finding["rule_id"].as_str().unwrap().to_owned();
+                Some((rule, char::from(input[0])))
+            })
+            .collect()
+    }
+}
+
+/// How a pass runs its inputs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Inputs {
+    /// In rounds, in a fork of a harness that ran none.
+    InForks,
+    /// In rounds, in a harness started for the loop, as on Windows.
+    InOneStarted,
+    /// One by one.
+    ByThemselves,
+}
+
+fn pass(name: &str, run: &str, inputs: Inputs, args: &[&str]) -> Pass {
+    let root = TestDir::new(&format!("run-ahead-{name}-{inputs:?}"));
+    let work = root.join("work");
+    let rounds = root.join("rounds.log");
+    build_into(&work.join("harnesses/H-LOOP"), &rounds, run);
+    let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
+        .arg("fuzz")
+        .arg(&work)
+        .args(["--harness", "H-LOOP", "--engine", "builtin"])
+        .args(["--rng-seed", "7", "--sandbox", "none", "--max-len", "16"])
+        .args(["--seed-input", "seed"])
+        .args(args)
+        .env(
+            "BHF_RUN_AHEAD",
+            if inputs == Inputs::ByThemselves {
+                "0"
+            } else {
+                "1"
+            },
+        )
+        .env(
+            "BHF_ZYGOTE",
+            if inputs == Inputs::InOneStarted {
+                "0"
+            } else {
+                "1"
+            },
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "{:?}\n{stderr}",
+        output.status
+    );
+    let summary = fs::read(work.join("fuzz_runs/H-LOOP-latest.json")).unwrap();
+    let in_rounds = fs::read(&rounds).map_or(0, |log| log.len());
+    let pass = Pass {
+        root,
+        summary: serde_json::from_slice(&summary).unwrap(),
+        in_rounds,
+    };
+    // The target cannot tell a run after a round from one in it.
+    let run_ahead = pass.number("execution.run_ahead") as usize;
+    assert!(run_ahead <= in_rounds, "{run_ahead} of {in_rounds}");
+    pass
+}
+
+/// What is kept is the input that showed something, not one that was made with
+/// it: the queue has one for each digit, and beside those only what differs in
+/// something else the target looks at.
+#[test]
+fn what_is_kept_is_what_showed_something() {
+    if !clang_runs() {
+        return;
+    }
+    for inputs in [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves] {
+        let pass = pass("kept", "", inputs, &["--iterations", "30000"]);
+        assert_eq!(pass.number("executions"), 30_000);
+        let one_by_one = inputs == Inputs::ByThemselves;
+        assert_eq!(pass.in_rounds < 20_000, one_by_one, "{}", pass.in_rounds);
+        // Each that is kept runs again, and that is no execution of the pass.
+        assert!(pass.number("execution.run_again") >= pass.queue().len() as u64 - 1);
+        let queue = pass.queue();
+        let first: BTreeSet<char> = queue.values().map(|input| char::from(input[0])).collect();
+        for digit in '0'..='9' {
+            assert!(first.contains(&digit), "{digit}: {queue:?}");
+        }
+        // The digits, and the seed or what is like it.
+        assert!(queue.len() <= 12, "{queue:?}");
+    }
+}
+
+/// An input is kept for how often it does something, too, and that is read after
+/// the round it was in.
+#[test]
+fn an_input_is_kept_for_how_often_it_does_something() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "for (size_t i = 1; i < size; i++) if (data[i] == 'x') on_9();";
+    let pass = pass("counts", run, Inputs::InForks, &["--iterations", "30000"]);
+    assert!(
+        pass.number("execution.run_ahead") > 15_000,
+        "{:#}",
+        pass.summary
+    );
+    let times: BTreeSet<usize> = pass
+        .queue()
+        .values()
+        .map(|input| input[1..].iter().filter(|byte| **byte == b'x').count())
+        .collect();
+    for (class, count) in [(1, 1..2), (2, 2..3), (3, 3..4), (4, 4..8), (8, 8..16)] {
+        assert!(
+            times.iter().any(|times| count.contains(times)),
+            "{class}: {times:?}"
+        );
+    }
+}
+
+/// An input that ends the process, or runs for too long, is found out whichever
+/// of its round it was, and the others of the round have run too.
+#[test]
+fn an_input_that_ends_the_process_is_found_out() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "if (data[0] == '3') return past_the_end(data, size);\n\
+               if (size > 1 && data[0] == '5' && data[1] == '5') spin();\n\
+               if (data[0] == '7') exit(0);";
+    let args = ["--iterations", "8000", "--timeout", "100ms"];
+    let ways = [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
+    for inputs in ways {
+        let pass = pass("ends", run, inputs, &args);
+        assert_eq!(pass.number("executions"), 8_000);
+        // A harness that is started for the loop is gone, however it ended.
+        let ends: &[&str] = match inputs {
+            Inputs::InOneStarted => &["died", "timed_out"],
+            _ => &["crashed", "exited", "timed_out"],
+        };
+        for how in ends {
+            let ends = pass.number(&format!("execution.process_ends.{how}"));
+            assert!(ends > 0, "{how}: {:#}", pass.summary);
+        }
+        let first: BTreeSet<char> = pass
+            .queue()
+            .values()
+            .map(|input| char::from(input[0]))
+            .collect();
+        assert!(!first.contains(&'3'), "a crash is no queue entry");
+        for digit in "012468".chars() {
+            assert!(first.contains(&digit), "{digit}: {first:?}");
+        }
+        let one_by_one = inputs == Inputs::ByThemselves;
+        assert_eq!(pass.in_rounds < 1_000, one_by_one, "{}", pass.in_rounds);
+        let found = pass.found();
+        let of: BTreeSet<char> = found.iter().map(|(_, input)| *input).collect();
+        assert_eq!(of, BTreeSet::from(['3', '5']), "{inputs:?}: {found:?}");
+    }
+}
+
+/// An input that takes more memory than it may is the one that is reported. The
+/// process that forked another watches it as it runs; what a harness that was
+/// started has taken is looked at after each input, so that one gets no rounds.
+#[test]
+fn an_input_that_takes_too_much_memory_is_found_out() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "static char *kept;\n\
+               if (data[0] == '4') {\n\
+                   kept = malloc(300 << 20);\n\
+                   memset(kept, 1, 300 << 20);\n\
+                   sink += kept[size];\n\
+               }";
+    let args = ["--iterations", "600", "--rss-limit-mb", "200"];
+    for inputs in [Inputs::InForks, Inputs::InOneStarted] {
+        let pass = pass("memory", run, inputs, &args);
+        assert_eq!(pass.number("executions"), 600);
+        let started = inputs == Inputs::InOneStarted;
+        assert_eq!(pass.in_rounds == 0, started, "{}", pass.in_rounds);
+        let found = pass.found();
+        assert_eq!(
+            found,
+            BTreeSet::from([("BHF-209".to_owned(), '4')]),
+            "{inputs:?}"
+        );
+    }
+}
+
+/// A pass of so many executions is the same each time for the same `--rng-seed`,
+/// though the harness answers sooner when the inputs of a round take long, and so
+/// never at the same place.
+#[test]
+fn a_pass_does_not_depend_on_how_long_its_rounds_take() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "if (size > 6 && data[6] % 8 == 1) usleep(1500);\n\
+               for (size_t i = 0; i + 1 < size; i++)\n\
+                   if (data[i] == 'a' + (int)i && data[i + 1] == 'b' + (int)i) sink++;";
+    let slow = pass("same", run, Inputs::InForks, &["--iterations", "6000"]);
+    let again = pass(
+        "same-again",
+        run,
+        Inputs::InForks,
+        &["--iterations", "6000"],
+    );
+    assert!(slow.in_rounds > 3_000, "{}", slow.in_rounds);
+    assert_eq!(slow.queue(), again.queue());
+    assert_eq!(slow.number("corpus_new"), again.number("corpus_new"));
+}
