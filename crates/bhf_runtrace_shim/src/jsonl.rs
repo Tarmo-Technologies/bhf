@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::event_key::{EventKey, SinkClass};
 use crate::execution_log::{self, Wanted};
-use crate::seen;
+use crate::{log_size, seen};
 
 /// Sentinel: fd not yet opened. -2 instead of -1 because some
 /// system calls genuinely return -1 as a valid (just-failed) fd.
@@ -59,6 +59,46 @@ pub fn log_len() -> Option<u64> {
     Some(unsafe { stat.assume_init() }.st_size as u64)
 }
 
+/// What the line of a comparison begins with, whoever wrote it. bhf looks for
+/// the same bytes to leave these lines out.
+const COMPARISON: &[u8] = b"{\"e\":\"cmplog\"";
+
+/// Read the log from the offset `at` on: where it ends, and how many bytes of
+/// events are in that part. `None` for a log that can only be written.
+pub fn events_behind(at: u64) -> Option<(u64, u64)> {
+    count_events(ensure_fd(), at)
+}
+
+fn count_events(fd: i32, mut at: u64) -> Option<(u64, u64)> {
+    // Small, for this may be a hook in a thread with little stack.
+    let mut buf = [0u8; 2048];
+    let mut events = 0;
+    loop {
+        // SAFETY: the kernel writes at most the buffer's length into it. A
+        // raw call, so that ThreadSanitizer does not take it for something
+        // that orders the target's threads.
+        let read = unsafe { libc::syscall(libc::SYS_pread64, fd, buf.as_mut_ptr(), buf.len(), at) };
+        let read = &buf[..usize::try_from(read).ok()?];
+        if read.is_empty() {
+            return Some((at, events));
+        }
+        let mut line_start = 0;
+        for newline in memchr::memchr_iter(b'\n', read) {
+            let line = &read[line_start..=newline];
+            line_start += line.len();
+            if !line.starts_with(COMPARISON) {
+                events += line.len() as u64;
+            }
+        }
+        if line_start == 0 {
+            // A part of a long line, which is no comparison.
+            line_start = read.len();
+            events += line_start as u64;
+        }
+        at += line_start as u64;
+    }
+}
+
 /// The event of the line the shim starts its writes to a runtrace log with.
 pub const SHIM_LOADED_EVENT: &str = "shim_loaded";
 
@@ -86,6 +126,9 @@ extern "C" fn open_log_at_load() {
     // `open` hook) is not itself recorded.
     if let Some(_guard) = crate::reentrancy::HookGuard::acquire() {
         ensure_fd();
+        // What the driver of the process before added is read here, and not
+        // inside the first execution with an event, which may come late.
+        log_size::look();
     }
 }
 
@@ -654,6 +697,41 @@ mod tests {
         assert!(!basename_is_symbolizer(b"my_target_fuzzer"));
         assert!(!basename_is_symbolizer(b"parse"));
         assert!(!basename_is_symbolizer(b""));
+    }
+
+    /// Lines of all lengths around that of the buffer, so that each part of a
+    /// comparison and of an event is once at its end.
+    #[test]
+    fn events_are_counted_without_the_comparisons_between_them() {
+        use std::os::fd::AsRawFd;
+        let comparison = |n: usize| {
+            format!(
+                "{{\"e\":\"cmplog\",\"a\":\"{}\",\"b\":\"\"}}\n",
+                "0".repeat(n % 97)
+            )
+        };
+        let event = |n: usize| {
+            format!(
+                "{{\"e\":\"open\",\"p\":\"{}{{}}\"}}\n",
+                "x".repeat(n * 7 % 4000)
+            )
+        };
+        let (mut log, mut parts) = (String::new(), vec![(0, 0)]);
+        let mut events = 0;
+        for n in 0..3_000 {
+            let line = if n % 5 == 0 { event(n) } else { comparison(n) };
+            events += if n % 5 == 0 { line.len() } else { 0 };
+            log.push_str(&line);
+            parts.push((log.len(), events));
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, log.as_bytes()).unwrap();
+        for (from, before) in parts.into_iter().step_by(101) {
+            let counted = count_events(file.as_raw_fd(), from as u64);
+            let expected = (log.len() as u64, (events - before) as u64);
+            assert_eq!(counted, Some(expected), "from {from}");
+        }
+        assert_eq!(count_events(-1, 0), None);
     }
 
     /// Whether the shim would find a marker in a log holding `bytes`.

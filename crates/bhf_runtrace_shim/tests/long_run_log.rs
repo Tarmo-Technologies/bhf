@@ -13,8 +13,9 @@ use std::path::PathBuf;
 mod support;
 use support::Probe;
 
-/// The most of a log bhf is certain to read.
-const PARSED_BYTES: u64 = 16 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+/// The most events of a log bhf is certain to read.
+const PARSED_BYTES: u64 = 16 * MIB;
 
 /// Each execution opens a file, reads a setting eight times (some 2 KiB of
 /// events) and closes the file; the last one may open another file between.
@@ -29,6 +30,7 @@ const PROBE: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -83,6 +85,16 @@ static void delete(long n) {
     }
 }
 
+/* The same four sinks in every execution. */
+static void four(void) {
+    const char *path = "/bhf-probe/fixed";
+    input("an input");
+    unlink(path);
+    rmdir(path);
+    found += truncate(path, 1);
+    found += chmod(path, 0777);
+}
+
 /* A name from every input is one more variable that is read. */
 static void variables(long n) {
     char name[32];
@@ -123,6 +135,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(how, "taint")) taint();
     if (!strcmp(how, "delete")) delete(n);
+    if (!strcmp(how, "four")) for (long i = 0; i < n; i++) four();
     if (!strcmp(how, "variables")) variables(n);
     return 0;
 }
@@ -163,13 +176,33 @@ impl LongRun {
         self.run("loop", 6_000, None);
     }
 
+    /// Begin with a log of `bytes`, the marker and then `line` again and again,
+    /// which is a JSON object of one string.
+    fn fill_with(&self, line: &str, bytes: u64) {
+        let marker = "{\"e\":\"shim_loaded\"}\n";
+        let rest = bytes as usize - marker.len();
+        // The last one is longer, for all to be that many bytes.
+        let (lines, missing) = (rest / line.len(), rest % line.len());
+        let last = line.replacen(":\"", &format!(":\"{}", "x".repeat(missing)), 1);
+        let log = [marker, &line.repeat(lines - 1), &last].concat();
+        assert_eq!(log.len() as u64, bytes);
+        std::fs::write(&self.log, log).unwrap();
+        let _ = std::fs::remove_file(self.log.with_extension("jsonl.seen"));
+    }
+
     fn len(&self) -> u64 {
         std::fs::metadata(&self.log).unwrap().len()
     }
 
     /// Every line of the log, each of which must be one JSON object.
     fn events(&self) -> Vec<Value> {
+        self.events_behind(0)
+    }
+
+    /// Those from an offset on.
+    fn events_behind(&self, offset: u64) -> Vec<Value> {
         let text = std::fs::read_to_string(&self.log).unwrap();
+        let text = &text[offset as usize..];
         assert!(text.ends_with('\n'), "the log ends inside a line");
         text.lines()
             .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
@@ -376,6 +409,47 @@ fn a_path_is_tainted_where_it_is_deleted_though_not_where_it_is_opened() {
         events.map(|event| event["u"] == 1).collect()
     };
     assert_eq!(tainted("fs_destroy"), [true; 10]);
+}
+
+/// bhf's C and C++ driver writes its comparisons to the same file, a megabyte
+/// in every process. bhf does not count them when it reads the log.
+#[test]
+fn comparisons_of_the_driver_take_no_room_from_the_events() {
+    let Some(run) = LongRun::new() else { return };
+    let comparisons = 20 * MIB;
+    let comparison = "{\"e\":\"cmplog\",\"k\":\"memcmp\",\"a\":\"616263\",\"b\":\"\"}\n";
+    run.fill_with(comparison, comparisons);
+    let late = sink("behind-comparisons");
+    run.run("loop", 1, Some(&late));
+    let events = run.events_behind(comparisons);
+    assert!(has_path(&events, &late), "the late sink is not in the log");
+    // The events themselves stay within what bhf reads of them.
+    let last = sink("last");
+    run.run("loop", 20_000, Some(&last));
+    let bytes = run.len() - comparisons;
+    assert!(bytes <= PARSED_BYTES, "{bytes} bytes of events");
+    let events = run.events_behind(comparisons);
+    assert_whole(&events);
+    assert!(has_path(&events, &last), "the last sink is not in the log");
+}
+
+/// Wherever in an execution the log has no more room for whole ones, each of
+/// its events is logged in the end.
+#[test]
+fn an_event_that_no_longer_fits_an_execution_is_logged_by_itself() {
+    let Some(run) = LongRun::new() else { return };
+    for room in (0..400).step_by(20) {
+        let filled = 14 * MIB - room;
+        run.fill_with("{\"e\":\"getenv\",\"n\":\"FILLER\",\"r\":null}\n", filled);
+        run.run("four", 300, None);
+        let events = run.events_behind(filled);
+        for api in ["unlink", "rmdir", "truncate"] {
+            let logged = events.iter().any(|event| event["a"] == api);
+            assert!(logged, "no {api} in a log with room for {room} bytes");
+        }
+        let modes = events.iter().any(|event| kind(event) == "insecure_chmod");
+        assert!(modes, "no chmod in a log with room for {room} bytes");
+    }
 }
 
 /// Of the many variables a target reads only some are in the log, and a name

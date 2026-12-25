@@ -9,14 +9,14 @@
 //! missing reads as a descriptor leak, and it still takes what the target does
 //! for the first time after hours.
 //!
-//! So the log's size decides how an execution is logged, when its first event
-//! comes. A small log takes every event as it happens. In a larger one an
-//! execution is held in memory until one of its events is new to the log
-//! ([`crate::seen`]), and is then written, what is held and what still comes;
-//! one that ends before that leaves nothing. Some executions are written
-//! whatever they hold, fewer the larger the log is, for what no single event
-//! shows: a file left open, a path checked and then opened. In a large log only
-//! the new events themselves are written, each by itself.
+//! So the log's size ([`crate::log_size`]) decides how an execution is logged,
+//! when its first event comes. A small log takes every event as it happens. In
+//! a larger one an execution is held in memory until one of its events is new
+//! to the log ([`crate::seen`]), and is then written, what is held and what
+//! still comes; one that ends before that leaves nothing. Some executions are
+//! written whatever they hold, fewer the larger the log is, for what no single
+//! event shows: a file left open, a path checked and then opened. In a large
+//! log only the new events themselves are written, each by itself.
 //!
 //! Where the log holds a part of an execution, a [`CUT_LINE`] says that what
 //! follows in that execution is missing.
@@ -25,22 +25,20 @@
 //! ([`next_execution`]). Its end cannot be seen: nothing calls the shim then,
 //! and bhf has read the log by the time the next input comes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::event_key::EventKey;
-use crate::jsonl;
 use crate::own_lock::OwnLock;
-use crate::seen;
+use crate::{jsonl, log_size, seen};
 
 const MIB: u64 = 1024 * 1024;
 
 /// Up to this size the log takes every event.
-const EVERY_EVENT_BELOW: u64 = 8 * MIB;
+const EVERY_EVENT_BELOW: u64 = log_size::SMALL;
 /// Up to this one it takes whole executions.
 const EXECUTIONS_BELOW: u64 = 14 * MIB;
 /// And up to this one new events. bhf reads 16 MiB; the rest is for what
-/// processes add between two looks at the size, and for the driver, which
-/// writes its comparisons to the same file.
+/// processes add between two looks at the size.
 const EVENTS_BELOW: u64 = 15 * MIB;
 
 /// Of the executions that hold nothing new, one in this many is logged at
@@ -107,7 +105,7 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Undecided as u8);
 fn mode() -> Mode {
     match Mode::ALL[usize::from(MODE.load(Ordering::Acquire))] {
         Mode::Undecided => {
-            let mode = log_size().map_or(Mode::Nothing, |size| {
+            let mode = log_size::events().map_or(Mode::Nothing, |size| {
                 Mode::choose(size, || seen::table().map_or(0, seen::Seen::next_execution))
             });
             // Another thread's first event may have decided meanwhile.
@@ -139,7 +137,7 @@ pub fn next_execution() {
     // as the start-up.
     if !RUNS_INPUTS.load(Ordering::Relaxed) {
         RUNS_INPUTS.store(true, Ordering::Relaxed);
-        SIZE.store(UNKNOWN, Ordering::Relaxed);
+        log_size::forget();
     }
     set_mode(Mode::Undecided);
 }
@@ -168,7 +166,7 @@ pub fn wanted() -> Wanted {
 /// They belong to no execution, and there are too many of them for a log that
 /// has to choose.
 pub fn takes_comparisons() -> bool {
-    mode() == Mode::Every && log_size().is_some_and(|size| size < EVERY_EVENT_BELOW)
+    mode() == Mode::Every && log_size::is_small()
 }
 
 /// Log one event of the current execution: `line`, with its newline. An event
@@ -181,7 +179,9 @@ pub fn append(line: &[u8], key: Option<&EventKey>) {
             write_or_cut(line);
         }
         Mode::Held => hold(line, is_new(key)),
-        Mode::Single if is_new(key) => write_single(line),
+        Mode::Single if is_new(key) => {
+            write_single(line);
+        }
         Mode::Single | Mode::Undecided | Mode::Nothing => {}
     }
 }
@@ -197,7 +197,10 @@ fn hold(line: &[u8], new: bool) {
             Mode::Held => {}
             // Another thread's event was new, and what was held is written.
             Mode::Every | Mode::Whole => return write_or_cut(line),
-            Mode::Single if new => return write_single(line),
+            Mode::Single if new => {
+                write_single(line);
+                return;
+            }
             Mode::Single | Mode::Undecided | Mode::Nothing => return,
         }
         if !held.push(line) {
@@ -208,7 +211,7 @@ fn hold(line: &[u8], new: bool) {
             }
         } else if new {
             // Looked at again: other processes write the log too.
-            let size = look_at_size().unwrap_or(u64::MAX);
+            let size = log_size::look().unwrap_or(u64::MAX);
             if size.saturating_add(held.len as u64) <= EXECUTIONS_BELOW {
                 write(&held.bytes[..held.len]);
                 set_mode(Mode::Whole);
@@ -221,61 +224,33 @@ fn hold(line: &[u8], new: bool) {
     });
 }
 
-/// Write an event of an execution that is written as it happens; where the log
-/// has no room left for that, say that the rest is missing.
+/// Write an event of an execution that is written as it happens. Where the log
+/// has no room left for more of it, this is the last one.
 fn write_or_cut(line: &[u8]) {
-    if log_size().is_some_and(|size| size + line.len() as u64 <= EXECUTIONS_BELOW) {
+    if log_size::events().is_some_and(|size| size + line.len() as u64 <= EXECUTIONS_BELOW) {
         write(line);
-    } else {
+        return;
+    }
+    set_mode(Mode::Single);
+    if !write_single(line) {
         write(CUT_LINE);
-        set_mode(Mode::Single);
     }
 }
 
-/// Write an event without the ones around it.
-fn write_single(line: &[u8]) {
-    let mut both = [0u8; jsonl::EVENT_BUFFER_SIZE + CUT_LINE.len()];
-    let Some(space) = both.get_mut(..line.len() + CUT_LINE.len()) else {
-        return;
-    };
-    space[..line.len()].copy_from_slice(line);
-    space[line.len()..].copy_from_slice(CUT_LINE);
-    if look_at_size().is_some_and(|size| size + space.len() as u64 <= EVENTS_BELOW) {
-        write(space);
+/// Write an event without what comes after it; whether there was room.
+fn write_single(line: &[u8]) -> bool {
+    let len = (line.len() + CUT_LINE.len()) as u64;
+    let fits = log_size::look().is_some_and(|size| size + len <= EVENTS_BELOW);
+    if fits {
+        write(line);
+        write(CUT_LINE);
     }
+    fits
 }
 
 fn write(bytes: &[u8]) {
     jsonl::append(bytes);
-    WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-}
-
-/// The log's size when this process last looked, and what it wrote since.
-static SIZE: AtomicU64 = AtomicU64::new(UNKNOWN);
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
-const UNKNOWN: u64 = u64::MAX;
-/// How much a process writes before it looks again.
-const LOOK_AFTER: u64 = 64 * 1024;
-
-/// About the log's size, `None` without a log.
-fn log_size() -> Option<u64> {
-    let (size, written) = (
-        SIZE.load(Ordering::Relaxed),
-        WRITTEN.load(Ordering::Relaxed),
-    );
-    if size == UNKNOWN || written >= LOOK_AFTER {
-        look_at_size()
-    } else {
-        Some(size + written)
-    }
-}
-
-/// The log's size now.
-fn look_at_size() -> Option<u64> {
-    let size = jsonl::log_len()?;
-    SIZE.store(size, Ordering::Relaxed);
-    WRITTEN.store(0, Ordering::Relaxed);
-    Some(size)
+    log_size::add(bytes.len());
 }
 
 /// The events of the current execution while it is [`Mode::Held`]. Not on the
@@ -309,7 +284,7 @@ static HELD: OwnLock<Held> = OwnLock::new(Held {
 pub(crate) fn start_child() {
     HELD.free_in_child();
     HELD.with(|held| held.len = 0);
-    SIZE.store(UNKNOWN, Ordering::Relaxed);
+    log_size::forget();
 }
 
 #[cfg(test)]

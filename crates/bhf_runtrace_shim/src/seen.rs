@@ -31,6 +31,9 @@ const COUNT_MASK: u64 = 0xffff;
 #[repr(C)]
 pub struct Seen {
     executions: AtomicU64,
+    /// How far the log was read for the events in it, and their bytes.
+    read_to: AtomicU64,
+    events: AtomicU64,
     classes: [Class; CLASSES],
     /// Of what the log has a tainted event and no untainted one yet: bhf takes
     /// these for controlled by the input.
@@ -63,6 +66,22 @@ impl Seen {
     /// Count an execution, over all processes; the ones before it.
     pub fn next_execution(&self) -> u64 {
         self.executions.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The bytes of events in the log. `read` goes on from the offset it is
+    /// given, and returns the one it got to and the bytes of events between;
+    /// `None` when it cannot. Of several processes that read the same part
+    /// one counts it.
+    pub fn count_events(&self, read: impl FnOnce(u64) -> Option<(u64, u64)>) -> Option<u64> {
+        let from = self.read_to.load(Ordering::Acquire);
+        let (to, found) = read(from)?;
+        let counted = self
+            .read_to
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire);
+        Some(match counted {
+            Ok(_) => self.events.fetch_add(found, Ordering::AcqRel) + found,
+            Err(_) => self.events.load(Ordering::Acquire),
+        })
     }
 
     /// Whether the log has nothing like this event yet and should get it. It
@@ -381,5 +400,20 @@ mod tests {
         assert!(seen.was_untainted(name(2_999_999)));
         let others = (0..100_000).map(|n| name(1 << 32 | n));
         assert_eq!(others.filter(|name| seen.was_untainted(*name)).count(), 0);
+    }
+
+    #[test]
+    fn a_logged_part_is_counted_once() {
+        let seen = Seen::boxed();
+        assert_eq!(seen.count_events(|from| Some((from + 100, 60))), Some(60));
+        // Another process counts the same part, and goes on.
+        let both = seen.count_events(|from| {
+            assert_eq!(seen.count_events(|_| Some((from + 50, 20))), Some(80));
+            Some((from + 50, 20))
+        });
+        assert_eq!(both, Some(80));
+        assert_eq!(seen.count_events(|_| None), None);
+        assert_eq!(seen.count_events(|from| Some((from, 0))), Some(80));
+        assert_eq!(seen.read_to.load(Ordering::Relaxed), 150);
     }
 }
