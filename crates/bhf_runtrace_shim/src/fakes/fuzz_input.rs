@@ -26,9 +26,10 @@
 //! populated.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use crate::fakes::data::repeat_into;
+use crate::own_lock::OwnLock;
 
 struct Shared {
     ptr: *const u8,
@@ -62,10 +63,9 @@ static CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// Mapped memory is not part of the sanitizer's heap, so the target's heap
 /// looks the same with and without the shim.
 ///
-/// The mapping is reused while the input fits and replaced (`munmap`, then
-/// `mmap`) by a larger one when it does not, so a persistent run maps
-/// about as much as its largest input and makes no system call for most
-/// publications.
+/// The mapping is reused while the input fits, and replaced by one at least
+/// twice as large when it does not, so a persistent run makes no system call
+/// for most publications.
 pub(super) struct InputCopy {
     /// Whether the harness has published an input (an empty one counts).
     published: bool,
@@ -78,7 +78,7 @@ pub(super) struct InputCopy {
 }
 
 // The mapping is private to this process and owned by the copy, which only
-// the `LIVE_INPUT` mutex hands out.
+// the `LIVE_INPUT` lock hands out.
 unsafe impl Send for InputCopy {}
 
 impl InputCopy {
@@ -121,14 +121,16 @@ impl InputCopy {
         self.len = input.len();
     }
 
-    /// Replace the mapping with one of at least `needed` bytes.
+    /// Replace the mapping with one of at least `needed` bytes. The old one
+    /// gives back its memory but not its addresses: a thread that needed it
+    /// for longer than others wait for the lock may still read there.
     fn grow(&mut self, needed: usize) -> bool {
-        let page = page_size();
-        let Some(capacity) = needed.checked_next_multiple_of(page) else {
+        let wanted = needed.max(self.capacity.saturating_mul(2));
+        let Some(capacity) = wanted.checked_next_multiple_of(page_size()) else {
             return false;
         };
-        // SAFETY: a fresh private anonymous mapping; nothing else refers to
-        // the old one, which only this copy owns.
+        // SAFETY: a fresh private anonymous mapping; the old one is this
+        // copy's, and what it held is not needed any more.
         unsafe {
             let mapped = libc::mmap(
                 std::ptr::null_mut(),
@@ -142,7 +144,7 @@ impl InputCopy {
                 return false;
             }
             if !self.ptr.is_null() {
-                libc::munmap(self.ptr.cast(), self.capacity);
+                libc::madvise(self.ptr.cast(), self.capacity, libc::MADV_DONTNEED);
             }
             self.ptr = mapped.cast();
         }
@@ -160,7 +162,12 @@ fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
-static LIVE_INPUT: Mutex<InputCopy> = Mutex::new(InputCopy::NONE);
+static LIVE_INPUT: OwnLock<InputCopy> = OwnLock::new(InputCopy::NONE);
+
+/// A forked child may use the input although a thread of its parent did.
+pub(crate) fn start_child() {
+    LIVE_INPUT.free_in_child();
+}
 
 fn load() -> Option<&'static Shared> {
     SHARED
@@ -241,59 +248,49 @@ fn begin_input(input: &[u8]) {
     crate::hooks::sched::reset_for_input();
     crate::hooks::mqueue::reset_for_input();
     crate::hooks::rtos::reset_for_input();
-    if let Ok(mut guard) = LIVE_INPUT.lock() {
-        guard.store(input);
-    }
+    replace_current(|current| current.store(input));
     CURSOR.store(0, Ordering::Relaxed);
     crate::hooks::sysv_shm::reset_for_input();
 }
 
-/// Let `replace` change the current input. `None`, without a call, while it is
-/// in use: by another thread, or by what a signal handler interrupted.
+/// Let `replace` change the current input. `None`, without a call, in a signal
+/// handler that interrupted a use of it.
 pub(super) fn replace_current<R>(replace: impl FnOnce(&mut InputCopy) -> R) -> Option<R> {
-    let mut current = LIVE_INPUT.try_lock().ok()?;
-    Some(replace(&mut current))
+    LIVE_INPUT.with(replace)
+}
+
+/// Run `f` on the input the harness published last, which may be empty. `None`
+/// where it has published none, and in a signal handler that interrupted
+/// another use of the input.
+fn with_published<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    LIVE_INPUT.with(|copy| copy.current().map(f)).flatten()
 }
 
 /// Run `f` on the whole current input, the one the harness published else
 /// the shared memfd, without moving the read cursor; `None` when there is
 /// none. The desocket mode serves it as a connection's bytes (#312).
-pub fn with_current<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            return Some(f(live));
-        }
-    }
-    Some(f(load()?.bytes()))
+pub fn with_current<R>(mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
+    with_published(&mut f).or_else(|| Some(f(load()?.bytes())))
 }
 
 pub fn read_into(out: &mut [u8]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    // Prefer the live buffer when present. `try_lock`, not `lock`: this can be
-    // reached from a hook firing in a signal handler that interrupted the input
-    // setter (or another reader) mid-critical-section; a blocking lock would
-    // self-deadlock. On contention, fall through to the mmap'd shared buffer.
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            if live.is_empty() {
-                // Some(empty) is an explicit current testcase, not "no live
-                // publication". Never fall through to a stale shared buffer.
-                return 0;
-            }
-            let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed);
-            repeat_into(out, live, cursor % live.len());
-            return out.len();
+    fill(out, |input, wanted| {
+        CURSOR.fetch_add(wanted, Ordering::Relaxed) % input.len()
+    })
+}
+
+/// Fill `out` with the current input over and over, from the byte on that
+/// `start` returns for it and the size of `out`. Returns how many bytes were
+/// written: none without an input, or for an empty one.
+fn fill(out: &mut [u8], start: impl Fn(&[u8], usize) -> usize) -> usize {
+    let filled = with_current(|input| {
+        if input.is_empty() || out.is_empty() {
+            return 0;
         }
-    }
-    // Fallback: mmap'd shared memfd.
-    let Some(shared) = load() else {
-        return 0;
-    };
-    let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed);
-    repeat_into(out, shared.bytes(), cursor % shared.len);
-    out.len()
+        repeat_into(out, input, start(input, out.len()));
+        out.len()
+    });
+    filled.unwrap_or(0)
 }
 
 /// Fill `out` with fuzz-input bytes for an INDEPENDENT environment channel keyed
@@ -308,25 +305,7 @@ pub fn read_into(out: &mut [u8]) -> usize {
 /// so coverage feedback still learns a stable input-byte → resource mapping. Falls
 /// back to [`read_into`] semantics when there is no source.
 pub fn read_keyed(key: u64, out: &mut [u8]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    // try_lock, not lock: reachable from a signal handler; fall through to the
-    // mmap on contention rather than deadlocking (see read_into).
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            if live.is_empty() {
-                return 0;
-            }
-            repeat_into(out, live, (key as usize) % live.len());
-            return out.len();
-        }
-    }
-    let Some(shared) = load() else {
-        return 0;
-    };
-    repeat_into(out, shared.bytes(), (key as usize) % shared.len);
-    out.len()
+    fill(out, |input, _| key as usize % input.len())
 }
 
 /// HDF-6 deliverable 1: fuzz-driven stub return value.
@@ -466,16 +445,11 @@ pub fn taint_span(needle: &[u8], min_len: usize) -> Option<(usize, usize)> {
     if needle.is_empty() || needle.len() < min_len {
         return None;
     }
-    // try_lock, not lock: sink hooks call this and may fire from a signal
-    // handler; on contention skip the taint tag (None) rather than deadlock.
-    let guard = LIVE_INPUT.try_lock().ok()?;
-    let live = guard.current()?;
-    if needle.len() > live.len() {
-        return None;
-    }
-    live.windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| (offset, needle.len()))
+    let offset = with_published(|input| {
+        let mut windows = input.windows(needle.len());
+        windows.position(|window| window == needle)
+    });
+    Some((offset.flatten()?, needle.len()))
 }
 
 /// Does `haystack` contain a contiguous run of at least `min_len` bytes that
@@ -497,24 +471,9 @@ pub fn input_derived_run(haystack: &[u8], min_len: usize) -> Option<(usize, usiz
         return None;
     }
     super::input_file::refresh();
-    // Prefer the live buffer (`bhf_shim_set_fuzz_input`, the per-iteration channel
-    // a cooperating harness publishes). try_lock, not lock: reachable from sink
-    // hooks in a signal handler; skip rather than deadlock (see taint_span).
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            // Some(empty) is an explicit empty current input, not "no publication":
-            // never fall through to a stale shared buffer (mirrors `read_into`).
-            if live.is_empty() {
-                return None;
-            }
-            return input_run_in(haystack, live, min_len);
-        }
-    }
-    // Fallback: the mmap'd shared memfd (`BHF_FUZZ_INPUT_FD`). A black-box target
-    // that never calls `bhf_shim_set_fuzz_input` — e.g. one driven by
-    // `bhf binary fuzz` — still gets byte-origin taint from the parent-published
-    // input, exactly as `read_into` already serves it to faked resources.
-    input_run_in(haystack, load()?.bytes(), min_len)
+    // The shared memfd counts too: a black-box target that never calls
+    // `bhf_shim_set_fuzz_input` (`bhf binary fuzz`) has its input only there.
+    with_current(|input| input_run_in(haystack, input, min_len)).flatten()
 }
 
 /// Find the first `>= min_len` contiguous run of `haystack` that also appears in
@@ -546,14 +505,14 @@ fn input_run_in(haystack: &[u8], input: &[u8], min_len: usize) -> Option<(usize,
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Reset module state so tests are independent of each other.
     fn reset() {
-        if let Ok(mut g) = LIVE_INPUT.lock() {
-            g.published = false;
-            g.len = 0;
-        }
+        replace_current(|current| {
+            current.published = false;
+            current.len = 0;
+        });
         CURSOR.store(0, Ordering::Relaxed);
     }
 

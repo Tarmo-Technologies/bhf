@@ -32,6 +32,12 @@ pub fn leaving_hook() {
     IN_HOOK.with(|f| f.set(false));
 }
 
+/// What tells the calling thread from all others there are: the address of
+/// something of its own, never 0.
+pub fn this_thread() -> usize {
+    IN_HOOK.with(|flag| std::ptr::from_ref(flag) as usize)
+}
+
 /// Whether the calling thread is running the shim's own code: inside one of
 /// its hooks ([`HookGuard`]) or one of its own computations ([`OwnWork`]). A
 /// comparison made meanwhile is the shim's, never the target's.

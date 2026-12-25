@@ -28,9 +28,10 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use super::fuzz_input;
+use crate::own_lock::OwnLock;
 
 const BASE_VARIABLE: &str = "BHF_SHIM_INPUT_FILE";
 const SHARED_VARIABLE: &str = "BHF_SHIM_INPUT_FILE_SHARED";
@@ -213,29 +214,33 @@ pub fn path() -> Option<&'static CStr> {
 /// seconds and nanoseconds.
 type Version = (u64, i64, i64, i64);
 
+/// The version of the file on disk that is the current input.
+static LAST_ON_DISK: OwnLock<Option<Version>> = OwnLock::new(None);
+
+/// A forked child may look for its input although a thread of its parent did.
+pub(crate) fn start_child() {
+    LAST_ON_DISK.free_in_child();
+}
+
 /// Make the input in the file on disk the current one. A sink check calls this
 /// right before it needs the input. The file is read again only when its
 /// version changed, so a check on an input already read costs one
 /// `newfstatat`. Raw system calls, so no hook of the shim's own sees them.
 fn refresh_from_disk() {
-    static LAST: Mutex<Option<Version>> = Mutex::new(None);
     let Some(path) = path() else {
         return;
     };
-    let Some(version) = version_of(path) else {
-        return;
-    };
-    let Ok(mut last) = LAST.try_lock() else {
-        return;
-    };
-    if *last == Some(version) {
-        return;
-    }
-    fuzz_input::replace_current(|current| {
-        crate::execution_log::next_execution();
-        if with_file(path, |input| current.store(input)) {
-            *last = Some(version);
+    LAST_ON_DISK.with(|last| {
+        let version = version_of(path);
+        if version.is_none() || version == *last {
+            return;
         }
+        fuzz_input::replace_current(|current| {
+            crate::execution_log::next_execution();
+            if with_file(path, |input| current.store(input)) {
+                *last = version;
+            }
+        });
     });
 }
 

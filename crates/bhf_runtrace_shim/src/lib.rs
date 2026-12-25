@@ -30,6 +30,8 @@ pub mod execution_log;
 #[cfg(target_os = "linux")]
 pub mod fakes;
 #[cfg(target_os = "linux")]
+mod fork;
+#[cfg(target_os = "linux")]
 pub mod gate;
 #[cfg(target_os = "linux")]
 pub mod hooks;

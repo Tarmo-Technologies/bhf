@@ -1155,6 +1155,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/fork.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/gate.rs",
       "license": "Apache-2.0"
     },
@@ -1292,6 +1296,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/determinism.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/input_in_use.rs",
       "license": "Apache-2.0"
     },
     {

@@ -130,9 +130,6 @@ fn set_mode(mode: Mode) {
 /// The harness published the next input: what happens from now on is another
 /// execution. What is held of the last one held nothing new.
 pub fn next_execution() {
-    // So that a signal handler that reaches a hook meanwhile does not wait for
-    // the lock this thread has.
-    let _guard = crate::reentrancy::HookGuard::acquire();
     if MODE.load(Ordering::Acquire) == Mode::Held as u8 {
         HELD.with(|held| held.len = 0);
     }
@@ -298,21 +295,10 @@ static HELD: OwnLock<Held> = OwnLock::new(Held {
 /// still write it, so the child does not; and the threads of the parent are
 /// not there to let go of the lock. A server's children each start from the
 /// parent's idea of the log's size, so they look for themselves.
-extern "C" fn start_child() {
+pub(crate) fn start_child() {
     HELD.free_in_child();
     HELD.with(|held| held.len = 0);
     SIZE.store(UNKNOWN, Ordering::Relaxed);
-}
-
-#[used]
-#[link_section = ".init_array"]
-static REGISTER_FORK_HANDLER: extern "C" fn() = register_fork_handler;
-
-extern "C" fn register_fork_handler() {
-    // SAFETY: registers a handler that allocates nothing and takes no lock.
-    unsafe {
-        libc::pthread_atfork(None, None, Some(start_child));
-    }
 }
 
 #[cfg(test)]

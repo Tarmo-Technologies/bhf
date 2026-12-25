@@ -167,11 +167,17 @@ impl Segments {
     }
 }
 
-/// Run `f` on the segments. `None` in a signal handler that interrupted a hook
-/// of the same thread.
+/// Run `f` on the segments. `None` in a signal handler that interrupted
+/// another use of them.
 fn with_segments<R>(f: impl FnOnce(&mut Segments) -> R) -> Option<R> {
-    let _guard = HookGuard::acquire()?;
-    Some(SEGMENTS.with(f))
+    // Of the calls `f` makes none is the target's.
+    let _guard = HookGuard::acquire();
+    SEGMENTS.with(f)
+}
+
+/// A forked child may use its segments although a thread of its parent did.
+pub(crate) fn start_child() {
+    SEGMENTS.free_in_child();
 }
 
 fn show_input(view: Option<InputView>) {
