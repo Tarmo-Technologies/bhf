@@ -1511,6 +1511,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/event_list.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/external_tools.rs",
       "license": "Apache-2.0"
     },

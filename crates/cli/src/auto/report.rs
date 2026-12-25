@@ -12,6 +12,7 @@ use crate::auto::attempt::{
     stub_execution_summary, AttemptResult, AttemptTrace, Outcome, PassRun, StubExecution,
 };
 use crate::auto::candidate::{Candidate, Lang};
+use crate::auto::event_list::NAMES_PER_RUN;
 use crate::auto::repair::Repair;
 use anyhow::Result;
 use multicore_fuzz::{Sanitizer, SanitizerSelection};
@@ -393,12 +394,145 @@ struct NeededForBuild {
     /// manifest with an "acquire" hint (#5).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     harness_codegen_errors: Vec<Aggregated>,
+    /// How many more names the targets asked for at run time than a list
+    /// holds, by the list's name and counted for each target.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    left_out: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Debug, Serialize)]
 struct Aggregated {
     name: String,
     referenced_by_targets: Vec<String>,
+}
+
+/// The [`NeededForBuild`] lists of names that targets asked for while they
+/// ran, as `run.json` calls them.
+const ENV_LIST: &str = "environment_variables_faked";
+const FILE_LIST: &str = "missing_files";
+const ENDPOINT_LIST: &str = "network_endpoints";
+const DLOPEN_LIST: &str = "dlopen_failures";
+
+/// What targets asked for while they ran and did not get.
+#[derive(Debug, Default)]
+struct AskedAtRunTime {
+    env: AskedNames,
+    files: AskedNames,
+    endpoints: AskedNames,
+    dlopen: AskedNames,
+}
+
+/// Names of one kind.
+#[derive(Debug, Default)]
+struct AskedNames {
+    names: BTreeMap<String, AskedBy>,
+    /// How many more the targets' own lists left out.
+    left_out: usize,
+}
+
+#[derive(Debug, Default)]
+struct AskedBy {
+    targets: Vec<String>,
+    /// How far down a target's list the name is, where it is highest.
+    place: usize,
+}
+
+impl AskedAtRunTime {
+    /// Add what `target` asked for in its `events`, once for each target.
+    fn add(&mut self, events: &[crate::auto::runtrace::RuntraceEvent], target: &str) {
+        use crate::auto::runtrace::RuntraceEvent as E;
+        for (place, event) in events.iter().enumerate() {
+            let (names, name) = match event {
+                E::EnvVarMissing { name, .. } => (&mut self.env, name),
+                E::FileMissing { path, .. } => (&mut self.files, path),
+                E::NetworkUnreachable { address, .. } if !address.is_empty() => {
+                    (&mut self.endpoints, address)
+                }
+                E::DlopenFailed { library } => (&mut self.dlopen, library),
+                E::NamesLeftOut { of, names } => {
+                    match of.as_str() {
+                        "env_var_missing" => self.env.left_out += names,
+                        "file_missing" => self.files.left_out += names,
+                        "network_unreachable" => self.endpoints.left_out += names,
+                        "dlopen_failed" => self.dlopen.left_out += names,
+                        _ => {}
+                    }
+                    continue;
+                }
+                // The taint-sink events are always emitted (tainted or not, so
+                // the cross-execution tracker can suppress constants) and are
+                // consumed by the sink oracles, not here.
+                E::NetworkUnreachable { .. }
+                | E::EnvVarAccess { .. }
+                | E::FileOpened { .. }
+                | E::FileClosed { .. }
+                | E::FileDeleted { .. }
+                | E::PathChecked { .. }
+                | E::InsecurePermissions { .. }
+                | E::InsecureTempFile { .. }
+                | E::CommandExecuted { .. }
+                | E::ProcessExec { .. }
+                | E::NetworkEgress { .. }
+                | E::LibraryLoad { .. }
+                | E::SqlQuery { .. }
+                | E::DestructiveFsOp { .. }
+                | E::FormatString { .. }
+                | E::RuntimeCheck { .. }
+                | E::Unknown { .. } => continue,
+            };
+            names.add(name, target, place);
+        }
+    }
+
+    /// Fill the ledger's lists of run-time names.
+    fn list_in(self, needed: &mut NeededForBuild) {
+        for (key, asked, list) in [
+            (ENV_LIST, self.env, &mut needed.environment_variables_faked),
+            (FILE_LIST, self.files, &mut needed.missing_files),
+            (ENDPOINT_LIST, self.endpoints, &mut needed.network_endpoints),
+            (DLOPEN_LIST, self.dlopen, &mut needed.dlopen_failures),
+        ] {
+            let (names, left_out) = asked.listed();
+            *list = names;
+            if left_out > 0 {
+                needed.left_out.insert(key, left_out);
+            }
+        }
+    }
+}
+
+impl AskedNames {
+    fn add(&mut self, name: &str, target: &str, place: usize) {
+        let by = self.names.entry(name.to_owned()).or_insert(AskedBy {
+            targets: Vec::new(),
+            place,
+        });
+        by.place = by.place.min(place);
+        if by.targets.last().is_none_or(|last| last != target) {
+            by.targets.push(target.to_owned());
+        }
+    }
+
+    /// The names to list for the run, sorted, and how many are left out. Of
+    /// more than [`NAMES_PER_RUN`] names, those that most targets asked for
+    /// are kept first, then those that a target asked for early.
+    fn listed(self) -> (Vec<Aggregated>, usize) {
+        let mut names: Vec<(String, AskedBy)> = self.names.into_iter().collect();
+        let more = names.len().saturating_sub(NAMES_PER_RUN);
+        if more > 0 {
+            names.sort_by_key(|(_, by)| (std::cmp::Reverse(by.targets.len()), by.place));
+            names.truncate(NAMES_PER_RUN);
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let listed = names
+            .into_iter()
+            .map(|(name, by)| Aggregated {
+                name,
+                referenced_by_targets: by.targets,
+            })
+            .collect();
+        (listed, self.left_out + more)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1464,10 +1598,7 @@ pub fn write_reports_with_output_limit(
     let mut bag_ada_stub_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut bag_libs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut bag_gpr_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_env: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_endpoints: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_dlopen: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut asked = AskedAtRunTime::default();
     let mut bag_ada_units: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // #5: harness/codegen build errors, kept OUT of the missing-dependency
     // manifest so they are never framed to the user as an external dep to acquire.
@@ -1486,6 +1617,7 @@ pub fn write_reports_with_output_limit(
 
     for r in results {
         let id = r.candidate.harness_id.clone();
+        asked.add(r.outcome.runtrace_events(), &id);
         match &r.outcome {
             Outcome::Built { repairs, .. } => {
                 summary.built += 1;
@@ -1502,10 +1634,7 @@ pub fn write_reports_with_output_limit(
                 );
             }
             Outcome::BuiltAndFuzzed {
-                repairs,
-                passes,
-                runtrace_events,
-                ..
+                repairs, passes, ..
             } => {
                 summary.built += 1;
                 summary.built_and_fuzzed += 1;
@@ -1534,14 +1663,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
                 );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
-                );
             }
             // #95: built + ran fuzz passes but the entry-instrumented harness
             // never observed target entry. It genuinely built (so it counts as
@@ -1549,11 +1670,7 @@ pub fn write_reports_with_output_limit(
             // do NOT count toward the headline (a crash without target entry is a
             // decode/stub artifact). Repairs + runtrace evidence are still
             // aggregated for the manifest.
-            Outcome::BuiltNotEntered {
-                repairs,
-                runtrace_events,
-                ..
-            } => {
+            Outcome::BuiltNotEntered { repairs, .. } => {
                 summary.built += 1;
                 summary.built_not_entered += 1;
                 aggregate_repairs(
@@ -1566,14 +1683,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_units,
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
-                );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
                 );
             }
             Outcome::FailedBuild {
@@ -1696,11 +1805,7 @@ pub fn write_reports_with_output_limit(
                     }
                 }
             }
-            Outcome::UnrecoverableRuntime {
-                repairs,
-                runtrace_events,
-                ..
-            } => {
+            Outcome::UnrecoverableRuntime { repairs, .. } => {
                 summary.unrecoverable_runtime += 1;
                 aggregate_repairs(
                     repairs,
@@ -1712,14 +1817,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_units,
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
-                );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
                 );
             }
             // M22: discovered + statically analyzed but not fuzzed. Counted
@@ -1790,10 +1887,7 @@ pub fn write_reports_with_output_limit(
     needed.stubbed_ada_symbols = drain_bag(bag_ada_stub_symbols);
     needed.missing_libraries = drain_bag(bag_libs);
     needed.missing_gpr_imports = drain_bag(bag_gpr_imports);
-    needed.environment_variables_faked = drain_bag(bag_env);
-    needed.missing_files = drain_bag(bag_files);
-    needed.network_endpoints = drain_bag(bag_endpoints);
-    needed.dlopen_failures = drain_bag(bag_dlopen);
+    asked.list_in(&mut needed);
     needed.missing_ada_units = drain_bag(bag_ada_units);
     needed.harness_codegen_errors = drain_bag(bag_codegen);
 
@@ -2097,7 +2191,13 @@ pub fn write_reports_with_output_limit(
     // Merge the early declaration/toolchain seed and every incrementally
     // checkpointed semantic requirement. The run-start checkpoint overwrites any
     // prior run, so this cannot resurrect stale entries from an older campaign.
-    if let Some(checkpoint) = load_dependency_manifest(work_dir) {
+    if let Some(mut checkpoint) = load_dependency_manifest(work_dir) {
+        // What the targets asked for while they ran is in the ledger, cut to
+        // the names that matter over the whole run. The checkpoint has the
+        // names that came first.
+        checkpoint
+            .entries
+            .retain(|entry| !entry.kind.is_asked_for_at_run_time());
         manifest.merge_from(&checkpoint);
     }
     add_semantic_requirements_from_results(&mut manifest, source_root, results);
@@ -2106,8 +2206,12 @@ pub fn write_reports_with_output_limit(
     let source_errors = manifest.source_error_count();
     let dependencies = manifest.entries.len() - source_errors;
     if dependencies > 0 {
+        let left_out = match manifest.left_out_count() {
+            0 => String::new(),
+            names => format!("; {names} more names asked for at run time are not listed"),
+        };
         bhfeprintln!(
-            "bhf auto: {} external dependenc{} needed ({} still blocking, {} stubbed) — see {}",
+            "bhf auto: {} external dependenc{} needed ({} still blocking, {} stubbed{left_out}) — see {}",
             dependencies,
             if dependencies == 1 { "y" } else { "ies" },
             manifest.blocking_count() - source_errors,
@@ -2200,21 +2304,6 @@ fn build_dependency_manifest(
         &mut m,
     );
     add(DepKind::AdaUnit, &needed.missing_ada_units, false, &mut m);
-    // A missing filesystem path is classified more precisely so the user knows
-    // what to recreate: a dangling symlink, a path on a network mount (NFS/SMB),
-    // or a plain file/dir.
-    for a in &needed.missing_files {
-        // An llvm-debuginfod client cache file (`~/.cache/llvm-debuginfod/...`) is
-        // a transient lookup artifact, not a real build input — the build/fuzz
-        // completes without it. Mark it non-blocking (stubbed) so the manifest
-        // doesn't mislabel it "still blocking".
-        m.push(
-            classify_missing_path(&a.name),
-            a.name.clone(),
-            a.referenced_by_targets.clone(),
-            is_debuginfod_cache(&a.name),
-        );
-    }
     // Build-time env vars the project's GPR requires via `external("VAR")` with
     // no default (gprbuild errors without them) — recorded so they travel with
     // the rest of the missing-dependency set.
@@ -2285,25 +2374,53 @@ fn build_dependency_manifest(
     );
     add(DepKind::Symbol, &needed.stubbed_symbols_blind, true, &mut m);
     add(DepKind::AdaUnit, &needed.stubbed_ada_units, true, &mut m);
-    add(
-        DepKind::EnvVar,
-        &needed.environment_variables_faked,
-        true,
-        &mut m,
-    );
-    add(
-        DepKind::NetworkEndpoint,
-        &needed.network_endpoints,
-        true,
-        &mut m,
-    );
-    add(
-        DepKind::DlopenLibrary,
-        &needed.dlopen_failures,
-        true,
-        &mut m,
-    );
+    push_run_time_names(&mut m, needed);
     m
+}
+
+/// Add what targets asked for while they ran. A file they did not find is
+/// classified, so the user knows what to recreate (a dangling symlink, a path
+/// on a network mount, or a plain file or directory), and still blocks them.
+/// An llvm-debuginfod client cache file (`~/.cache/llvm-debuginfod/...`) does
+/// not: it is a transient lookup artifact, and the run completes without it.
+/// bhf fakes the rest.
+fn push_run_time_names(
+    manifest: &mut crate::auto::dep_manifest::DependencyManifest,
+    needed: &NeededForBuild,
+) {
+    use crate::auto::dep_manifest::DepKind;
+    for file in &needed.missing_files {
+        manifest.push_run_time_name(
+            classify_missing_path(&file.name),
+            &file.name,
+            &file.referenced_by_targets,
+            is_debuginfod_cache(&file.name),
+        );
+    }
+    for (kind, names) in [
+        (DepKind::EnvVar, &needed.environment_variables_faked),
+        (DepKind::NetworkEndpoint, &needed.network_endpoints),
+        (DepKind::DlopenLibrary, &needed.dlopen_failures),
+    ] {
+        for asked in names {
+            manifest.push_run_time_name(kind, &asked.name, &asked.referenced_by_targets, true);
+        }
+    }
+    for (list, names) in &needed.left_out {
+        *manifest.left_out.entry(left_out_kind(list)).or_default() += names;
+    }
+}
+
+/// The kind a name the ledger's `list` left out would have had. (A missing
+/// path is told from a dangling symlink or a share only when it is listed.)
+fn left_out_kind(list: &str) -> crate::auto::dep_manifest::DepKind {
+    use crate::auto::dep_manifest::DepKind;
+    match list {
+        ENV_LIST => DepKind::EnvVar,
+        ENDPOINT_LIST => DepKind::NetworkEndpoint,
+        DLOPEN_LIST => DepKind::DlopenLibrary,
+        _ => DepKind::FilePath,
+    }
 }
 
 /// Fold every failed target's FINAL unresolved diagnostics into the manifest as
@@ -3011,6 +3128,21 @@ fn add_checkpoint_result(
     source_root: &Path,
     result: &AttemptResult,
 ) {
+    add_build_requirements(manifest, source_root, result);
+    add_runtrace_requirements(
+        manifest,
+        &result.candidate.harness_id,
+        result.outcome.runtrace_events(),
+    );
+}
+
+/// What the build of a target needed: everything but the names it asked for
+/// while it ran.
+fn add_build_requirements(
+    manifest: &mut crate::auto::dep_manifest::DependencyManifest,
+    source_root: &Path,
+    result: &AttemptResult,
+) {
     use crate::auto::dep_manifest::{DepKind, RequirementBasis};
     use crate::auto::repair::Repair;
     let id = result.candidate.harness_id.clone();
@@ -3265,15 +3397,6 @@ fn add_checkpoint_result(
                 manifest.push_merge(kind, name.clone(), vec![id.clone()], false);
             }
         }
-        Outcome::BuiltAndFuzzed {
-            runtrace_events, ..
-        }
-        | Outcome::BuiltNotEntered {
-            runtrace_events, ..
-        }
-        | Outcome::UnrecoverableRuntime {
-            runtrace_events, ..
-        } => add_runtrace_requirements(manifest, &id, runtrace_events),
         Outcome::ReportOnly { reason, .. } => {
             if reason.contains("external SDK/framework") {
                 manifest.push_merge_detailed(
@@ -3291,6 +3414,9 @@ fn add_checkpoint_result(
             }
         }
         Outcome::Built { .. }
+        | Outcome::BuiltAndFuzzed { .. }
+        | Outcome::BuiltNotEntered { .. }
+        | Outcome::UnrecoverableRuntime { .. }
         | Outcome::UnsupportedParams { .. }
         | Outcome::UnsafeBuildPath { .. }
         | Outcome::UnsupportedSetup { .. }
@@ -3345,40 +3471,17 @@ fn add_missing_header_requirement(
     }
 }
 
+/// Add the names a target asked for while it ran and did not get.
 fn add_runtrace_requirements(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     id: &str,
     events: &[crate::auto::runtrace::RuntraceEvent],
 ) {
-    use crate::auto::dep_manifest::DepKind;
-    use crate::auto::runtrace::RuntraceEvent;
-    for event in events {
-        match event {
-            RuntraceEvent::EnvVarMissing { name, .. } => {
-                manifest.push_merge(DepKind::EnvVar, name.clone(), vec![id.to_owned()], true)
-            }
-            RuntraceEvent::FileMissing { path, .. } => manifest.push_merge(
-                classify_missing_path(path),
-                path.clone(),
-                vec![id.to_owned()],
-                is_debuginfod_cache(path),
-            ),
-            RuntraceEvent::NetworkUnreachable { address, .. } if !address.is_empty() => manifest
-                .push_merge(
-                    DepKind::NetworkEndpoint,
-                    address.clone(),
-                    vec![id.to_owned()],
-                    true,
-                ),
-            RuntraceEvent::DlopenFailed { library } => manifest.push_merge(
-                DepKind::DlopenLibrary,
-                library.clone(),
-                vec![id.to_owned()],
-                true,
-            ),
-            _ => {}
-        }
-    }
+    let mut asked = AskedAtRunTime::default();
+    asked.add(events, id);
+    let mut needed = NeededForBuild::default();
+    asked.list_in(&mut needed);
+    push_run_time_names(manifest, &needed);
 }
 
 /// Add semantic substitutions that the aggregate `NeededForBuild` ledger cannot
@@ -3391,7 +3494,7 @@ fn add_semantic_requirements_from_results(
     results: &[AttemptResult],
 ) {
     for result in results {
-        add_checkpoint_result(manifest, source_root, result);
+        add_build_requirements(manifest, source_root, result);
     }
 }
 
@@ -3683,54 +3786,6 @@ fn aggregate_repairs(
             // Standard names declared from their real headers: no dependency,
             // nothing stubbed (listed under real_headers_included).
             Repair::StdPrelude { .. } => {}
-        }
-    }
-}
-
-fn aggregate_runtrace(
-    events: &[crate::auto::runtrace::RuntraceEvent],
-    id: &str,
-    env: &mut BTreeMap<String, Vec<String>>,
-    files: &mut BTreeMap<String, Vec<String>>,
-    endpoints: &mut BTreeMap<String, Vec<String>>,
-    dlopen: &mut BTreeMap<String, Vec<String>>,
-) {
-    use crate::auto::runtrace::RuntraceEvent;
-    for ev in events {
-        match ev {
-            RuntraceEvent::EnvVarMissing { name, .. } => {
-                push_unique_reference(env, name.clone(), id);
-            }
-            RuntraceEvent::EnvVarAccess { .. } => {}
-            RuntraceEvent::FileMissing { path, .. } => {
-                push_unique_reference(files, path.clone(), id);
-            }
-            RuntraceEvent::NetworkUnreachable { address, .. } => {
-                if !address.is_empty() {
-                    push_unique_reference(endpoints, address.clone(), id);
-                }
-            }
-            RuntraceEvent::DlopenFailed { library } => {
-                push_unique_reference(dlopen, library.clone(), id);
-            }
-            // The taint-sink events are always emitted (tainted or not, so the
-            // cross-execution tracker can suppress constants) and are consumed
-            // by the sink oracles, not this missing-dependency aggregation.
-            RuntraceEvent::FileOpened { .. }
-            | RuntraceEvent::FileClosed { .. }
-            | RuntraceEvent::FileDeleted { .. }
-            | RuntraceEvent::PathChecked { .. }
-            | RuntraceEvent::InsecurePermissions { .. }
-            | RuntraceEvent::InsecureTempFile { .. }
-            | RuntraceEvent::CommandExecuted { .. }
-            | RuntraceEvent::ProcessExec { .. }
-            | RuntraceEvent::NetworkEgress { .. }
-            | RuntraceEvent::LibraryLoad { .. }
-            | RuntraceEvent::SqlQuery { .. }
-            | RuntraceEvent::DestructiveFsOp { .. }
-            | RuntraceEvent::FormatString { .. }
-            | RuntraceEvent::RuntimeCheck { .. }
-            | RuntraceEvent::Unknown { .. } => {}
         }
     }
 }
@@ -4126,22 +4181,26 @@ fn render_md(r: &RunJson<'_>) -> String {
         );
         if any_delta_c {
             let _ = writeln!(s, "\n### Runtime resources observed during fuzzing");
-            md_section(
-                &mut s,
-                "Environment variables (auto-injected)",
-                &r.needed_for_build.environment_variables_faked,
-            );
-            md_section(&mut s, "Missing files", &r.needed_for_build.missing_files);
-            md_section(
-                &mut s,
-                "Network endpoints unreachable",
-                &r.needed_for_build.network_endpoints,
-            );
-            md_section(
-                &mut s,
-                "dlopen failures",
-                &r.needed_for_build.dlopen_failures,
-            );
+            let needed = &r.needed_for_build;
+            for (title, list, names) in [
+                (
+                    "Environment variables (auto-injected)",
+                    ENV_LIST,
+                    &needed.environment_variables_faked,
+                ),
+                ("Missing files", FILE_LIST, &needed.missing_files),
+                (
+                    "Network endpoints unreachable",
+                    ENDPOINT_LIST,
+                    &needed.network_endpoints,
+                ),
+                ("dlopen failures", DLOPEN_LIST, &needed.dlopen_failures),
+            ] {
+                md_section(&mut s, title, names);
+                if let Some(names) = needed.left_out.get(list) {
+                    let _ = writeln!(s, "  - {names} more names, not listed");
+                }
+            }
         }
     }
     // #5: harness/codegen build errors are a distinct category — bhf's own
@@ -4322,7 +4381,7 @@ fn md_section(s: &mut String, title: &str, bag: &[Aggregated]) {
         let _ = writeln!(
             s,
             "  - {}    used by {} target(s)",
-            entry.name,
+            crate::terminal_text::terminal_safe(&entry.name),
             entry.referenced_by_targets.len()
         );
     }
@@ -6611,20 +6670,15 @@ mod tests {
     #[test]
     fn aggregates_runtrace_events_across_targets() {
         use crate::auto::runtrace::RuntraceEvent;
-        let mut env = BTreeMap::new();
-        let mut files = BTreeMap::new();
-        let mut endpoints = BTreeMap::new();
-        let mut dlopen = BTreeMap::new();
-        aggregate_runtrace(
+        let env = |name: &str| RuntraceEvent::EnvVarMissing {
+            api: "getenv".to_owned(),
+            name: name.to_owned(),
+        };
+        let mut asked = AskedAtRunTime::default();
+        asked.add(
             &[
-                RuntraceEvent::EnvVarMissing {
-                    api: "getenv".to_owned(),
-                    name: "ACME".to_owned(),
-                },
-                RuntraceEvent::EnvVarMissing {
-                    api: "getenv".to_owned(),
-                    name: "ACME".to_owned(),
-                },
+                env("ACME"),
+                env("ACME"),
                 RuntraceEvent::FileMissing {
                     syscall: "open".to_owned(),
                     path: "/etc/x.conf".to_owned(),
@@ -6632,27 +6686,120 @@ mod tests {
                 },
             ],
             "H-C0001",
-            &mut env,
-            &mut files,
-            &mut endpoints,
-            &mut dlopen,
         );
-        aggregate_runtrace(
-            &[RuntraceEvent::EnvVarMissing {
-                api: "getenv".to_owned(),
-                name: "ACME".to_owned(),
-            }],
-            "H-C0002",
-            &mut env,
-            &mut files,
-            &mut endpoints,
-            &mut dlopen,
-        );
+        asked.add(&[env("ACME")], "H-C0002");
+        let mut needed = NeededForBuild::default();
+        asked.list_in(&mut needed);
+        let vars = &needed.environment_variables_faked;
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].name, "ACME");
+        assert_eq!(vars[0].referenced_by_targets, ["H-C0001", "H-C0002"]);
+        assert_eq!(needed.missing_files.len(), 1);
+        assert_eq!(needed.missing_files[0].name, "/etc/x.conf");
+        assert!(needed.left_out.is_empty());
+    }
+
+    /// Targets that make file names out of their input ask for thousands.
+    /// Every report lists as many as a person can read, the name that all of
+    /// them ask for among them, and says how many it leaves out, which
+    /// writing the checkpoint and the final report over it does not double.
+    #[test]
+    fn names_made_up_from_inputs_do_not_fill_the_reports() {
+        use crate::auto::runtrace::RuntraceEvent;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let work = temp.path().join("work");
+        let missing = |path: String| RuntraceEvent::FileMissing {
+            syscall: "open".to_owned(),
+            path,
+            taint_offset: None,
+        };
+        let results: Vec<AttemptResult> = ["H-C-ONE", "H-C-TWO"]
+            .into_iter()
+            .map(|id| {
+                let mut events: Vec<RuntraceEvent> = (0..1500)
+                    .map(|i| missing(format!("/profiles/{id}/{i}\n")))
+                    .collect();
+                events.push(missing("/etc/acme.conf".to_owned()));
+                events.push(RuntraceEvent::NamesLeftOut {
+                    of: "file_missing".to_owned(),
+                    names: 40_000,
+                });
+                AttemptResult {
+                    candidate: cand(id),
+                    outcome: Outcome::UnrecoverableRuntime {
+                        repairs: vec![],
+                        consecutive_crashes: 3,
+                        reason: "crashed".to_owned(),
+                        runtrace_events: events,
+                    },
+                    harness_dir: work.join("harnesses").join(id),
+                }
+            })
+            .collect();
+        let seed = crate::auto::dep_manifest::DependencyManifest::new();
+        let mut durable = write_dependency_checkpoint(&source, &work, &seed, &[]).unwrap();
+        for result in &results {
+            checkpoint_dependency_result(&source, &work, &mut durable, result).unwrap();
+        }
+        let left_out = 2 * 40_000 + 3001 - NAMES_PER_RUN;
+        let checkpoint = load_dependency_manifest(&work).expect("checkpoint");
+        assert_eq!(checkpoint.entries.len(), NAMES_PER_RUN);
+        // The checkpoint counts a name for each target that asks for it.
+        assert_eq!(checkpoint.left_out[&DepKind::FilePath], left_out + 1);
+
+        write_reports(
+            &source,
+            &results,
+            &work,
+            "T0",
+            "T1",
+            false,
+            actionability::RunMode::Reporting,
+            0,
+            0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(work.join("auto/run.json")).unwrap()).unwrap();
+        let needed = &run["needed_for_build"];
+        let files = needed["missing_files"].as_array().unwrap();
+        assert_eq!(files.len(), NAMES_PER_RUN);
+        let fixed = files.iter().find(|file| file["name"] == "/etc/acme.conf");
         assert_eq!(
-            env.get("ACME").unwrap(),
-            &vec!["H-C0001".to_owned(), "H-C0002".to_owned()]
+            fixed.unwrap()["referenced_by_targets"],
+            serde_json::json!(["H-C-ONE", "H-C-TWO"])
         );
-        assert_eq!(files.get("/etc/x.conf").unwrap().len(), 1);
+        assert_eq!(needed["left_out"]["missing_files"], left_out);
+
+        let manifest = load_dependency_manifest(&work).expect("final manifest");
+        assert_eq!(manifest.entries.len(), NAMES_PER_RUN);
+        assert!(manifest.has(DepKind::FilePath, "/etc/acme.conf"));
+        assert_eq!(manifest.left_out[&DepKind::FilePath], left_out);
+        let text = std::fs::read_to_string(work.join("auto/missing-deps.txt")).unwrap();
+        assert!(
+            text.contains(&format!("{left_out} more names that targets asked for")),
+            "{}",
+            &text[..800]
+        );
+        let md = std::fs::read_to_string(work.join("auto/run.md")).unwrap();
+        assert!(
+            md.contains(&format!("{left_out} more names, not listed")),
+            "{}",
+            &md[..800]
+        );
+        // One line for each name, whatever is in it.
+        let listed = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("/profiles/"))
+                .count()
+        };
+        assert_eq!(listed(&text), NAMES_PER_RUN - 1);
+        assert_eq!(listed(&md), NAMES_PER_RUN - 1);
     }
 
     #[test]

@@ -144,7 +144,7 @@ When it finds none, it prints one warning and runs without the runtime audit.
 
 ## Setenv Injection
 
-After the audit pass, the auto loop reads every NULL-result `getenv("X")` or `secure_getenv("X")` event and calls the real `setenv("X", "/tmp/bhf/fake_env/X", 1)` in the spawned child for the next pass. The shim does not synthesize values in the env lookup path; the fake value comes from the actual process environment. This keeps secure-execution, threading, and glibc internals correct and makes findings reproducible: `export X=/tmp/bhf/fake_env/X` and re-run.
+After the audit pass, the auto loop reads every NULL-result `getenv("X")` or `secure_getenv("X")` event and calls the real `setenv("X", "/tmp/bhf/fake_env/X", 1)` in the spawned child for the next pass. At most 50 variables are set this way, those the target asks for whatever its input is first: a target that makes a variable's name out of its input asks for thousands, and firejail refuses an environment of 256. The shim does not synthesize values in the env lookup path; the fake value comes from the actual process environment. This keeps secure-execution, threading, and glibc internals correct and makes findings reproducible: `export X=/tmp/bhf/fake_env/X` and re-run.
 
 ## Replay Envelope
 

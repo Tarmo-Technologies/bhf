@@ -14,12 +14,15 @@
 //! Written to `<work>/auto/missing-deps.txt` (human) and `missing-deps.json`
 //! (machine / `--install-deps`).
 
+use crate::auto::event_list::NAMES_PER_RUN;
+use crate::terminal_text::terminal_safe;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 
 /// What kind of external dependency was needed. Extensible: new build-time
 /// discoveries (env vars, symlinks, network shares, codegen tools) get a kind
 /// here so they all funnel into the one manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DepKind {
     /// A compiler, linker, build driver, or language runtime executable required
@@ -104,6 +107,20 @@ impl DepKind {
             DepKind::SourceError => "source error",
             DepKind::Other => "other",
         }
+    }
+
+    /// Whether targets ask for it while they run (`getenv`, `open`, `connect`,
+    /// `dlopen`), which a build seldom does.
+    pub fn is_asked_for_at_run_time(self) -> bool {
+        matches!(
+            self,
+            DepKind::EnvVar
+                | DepKind::FilePath
+                | DepKind::Symlink
+                | DepKind::NetworkShare
+                | DepKind::NetworkEndpoint
+                | DepKind::DlopenLibrary
+        )
     }
 
     /// Requirements that must be supplied to exercise the project's real
@@ -256,7 +273,17 @@ pub struct DependencyManifest {
     /// Targets whose harness did not build, whatever the cause.
     #[serde(default)]
     pub failed_builds: usize,
+    /// In the order they were added. Entries are only ever appended.
     pub entries: Vec<DepEntry>,
+    /// How many more names targets asked for while they ran than `entries`
+    /// lists, by kind and counted for each target.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_out: BTreeMap<DepKind, usize>,
+    /// Where each name of a kind is in the first `indexed` entries.
+    #[serde(skip)]
+    index: HashMap<DepKind, HashMap<String, usize>>,
+    #[serde(skip)]
+    indexed: usize,
 }
 
 impl Default for DependencyManifest {
@@ -267,6 +294,9 @@ impl Default for DependencyManifest {
             completed_targets: 0,
             failed_builds: 0,
             entries: Vec::new(),
+            left_out: BTreeMap::new(),
+            index: HashMap::new(),
+            indexed: 0,
         }
     }
 }
@@ -286,7 +316,7 @@ impl DependencyManifest {
         stubbed: bool,
     ) {
         let name = name.into();
-        let acquisition_hint = acquisition_hint(kind, &name);
+        let acquisition_hint = acquisition_hint(kind, &terminal_safe(&name));
         self.entries.push(DepEntry {
             kind,
             name,
@@ -308,6 +338,37 @@ impl DependencyManifest {
         self.entries
             .iter()
             .any(|e| e.kind == kind && e.name == name)
+    }
+
+    /// The names of `kind`, each with the place of its first entry. Entries
+    /// that were loaded or pushed since the last call are indexed first.
+    fn names(&mut self, kind: DepKind) -> &HashMap<String, usize> {
+        for (place, entry) in self.entries.iter().enumerate().skip(self.indexed) {
+            self.index
+                .entry(entry.kind)
+                .or_default()
+                .entry(entry.name.clone())
+                .or_insert(place);
+        }
+        self.indexed = self.entries.len();
+        self.index.entry(kind).or_default()
+    }
+
+    /// Add or merge a name that `targets` asked for while they ran. One beyond
+    /// the [`NAMES_PER_RUN`] listed of its kind is only counted.
+    pub fn push_run_time_name(
+        &mut self,
+        kind: DepKind,
+        name: &str,
+        targets: &[String],
+        stubbed: bool,
+    ) {
+        let names = self.names(kind);
+        if names.len() >= NAMES_PER_RUN && !names.contains_key(name) {
+            *self.left_out.entry(kind).or_default() += 1;
+            return;
+        }
+        self.push_merge(kind, name, targets.to_vec(), stubbed);
     }
 
     /// Add, or merge into an existing same-kind+name entry: union the
@@ -363,11 +424,8 @@ impl DependencyManifest {
         evidence: Option<String>,
     ) {
         let name = name.into();
-        if let Some(e) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.kind == kind && e.name == name)
-        {
+        if let Some(place) = self.names(kind).get(&name).copied() {
+            let e = &mut self.entries[place];
             let previous_basis_rank = e.basis.rank();
             // An early declaration scan can only say an output is absent. Once
             // an actual target proves BHF substituted that same critical
@@ -398,7 +456,7 @@ impl DependencyManifest {
                 e.evidence = evidence;
             }
         } else {
-            let acquisition_hint = hint.or_else(|| acquisition_hint(kind, &name));
+            let acquisition_hint = hint.or_else(|| acquisition_hint(kind, &terminal_safe(&name)));
             self.entries.push(DepEntry {
                 kind,
                 name,
@@ -440,6 +498,11 @@ impl DependencyManifest {
 
     pub fn blocking_count(&self) -> usize {
         self.entries.iter().filter(|e| !e.stubbed).count()
+    }
+
+    /// Names that targets asked for while they ran and that are not listed.
+    pub fn left_out_count(&self) -> usize {
+        self.left_out.values().sum()
     }
 
     /// Compile errors in the project's own source: entries, but no dependency.
@@ -507,6 +570,19 @@ impl DependencyManifest {
                 },
             ));
         }
+        if !self.left_out.is_empty() {
+            let kinds: Vec<String> = self
+                .left_out
+                .iter()
+                .map(|(kind, names)| format!("{names} {}", kind.label()))
+                .collect();
+            out.push_str(&format!(
+                "{} more names that targets asked for while they ran are not listed ({}): a target \
+                 that makes names out of its input asks for a new one with almost every input.\n",
+                self.left_out_count(),
+                kinds.join(", ")
+            ));
+        }
         out.push('\n');
 
         let mut critical: Vec<&DepEntry> = self
@@ -557,7 +633,7 @@ impl DependencyManifest {
                 out.push_str(&format!(
                     "[{}] {} - {} ({})\n",
                     e.kind.label(),
-                    e.name,
+                    terminal_safe(&e.name),
                     status,
                     e.basis.label()
                 ));
@@ -949,6 +1025,94 @@ mod tests {
             Some("compiler still failed".to_owned()),
         );
         assert!(!m.entries[0].stubbed, "a later blocker must win");
+    }
+
+    /// Entries stay in the order they were added, and a name is found again
+    /// among entries that were pushed or loaded, by kind.
+    #[test]
+    fn a_name_is_found_again_and_the_order_stays() {
+        let mut m = DependencyManifest::new();
+        m.push(DepKind::Symbol, "zeta", vec!["H1".into()], true);
+        m.push_merge(DepKind::Header, "zeta", vec!["H1".into()], true);
+        m.push_merge(DepKind::Symbol, "alpha", vec!["H1".into()], true);
+        m.push_merge(DepKind::Symbol, "zeta", vec!["H2".into()], false);
+        let mut m: DependencyManifest = serde_json::from_str(&m.to_json()).unwrap();
+        m.push_merge(DepKind::Header, "zeta", vec!["H3".into()], true);
+        m.push_merge(DepKind::Symbol, "beta", vec!["H3".into()], true);
+        let entries: Vec<_> = m
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.name.as_str(), e.referenced_by.len(), e.stubbed))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (DepKind::Symbol, "zeta", 2, false),
+                (DepKind::Header, "zeta", 2, true),
+                (DepKind::Symbol, "alpha", 1, true),
+                (DepKind::Symbol, "beta", 1, true),
+            ]
+        );
+    }
+
+    /// A tree that misses thousands of names does not take a scan of all of
+    /// them for each one: these are minutes of comparisons.
+    #[test]
+    fn many_names_are_merged_in_little_time() {
+        let started = std::time::Instant::now();
+        let mut m = DependencyManifest::new();
+        for target in ["H1", "H2"] {
+            for i in 0..60_000 {
+                let name = format!("a_symbol_with_a_long_common_prefix_{i}");
+                m.push_merge(DepKind::Symbol, name, vec![target.to_owned()], true);
+            }
+        }
+        assert_eq!(m.entries.len(), 60_000);
+        assert!(m.entries.iter().all(|entry| entry.referenced_by.len() == 2));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Names asked for at run time are listed up to the run's limit for their
+    /// kind and counted from there, and the text says how many it leaves out.
+    /// A build's requirements of the same kind are listed all the same.
+    #[test]
+    fn run_time_names_are_listed_up_to_the_limit_and_counted() {
+        let mut m = DependencyManifest::new();
+        for i in 0..NAMES_PER_RUN + 25 {
+            m.push_run_time_name(
+                DepKind::FilePath,
+                &format!("/profiles/{i}"),
+                &["H1".to_owned()],
+                false,
+            );
+        }
+        m.push_run_time_name(DepKind::FilePath, "/profiles/0", &["H2".to_owned()], false);
+        m.push_run_time_name(DepKind::EnvVar, "ACME", &["H2".to_owned()], true);
+        m.push_merge(DepKind::FilePath, "/opt/sdk", vec!["build".into()], false);
+        assert_eq!(m.entries.len(), NAMES_PER_RUN + 2);
+        assert_eq!(m.entries[0].referenced_by, ["H1", "H2"]);
+        assert_eq!(m.left_out, BTreeMap::from([(DepKind::FilePath, 25)]));
+        let text = m.render_text();
+        assert!(
+            text.contains("25 more names that targets asked for while they ran are not listed"),
+            "{}",
+            &text[..600]
+        );
+        assert!(m.to_json().contains("\"file_path\": 25"));
+    }
+
+    /// A name can hold any byte of an input: the text shows it on one line,
+    /// with nothing a terminal acts on.
+    #[test]
+    fn control_characters_in_a_name_are_escaped_in_the_text() {
+        let mut m = DependencyManifest::new();
+        m.push_run_time_name(DepKind::EnvVar, "A\n\u{1b}[2J", &["H1".to_owned()], true);
+        let text = m.render_text();
+        assert!(text.contains("[env var] A\\n\\x1b[2J - stubbed"), "{text}");
+        assert!(text.contains("acquire: set A\\n\\x1b[2J before"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert_eq!(m.entries[0].name, "A\n\u{1b}[2J");
     }
 
     #[test]

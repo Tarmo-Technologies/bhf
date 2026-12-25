@@ -327,7 +327,7 @@ Each memory-aware default can be raised when a target needs more:
 | `BHF_MAX_CORPUS_BYTES` | Mutation corpus bytes of standalone `bhf fuzz` |
 | `BHF_MAX_SOURCE_FILE_BYTES`, `BHF_MAX_FILE_BYTES` | Largest source file admitted by discovery and by static analysis |
 | `BHF_MAX_SUBPROCESS_OUTPUT_BYTES`, `BHF_MAX_HARNESS_OUTPUT_BYTES` | Build-command and target-diagnostic output captured per stream |
-| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log |
+| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log (of a longer log, the first part is read) |
 | `BHF_MAX_SINK_TRACKING_BYTES`, `BHF_MAX_SINK_SUBJECTS` | Tainted-sink evidence kept across executions |
 | `BHF_MAX_EXTERNAL_TOOL_OUTPUT_BYTES` | External analyzer JSON and SARIF captured |
 
@@ -616,7 +616,7 @@ Each `built_and_fuzzed` target in `run.json` carries a `targets[].stub_execution
 
 ### `needed_for_build`
 
-Lists every prosthetic the sweep applied and everything it could not supply, one entry per resource, each with a `referenced_by_targets` array and a `count`. There are four layers:
+Lists every prosthetic the sweep applied and everything it could not supply, one entry per resource, each with a `referenced_by_targets` array. There are four layers:
 
 | Layer | Contents |
 |---|---|
@@ -625,6 +625,8 @@ Lists every prosthetic the sweep applied and everything it could not supply, one
 | C: run time, observed during fuzzing | Environment variables, missing files, missing devices, network endpoints, `dlopen` and `gethostbyname` failures |
 | D: unrecoverable | Build-time repairs bhf could not synthesise (a struct returned by value without a declaration, for example) |
 
+A target that makes the name of a file or a variable out of its input asks for a new one with almost every execution. The run-time lists (layer C) therefore hold at most 100 names of a kind from one target and 1,000 for the run, and `needed_for_build.left_out` says how many more were asked for, by list (`missing_files`, `environment_variables_faked`, `network_endpoints`, `dlopen_failures`) and counted for each target. Of one target's names, those that are string constants of its harness are kept first, then those it asked for most often; of the run's, those that most targets asked for. The events in `targets[].outcome.runtrace_events` are cut at the same 100 names of a kind, and a `names_left_out` event at the end of the list says how many names of which kind are missing from it.
+
 ### `missing-deps`
 
 `auto` writes the dependency checkpoint (`auto/missing-deps.json` and `missing-deps.txt`) before build probing or target discovery, refreshes it right after an opted-in build probe, and replaces it atomically after every completed target, parallel jobs included. The JSON carries `complete` and `completed_targets`, so you can tell a final list from the last checkpoint an interrupted or out-of-memory run left. The last terminal line of a run points at the text file, with the counts of blocking and substituted entries.
@@ -632,6 +634,8 @@ Lists every prosthetic the sweep applied and everything it could not supply, one
 The text report lists first the compatible compilers, target runtimes and emulators, generated-source and code-generation tools, unfetched Git submodules, and declared Alire sources that are absent. Each row has a basis (`declared`, `observed` or `inferred`) and its evidence. bhf reports the exact path, URL, version, output or tool when project metadata or diagnostics give it, and does not guess a proprietary vendor, version, ABI or semantics for an unidentified missing type.
 
 Every `failed_build` target has at least one entry. Each unresolved final diagnostic (a missing header, type, symbol or build-configuration macro, a malformed or generated declarator, or any unclassified error) is recorded as a still-blocking entry with a hint on how to obtain what is missing. A missing header that a configure or CMake step generates (c-ares' `ares_build.h`, for example) is recognised by a sibling `.in`, `.dist`, `.cmake` or `.cmake.in` template, and its hint is to run the project's configure step or use `--probe-build`, not an `apt-file` search. `--deps-only` writes this manifest without the fuzz phase, and `--install-deps` fetches the still-blocking entries.
+
+Names that targets asked for while they ran have the limits described under [needed_for_build](#needed_for_build). `left_out` in the JSON and a line at the top of the text say how many are not listed. A name can hold any byte of a fuzz input; the text report shows control characters as escapes.
 
 A compile error in a file of the project's own tree, such as an undeclared identifier in `src/bad.c`, is a `source_error` entry named by the file, line and message (`bad.c:3: use of undeclared identifier 'x'`). It is counted apart from the external dependencies ("1 compile error in the project's own source"), and `bug-report.md` files the target as `[failed-build]`, not as a bhf `[codegen-bug]`. A lookup error in the generated harness driver or its `repairs/` is still a code-generation defect. The manifest says "the tree built against its own sources" only when no target failed to build.
 
