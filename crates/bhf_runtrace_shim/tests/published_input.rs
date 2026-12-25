@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The input an interpreter's driver publishes for the shim, which compares a
-//! sink's argument with it.
+//! sink's argument with it, and starts over with it what belongs to one input.
 
 #![cfg(target_os = "linux")]
 
@@ -20,13 +20,17 @@ fn events(log: &Path) -> Vec<Value> {
 }
 
 /// One of bhf's interpreted lanes: its driver, started the way its launcher
-/// starts it, with a target that opens the path an input begins with.
+/// starts it, and two targets for it.
 struct Lane {
     program: &'static str,
     arg: &'static str,
     driver: &'static str,
     harness: &'static str,
-    source: &'static str,
+    /// Opens the path an input begins with.
+    opens: &'static str,
+    /// Reads the clock 1000 times and more, and writes the first reading on a
+    /// line of the file that `TIMES` names.
+    clocks: &'static str,
 }
 
 const LANES: [Lane; 5] = [
@@ -35,12 +39,19 @@ const LANES: [Lane; 5] = [
         arg: "-B",
         driver: "python_runtime/bhf_driver.py",
         harness: "harness.py",
-        source: "\
+        opens: "\
 def bhf_run_one(data):
     try:
         open(data[:15]).close()
     except OSError:
         pass
+",
+        clocks: "\
+import os, time
+def bhf_run_one(data):
+    times = [time.monotonic() for _ in range(1000)]
+    with open(os.environ['TIMES'], 'a') as file:
+        file.write(f'{times[0]}\\n')
 ",
     },
     Lane {
@@ -48,11 +59,17 @@ def bhf_run_one(data):
         arg: "--disable-gems",
         driver: "ruby_runtime/bhf_driver.rb",
         harness: "harness.rb",
-        source: "\
+        opens: "\
 def bhf_run_one(data)
   File.open(data.byteslice(0, 15)).close
 rescue SystemCallError
   nil
+end
+",
+        clocks: "\
+def bhf_run_one(data)
+  times = Array.new(1000) { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  File.write(ENV['TIMES'], \"#{times[0]}\\n\", mode: 'a')
 end
 ",
     },
@@ -61,16 +78,33 @@ end
         arg: "-n",
         driver: "php_runtime/bhf_driver.php",
         harness: "harness.php",
-        source: "<?php return function (string $data) { @fopen(substr($data, 0, 15), 'r'); };",
+        opens: "<?php return function (string $data) { @fopen(substr($data, 0, 15), 'r'); };",
+        clocks: "\
+<?php return function (string $data) {
+    for ($i = 0; $i < 1000; $i++) $times[] = microtime(true);
+    file_put_contents(getenv('TIMES'), \"$times[0]\\n\", FILE_APPEND);
+};
+",
     },
     Lane {
         program: "perl",
         arg: "-d:BhfCov",
         driver: "perl_runtime/bhf_driver.pl",
         harness: "harness.pl",
-        source: "\
+        opens: "\
 package bhfgen;
 sub bhf_run_one { open(my $file, '<', substr($_[0], 0, 15)); }
+1;
+",
+        clocks: "\
+package bhfgen;
+use Time::HiRes;
+sub bhf_run_one {
+    my @times = map { Time::HiRes::time() } 1 .. 1000;
+    open(my $file, '>>', $ENV{TIMES});
+    print $file \"$times[0]\\n\";
+    close($file);
+}
 1;
 ",
     },
@@ -79,7 +113,16 @@ sub bhf_run_one { open(my $file, '<', substr($_[0], 0, 15)); }
         arg: "-",
         driver: "lua_runtime/bhf_driver.lua",
         harness: "harness.lua",
-        source: "return function(data) io.open(data:sub(1, 15), 'r') end",
+        opens: "return function(data) io.open(data:sub(1, 15), 'r') end",
+        clocks: "\
+return function(data)
+  local first = os.clock()
+  for _ = 1, 1000 do os.clock() end
+  local file = io.open(os.getenv('TIMES'), 'a')
+  file:write(first, '\\n')
+  file:close()
+end
+",
     },
 ];
 
@@ -90,13 +133,13 @@ struct Driver {
 }
 
 impl Lane {
-    /// Start the driver, with `shim` preloaded if there is one; `None`, with a
-    /// note, where the interpreter is not installed.
-    fn start(&self, shim: Option<&Path>) -> Option<Driver> {
+    /// Start the driver for `target`, with `shim` preloaded if there is one;
+    /// `None`, with a note, where the interpreter is not installed.
+    fn start(&self, target: &str, shim: Option<&Path>) -> Option<Driver> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = support::test_dir();
         let harness = dir.path().join(self.harness);
-        std::fs::write(&harness, self.source).unwrap();
+        std::fs::write(&harness, target).unwrap();
         let mut command = Command::new(self.program);
         if self.arg != "-" {
             command.arg(self.arg);
@@ -111,6 +154,8 @@ impl Lane {
             .env("BHF_SHIM_INPUT_FILE", dir.path().join("input.bin"))
             .env("BHF_RUNTRACE_LOG", dir.path().join("runtrace.jsonl"))
             .env("BHF_RUNTRACE_MODE", "audit")
+            .env("BHF_FAKE_CLOCK", "1")
+            .env("TIMES", dir.path().join("times"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if let Some(shim) = shim {
@@ -176,7 +221,7 @@ fn a_sink_is_compared_with_the_input_that_reached_it() {
     let paths: Vec<String> = (0..200).map(|n| format!("/bhf-probe/{n:04}")).collect();
     let mut missed = Vec::new();
     for lane in &LANES {
-        let Some(mut driver) = lane.start(Some(&shim)) else {
+        let Some(mut driver) = lane.start(lane.opens, Some(&shim)) else {
             continue;
         };
         for path in &paths {
@@ -200,7 +245,7 @@ fn a_very_long_input_is_cut() {
     };
     let paths = ["/bhf-probe/0001", "/bhf-probe/0002"].map(String::from);
     for lane in &LANES {
-        let Some(mut driver) = lane.start(Some(&shim)) else {
+        let Some(mut driver) = lane.start(lane.opens, Some(&shim)) else {
             continue;
         };
         for path in &paths {
@@ -213,11 +258,37 @@ fn a_very_long_input_is_cut() {
     }
 }
 
+/// Each input takes a second of the virtual clock and more. All begin at the
+/// same time, give or take what the interpreter reads for itself.
+#[test]
+fn each_input_starts_the_clock_over() {
+    let Some(shim) = support::shim_so() else {
+        return;
+    };
+    let mut going_on = Vec::new();
+    for lane in &LANES {
+        let Some(mut driver) = lane.start(lane.clocks, Some(&shim)) else {
+            continue;
+        };
+        for input in ["first", "second", "third"] {
+            driver.run(input.as_bytes());
+        }
+        let times = std::fs::read_to_string(driver.dir.path().join("times")).unwrap();
+        let times: Vec<f64> = times.lines().map(|time| time.parse().unwrap()).collect();
+        assert_eq!(times.len(), 3, "{}", lane.program);
+        if times.iter().any(|time| (time - times[0]).abs() > 0.5) {
+            going_on.push((lane.program, times));
+        }
+        driver.finish();
+    }
+    assert_eq!(going_on, []);
+}
+
 /// A shim that has no file for the inputs reads the one the driver writes.
 #[test]
 fn without_the_shims_file_a_driver_writes_one() {
     for lane in &LANES {
-        let Some(mut driver) = lane.start(None) else {
+        let Some(mut driver) = lane.start(lane.opens, None) else {
             continue;
         };
         std::fs::write(driver.dir.path().join("runtrace.jsonl"), "").unwrap();

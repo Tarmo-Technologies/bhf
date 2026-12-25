@@ -64,10 +64,11 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::dlsym::ResolvedFn;
+use crate::fakes::{fuzz_input, input_file};
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 
@@ -125,6 +126,8 @@ struct Pending {
 }
 
 struct SchedState {
+    /// The input whose threads these are, by number.
+    input: u64,
     status: [Status; MAX_THREADS],
     /// `pthread_t` of each managed thread, for join → slot mapping.
     tid: [libc::pthread_t; MAX_THREADS],
@@ -148,6 +151,7 @@ struct SchedState {
 impl SchedState {
     const fn new() -> Self {
         Self {
+            input: 0,
             status: [Status::Free; MAX_THREADS],
             tid: [0; MAX_THREADS],
             join_target: [-1; MAX_THREADS],
@@ -165,9 +169,27 @@ impl SchedState {
 static STATE: Mutex<SchedState> = Mutex::new(SchedState::new());
 static CV: Condvar = Condvar::new();
 
+/// The scheduler's state for the current input. Each input starts it over: a
+/// persistent harness joins the threads of one before it runs the next, and
+/// its first schedule decision is the first again.
+fn lock_state() -> MutexGuard<'static, SchedState> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let input = fuzz_input::input_number();
+    if state.input != input {
+        *state = SchedState {
+            input,
+            seq: state.seq,
+            seq_len: state.seq_len,
+            seq_loaded: state.seq_loaded,
+            ..SchedState::new()
+        };
+    }
+    state
+}
+
 thread_local! {
-    /// This thread's scheduler slot, or -1 when unregistered.
-    static SLOT: Cell<isize> = const { Cell::new(-1) };
+    /// The scheduler slot this thread got last, and the input it got it for.
+    static SLOT: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
     /// Reentrancy guard: true while this thread is inside scheduler logic, so a
     /// pthread hook re-entered from within the scheduler falls through to the OS.
     static IN_SCHED: Cell<bool> = const { Cell::new(false) };
@@ -217,12 +239,14 @@ impl Drop for SchedGuard {
     }
 }
 
-fn slot_of() -> isize {
-    SLOT.with(|s| s.get())
+/// The calling thread's slot, `None` when it is not managed.
+fn slot_in(state: &SchedState) -> Option<usize> {
+    let (slot, input) = SLOT.with(Cell::get)?;
+    (input == state.input).then_some(slot)
 }
 
-fn set_slot(v: isize) {
-    SLOT.with(|s| s.set(v));
+fn set_slot_in(state: &SchedState, slot: usize) {
+    SLOT.with(|own| own.set(Some((slot, state.input))));
 }
 
 /// Parse a hex nibble, or `None` for a non-hex byte.
@@ -288,7 +312,7 @@ fn schedule_byte(state: &mut SchedState) -> u8 {
     // target's own resource channels. Fall back to the decision counter (pure
     // round-robin) when there is no live input.
     let mut b = [0u8; 1];
-    let got = crate::fakes::fuzz_input::read_keyed(SCHED_INPUT_KEY.wrapping_add(i), &mut b);
+    let got = fuzz_input::read_keyed(SCHED_INPUT_KEY.wrapping_add(i), &mut b);
     if got == 0 {
         i as u8
     } else {
@@ -323,29 +347,26 @@ fn find_free(state: &SchedState) -> Option<usize> {
     (0..MAX_THREADS).find(|&i| state.status[i] == Status::Free)
 }
 
-/// Register the calling thread if it is not yet known. The FIRST registrant
-/// becomes the baton holder (typically the main/harness thread); a later
-/// unregistered thread that reaches a scheduling point while another holds the
-/// baton is left UNMANAGED (returns false) so the single-baton invariant is never
-/// violated by a thread the scheduler did not start.
-fn ensure_registered(state: &mut SchedState) -> bool {
-    if slot_of() != -1 {
-        return true;
+/// Register the calling thread if it is not yet known, and return its slot. The
+/// FIRST registrant becomes the baton holder (typically the main/harness
+/// thread); a later unregistered thread that reaches a scheduling point while
+/// another holds the baton is left UNMANAGED (`None`) so the single-baton
+/// invariant is never violated by a thread the scheduler did not start.
+fn ensure_registered(state: &mut SchedState) -> Option<usize> {
+    if let Some(slot) = slot_in(state) {
+        return Some(slot);
     }
-    if state.running == -1 {
-        let Some(slot) = find_free(state) else {
-            return false;
-        };
-        state.status[slot] = Status::Running;
-        state.running = slot as isize;
-        state.tid[slot] = unsafe { libc::pthread_self() };
-        set_slot(slot as isize);
-        true
-    } else {
+    if state.running != -1 {
         // Another thread holds the baton and this one was not started by us:
         // do not seize a slot — leave it unmanaged.
-        false
+        return None;
     }
+    let slot = find_free(state)?;
+    state.status[slot] = Status::Running;
+    state.running = slot as isize;
+    state.tid[slot] = unsafe { libc::pthread_self() };
+    set_slot_in(state, slot);
+    Some(slot)
 }
 
 /// Choose and grant the baton to the next runnable slot, drawing the decision from
@@ -384,9 +405,9 @@ fn grant_next(state: &mut SchedState) {
 /// Returns true on a normal grant, false when the GATE_TIMEOUT backstop forced
 /// progress (a suspected deadlock). Consumes and returns the guard across waits.
 fn wait_for_baton<'a>(
-    mut guard: std::sync::MutexGuard<'a, SchedState>,
+    mut guard: MutexGuard<'a, SchedState>,
     me: usize,
-) -> (std::sync::MutexGuard<'a, SchedState>, bool) {
+) -> (MutexGuard<'a, SchedState>, bool) {
     // The shim's own wait: its clock reads stay real under BHF_FAKE_CLOCK.
     let _own = crate::reentrancy::OwnWork::enter();
     let deadline = Instant::now() + GATE_TIMEOUT;
@@ -402,7 +423,7 @@ fn wait_for_baton<'a>(
             guard.running = me as isize;
             drop(guard);
             log_event(b"sched_gate_timeout", me as isize);
-            return (STATE.lock().unwrap_or_else(|e| e.into_inner()), false);
+            return (lock_state(), false);
         }
         let (g, _timeout) = CV
             .wait_timeout(guard, deadline - now)
@@ -418,41 +439,14 @@ fn schedule_point() {
     let Some(_sg) = SchedGuard::acquire() else {
         return;
     };
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !ensure_registered(&mut guard) {
+    input_file::follow();
+    let mut guard = lock_state();
+    let Some(me) = ensure_registered(&mut guard) else {
         return;
-    }
-    let me = slot_of() as usize;
+    };
     guard.status[me] = Status::Runnable;
     grant_next(&mut guard);
     let _ = wait_for_baton(guard, me);
-}
-
-/// Reset the scheduler at a fuzz-input boundary (persistent harness reuse). Safe
-/// to call when inactive. Only clears when no managed thread is mid-run — in a
-/// persistent harness `bhf_shim_set_fuzz_input` is called at the top of each
-/// iteration, before the target creates its worker threads and after the previous
-/// iteration joined them, so the registry is quiescent here.
-pub(crate) fn reset_for_input() {
-    if !active() {
-        return;
-    }
-    let Some(_sg) = SchedGuard::acquire() else {
-        return;
-    };
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..MAX_THREADS {
-        guard.status[i] = Status::Free;
-        guard.tid[i] = 0;
-        guard.join_target[i] = -1;
-        guard.pending[i] = Pending { start: 0, arg: 0 };
-    }
-    guard.running = -1;
-    guard.decision = 0;
-    guard.last_granted = -1;
-    // The calling (harness) thread will re-register as the baton holder on its
-    // next scheduling interaction; other threads from the prior iteration are done.
-    set_slot(-1);
 }
 
 /// The trampoline every managed thread runs: register at the pre-allocated slot,
@@ -460,11 +454,11 @@ pub(crate) fn reset_for_input() {
 /// hand the baton off on exit.
 unsafe extern "C" fn sched_trampoline(arg: *mut libc::c_void) -> *mut libc::c_void {
     let slot = arg as usize;
-    set_slot(slot as isize);
     // Wait for our initial grant (the creator set us Runnable and kept the baton).
     let (start, real_arg) = {
         let _sg = SchedGuard::acquire();
-        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_state();
+        set_slot_in(&guard, slot);
         let (guard, _ok) = wait_for_baton(guard, slot);
         (guard.pending[slot].start, guard.pending[slot].arg)
     };
@@ -478,7 +472,7 @@ unsafe extern "C" fn sched_trampoline(arg: *mut libc::c_void) -> *mut libc::c_vo
     // NOT wait afterwards — it is leaving.
     {
         let _sg = SchedGuard::acquire();
-        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_state();
         guard.status[slot] = Status::Finished;
         for t in 0..MAX_THREADS {
             if guard.status[t] == Status::Joining && guard.join_target[t] == slot as isize {
@@ -517,8 +511,9 @@ pub unsafe extern "C" fn pthread_create(
     }
 
     // Reserve a managed slot and stash the real start routine for the trampoline.
+    input_file::follow();
     let slot = {
-        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_state();
         ensure_registered(&mut guard); // the creator becomes the baton holder if first
         match find_free(&guard) {
             Some(slot) => {
@@ -549,7 +544,7 @@ pub unsafe extern "C" fn pthread_create(
         Some(sched_trampoline),
         slot as *mut libc::c_void,
     );
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_state();
     if rc == 0 {
         guard.tid[slot] = *thread;
         log_event(b"sched_create", slot as isize);
@@ -583,13 +578,16 @@ pub unsafe extern "C" fn pthread_join(
         return real(thread, retval);
     }
 
-    let target = {
-        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        ensure_registered(&mut guard);
-        (0..MAX_THREADS).find(|&i| guard.status[i] != Status::Free && guard.tid[i] == thread)
+    input_file::follow();
+    let (me, target) = {
+        let mut guard = lock_state();
+        let me = ensure_registered(&mut guard);
+        let mut slots = 0..MAX_THREADS;
+        let target = slots.find(|&i| guard.status[i] != Status::Free && guard.tid[i] == thread);
+        (me, target)
     };
-    let Some(target) = target else {
-        // Joining a thread the scheduler does not manage: just do the real join.
+    let (Some(me), Some(target)) = (me, target) else {
+        // One of the two is not the scheduler's: just do the real join.
         drop(sg);
         let real: PthreadJoinFn = std::mem::transmute(real);
         return real(thread, retval);
@@ -599,8 +597,7 @@ pub unsafe extern "C" fn pthread_join(
     // until the joinee finishes. A `Joining` slot is only made Runnable again by the
     // joinee's exit handoff, so the join can neither starve the scheduler nor be
     // re-granted the baton prematurely.
-    let me = slot_of() as usize;
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_state();
     let mut guarded_steps = 0usize;
     while guard.status[target] != Status::Finished {
         guard.status[me] = Status::Joining;

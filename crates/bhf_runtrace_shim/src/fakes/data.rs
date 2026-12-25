@@ -134,8 +134,7 @@ fn fnv_seed(resource: &[u8]) -> u64 {
         h ^= *byte as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    // Mix in the fuzz seed env var so different runs get different
-    // RNG streams when the operator passes --rng-seed.
+    // An operator who sets another BHF_RUNTRACE_SEED gets other streams.
     for byte in run_seed() {
         h ^= *byte as u64;
         h = h.wrapping_mul(0x100000001b3);

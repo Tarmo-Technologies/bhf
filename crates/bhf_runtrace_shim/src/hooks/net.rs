@@ -466,7 +466,11 @@ unsafe fn accept_again(fd: libc::c_int) -> libc::c_int {
 /// server is now done with it, make each faked listener readable again, so an
 /// edge-triggered event loop calls `accept` (which ends the run).
 pub(crate) fn desocket_closed(fd: libc::c_int) {
-    if !desocket_enabled() || fd < 0 || SERVED_FD.load(Ordering::Relaxed) != fd {
+    if !desocket_enabled() || fd < 0 {
+        return;
+    }
+    crate::fakes::input_file::follow();
+    if SERVED_FD.load(Ordering::Relaxed) != fd {
         return;
     }
     unsafe {
@@ -670,6 +674,7 @@ unsafe fn desocket_accept(
         return None;
     }
     let listener = find(fd).filter(|faked| faked.kind == Kind::Listener)?;
+    crate::fakes::input_file::follow();
     if SERVED.swap(true, Ordering::Relaxed) {
         return Some(accept_again(fd));
     }

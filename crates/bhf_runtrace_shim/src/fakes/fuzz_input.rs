@@ -3,7 +3,7 @@
 //! Reader for fuzz-input bytes published by the harness or auto loop.
 //!
 //! Two channels feed this module, besides the one of the interpreters
-//! ([`super::input_file`]):
+//! ([`super::input_file`]), whose inputs begin here as well:
 //!
 //! 1. **Live buffer** — the generated harness calls
 //!    [`bhf_shim_set_fuzz_input`] at the top of
@@ -229,23 +229,24 @@ pub unsafe extern "C" fn bhf_shim_set_fuzz_input(data: *const u8, size: libc::si
     }
 }
 
-/// How many inputs the harness has published.
-static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// How many inputs have begun.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
 
-pub fn inputs_published() -> u64 {
-    PUBLISHED.load(Ordering::Relaxed)
+/// The current input by number, 0 before the first one.
+pub fn input_number() -> u64 {
+    BEGUN.load(Ordering::Relaxed)
 }
 
 /// Make `input` the current one, and start over what belongs to one input, so
 /// that a target in a persistent process finds what it would find in a new
 /// one: the random stream, the virtual clock, the desocketed connection, the
-/// schedule, the messages of its queues, its shared memory.
-fn begin_input(input: &[u8]) {
-    PUBLISHED.fetch_add(1, Ordering::Relaxed);
+/// messages of its queues, its shared memory. The scheduler starts over by
+/// itself when it sees another [`input_number`].
+pub(super) fn begin_input(input: &[u8]) {
+    BEGUN.fetch_add(1, Ordering::Relaxed);
     crate::execution_log::next_execution();
     crate::hooks::determinism::reset_for_input(input);
     crate::hooks::net::reset_for_input();
-    crate::hooks::sched::reset_for_input();
     crate::hooks::mqueue::reset_for_input();
     crate::hooks::rtos::reset_for_input();
     replace_current(|current| current.store(input));
@@ -263,6 +264,7 @@ pub(super) fn replace_current<R>(replace: impl FnOnce(&mut InputCopy) -> R) -> O
 /// where it has published none, and in a signal handler that interrupted
 /// another use of the input.
 fn with_published<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    super::input_file::follow();
     LIVE_INPUT.with(|copy| copy.current().map(f)).flatten()
 }
 
@@ -470,7 +472,7 @@ pub fn input_derived_run(haystack: &[u8], min_len: usize) -> Option<(usize, usiz
     if min_len == 0 || haystack.len() < min_len {
         return None;
     }
-    super::input_file::refresh();
+    super::input_file::refresh_from_disk();
     // The shared memfd counts too: a black-box target that never calls
     // `bhf_shim_set_fuzz_input` (`bhf binary fuzz`) has its input only there.
     with_current(|input| input_run_in(haystack, input, min_len)).flatten()

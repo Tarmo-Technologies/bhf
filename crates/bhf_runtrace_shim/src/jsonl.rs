@@ -325,6 +325,7 @@ pub struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub fn new(event_name: &'a [u8]) -> Self {
+        crate::fakes::input_file::follow();
         // Nothing before the target is entered, when the harness asks (#300).
         let wanted = if crate::gate::recording() {
             execution_log::wanted()

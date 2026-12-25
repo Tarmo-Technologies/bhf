@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dlsym::ResolvedFn;
-use crate::fakes::fuzz_input::inputs_published;
+use crate::fakes::fuzz_input::input_number;
 use crate::fakes::input_pages::{unmap, InputPages, InputView};
 use crate::fakes::mode::{self, Mode};
 use crate::hooks::mem::{log_shm, restore_errno, save_errno};
@@ -56,7 +56,7 @@ impl Segment {
     /// Whether an earlier input made this and nothing uses it now. What the
     /// target made before the first input is part of how it starts.
     fn is_left_over(&self) -> bool {
-        self.attached == 0 && self.input != 0 && self.input != inputs_published()
+        self.attached == 0 && self.input != 0 && self.input != input_number()
     }
 }
 
@@ -87,7 +87,7 @@ impl Segments {
             let memory = self.pages.map(size).ok_or(libc::ENOMEM)?;
             unmap(segment.memory, segment.size);
             (segment.memory, segment.size) = (memory, size);
-            segment.input = inputs_published();
+            segment.input = input_number();
         }
         if size > segment.size {
             return Err(libc::EINVAL);
@@ -107,7 +107,7 @@ impl Segments {
             size,
             attached: 0,
             removed: false,
-            input: inputs_published(),
+            input: input_number(),
         });
         IN_USE.store(true, Ordering::Relaxed);
         Ok(id)
@@ -170,6 +170,7 @@ impl Segments {
 /// Run `f` on the segments. `None` in a signal handler that interrupted
 /// another use of them.
 fn with_segments<R>(f: impl FnOnce(&mut Segments) -> R) -> Option<R> {
+    crate::fakes::input_file::follow();
     // Of the calls `f` makes none is the target's.
     let _guard = HookGuard::acquire();
     SEGMENTS.with(f)

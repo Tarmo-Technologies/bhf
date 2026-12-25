@@ -6,7 +6,7 @@ The runtrace shim (`libbhf_runtrace_shim.so`, also shipped as `libbhf_runtrace.s
 
 The shim lives in `crates/bhf_runtrace_shim` and is Linux-only. On other hosts the library is built empty, and `bhf auto` sweeps without the runtime audit.
 
-**Where it runs.** The shim is armed for native C, C++, Ada, Rust, Go, COBOL and Fortran harnesses and for the Python, Perl, Ruby, Lua and PHP interpreters. In the interpreters, `BHF_RUNTRACE_AFTER_TARGET_ENTRY=1` holds every record until the process opens the file that `BHF_TARGET_ENTRY_SHM` names, which the harness does just before its first call into the target, so the interpreter's own start-up is not recorded. The driver writes each input to a file in memory, and the shim reads it from there to match a sink's argument against the input ([The Input of an Interpreter](#the-input-of-an-interpreter)). For these interpreters the shim also hooks the 64-bit and fortified `open64`, `openat64`, `__open64_2` and `__openat64_2`, and the variadic `execl`, `execlp` and `execle` a shell command goes through, and it treats an `fopen` of the target-entry file (Lua's `io.open`) as the entry.
+**Where it runs.** The shim is armed for native C, C++, Ada, Rust, Go, COBOL and Fortran harnesses and for the Python, Perl, Ruby, Lua and PHP interpreters. In the interpreters, `BHF_RUNTRACE_AFTER_TARGET_ENTRY=1` holds every record until the process opens the file that `BHF_TARGET_ENTRY_SHM` names, which the harness does just before its first call into the target, so the interpreter's own start-up is not recorded. The driver writes each input to a file in memory, and the shim takes it from there ([The Input of an Interpreter](#the-input-of-an-interpreter)). For these interpreters the shim also hooks the 64-bit and fortified `open64`, `openat64`, `__open64_2` and `__openat64_2`, and the variadic `execl`, `execlp` and `execle` a shell command goes through, and it treats an `fopen` of the target-entry file (Lua's `io.open`) as the entry.
 
 Java, C#, JavaScript and TypeScript use their own runtime's coverage and crash signals and run without the shim, as do cross-compiled and emulated runs (qemu-user, wine). For them, the runtime audit, the resource virtualisation and the shim-fed executable oracles described below are off.
 
@@ -15,7 +15,7 @@ Java, C#, JavaScript and TypeScript use their own runtime's coverage and crash s
 | Symbol | Behaviour |
 |---|---|
 | `getenv`, `secure_getenv` | Audit only. Logs the variable name, API, and whether a value was present; never logs the value. The auto loop injects fakes only for NULL results via the real `setenv` so secure-execution and threading semantics stay correct. |
-| `open`, `openat` | Logs audited successful opens with fd/path evidence. On ENOENT for a path outside `/proc`, `/sys`, real `/dev`, or the work directory, substitute a `memfd_create` fd. On a path derived from the current fuzz input (a run of at least four input bytes), also appends byte-origin taint fields (`u`=1 controlled, `o`=input offset) to the path event so the CLI can confirm the BHF-405 path-controlled-open oracle. Also logs an `insecure_tempfile` event when a file is created (O_CREAT) without O_EXCL in a world-writable directory (`/tmp`, `/var/tmp`, `/dev/shm`) so executable oracles can flag predictable-temp-file/symlink races. |
+| `open`, `openat` | Logs audited successful opens with fd/path evidence. On ENOENT for a path outside `/proc`, `/sys`, real `/dev`, or the work directory, substitute a `memfd_create` fd. On a path of at least four bytes that occurs as a whole in the current fuzz input, also appends byte-origin taint fields (`u`=1 controlled, `o`=input offset) to the path event so the CLI can confirm the BHF-405 path-controlled-open oracle. Also logs an `insecure_tempfile` event when a file is created (O_CREAT) without O_EXCL in a world-writable directory (`/tmp`, `/var/tmp`, `/dev/shm`) so executable oracles can flag predictable-temp-file/symlink races. |
 | `close` | Logs successful descriptor closes so per-input executable oracles can detect opened descriptors that were not released. |
 | `unlink`, `unlinkat`, `remove`, `rmdir`, `rename`, `renameat`, `symlink`, `symlinkat`, `link`, `linkat`, `truncate` | Audit only. Logs destructive filesystem operations (delete, rename, link, truncate) so the BHF-440 destructive-fs oracle can flag a parent-directory or otherwise dangerous mutation. |
 | `stat` (via `__xstat`), `access`, `faccessat` | Audit only. The stat hook calls the real syscall and logs a `path_miss` on ENOENT (no synthesised stat is returned); `fstat`/`lstat` are not hooked. `access`/`faccessat` return the real result and log a `path_check` event on success (the TOCTOU time-of-check) so executable oracles can flag a path checked then opened. |
@@ -31,8 +31,10 @@ Java, C#, JavaScript and TypeScript use their own runtime's coverage and crash s
 | `sqlite3_exec`, `sqlite3_prepare[_v2/_v3]`, `PQexec`, `PQexecParams`, `mysql_query`, `mysql_real_query` | Audit only. Logs SQL query strings passed to SQLite / libpq / MySQL so the BHF-441 SQL-injection oracle (CWE-89) can flag a fuzz-controlled query. |
 | `getpid`, `getuid`, `getgid`, `getppid` | Env-gated on `BHF_FAKE_IDENTITY`. Returns deterministic identity constants so environment-driven crashes reproduce identically across runs. |
 | `bind`, `listen`, `accept`, `accept4`, `getsockname`, `getpeername`, `setsockopt` | Env-gated on `BHF_DESOCKET` (#312): see [Desocketing a server](#desocketing-a-server). Without the gate every call goes to libc. |
-| `clock_gettime`, `gettimeofday`, `time`, `clock`, `timespec_get` | Env-gated on `BHF_FAKE_CLOCK` (#342). A virtual clock: the wall clocks start at 2026-01-01T00:00:00Z, the monotonic ones at 1000 s and the CPU clocks at 0, every read is 1 ms after the one before, and every input the harness publishes starts the clock over, so the same input sees the same times on every run and a loop waiting for a deadline still reaches it. A clock it does not model (another process's CPU clock) reads the real one. Without the gate every call goes to the real clock. The real functions are resolved as the shim loads, never inside a call, and the gate is read from `environ` without calling `getenv`. A runtime that reads the clock itself in the same process (AddressSanitizer's allocator does when it maps memory) also advances it, so an input's times can shift when it runs after other inputs in one persistent process. `bhf fuzz --engine libfuzzer` ignores the gate, with a warning, and gives its children `BHF_FAKE_CLOCK=0`: libFuzzer runs in the harness process and times `-timeout` with the clock the shim would fake, so a hang would never time out. The builtin and AFL++ engines time inputs from their own process and keep the virtual clock. |
+| `clock_gettime`, `gettimeofday`, `time`, `clock`, `timespec_get` | Env-gated on `BHF_FAKE_CLOCK` (#342). A virtual clock: the wall clocks start at 2026-01-01T00:00:00Z, the monotonic ones at 1000 s and the CPU clocks at 0, every read is 1 ms after the one before, and every input starts the clock over, so the same input sees the same times on every run and a loop waiting for a deadline still reaches it. A clock it does not model (another process's CPU clock) reads the real one. Without the gate every call goes to the real clock. The real functions are resolved as the shim loads, never inside a call, and the gate is read from `environ` without calling `getenv`. A runtime that reads the clock itself in the same process (an interpreter does, and AddressSanitizer's allocator when it maps memory) also advances it, so an input's times can shift when it runs after other inputs in one persistent process. `bhf fuzz --engine libfuzzer` ignores the gate, with a warning, and gives its children `BHF_FAKE_CLOCK=0`: libFuzzer runs in the harness process and times `-timeout` with the clock the shim would fake, so a hang would never time out. The builtin and AFL++ engines time inputs from their own process and keep the virtual clock. |
 | `clock_nanosleep` (`TIMER_ABSTIME`), `pthread_cond_timedwait`, `pthread_cond_clockwait`, `sem_timedwait`, `sem_clockwait` | With `BHF_FAKE_CLOCK=1` (#342), an absolute deadline the target computed from the virtual clock is waited for on the kernel's real clock as far ahead as it was of the virtual time; one already past ends at once. Without this a monotonic deadline (the virtual clock starts at 1000 s) ended at once on a host up longer than that and slept until the uptime reached it on one just booted, and a wall-clock one ended at once. `pthread_cond_timedwait` cannot see the condition variable's clock, so it takes a deadline near the virtual wall clock as `CLOCK_REALTIME` and any other as `CLOCK_MONOTONIC`. Other absolute deadlines (`pthread_mutex_timedlock`, `pthread_rwlock_timed*`, `mq_timedreceive`, `timer_settime` and `timerfd_settime` with `TIMER_ABSTIME`) still compare the virtual deadline with the real clock. Relative sleeps and timeouts (`nanosleep`, `poll`, `select`) take real time. |
+| `rand`, `random`, `srand`, `getrandom` | Env-gated on `BHF_FAKE_DETERMINISM`. A pseudo-random stream that every input starts over from a seed made of its own bytes, so the same input draws the same numbers on every run, whatever ran before it in the process. `srand` sets the stream as the target asks. A target that gets its randomness another way (`/dev/urandom`, or the system call itself, as Ruby and PHP do) still gets the real one. Without the gate every call goes to libc. |
+| `pthread_create`, `pthread_join`, `bhf_sched_yield` | Env-gated on `BHF_SCHED`, for native targets with threads. One thread runs at a time, and at each of these calls the current input chooses which goes on, so a race that needs one order of the threads can be searched for and replayed; `BHF_SCHED_SEQUENCE` pins the choices. A target calls `bhf_sched_yield()` where another thread may go on. Every input starts with the first choice again. At most 16 threads take part, and one that is not chosen for 5 seconds goes on anyway. In an interpreter every start of a thread takes these 5 seconds, because its threads wait for one another on the interpreter's own locks. |
 | `strcmp`, `strncmp`, `memcmp` | Env-gated on `BHF_CMPLOG`. Records comparison operands (cmplog / RedQueen) so the engine can splice them into inputs to defeat magic-byte and string gates. Off unless the fuzz loop enables it. |
 | `mq_open`, `mq_receive`, `mq_timedreceive`, `mq_send`, `mq_getattr`, `mq_close`, `mq_unlink` | Message-queue virtualization (#440). Partitioned / message-driven systems on POSIX (cFS Software Bus, DDS, RTOS-on-Linux IPC) move data over POSIX message queues; a message loop normally blocks in `mq_receive` waiting for a peer that doesn't exist under fuzzing. During a faking pass `mq_open` returns a private fake descriptor and `mq_receive`/`mq_timedreceive` DELIVER the current fuzz input as a message (mode-driven: Empty → none, Rng → pseudo-random, FuzzDriven → the live input), feeding a partition's handler its input through the real IPC API. Each published input has 256 messages, after which the queue is empty, so a `while (1) mq_receive(...)` loop ends instead of spinning. `mq_send` is swallowed; `mq_getattr` reports a sane message size. (Vendor message-bus structs such as cFE `CFE_SB_*` and ARINC 653 APEX sit above this and are generated against the target's own headers by stub-gen.) |
 | `msgQCreate`, `msgQReceive`, `msgQSend`, `msgQDelete`, `semBCreate`, `semMCreate`, `semCCreate`, `semTake`, `semGive`, `semDelete`, `xQueueCreate`, `xQueueGenericCreate`, `xQueueReceive`, `xQueueGenericReceive`, `xQueueGenericSend`, `CFE_SB_CreatePipe`, `CFE_SB_RcvMsg`, `CFE_SB_ReceiveBuffer` | The channels of VxWorks, FreeRTOS and the cFE software bus, for code built on the host with these functions left undefined. During a faking pass a receive delivers the current input as `mq_receive` does, 256 messages for each published input and kind of channel; a FreeRTOS one writes as many bytes as the queue's item size. The handle a create returns is good for the whole run. `semTake` succeeds, or times out in the Empty pass; a send is swallowed. |
@@ -86,7 +88,7 @@ A network server's input arrives through `accept` and `recv`, so a harness that 
 - `bind` of an IPv4 or IPv6 stream socket succeeds without binding, so no port is taken and a privileged port needs no privilege. `getsockname` reports the loopback address and the port the server asked for.
 - `listen` succeeds, and the listener reads as ready to `poll`, `select` and `epoll`.
 - The first `accept` (or `accept4`) returns a connection whose reads deliver the current fuzz input (the one the harness published, else stdin) and then end of file. Its peer is `127.0.0.1` (`::1`) port 40000; TCP and IP `setsockopt` calls on it succeed without effect, and what the server sends is absorbed.
-- A later `accept` flushes stdio and ends the process with status 0 once the server is done with that connection: it closed it, in every thread and process that held it, or shut it down for writing. Until then a later `accept` on a non-blocking listener fails with `EAGAIN`, so an event loop that accepts until `EAGAIN` (libevent's listener, an edge-triggered `epoll`) goes on to read the connection; on a blocking listener it waits while another thread (a thread-per-connection server's handler) or the child the connection was forked to works on it, reading and dropping what the server sends meanwhile. When the server closes the connection, each faked listener becomes readable again, so an edge-triggered loop calls `accept` once more and the run ends. A single-threaded server that accepts again with the connection still open could never close it, and ends at once. Publishing a new input starts over.
+- A later `accept` flushes stdio and ends the process with status 0 once the server is done with that connection: it closed it, in every thread and process that held it, or shut it down for writing. Until then a later `accept` on a non-blocking listener fails with `EAGAIN`, so an event loop that accepts until `EAGAIN` (libevent's listener, an edge-triggered `epoll`) goes on to read the connection; on a blocking listener it waits while another thread (a thread-per-connection server's handler) or the child the connection was forked to works on it, reading and dropping what the server sends meanwhile. When the server closes the connection, each faked listener becomes readable again, so an edge-triggered loop calls `accept` once more and the run ends. A single-threaded server that accepts again with the connection still open could never close it, and ends at once. A new input starts over.
 
 The C driver runs each framed input in a forked child while the mode is on, so the builtin engine's persistent fork-server keeps one process for the campaign and the exit ends only the child; a child that crashes is passed on, and the engine re-runs that input in a fresh process as it does any crash.
 
@@ -102,11 +104,11 @@ Scope of desocketing:
 
 - It serves TCP servers; a UDP server's `recvfrom` reads the real socket.
 - A connection carries what fits in a socket buffer (about 200 KiB), and a server that sends more than that in reply blocks.
-- The C++ driver runs inputs without forking, so each run of a C++ server ends the persistent process and the next input starts a fresh one. The runs are slower and complete.
+- The C++ driver and those of the interpreters run inputs without forking, so each run of a server that accepts again ends the persistent process, and the next input starts a fresh one. The runs are slower and complete. A target that takes one connection for each input stays in the process.
 
 ## Allocation Discipline
 
-Every hook formats its event into a stack buffer and writes it with `libc::write`. Hooks never call `malloc`, `free`, `Box::new`, `String` or `Vec`, because the hooked process can be inside its own allocator on the call path that reached the hook.
+Every hook formats its event into a stack buffer and writes it with `libc::write`. Hooks do not call `malloc`, `free`, `Box::new`, `String` or `Vec`, because the hooked process can be inside its own allocator on the call path that reached the hook. The exceptions are the settings a hook reads from the environment once, and the calls that create a FreeRTOS queue or receive a first cFE message, which no allocator makes.
 
 The copy of the current input that a harness publishes with `bhf_shim_set_fuzz_input` (bhf's driver and every generated harness do, once per input) is kept in a private anonymous mapping, never on the heap. In a sanitized target `malloc` is the sanitizer's, and the driver allocates each input with exactly its size just before publishing it, so a heap copy would sit in the next chunk: a read past the input beyond its redzone would be reported against the shim's allocation, as a heap-use-after-free of the copy the next publication freed, or not at all for the live copy. With the copy mapped, an AddressSanitizer report (kind, region, allocation stack) and the set of findings are the same with and without the shim. The mapping is reused while the input fits and replaced by a larger one when it does not.
 
@@ -122,7 +124,9 @@ A C or C++ harness hands each input to the shim before it runs it. An interprete
 
 Numbers and lengths have 64 bits, in the machine's byte order. The driver writes an input first and its number after it, so the number always names a whole input, and that one stays as it is until the one after the next: a thread or a child of the target that is still running when the next input comes never reads half of one. Of an input that does not fit into its 16 MiB the shim gets the start.
 
-The shim also reads inputs from a file on disk. It looks at the file's inode, size and time whenever a check needs the input, which costs a system call, and does not notice an input as long as the last one that comes within the same clock tick. That file is used in two cases:
+The driver does not say when an input begins. The first hook that writes an event, or gives the target anything that belongs to one input, sees the new number, and starts over what a C harness starts over with its call: the execution in the log, the virtual clock, the random stream, the desocketed connection, the thread schedule, the messages of the queues and the System V segments. A comparison (`strcmp` and the like) does not count as such a hook. A target that reads a segment it attached for an earlier input, and has called no other hooked function since, still finds that input there.
+
+The shim also reads inputs from a file on disk. It looks at the file's inode, size and time when a sink's argument is compared with the input, which costs a system call, and does not notice an input as long as the last one that comes within the same clock tick. Nothing but the execution in the log starts over with such an input. That file is used in two cases:
 
 - A driver and a shim of different versions. A driver that finds no `BHF_SHIM_INPUT_FD`, and one that does not know it, write each input to `<BHF_SHIM_INPUT_FILE>.<pid>`.
 - A service that the session lane drives. bhf writes the session in flight to the file `BHF_SHIM_INPUT_FILE` names, for all processes of the service, and sets `BHF_SHIM_INPUT_FILE_SHARED=1`.
@@ -135,28 +139,31 @@ The shim caches `BHF_RUNTRACE_MODE` on first use:
 |---|---|
 | `audit` (default) | Log on failure; do not substitute fakes. |
 | `empty` | Create the fake but every `read()` returns EOF on the first call. |
-| `rng` | Each fake resource gets a xorshift RNG seeded by `(harness_id, resource_name, fuzz_seed)`. |
-| `fuzz_driven` | Reads pull from a shared memfd populated by the harness with the current fuzz input. The engine's coverage feedback learns to steer bytes to whichever fake gates a code path. |
+| `rng` | Each fake resource holds a pseudo-random stream (xorshift) seeded by its name and `BHF_RUNTRACE_SEED`, the same for every input. |
+| `fuzz_driven` | Each fake resource holds the current fuzz input, from a byte that the resource's name chooses, and over again where that ends. The engine's coverage feedback learns to steer bytes to whichever fake gates a code path. |
 
 `Mode::is_faking()` returns true for the last three.
 
 ## Environment Variables
 
-The shim consumes these env vars. The auto loop sets them via `Command::env` when spawning each harness, so they do not need to be exported in the parent shell.
+The shim consumes these env vars. bhf sets its own ones via `Command::env` when it spawns a harness. Those marked **user** come from the shell that runs bhf.
 
 | Variable | Set by | Consumed by | Purpose |
 |---|---|---|---|
 | `BHF_RUNTRACE_LOG` | auto | shim | Path to the per-harness JSONL audit log |
 | `BHF_RUNTRACE_MODE` | auto | shim | One of `audit` / `empty` / `rng` / `fuzz_driven` |
-| `BHF_RUNTRACE_SEED` | auto (replay) | shim | Fuzz seed for the per-resource RNG; lets `bhf replay` reproduce a finding |
-| `BHF_FUZZ_INPUT_FD` | harness | shim | File descriptor of the shared memfd carrying the current fuzz input (pass `fuzz_driven`) |
-| `BHF_FUZZ_INPUT_LEN` | harness | shim | Length of the fuzz input in the shared memfd |
+| `BHF_RUNTRACE_SEED` | user | shim | Mixed into the seeds of the `rng` pass and of `BHF_FAKE_DETERMINISM`, for other contents and numbers than the usual ones. A finding does not record it: set it for a replay as well |
+| `BHF_FUZZ_INPUT_FD` | `bhf binary fuzz` | shim | File descriptor of a file with the input, for a target that runs one input per process and does not publish it |
+| `BHF_FUZZ_INPUT_LEN` | `bhf binary fuzz` | shim | Length of that input |
 | `BHF_SHIM_INPUT_FILE` | auto (interpreters), session lane | shim, interpreters' drivers | The inputs come from an interpreter's driver, or from bhf for a service, and where on disk they are when they are not in memory ([The Input of an Interpreter](#the-input-of-an-interpreter)) |
 | `BHF_SHIM_INPUT_FILE_SHARED` | session lane | shim | `1`: that file is one for all processes of the service |
 | `BHF_SHIM_INPUT_FD` | shim | interpreters' drivers | Descriptor of the file in memory that the driver writes its inputs to |
 | `BHF_RUNTRACE_AFTER_TARGET_ENTRY` | auto (interpreters) | shim | `1`: record nothing until the process opens the file `BHF_TARGET_ENTRY_SHM` names |
 | `BHF_DISABLE_DLOPEN_FAKE` | user | shim | Opt out of synthetic `dlopen` / `dlsym` handles when a target uses struct-return-by-value through `dlsym` |
-| `BHF_FAKE_IDENTITY` | auto (replay) | shim | Enable deterministic `getpid`/`getuid`/`getgid`/`getppid` constants |
+| `BHF_FAKE_IDENTITY` | user | shim | `1` makes `getpid`, `getuid`, `getgid` and `getppid` return constants. A finding does not record it: set it for a replay as well |
+| `BHF_FAKE_DETERMINISM` | user | shim | `1` serves `rand`, `random` and `getrandom` from a stream each input starts over. A finding does not record it: set it for a replay as well |
+| `BHF_SCHED` | user | shim | `1` lets the current input choose the order of the target's threads. A finding does not record it: set it for a replay as well |
+| `BHF_SCHED_SEQUENCE` | user | shim | Hex digits, two for each choice of `BHF_SCHED`, in place of the choices of the input |
 | `BHF_DESOCKET` | user | shim, C driver | `1` serves a TCP server's first accepted connection from the fuzz input and ends the run at a later `accept` once the server has closed it; the C driver then runs each framed input in a forked child (#312) |
 | `BHF_FAKE_CLOCK` | user | shim | `1` serves `clock_gettime`, `gettimeofday`, `time`, `clock` and `timespec_get` from the virtual clock each input starts over, and waits for an absolute deadline taken from it on the real clock (#342); ignored by `--engine libfuzzer` |
 | `BHF_CMPLOG` | auto | shim, C/C++ driver | Enable `strcmp`/`strncmp`/`memcmp` comparison-operand recording (cmplog / RedQueen) into `BHF_RUNTRACE_LOG`. The shim records each distinct comparison once per process, and none once the log holds 8 MiB |
@@ -184,13 +191,12 @@ Each finding carries enough state to reproduce the runtime conditions:
 ```json
 "runtime_mode": {
   "pass": "rng",
-  "fuzz_seed": "0x47564655_5a5a",
   "env_injected": { "ACME_CONFIG_DIR": "/tmp/bhf/fake_env/ACME_CONFIG_DIR" },
-  "fakes_active": ["/etc/foo.conf", "unix:///var/run/acme.sock"]
+  "shim_armed": true
 }
 ```
 
-`bhf replay --finding <F> --harness <bin>` rebuilds the same env and re-loads the shim with the same mode. Reproduction is bit-stable for `rng` and `empty`; `fuzz_driven` requires the same fuzz input bytes.
+`bhf replay --finding <F> --harness <bin>` rebuilds the same env and, for a native harness, loads the shim with the same mode. Reproduction is bit-stable for `rng` and `empty`; `fuzz_driven` requires the same fuzz input bytes. An interpreter is replayed without the shim, so a finding there that needs it (a sink the shim saw, a fake, a desocketed connection, the virtual clock) does not come back.
 
 ## Executable Oracles
 
@@ -246,8 +252,8 @@ Auto also matches a small set of stderr patterns for messages the shim cannot ca
 
 ## Diagnostics
 
-- Inspect `<work>/auto/<harness-id>/runtrace.jsonl` for the raw event log.
-- Inspect `<work>/auto/<harness-id>/repairs/` for synthesised stubs, types, placeholder headers, and Ada package bodies the attempt loop applied.
+- Inspect `<work>/harnesses/<harness-id>/runtrace.jsonl` for the raw event log.
+- Inspect `<work>/harnesses/<harness-id>/repairs/` for synthesised stubs, types, placeholder headers, and Ada package bodies the attempt loop applied.
 - Inspect `<work>/auto/run.json` for the aggregate `needed_for_build` ledger and per-target build error classifications.
 
 For the broader auto workflow that drives this shim, see [Auto](auto.md).

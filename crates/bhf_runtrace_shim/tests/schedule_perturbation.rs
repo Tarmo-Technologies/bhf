@@ -368,3 +368,53 @@ fn a_different_pinned_schedule_yields_the_safe_interleaving() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The scheduler starts the worker. The thread that joins it comes from C11's
+// thrd_create, which does not go through the shim, while the main thread has
+// the baton.
+const FOREIGN_JOINER: &str = r#"
+#include <pthread.h>
+#include <threads.h>
+#include <unistd.h>
+
+extern void bhf_sched_yield(void) __attribute__((weak));
+
+static pthread_t worker;
+static _Atomic int joined;
+
+static void *work(void *arg) {
+    bhf_sched_yield();
+    return arg;
+}
+
+static int join_worker(void *arg) {
+    (void)arg;
+    void *result = 0;
+    joined = pthread_join(worker, &result) == 0 && result == &worker;
+    return 0;
+}
+
+int main(void) {
+    thrd_t joiner;
+    if (pthread_create(&worker, 0, work, &worker) != 0) return 2;
+    if (thrd_create(&joiner, join_worker, 0) != thrd_success) return 2;
+    for (int i = 0; i < 1000 && !joined; i++) {
+        bhf_sched_yield();
+        usleep(1000);
+    }
+    return joined ? 7 : 1;
+}
+"#;
+
+#[test]
+fn a_thread_the_scheduler_did_not_start_can_join_one_it_did() {
+    let (Some(shim), Some(cc)) = (shim_so(), cc()) else {
+        eprintln!("skipping: no shim cdylib or no C compiler");
+        return;
+    };
+    let dir = tempfile::Builder::new().prefix("bhf-").tempdir().unwrap();
+    let (src, bin) = (dir.path().join("joiner.c"), dir.path().join("joiner"));
+    std::fs::write(&src, FOREIGN_JOINER).unwrap();
+    assert!(compile_pthread(cc, &src, &bin), "the fixture must compile");
+    assert_eq!(run(&bin, &shim, Some("0001"), None), Some(7));
+}

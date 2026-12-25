@@ -119,6 +119,7 @@ unsafe fn deliver_message(
         return -1;
     }
     // Bound the number of delivered messages so a receive loop terminates.
+    crate::fakes::input_file::follow();
     let delivered = MQ_DELIVERED.fetch_add(1, Ordering::Relaxed);
     if delivered >= MQ_DELIVERY_CAP {
         set_errno(if timed { libc::ETIMEDOUT } else { libc::EAGAIN });

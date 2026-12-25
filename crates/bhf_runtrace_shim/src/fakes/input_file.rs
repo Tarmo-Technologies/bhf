@@ -20,11 +20,16 @@
 //! an input first and its number after it. So the number always names a whole
 //! input, which stays as it is until the one after the next.
 //!
+//! The driver does not tell the shim that an input begins. The first hook that
+//! runs for it sees the new number, and starts over what belongs to one input
+//! ([`follow`]).
+//!
 //! A driver that does not know the descriptor, of a harness that another
 //! version of bhf made, writes its inputs to a file on disk, and so does bhf
 //! for a service of the session lane ([`path`]). There every look for a new
-//! input is a system call, and one of the same length within the same clock
-//! tick goes unnoticed.
+//! input is a system call, so only a sink check looks ([`refresh_from_disk`]),
+//! too late to start anything over, and one of the same length within the same
+//! clock tick goes unnoticed.
 
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering};
@@ -44,26 +49,41 @@ const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 const MAX_INPUT_BYTES: usize = PLACE_BYTES - LENGTH_BYTES;
 const FILE_BYTES: usize = 3 * PLACE_BYTES;
 
-/// Make the input that was left for this process the current one, unless it is.
-pub fn refresh() {
-    match DriverFile::mapped().filter(|file| file.number() != 0) {
-        Some(file) => refresh_from_memory(file),
-        None => refresh_from_disk(),
+/// Begin the driver's current input, unless it has begun.
+///
+/// A hook calls this before it uses or changes anything that starts over with
+/// an input, and before it takes a lock that this needs. Hooks run in signal
+/// handlers and allocators too, so it allocates nothing and leaves `errno`
+/// alone.
+pub fn follow() {
+    if let Some(file) = DriverFile::mapped() {
+        if file.number() != BEGUN.load(Ordering::Acquire) {
+            begin(file);
+        }
     }
 }
 
-fn refresh_from_memory(file: DriverFile) {
-    static TAKEN: AtomicU64 = AtomicU64::new(0);
-    if file.number() == TAKEN.load(Ordering::Relaxed) {
-        return;
-    }
-    // Where another thread is using the current input, the next check looks
-    // again.
-    fuzz_input::replace_current(|current| {
-        crate::execution_log::next_execution();
-        let number = file.read(|input| current.store(input));
-        TAKEN.store(number, Ordering::Relaxed);
+/// The number of the input that has begun.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+/// For one thread to begin an input. Another one waits until it has begun, and
+/// a call that comes from the beginning itself goes on.
+static BEGINNING: OwnLock<()> = OwnLock::new(());
+
+#[cold]
+fn begin(file: DriverFile) {
+    let _errno = crate::jsonl::ErrnoKept::now();
+    BEGINNING.with(|()| {
+        if file.number() != BEGUN.load(Ordering::Relaxed) {
+            let number = file.read(fuzz_input::begin_input);
+            BEGUN.store(number, Ordering::Release);
+        }
     });
+}
+
+/// A forked child may begin an input although a thread of its parent did.
+pub(crate) fn start_child() {
+    BEGINNING.free_in_child();
+    LAST_ON_DISK.free_in_child();
 }
 
 /// The mapping of the file the driver writes to.
@@ -217,16 +237,15 @@ type Version = (u64, i64, i64, i64);
 /// The version of the file on disk that is the current input.
 static LAST_ON_DISK: OwnLock<Option<Version>> = OwnLock::new(None);
 
-/// A forked child may look for its input although a thread of its parent did.
-pub(crate) fn start_child() {
-    LAST_ON_DISK.free_in_child();
-}
-
-/// Make the input in the file on disk the current one. A sink check calls this
-/// right before it needs the input. The file is read again only when its
-/// version changed, so a check on an input already read costs one
-/// `newfstatat`. Raw system calls, so no hook of the shim's own sees them.
-fn refresh_from_disk() {
+/// Make the input in the file on disk the current one, for a driver that
+/// leaves its inputs there. A sink check calls this right before it needs the
+/// input. The file is read again only when its version changed, so a check on
+/// an input already read costs one `newfstatat`. Raw system calls, so no hook
+/// of the shim's own sees them.
+pub fn refresh_from_disk() {
+    if DriverFile::mapped().is_some_and(|file| file.number() != 0) {
+        return;
+    }
     let Some(path) = path() else {
         return;
     };

@@ -122,6 +122,7 @@ unsafe fn deliver_body(
         return None;
     }
     // Bound the number of delivered messages so a receive loop terminates.
+    crate::fakes::input_file::follow();
     let delivered = counter.fetch_add(1, Ordering::Relaxed);
     if delivered >= DELIVERY_CAP {
         return None;
