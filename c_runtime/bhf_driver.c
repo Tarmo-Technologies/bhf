@@ -1095,14 +1095,19 @@ BHF_NOCOV static void bhf_cmp_buf(const unsigned char *s1, const unsigned char *
     bhf_cmp_push(0, 0, s1, la, s2, lb);
 }
 
-/* Value-profile token log (#398) in BHF_VP_SHM:
- * [u32 cursor][ {u8 len}{len bytes} ... ], deduped in-process. */
+/* Value-profile token log (#398) in BHF_VP_SHM: [u32 cursor][ {u8 len}{len bytes} ... ],
+ * each token once. */
 #define BHF_VP_BYTES (1u << 16)
 #define BHF_VP_OPMAX 32u
+#define BHF_VP_TOKENS 4096u
 static unsigned char *bhf_vp_map = 0;
-static unsigned char bhf_vp_seen1[256];
-static uint64_t bhf_vp_seenN[4096];
-static unsigned char bhf_vp_seenL[4096];
+/* The tokens in the log, each at the first free place from where its hash puts
+ * it; at most half of the places are taken. `bhf_vp_known` is how much of the log
+ * is in here: another process may have written to it, such as the one whose place
+ * this one took. */
+static uint64_t bhf_vp_seen[2 * BHF_VP_TOKENS];
+static unsigned bhf_vp_count = 0;
+static uint32_t bhf_vp_known = 0;
 BHF_NOCOV static void bhf_vp_open(void) {
     if (bhf_vp_map) return;
     const char *p = getenv("BHF_VP_SHM");
@@ -1110,34 +1115,56 @@ BHF_NOCOV static void bhf_vp_open(void) {
     void *m = bhf_map_shared(p, BHF_VP_BYTES);
     if (m) bhf_vp_map = (unsigned char *)m;
 }
-/* Whether the log has no room for a token of any length: it only grows. */
-BHF_NOCOV static int bhf_vp_full(void) {
+BHF_NOCOV static uint32_t bhf_vp_cursor(void) {
     uint32_t cursor;
     BHF_MEMCPY(&cursor, bhf_vp_map, 4);
-    return (size_t)cursor + 1u + BHF_VP_OPMAX + 4u > BHF_VP_BYTES;
+    return cursor < BHF_VP_BYTES - 4u ? cursor : BHF_VP_BYTES - 4u;
+}
+/* Whether the log takes no more: it only grows. */
+BHF_NOCOV static int bhf_vp_full(void) {
+    return bhf_vp_count >= BHF_VP_TOKENS ||
+           bhf_vp_cursor() + 4u + 1u + BHF_VP_OPMAX > BHF_VP_BYTES;
+}
+/* Note a token as known; whether it was not. */
+BHF_NOCOV static int bhf_vp_note(const unsigned char *data, unsigned len) {
+    uint64_t hash = len;
+    unsigned at;
+    for (unsigned i = 0; i < len; i++) hash = (hash ^ data[i]) * 1099511628211ull;
+    hash = (hash ^ (hash >> 32)) * 0x9e3779b97f4a7c15ull | 1u;
+    at = (unsigned)(hash >> 40) % (2 * BHF_VP_TOKENS);
+    for (; bhf_vp_seen[at]; at = (at + 1) % (2 * BHF_VP_TOKENS))
+        if (bhf_vp_seen[at] == hash) return 0;
+    if (bhf_vp_count >= BHF_VP_TOKENS) return 0;
+    bhf_vp_seen[at] = hash;
+    bhf_vp_count++;
+    return 1;
+}
+/* Take in what others have written to the log. */
+BHF_NOCOV static void bhf_vp_catch_up(void) {
+    const uint32_t cursor = bhf_vp_cursor();
+    const unsigned char *log = bhf_vp_map + 4;
+    while (bhf_vp_known < cursor) {
+        const unsigned len = log[bhf_vp_known];
+        if (len == 0 || len > BHF_VP_OPMAX || bhf_vp_known + 1u + len > cursor) break;
+        bhf_vp_note(log + bhf_vp_known + 1, len);
+        bhf_vp_known += 1u + len;
+    }
+    bhf_vp_known = cursor;
 }
 BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
+    unsigned char any = 0, *to;
+    uint32_t cursor;
     if (!bhf_vp_map || len == 0 || len > BHF_VP_OPMAX || bhf_vp_full()) return;
-    uint32_t *cursor = (uint32_t *)bhf_vp_map;
-    uint32_t c = *cursor;
-    /* Skip all-zero operands (ubiquitous, useless) and dedup. */
-    uint64_t v = 0;
-    for (unsigned i = 0; i < len; i++) v = v * 1099511628211ull ^ data[i];
-    if (v == 0) return;
-    if (len == 1) {
-        if (bhf_vp_seen1[data[0]]) return;
-        bhf_vp_seen1[data[0]] = 1;
-    } else {
-        /* The last token seen in the slot its value and length hash to. */
-        uint64_t slot = ((v ^ ((uint64_t)len << 60)) * 0x9e3779b97f4a7c15ull) >> 52;
-        if (bhf_vp_seenN[slot] == v && bhf_vp_seenL[slot] == len) return;
-        bhf_vp_seenN[slot] = v;
-        bhf_vp_seenL[slot] = (unsigned char)len;
-    }
-    unsigned char *w = bhf_vp_map + 4 + c;
-    w[0] = (unsigned char)len;
-    for (unsigned i = 0; i < len; i++) w[1 + i] = data[i];
-    *cursor = c + 1 + len;
+    /* Zeros are everywhere, and no use as a token. */
+    for (unsigned i = 0; i < len; i++) any |= data[i];
+    if (!any || !bhf_vp_note(data, len)) return;
+    cursor = bhf_vp_cursor();
+    to = bhf_vp_map + 4 + cursor;
+    to[0] = (unsigned char)len;
+    for (unsigned i = 0; i < len; i++) to[1 + i] = data[i];
+    cursor += 1u + len;
+    BHF_MEMCPY(bhf_vp_map, &cursor, 4);
+    bhf_vp_known = cursor;
 }
 /* A constant the target compares with, as the tokens a file could hold it in:
  * its bytes in both orders, without the zeros a wide comparison pads it with.
@@ -1177,7 +1204,10 @@ BHF_NOCOV static void bhf_cmp_refresh(void) {
         bhf_cmp_begin();
     }
     if (bhf_cmpp_map) on |= BHF_CMP_ON_PROGRESS;
-    if (learning && bhf_vp_map && !bhf_vp_full()) on |= BHF_CMP_ON_TOKENS;
+    if (learning && bhf_vp_map) {
+        bhf_vp_catch_up();
+        if (!bhf_vp_full()) on |= BHF_CMP_ON_TOKENS;
+    }
     if (learning && bhf_cmplog_fd >= 0) on |= BHF_CMP_ON_LOG;
     bhf_cmp_on = on;
 }

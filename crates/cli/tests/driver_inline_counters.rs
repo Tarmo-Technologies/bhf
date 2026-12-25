@@ -847,6 +847,48 @@ fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
     assert_eq!(word(&harness.read("ring"), 4), 0, "disarmed again");
 }
 
+/// A constant is a token once, however often it is compared with among how many
+/// others, and in however many processes: the log has room for each.
+#[test]
+fn the_token_log_has_each_token_once() {
+    if !have("clang") {
+        return;
+    }
+    const CONSTANTS: u32 = 1000;
+    let compares: String = (0..CONSTANTS)
+        .map(|n| format!("if (word == {}u) sink++;\n", 0x1234_5678 + n * 7919))
+        .collect();
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        &format!(
+            "#include <string.h>\nstatic volatile int sink;\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             uint32_t word; if (size < 4) return 0; memcpy(&word, data, 4);\n{compares}\
+             return 0; }}\n"
+        ),
+    );
+    harness.store("ring", 0, &[0; 8]);
+    let mut known = Vec::new();
+    for process in 0..2 {
+        let mut command = harness.command();
+        command
+            .env("BHF_CMP_SHM", harness.map("ring"))
+            .env("BHF_VP_SHM", harness.map("tokens"));
+        let mut looped = Loop::start(command);
+        harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        for _ in 0..3 {
+            assert!(looped.run(b"some"));
+        }
+        known = tokens(&harness.read("tokens"));
+        // Both byte orders of each.
+        assert_eq!(known.len(), 2 * CONSTANTS as usize, "process {process}");
+    }
+    known.sort();
+    known.dedup();
+    assert_eq!(known.len(), 2 * CONSTANTS as usize);
+}
+
 const SEARCHES: &str = "#include <string.h>\n\
      static volatile int sink;\n\
      static const char marker[] = {0, 't', 'h', 'r', 'e', 'e', 0};\n\
