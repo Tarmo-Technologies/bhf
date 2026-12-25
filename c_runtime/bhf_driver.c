@@ -700,18 +700,21 @@ BHF_NOCOV static void bhf_cmplog_line(const char *kind, const void *pc, uint32_t
     if (bhf_write(bhf_cmplog_fd, line, len) < 0) return;
 #endif
 }
+BHF_NOCOV static void bhf_cmplog_pair(const char *kind, const void *pc, const unsigned char *a,
+                                      unsigned la, const unsigned char *b, unsigned lb) {
+    uint32_t site;
+    /* Only the program's own compares: not libc's or a preloaded library's,
+     * and not the runtrace shim's from inside its hooks. */
+    if (bhf_cmplog_fd == -1 || !bhf_ev_site(pc, &site) || BHF_IN_SHIM()) return;
+    bhf_cmplog_line(kind, pc, site, a, la, b, lb, &bhf_cmplog_written, BHF_CMPLOG_MAX_BYTES);
+}
 BHF_NOCOV static void bhf_cmplog_buf(const char *kind, const void *pc, const void *s1,
                                      const void *s2, size_t n, int stop_at_nul) {
     const unsigned char *a = (const unsigned char *)s1, *b = (const unsigned char *)s2;
-    unsigned cap;
-    uint32_t site;
-    if (bhf_cmplog_fd == -1 || !a || !b) return;
-    /* Only the program's own compares: not libc's or a preloaded library's,
-     * and not the runtrace shim's from inside its hooks. */
-    if (!bhf_ev_site(pc, &site) || BHF_IN_SHIM()) return;
-    cap = n > BHF_CMPLOG_OPMAX ? BHF_CMPLOG_OPMAX : (unsigned)n;
-    bhf_cmplog_line(kind, pc, site, a, bhf_ev_len(a, cap, stop_at_nul), b,
-                    bhf_ev_len(b, cap, stop_at_nul), &bhf_cmplog_written, BHF_CMPLOG_MAX_BYTES);
+    unsigned cap = n > BHF_CMPLOG_OPMAX ? BHF_CMPLOG_OPMAX : (unsigned)n;
+    if (!a || !b) return;
+    bhf_cmplog_pair(kind, pc, a, bhf_ev_len(a, cap, stop_at_nul), b,
+                    bhf_ev_len(b, cap, stop_at_nul));
 }
 /* An integer comparison against a constant the compiler emitted
  * (`__sanitizer_cov_trace_const_cmp*`, whose first argument is the constant)
@@ -1097,6 +1100,7 @@ BHF_NOCOV static void bhf_cmp_buf(const unsigned char *s1, const unsigned char *
 /* Value-profile token log (#398) in BHF_VP_SHM:
  * [u32 cursor][ {u8 len}{len bytes} ... ], deduped in-process. */
 #define BHF_VP_BYTES (1u << 16)
+#define BHF_VP_OPMAX 32u
 static unsigned char *bhf_vp_map = 0;
 static unsigned char bhf_vp_seen1[256];
 static uint64_t bhf_vp_seenN[4096];
@@ -1112,15 +1116,15 @@ BHF_NOCOV static void bhf_vp_open(void) {
 BHF_NOCOV static int bhf_vp_full(void) {
     uint32_t cursor;
     BHF_MEMCPY(&cursor, bhf_vp_map, 4);
-    return (size_t)cursor + 1u + 8u + 4u > BHF_VP_BYTES;
+    return (size_t)cursor + 1u + BHF_VP_OPMAX + 4u > BHF_VP_BYTES;
 }
 BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
-    if (!bhf_vp_map || len == 0 || len > 8 || bhf_vp_full()) return;
+    if (!bhf_vp_map || len == 0 || len > BHF_VP_OPMAX || bhf_vp_full()) return;
     uint32_t *cursor = (uint32_t *)bhf_vp_map;
     uint32_t c = *cursor;
     /* Skip all-zero operands (ubiquitous, useless) and dedup. */
     uint64_t v = 0;
-    for (unsigned i = 0; i < len; i++) v |= (uint64_t)data[i] << (8 * i);
+    for (unsigned i = 0; i < len; i++) v = v * 1099511628211ull ^ data[i];
     if (v == 0) return;
     if (len == 1) {
         if (bhf_vp_seen1[data[0]]) return;
@@ -1597,6 +1601,30 @@ BHF_COLD BHF_NOCOV static void bhf_cmp_record_buf(unsigned kind, const char *nam
     if (on & BHF_CMP_ON_PROGRESS)
         bhf_cmpp_buf(a, b, n > 8 ? 8u : (unsigned)n, result, pc);
 }
+/* The searches: strstr, strcasestr and memmem look for `needle` anywhere in
+ * `text`. One that did not find it is recorded for the ring as what to put it in
+ * the place of: the start of the text, and its middle, for a target that has to
+ * see something before it. A needle that is not wholly recorded finds nothing. A
+ * search is no gate that one operand passes by being the other, so the evidence
+ * and the progress map do not have it. */
+#define BHF_CMP_TEXT (1u << 16)
+BHF_COLD BHF_NOCOV static void bhf_cmp_record_search(const char *name, const void *pc,
+                                                     const void *text, size_t room,
+                                                     const void *needle, size_t size,
+                                                     int stop_at_nul, const void *found) {
+    const unsigned char *in = (const unsigned char *)text, *what = (const unsigned char *)needle;
+    unsigned on = bhf_cmp_on, len, most;
+    if (!in || !what || BHF_EV_UNWINDING() || BHF_IN_SHIM()) return;
+    len = bhf_ev_len(what, size > BHF_CMP_OPMAX ? BHF_CMP_OPMAX + 1 : (unsigned)size, stop_at_nul);
+    if (len < 2 || len > BHF_CMP_OPMAX) return;
+    room = bhf_ev_len(in, room > BHF_CMP_TEXT ? BHF_CMP_TEXT : (unsigned)room, stop_at_nul);
+    most = room < len ? (unsigned)room : len;
+    if (on & BHF_CMP_ON_TOKENS) bhf_vp_add(what, len);
+    if (on & BHF_CMP_ON_LOG) bhf_cmplog_pair(name, pc, in, most, what, len);
+    if (found || !most || !(on & BHF_CMP_ON_RING)) return;
+    bhf_cmp_push(0, BHF_CMP_CONST_B, in, most, what, len);
+    if (room >= 2 * (size_t)len) bhf_cmp_push(0, BHF_CMP_CONST_B, in + room / 2, most, what, len);
+}
 /* strcmp and strcasecmp compare up to a NUL: each recorder keeps at most this
  * many bytes of an operand. */
 #define BHF_CMP_STRING 32u
@@ -1615,6 +1643,15 @@ BHF_NOCOV void __sanitizer_weak_hook_strncasecmp(void *pc, const char *s1, const
 BHF_NOCOV void __sanitizer_weak_hook_strcasecmp(void *pc, const char *s1, const char *s2, int result) {
     if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_STRCASECMP, "strcasecmp", pc, s1, s2, BHF_CMP_STRING, 1, result);
 }
+BHF_NOCOV void __sanitizer_weak_hook_strstr(void *pc, const char *text, const char *needle, char *found) {
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_search("strstr", pc, text, SIZE_MAX, needle, SIZE_MAX, 1, found);
+}
+BHF_NOCOV void __sanitizer_weak_hook_strcasestr(void *pc, const char *text, const char *needle, char *found) {
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_search("strcasestr", pc, text, SIZE_MAX, needle, SIZE_MAX, 1, found);
+}
+BHF_NOCOV void __sanitizer_weak_hook_memmem(void *pc, const void *text, size_t room, const void *needle, size_t size, void *found) {
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_search("memmem", pc, text, room, needle, size, 0, found);
+}
 
 /* The same hooks for a build without a sanitizer runtime, such as a cross
  * build run under an emulator: no interceptor calls the hooks above there, so
@@ -1622,44 +1659,68 @@ BHF_NOCOV void __sanitizer_weak_hook_strcasecmp(void *pc, const char *s1, const 
  * linker then sends the program's own calls here; each one forwards to the real
  * function and hands the hook its operands and result. In every other build the
  * wrappers are unused and their `__real_` references stay unresolved, hence
- * weak. */
+ * weak. They do in a static program too, for a function that nothing but the
+ * program's own calls would have taken from the C library: a weak reference
+ * takes nothing. The wrapper then does the work itself. */
 #if defined(__ELF__) && !defined(_WIN32)
-extern int __real_memcmp(const void *, const void *, size_t) __attribute__((weak));
-extern int __real_bcmp(const void *, const void *, size_t) __attribute__((weak));
-extern int __real_strcmp(const char *, const char *) __attribute__((weak));
-extern int __real_strncmp(const char *, const char *, size_t) __attribute__((weak));
-extern int __real_strcasecmp(const char *, const char *) __attribute__((weak));
-extern int __real_strncasecmp(const char *, const char *, size_t) __attribute__((weak));
-BHF_NOCOV int __wrap_memcmp(const void *s1, const void *s2, size_t n) {
-    int result = __real_memcmp(s1, s2, n);
-    __sanitizer_weak_hook_memcmp(__builtin_return_address(0), s1, s2, n, result);
-    return result;
+BHF_NOCOV static int bhf_compare(const void *s1, const void *s2, size_t n, int strings,
+                                 int folded) {
+    const unsigned char *a = (const unsigned char *)s1, *b = (const unsigned char *)s2;
+    for (; n; n--, a++, b++) {
+        int x = *a, y = *b;
+        if (folded && x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (folded && y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return x - y;
+        if (strings && !x) break;
+    }
+    return 0;
 }
-BHF_NOCOV int __wrap_bcmp(const void *s1, const void *s2, size_t n) {
-    int result = __real_bcmp(s1, s2, n);
-    __sanitizer_weak_hook_memcmp(__builtin_return_address(0), s1, s2, n, result);
-    return result;
+BHF_NOCOV static void *bhf_find(const void *text, size_t room, const void *needle, size_t size,
+                                int folded) {
+    const unsigned char *at = (const unsigned char *)text;
+    for (; room >= size; room--, at++)
+        if (bhf_compare(at, needle, size, 0, folded) == 0) return (void *)(uintptr_t)at;
+    return NULL;
 }
-BHF_NOCOV int __wrap_strcmp(const char *s1, const char *s2) {
-    int result = __real_strcmp(s1, s2);
-    __sanitizer_weak_hook_strcmp(__builtin_return_address(0), s1, s2, result);
-    return result;
-}
-BHF_NOCOV int __wrap_strncmp(const char *s1, const char *s2, size_t n) {
-    int result = __real_strncmp(s1, s2, n);
-    __sanitizer_weak_hook_strncmp(__builtin_return_address(0), s1, s2, n, result);
-    return result;
-}
-BHF_NOCOV int __wrap_strcasecmp(const char *s1, const char *s2) {
-    int result = __real_strcasecmp(s1, s2);
-    __sanitizer_weak_hook_strcasecmp(__builtin_return_address(0), s1, s2, result);
-    return result;
-}
-BHF_NOCOV int __wrap_strncasecmp(const char *s1, const char *s2, size_t n) {
-    int result = __real_strncasecmp(s1, s2, n);
-    __sanitizer_weak_hook_strncasecmp(__builtin_return_address(0), s1, s2, n, result);
-    return result;
-}
+#define BHF_WRAP_COMPARE(name, hook, params, args, own) \
+    extern int __real_##name params __attribute__((weak)); \
+    BHF_NOCOV int __wrap_##name params { \
+        int result = __real_##name ? __real_##name args : own; \
+        hook; \
+        return result; \
+    }
+BHF_WRAP_COMPARE(memcmp, __sanitizer_weak_hook_memcmp(BHF_RA, s1, s2, n, result),
+                 (const void *s1, const void *s2, size_t n), (s1, s2, n),
+                 bhf_compare(s1, s2, n, 0, 0))
+BHF_WRAP_COMPARE(bcmp, __sanitizer_weak_hook_memcmp(BHF_RA, s1, s2, n, result),
+                 (const void *s1, const void *s2, size_t n), (s1, s2, n),
+                 bhf_compare(s1, s2, n, 0, 0))
+BHF_WRAP_COMPARE(strcmp, __sanitizer_weak_hook_strcmp(BHF_RA, s1, s2, result),
+                 (const char *s1, const char *s2), (s1, s2), bhf_compare(s1, s2, SIZE_MAX, 1, 0))
+BHF_WRAP_COMPARE(strncmp, __sanitizer_weak_hook_strncmp(BHF_RA, s1, s2, n, result),
+                 (const char *s1, const char *s2, size_t n), (s1, s2, n),
+                 bhf_compare(s1, s2, n, 1, 0))
+BHF_WRAP_COMPARE(strcasecmp, __sanitizer_weak_hook_strcasecmp(BHF_RA, s1, s2, result),
+                 (const char *s1, const char *s2), (s1, s2), bhf_compare(s1, s2, SIZE_MAX, 1, 1))
+BHF_WRAP_COMPARE(strncasecmp, __sanitizer_weak_hook_strncasecmp(BHF_RA, s1, s2, n, result),
+                 (const char *s1, const char *s2, size_t n), (s1, s2, n),
+                 bhf_compare(s1, s2, n, 1, 1))
+#define BHF_WRAP_SEARCH(type, name, hook, params, args, own) \
+    extern type *__real_##name params __attribute__((weak)); \
+    BHF_NOCOV type *__wrap_##name params { \
+        type *found = (type *)(__real_##name ? __real_##name args : own); \
+        hook; \
+        return found; \
+    }
+BHF_WRAP_SEARCH(char, strstr, __sanitizer_weak_hook_strstr(BHF_RA, text, needle, found),
+                (const char *text, const char *needle), (text, needle),
+                bhf_find(text, strlen(text), needle, strlen(needle), 0))
+BHF_WRAP_SEARCH(char, strcasestr, __sanitizer_weak_hook_strcasestr(BHF_RA, text, needle, found),
+                (const char *text, const char *needle), (text, needle),
+                bhf_find(text, strlen(text), needle, strlen(needle), 1))
+BHF_WRAP_SEARCH(void, memmem, __sanitizer_weak_hook_memmem(BHF_RA, text, room, needle, size, found),
+                (const void *text, size_t room, const void *needle, size_t size),
+                (text, room, needle, size), bhf_find(text, room, needle, size, 0))
 /* A build with inline counters is linked with `-Wl,--wrap=` for these: _exit()
  * runs no destructor, and a target that parses in a forked child ends the child
  * with it; dlclose() takes a library's counters away with the library. Each

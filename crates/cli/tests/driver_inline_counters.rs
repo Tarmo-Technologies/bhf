@@ -689,6 +689,18 @@ fn ring(map: &[u8]) -> Vec<Pair> {
     pairs
 }
 
+/// The tokens of the token log, by the layout the engine reads.
+fn tokens(log: &[u8]) -> Vec<Vec<u8>> {
+    let mut at = 4;
+    let mut tokens = Vec::new();
+    while at < 4 + word(log, 0) as usize {
+        let len = usize::from(log[at]);
+        tokens.push(log[at + 1..at + 1 + len].to_vec());
+        at += 1 + len;
+    }
+    tokens
+}
+
 /// Comparisons are recorded for the inputs the engine arms the ring for, each
 /// site's first few pairs only, with the constant side marked; the tokens they
 /// teach are the constants, in both byte orders.
@@ -738,14 +750,7 @@ fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
         "a loop over 2,000 bytes leaves room for the rest: {looping} pairs"
     );
 
-    let tokens = harness.read("tokens");
-    let mut at = 4;
-    let mut learnt = Vec::new();
-    while at < 4 + word(&tokens, 0) as usize {
-        let len = usize::from(tokens[at]);
-        learnt.push(tokens[at + 1..at + 1 + len].to_vec());
-        at += 1 + len;
-    }
+    let learnt = tokens(&harness.read("tokens"));
     for token in [
         &[0x44, 0x33, 0x22, 0x11][..],
         &[0x11, 0x22, 0x33, 0x44][..],
@@ -765,6 +770,130 @@ fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
     harness.store("ring", 0, &[0; 8]);
     assert!(looped.run(&input));
     assert_eq!(word(&harness.read("ring"), 4), 0, "disarmed again");
+}
+
+const SEARCHES: &str = "#include <string.h>\n\
+     static volatile int sink;\n\
+     static const char marker[] = {0, 't', 'h', 'r', 'e', 'e', 0};\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       char text[65];\n\
+       if (size != 64) return 0;\n\
+       memcpy(text, data, 64); text[64] = 0;\n\
+       if (strstr(text, \"needle-one\")) sink++;\n\
+       if (strcasestr(text, \"Two: \")) sink++;\n\
+       if (memmem(data, size, marker, sizeof marker)) sink++;\n\
+       if (strstr(text, \"klmn\")) sink++;\n\
+       if (strstr(text, \"a needle that is far too long to put into any input\")) sink++;\n\
+       if (strstr(text + 60, \"at the end\")) sink++;\n\
+       return 0;\n\
+     }\n";
+
+/// A search that finds nothing is recorded as what to put where: what it looks
+/// for in the place of the start of the text, and of its middle, so that a
+/// target which wants to see something before it does. What it looks for is a
+/// token too, found or not. A build without a sanitizer has the same from the
+/// linker's wrappers.
+#[test]
+fn a_search_is_recorded_with_what_it_looks_for() {
+    if !have("clang") {
+        return;
+    }
+    const WRAP: &str = "-Wl,--wrap=strstr,--wrap=strcasestr,--wrap=memmem";
+    let input: Vec<u8> = (b'0'..b'0' + 64).collect();
+    assert!(input.windows(4).any(|part| part == b"klmn"));
+    for (flags, link) in [
+        (&[COUNTERS, "-fsanitize=address"][..], &[][..]),
+        (&[COUNTERS], &[WRAP]),
+    ] {
+        let harness = Harness::clang(flags, link, SEARCHES);
+        let mut command = harness.command();
+        command
+            .env("BHF_CMP_SHM", harness.map("ring"))
+            .env("BHF_VP_SHM", harness.map("tokens"))
+            .env("BHF_CMPLOG", "1")
+            .env("BHF_RUNTRACE_LOG", harness.map("log"));
+        let mut looped = Loop::start(command);
+        assert!(looped.run(&input));
+        assert_eq!(word(&harness.read("ring"), 4), 0, "not armed, not recorded");
+        harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(looped.run(&input));
+
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = ring(&harness.read("ring"))
+            .into_iter()
+            .filter(|pair| pair.b.len() > 1 && pair.site == 0)
+            .map(|pair| {
+                assert_eq!(pair.flags, 4, "what is looked for is not the input's");
+                (pair.a, pair.b)
+            })
+            .collect();
+        let expected: [(&[u8], &[u8]); 7] = [
+            (&input[..10], b"needle-one"),
+            (&input[32..42], b"needle-one"),
+            (&input[..5], b"Two: "),
+            (&input[32..37], b"Two: "),
+            (&input[..7], b"\0three\0"),
+            (&input[32..39], b"\0three\0"),
+            (&input[60..], b"at the end"),
+        ];
+        assert_eq!(
+            pairs,
+            expected.map(|(a, b)| (a.to_vec(), b.to_vec())),
+            "{flags:?}"
+        );
+        let learnt = tokens(&harness.read("tokens"));
+        for token in [&b"needle-one"[..], b"Two: ", b"\0three\0", b"klmn"] {
+            assert!(learnt.contains(&token.to_vec()), "{token:?} in {learnt:?}");
+        }
+        assert!(learnt.iter().all(|token| token.len() <= 32), "{learnt:?}");
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let log = String::from_utf8(harness.read("log")).unwrap();
+        for (text, needle) in [expected[0], expected[4]] {
+            let line = format!("\"a\":\"{}\",\"b\":\"{}\"", hex(text), hex(needle));
+            assert!(log.contains(&line), "{line} in {log}");
+        }
+    }
+}
+
+/// The linker's wrappers answer as the functions they stand for do, in a static
+/// program too: the C library has none of them there that only the program's own
+/// calls would have brought in, since those go to the wrapper. The harness of a
+/// cross build with a static toolchain crashed at its first `strcasecmp`.
+#[test]
+fn the_wrappers_answer_in_a_static_program() {
+    const WRAP: &str = "-Wl,--wrap=memcmp,--wrap=bcmp,--wrap=strcmp,--wrap=strncmp,\
+        --wrap=strcasecmp,--wrap=strncasecmp,--wrap=strstr,--wrap=strcasestr,--wrap=memmem";
+    const CALLS: &str = "#include <string.h>\n#include <strings.h>\n\
+         #define SAME(e) if ((e) != 0) return __LINE__\n\
+         #define LESS(e) if ((e) >= 0) return __LINE__\n\
+         #define MORE(e) if ((e) <= 0) return __LINE__\n\
+         int bhf_run_one(const uint8_t *data, size_t size) { (void)data; (void)size; return 0; }\n\
+         static int check(const char *volatile text, const char *volatile none) {\n\
+           SAME(memcmp(text, \"Some\\0Text\", 9)); LESS(memcmp(text, \"Some\\0aext\", 9));\n\
+           SAME(bcmp(text, \"Some\", 4)); if (!bcmp(text, \"Sone\", 4)) return __LINE__;\n\
+           SAME(strcmp(text, \"Some\")); LESS(strcmp(text, \"Some more\")); MORE(strcmp(text, none));\n\
+           SAME(strncmp(text, \"Something\", 4)); LESS(strncmp(text, \"Something\", 5));\n\
+           SAME(strcasecmp(text, \"sOME\")); MORE(strcasecmp(text, \"SNOW\"));\n\
+           SAME(strncasecmp(text, \"SOMEthing\", 4)); LESS(strncasecmp(text, \"SOMEthing\", 5));\n\
+           if (strstr(text, \"me\") != text + 2 || strstr(text, none) != text) return __LINE__;\n\
+           if (strstr(text, \"Me\") || strstr(text, \"Some more\")) return __LINE__;\n\
+           if (strcasestr(text, \"ME\") != text + 2 || strcasestr(text, \"mee\")) return __LINE__;\n\
+           if (memmem(text, 9, \"e\\0T\", 3) != text + 3 || memmem(text, 4, \"e\\0\", 2)) return __LINE__;\n\
+           return 0;\n\
+         }\n\
+         int LLVMFuzzerInitialize(int *argc, char ***argv) {\n\
+           int line = check(\"Some\\0Text\", \"\"); (void)argc; (void)argv;\n\
+           if (line) _exit(line);\n\
+           return 0;\n\
+         }\n";
+    let source = format!("#include <unistd.h>\n{CALLS}");
+    for (compiler, link) in [("gcc", "-static"), ("gcc", "-rdynamic")] {
+        if !have(compiler) {
+            continue;
+        }
+        let harness = Harness::build(compiler, &["-fno-builtin", link], &[WRAP], &source);
+        let output = harness.run_file(b"x");
+        assert_eq!(output.status.code(), Some(0), "{link}: {output:?}");
+    }
 }
 
 /// A zero is everywhere in an input: a comparison with one is recorded when no

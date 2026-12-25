@@ -58,7 +58,7 @@ const DRIVER_MARKER: &[u8] = b"BHF_CMP_EVIDENCE";
 /// the same hooks a sanitizer's interceptors call. For builds without a
 /// sanitizer runtime, such as a cross build run under an emulator.
 pub(crate) const COMPARISON_WRAP_LDFLAGS: &str = "-Wl,--wrap=memcmp,--wrap=bcmp,--wrap=strcmp,\
---wrap=strncmp,--wrap=strcasecmp,--wrap=strncasecmp";
+--wrap=strncmp,--wrap=strcasecmp,--wrap=strncasecmp,--wrap=strstr,--wrap=strcasestr,--wrap=memmem";
 
 /// The file beside a harness binary naming the emulator it runs under, when
 /// `bhf auto` built it for a platform this host cannot run directly.

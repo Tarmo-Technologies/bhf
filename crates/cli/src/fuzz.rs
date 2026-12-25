@@ -897,6 +897,8 @@ fn max_dictionary_bytes() -> usize {
         .unwrap_or(16 * crate::resource_limits::MIB)
 }
 const BHF_VP_BYTES: usize = 1 << 16;
+/// The longest token the driver writes there.
+const BHF_VP_OPMAX: usize = 32;
 
 /// Read at most `cap` bytes from a seed without first allocating the whole file.
 /// Returns `(prefix, original_len)` so callers can report truncation honestly.
@@ -1593,7 +1595,7 @@ impl VpTokenLog {
         let mut i = 4 + self.read_to;
         while i < end {
             let len = bytes[i] as usize;
-            if len == 0 || len > 8 || i + 1 + len > end {
+            if len == 0 || len > BHF_VP_OPMAX || i + 1 + len > end {
                 break;
             }
             out.push(bytes[i + 1..i + 1 + len].to_vec());
@@ -17222,7 +17224,7 @@ mod typed_span_tests {
 
 #[cfg(test)]
 mod vp_tokens_tests {
-    use super::VpTokenLog;
+    use super::{VpTokenLog, BHF_VP_OPMAX};
     use std::io::{Seek, Write};
 
     #[test]
@@ -17231,7 +17233,13 @@ mod vp_tokens_tests {
         let dir = crate::test_support::TestDir::new("vp");
         let path = dir.join("vp.shm");
         let mut body = Vec::new();
-        for tok in [b"{".as_slice(), b"true", &[0x50, 0x4b, 0x03, 0x04]] {
+        let longest = [b'-'; BHF_VP_OPMAX];
+        for tok in [
+            b"{".as_slice(),
+            b"true",
+            &[0x50, 0x4b, 0x03, 0x04],
+            &longest,
+        ] {
             body.push(tok.len() as u8);
             body.extend_from_slice(tok);
         }
@@ -17249,6 +17257,7 @@ mod vp_tokens_tests {
                 b"{".to_vec(),
                 b"true".to_vec(),
                 vec![0x50, 0x4b, 0x03, 0x04],
+                longest.to_vec(),
             ]
         );
         // Read again, the log has nothing new; a token the driver appends
