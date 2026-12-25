@@ -7,7 +7,8 @@
  * This is a self-contained copy of the language-agnostic driver+runtime from
  * `harness_gen/src/templates/direct_harness.c.tera` (the default, non-AFL block):
  * it provides `main` (the persistent framed fork-server loop the builtin engine
- * drives via BHF_FRAMED, plus an argv[1]-file per-spawn isolation path), the
+ * drives via BHF_FRAMED, a fork of an unused process per input via
+ * BHF_FRESH_FORKS, plus an argv[1]-file per-spawn isolation path), the
  * SanitizerCoverage edge bitmap (BHF_COV_SHM; inline 8-bit counters,
  * trace-pc-guard or trace-pc), AFL-style hit-count buckets (BHF_COV_CNT_SHM),
  * the laf-intel comparison-progress map (BHF_CMP_PROGRESS_SHM), the
@@ -1774,6 +1775,71 @@ BHF_NOCOV static void bhf_fatal_signal_install(void) {
 #define BHF_FATAL_SIGNAL_INSTALL() ((void)0)
 #endif
 
+/* The heap blocks an input leaves allocated, for an engine that asks: a run
+ * that freed all it allocated has nothing for LeakSanitizer to find, and the
+ * check costs a one-input process as much as the rest of it. A sanitizer
+ * runtime calls the hooks for every block it hands out and takes back; without
+ * one there is no leak check either. The thread that runs the inputs keeps its
+ * own count, and any others share one. */
+#if defined(__linux__) && !defined(_WIN32)
+extern int __sanitizer_install_malloc_and_free_hooks(
+    void (*malloc_hook)(const volatile void *, size_t),
+    void (*free_hook)(const volatile void *)) __attribute__((weak));
+static __thread int bhf_heap_own_thread;
+static uint64_t bhf_heap_own, bhf_heap_others;
+/* What a block counts for: as good as unique, so that one block lost and
+ * another freed in its place do not add up to nothing. */
+#define BHF_HEAP_WORTH(block) \
+    (((uint64_t)(uintptr_t)(block) * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(uintptr_t)(block) >> 4))
+BHF_NOCOV static void bhf_heap_add(uint64_t worth) {
+    if (bhf_heap_own_thread) bhf_heap_own += worth;
+    else __atomic_fetch_add(&bhf_heap_others, worth, __ATOMIC_RELAXED);
+}
+BHF_NOCOV static void bhf_heap_on_malloc(const volatile void *block, size_t size) {
+    (void)size;
+    bhf_heap_add(BHF_HEAP_WORTH(block));
+}
+BHF_NOCOV static void bhf_heap_on_free(const volatile void *block) {
+    bhf_heap_add(0 - BHF_HEAP_WORTH(block));
+}
+/* Count the heap from here on, in the thread that runs the inputs. Whether the
+ * build has a runtime to count with. */
+BHF_NOCOV static int bhf_heap_count(void) {
+    if (!__sanitizer_install_malloc_and_free_hooks) return 0;
+    bhf_heap_own_thread = 1;
+    return __sanitizer_install_malloc_and_free_hooks(bhf_heap_on_malloc, bhf_heap_on_free) != 0;
+}
+BHF_NOCOV static void bhf_heap_begin(void) {
+    bhf_heap_own = 0;
+    __atomic_store_n(&bhf_heap_others, 0, __ATOMIC_RELAXED);
+}
+/* Whether the blocks freed since bhf_heap_begin() are the ones allocated. */
+BHF_NOCOV static int bhf_heap_balances(void) {
+    return bhf_heap_own + __atomic_load_n(&bhf_heap_others, __ATOMIC_RELAXED) == 0;
+}
+/* LeakSanitizer asks the program, as the process ends, whether to look for
+ * leaks. Weak: a target's own answer stands. */
+static int bhf_leaks_ruled_out = 0;
+__attribute__((weak)) int __lsan_is_turned_off(void) {
+    return bhf_leaks_ruled_out;
+}
+#endif
+
+/* Overwrite the part of the stack the target's frames were on. LeakSanitizer
+ * takes any word on the stack for a reference, and the frames of what runs
+ * between the target's return and the check cover, without writing to, slots
+ * that still hold the address of a block the target lost: the leak of a single
+ * block went unreported. */
+#if defined(BHF_MSVC)
+#define bhf_stack_wipe() ((void)0)
+#else
+BHF_NOCOV BHF_COLD static void bhf_stack_wipe(void) {
+    unsigned char dead[16 * 1024];
+    memset(dead, 0, sizeof dead);
+    __asm__ __volatile__("" : : "r"(dead) : "memory");
+}
+#endif
+
 BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
     int rc;
     BHF_PUBLISH_INPUT(data, size);
@@ -1866,6 +1932,7 @@ static int bhf_run_file(const char *path) {
     size_t r = fread(b, 1, (size_t)n, f);
     fclose(f);
     bhf_run_one_bytes(b, r);
+    bhf_stack_wipe();
     free(b);
     return 0;
 }
@@ -1916,11 +1983,222 @@ static int bhf_read_n(int fd, void *buf, size_t n) {
     unsigned char *b = (unsigned char *)buf;
     while (got < n) {
         int r = (int)bhf_read(fd, b + got, (unsigned)(n - got));
+#ifndef _WIN32
+        /* A signal the target handles, such as its own timer's. */
+        if (r < 0 && errno == EINTR) continue;
+#endif
         if (r <= 0) return 0;
         got += (size_t)r;
     }
     return 1;
 }
+#if defined(__linux__) && !defined(_WIN32)
+#include <limits.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <time.h>
+/* Fresh runs (BHF_FRESH_FORKS=1, no BHF_FRAMED and no input file): every input
+ * in a process no input ran in before it, without a process start for each.
+ * This process has done the target's start-up and nothing else, and forks a
+ * child for each input it is given. The child runs it as a process started on
+ * the input's file does: in the directory the engine names, which is its
+ * TMPDIR too, with an empty stdin, no descriptor of the engine's and a process
+ * group of its own, and out through exit(), where LeakSanitizer looks for
+ * leaks. This process does not allocate, so each child gets the heap the first
+ * one got. It ends, and the run it is waiting for with it, when the engine
+ * closes its end of the requests.
+ *
+ * It says 'F' when it is ready, or 'N' and ends when the target's start-up
+ * left a second thread running, which a forked child would not have. Then, in
+ * host byte order, each request is five u32 and two runs of bytes:
+ *   [input size][time limit, ms][memory limit, MiB, 0 for none][flags]
+ *   [size of the directory's path, 0 for the one this process started in]
+ *   [the path]
+ *   [the input]
+ * and each answer two u32: how it went and a value. The child's stderr is this
+ * process's, and all of it is written before the answer. Kept in step with
+ * crates/cli/src/fuzz/fresh_forks.rs. */
+#define BHF_FRESH_READY 'F'
+#define BHF_FRESH_REFUSED 'N'
+#define BHF_FRESH_LOWERED 1u     /* flag: run at a lower priority (nice +10) */
+#define BHF_FRESH_LEAK_GATE 2u   /* flag: no leak check when the heap balances */
+#define BHF_FRESH_ENDED 0u       /* value: the wait status */
+#define BHF_FRESH_TIMED_OUT 2u
+#define BHF_FRESH_TOO_BIG 3u     /* value: its resident size, MiB */
+#define BHF_FRESH_NOT_RUN 4u     /* no directory, or no process, to run it in */
+/* How often a run with a memory limit is held to it. */
+#define BHF_FRESH_RSS_MS 20
+
+/* /proc/self/task has two links and one for each thread. 0 when unknown. */
+BHF_NOCOV static unsigned bhf_threads(void) {
+    struct stat tasks;
+    if (stat("/proc/self/task", &tasks) != 0 || tasks.st_nlink < 3) return 0;
+    return (unsigned)(tasks.st_nlink - 2);
+}
+
+BHF_NOCOV static int64_t bhf_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* The resident size of `pid`, in MiB; 0 when unknown. */
+BHF_NOCOV static uint32_t bhf_resident_mb(pid_t pid) {
+    char text[128];
+    unsigned long pages = 0;
+    ssize_t got;
+    int fd;
+    snprintf(text, sizeof text, "/proc/%ld/statm", (long)pid);
+    fd = open(text, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    got = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    text[got] = 0;
+    if (sscanf(text, "%*u %lu", &pages) != 1) return 0;
+    return (uint32_t)(((uint64_t)pages * (uint64_t)sysconf(_SC_PAGESIZE)) >> 20);
+}
+
+/* Only there for SIGCHLD to end a wait: one that is ignored does not. */
+BHF_NOCOV static void bhf_fresh_on_child(int sig) { (void)sig; }
+
+/* Wait for the run in `pid` to end, or end it at its limits, and with it
+ * whatever it started and left in its process group. SIGCHLD is let in, by
+ * `waiting`, only while this waits, so one that comes before that is not lost.
+ * Whether the engine is still there to be answered. */
+BHF_NOCOV static int bhf_fresh_wait(pid_t pid, const sigset_t *waiting, int requests,
+                                    uint32_t timeout_ms, uint32_t rss_mb, uint32_t *answer) {
+    const int64_t end = bhf_now_ms() + timeout_ms;
+    int status = 0, engine = 1;
+    answer[0] = BHF_FRESH_ENDED;
+    for (;;) {
+        /* No event asked for: that the other end is closed is always told. */
+        struct pollfd hangup = {requests, 0, 0};
+        siginfo_t info;
+        struct timespec wait;
+        int64_t left;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 && errno != EINTR)
+            break;
+        if (info.si_pid == pid) break;
+        left = end - bhf_now_ms();
+        if (left <= 0) {
+            answer[0] = BHF_FRESH_TIMED_OUT;
+            break;
+        }
+        if (rss_mb) {
+            uint32_t resident = bhf_resident_mb(pid);
+            if (resident > rss_mb) {
+                answer[0] = BHF_FRESH_TOO_BIG;
+                answer[1] = resident;
+                break;
+            }
+            if (left > BHF_FRESH_RSS_MS) left = BHF_FRESH_RSS_MS;
+        }
+        wait.tv_sec = (time_t)(left / 1000);
+        wait.tv_nsec = (long)(left % 1000) * 1000000;
+        if (ppoll(&hangup, 1, &wait, waiting) > 0) {
+            engine = 0;
+            break;
+        }
+    }
+    /* Until it is reaped, no other process can have its number. */
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (answer[0] == BHF_FRESH_ENDED) answer[1] = (uint32_t)status;
+    return engine;
+}
+
+/* Returns, in a child, once the input ran. */
+BHF_NOCOV static int bhf_fresh_forks(void) {
+    static char dir[PATH_MAX];
+    const pid_t self = getpid();
+    struct sigaction action, own_action;
+    sigset_t child, own_mask, waiting;
+    unsigned char *given = NULL;
+    size_t room = 0;
+    char ready = BHF_FRESH_READY;
+    int requests = fcntl(0, F_DUPFD_CLOEXEC, 3), answers = fcntl(1, F_DUPFD_CLOEXEC, 3);
+    int null_fd = open(BHF_DEVNULL, O_RDWR | O_CLOEXEC);
+    int start = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int counts_heap;
+    if (requests < 0 || answers < 0 || null_fd < 0) return 1;
+    dup2(null_fd, 0);
+    dup2(null_fd, 1);
+    close(null_fd);
+    memset(&action, 0, sizeof action);
+    action.sa_handler = bhf_fresh_on_child;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&child);
+    sigaddset(&child, SIGCHLD);
+    sigaction(SIGCHLD, &action, &own_action);
+    sigprocmask(SIG_BLOCK, &child, &own_mask);
+    waiting = own_mask;
+    sigdelset(&waiting, SIGCHLD);
+    counts_heap = bhf_heap_count();
+    /* What start-up reached is no input's, as in the framed loop. */
+    bhf_framed = 1;
+    bhf_c8_flush();
+    bhf_input_running = 0;
+    /* What the start-up left in a stream's buffer is written once, not by
+     * every child. */
+    fflush(NULL);
+    if (bhf_threads() != 1) ready = BHF_FRESH_REFUSED;
+    if (write(answers, &ready, 1) != 1 || ready != BHF_FRESH_READY) _exit(0);
+    for (;;) {
+        uint32_t head[5], answer[2] = {BHF_FRESH_NOT_RUN, 0};
+        pid_t pid;
+        if (!bhf_read_n(requests, head, sizeof head)) break;
+        if (head[4] >= sizeof dir || !bhf_read_n(requests, dir, head[4])) break;
+        dir[head[4]] = 0;
+        if (head[0] > room) {
+            if (given) munmap(given, room);
+            room = ((size_t)head[0] + 0xffff) & ~(size_t)0xffff;
+            given = (unsigned char *)mmap(NULL, room, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (given == MAP_FAILED) break;
+        }
+        if (!bhf_read_n(requests, given, head[0])) break;
+        pid = (dir[0] ? chdir(dir) : fchdir(start)) == 0 ? fork() : -1;
+        if (pid == 0) {
+            uint8_t *input;
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != self) _exit(1);
+            setpgid(0, 0);
+            if ((head[3] & BHF_FRESH_LOWERED) && nice(10) == -1) {
+                /* As it is, then. */
+            }
+            sigaction(SIGCHLD, &own_action, NULL);
+            sigprocmask(SIG_SETMASK, &own_mask, NULL);
+            close(requests);
+            close(answers);
+            close(start);
+            if (dir[0]) setenv("TMPDIR", dir, 1);
+            input = (uint8_t *)malloc(head[0] ? head[0] : 1);
+            if (!input) _exit(1);
+            if (head[0]) memcpy(input, given, head[0]);
+            if (given) munmap(given, room);
+            bhf_heap_begin();
+            BHF_STACK_BEGIN();
+            bhf_run_one_bytes(input, head[0]);
+            BHF_STACK_END();
+            bhf_leaks_ruled_out =
+                counts_heap && (head[3] & BHF_FRESH_LEAK_GATE) && bhf_heap_balances();
+            bhf_stack_wipe();
+            free(input);
+            return 0;
+        }
+        if (pid > 0) {
+            setpgid(pid, pid);
+            if (!bhf_fresh_wait(pid, &waiting, requests, head[1], head[2], answer)) break;
+        }
+        if (write(answers, answer, sizeof answer) != (ssize_t)sizeof answer) break;
+    }
+    _exit(0);
+}
+#endif
 int main(int argc, char **argv) {
     BHF_FATAL_SIGNAL_INSTALL();
     BHF_FUZZER_INITIALIZE(&argc, &argv);
@@ -1985,7 +2263,13 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    if (argc < 2) return 0;
+    if (argc < 2) {
+#if defined(__linux__) && !defined(_WIN32)
+        const char *fresh = getenv("BHF_FRESH_FORKS");
+        if (fresh && strcmp(fresh, "1") == 0) return bhf_fresh_forks();
+#endif
+        return 0;
+    }
     /* A replay of an input that is not there ran nothing: say so, and fail,
      * instead of exiting 0 as if the input ran clean. */
     FILE *probe = fopen(argv[1], "rb");

@@ -37,14 +37,14 @@ fn several_cpus() -> bool {
     std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 1)
 }
 
-/// A sleep the harness takes only in a fresh process, as a target with a
-/// heavy startup would on a loaded host. The fork-server runs with
-/// `BHF_FRAMED` set and skips it.
-fn slow_fresh_start(millis: u32) -> String {
+/// `slow_when_fresh()`: a sleep the target takes only in a fresh process, as
+/// one that sets much up on its first call would on a loaded host. The
+/// fork-server runs with `BHF_FRAMED` set and skips it.
+fn slow_when_fresh(millis: u32) -> String {
     format!(
         "#include <stdlib.h>\n\
          #ifdef _WIN32\n#include <windows.h>\n#else\n#include <time.h>\n#endif\n\
-         __attribute__((constructor)) static void slow_fresh_start(void) {{\n\
+         static void slow_when_fresh(void) {{\n\
              if (getenv(\"BHF_FRAMED\")) return;\n\
          #ifdef _WIN32\n    Sleep({millis});\n#else\n\
              struct timespec t = {{ {secs}, {nanos} }};\n    nanosleep(&t, 0);\n#endif\n\
@@ -70,7 +70,7 @@ const FRESH_ONLY_CRASH: &str = "#include <stdlib.h>\n#include <stddef.h>\n#inclu
      }\n";
 
 /// Five seeds that each grow coverage; `READ` crashes, in a fresh process only.
-fn five_branch_target(fresh_start_ms: u32) -> String {
+fn five_branch_target(fresh_run_ms: u32) -> String {
     format!(
         "{}{FRESH_ONLY_CRASH}\
          __attribute__((noinline)) static int on_a(const uint8_t *d, size_t n) {{ return d[n - 1] + 1; }}\n\
@@ -78,6 +78,7 @@ fn five_branch_target(fresh_start_ms: u32) -> String {
          __attribute__((noinline)) static int on_c(const uint8_t *d, size_t n) {{ return (int)n * 7 - d[0]; }}\n\
          __attribute__((noinline)) static int on_d(const uint8_t *d, size_t n) {{ return d[n - 1] ^ 0x5a; }}\n\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             slow_when_fresh();\n\
              if (size == 0) return 0;\n\
              if (data[0] == 'A') return on_a(data, size);\n\
              if (data[0] == 'B') return on_b(data, size);\n\
@@ -87,7 +88,7 @@ fn five_branch_target(fresh_start_ms: u32) -> String {
                  return read_trailer(data, size);\n\
              return 0;\n\
          }}\n",
-        slow_fresh_start(fresh_start_ms)
+        slow_when_fresh(fresh_run_ms)
     )
 }
 
@@ -204,11 +205,12 @@ fn a_fresh_only_crash_is_reported_while_the_loop_keeps_fuzzing() {
     let target = format!(
         "{}{FRESH_ONLY_CRASH}\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             slow_when_fresh();\n\
              if (size >= 4 && data[0] == 'R' && data[1] == 'E' && in_a_fresh_process())\n\
                  return read_trailer(data, size);\n\
              return 0;\n\
          }}\n",
-        slow_fresh_start(2000)
+        slow_when_fresh(2000)
     );
     build_harness(&work, "H-SLOWFRESH", &target, true);
     let crasher = seed(&root, "seed.bin", b"READ");
@@ -384,7 +386,7 @@ fn workers_with_slow_fresh_reruns_finish_and_keep_unchecked_inputs_out_of_the_qu
     assert!(!queued.contains(&b"READ".to_vec()), "{queued:?}");
     assert!(
         pending.contains(&b"READ".to_vec()),
-        "a 3 s fresh start leaves READ unchecked in a 6 s pass: {pending:?}"
+        "a 3 s fresh run leaves READ unchecked in a 6 s pass: {pending:?}"
     );
     for input in &pending {
         assert!(!queued.contains(input), "{input:?} is in the queue");
@@ -668,7 +670,7 @@ mod one_core {
         }
         let root = temp_dir("loaded");
         let work = root.join("work");
-        // A 1.5 s fresh start: a 3 s pass checks about one of the five seeds.
+        // A 1.5 s fresh run: a 3 s pass checks about one of the five seeds.
         build_harness(&work, "H-LOADED", &five_branch_target(1500), true);
         let seeds = seeds(&root, &FIVE_SEEDS);
         let queue_dir = work.join("corpus/H-LOADED/queue");
@@ -768,7 +770,8 @@ mod one_core {
         }
         let root = temp_dir("deadline");
         let work = root.join("work");
-        // A fresh process does 600 ms of CPU work; each input 20 ms.
+        // A fresh process does 600 ms of CPU work, as one that builds its
+        // tables on the first call; each later input 20 ms.
         let target =
             "#include <stdlib.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <time.h>\n\
              static double cpu_ms(void) {\n\
@@ -781,11 +784,8 @@ mod one_core {
                  double end = cpu_ms() + ms;\n\
                  while (cpu_ms() < end) s++;\n\
              }\n\
-             __attribute__((constructor)) static void fresh_work(void) {\n\
-                 if (!getenv(\"BHF_FRAMED\")) spin(600);\n\
-             }\n\
              int bhf_run_one(const uint8_t *d, size_t n) {\n\
-                 spin(20);\n\
+                 spin(getenv(\"BHF_FRAMED\") ? 20 : 620);\n\
                  if (n == 0) return 0;\n\
                  switch (d[0]) { case 'A': return 1; case 'B': return 2; case 'C': return 3;\n\
                                  case 'D': return 4; case 'E': return 5; case 'F': return 6; }\n\
@@ -819,7 +819,7 @@ mod one_core {
 /// machine it can take longer than a response deadline although the input
 /// answers in time. Such a deadline report is confirmed with a re-run at the
 /// loop's own priority before it becomes a finding. The target here is slow
-/// only when started at a lower priority, as a starved process would be.
+/// only when run at a lower priority, as a starved process would be.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_deadline_report_from_a_low_priority_rerun_is_confirmed_first() {
@@ -838,7 +838,7 @@ fn a_deadline_report_from_a_low_priority_rerun_is_confirmed_first() {
     let target = format!(
         "#include <stdlib.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <time.h>\n\
          #include <sys/resource.h>\n\
-         __attribute__((constructor)) static void starved_when_lowered(void) {{\n\
+         static void starved_when_lowered(void) {{\n\
              if (getenv(\"BHF_FRAMED\")) return;\n\
              if (getpriority(PRIO_PROCESS, 0) >= {lowered}) {{\n\
                  struct timespec t = {{ 1, 500000000 }};\n\
@@ -846,6 +846,7 @@ fn a_deadline_report_from_a_low_priority_rerun_is_confirmed_first() {
              }}\n\
          }}\n\
          int bhf_run_one(const uint8_t *d, size_t n) {{\n\
+             starved_when_lowered();\n\
              if (n == 0) return 0;\n\
              switch (d[0]) {{ case 'A': return 1; case 'B': return 2; case 'C': return 3; }}\n\
              return 0;\n\
@@ -891,4 +892,182 @@ fn a_deadline_report_from_a_low_priority_rerun_is_confirmed_first() {
         "stderr does not say the re-check cleared the overrun:\n{stderr}"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Linux: where the harness can fork its re-runs instead of being started for
+/// each.
+#[cfg(target_os = "linux")]
+mod forked {
+    use super::*;
+
+    /// A target with a branch for each of the seeds that writes a line to
+    /// `starts` when a process of it that is not the fork-server's starts, and
+    /// leaks for an input that starts with `LEAK`.
+    fn counting_target(starts: &Path, start_up: &str) -> String {
+        format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+             #include <pthread.h>\n#include <unistd.h>\n\
+             static void *idle(void *arg) {{ for (;;) pause(); return arg; }}\n\
+             static int seen;\n\
+             __attribute__((constructor)) static void start(void) {{\n\
+                 (void)idle;\n\
+                 {start_up}\n\
+                 if (getenv(\"BHF_FRAMED\")) return;\n\
+                 FILE *log = fopen(\"{starts}\", \"a\");\n\
+                 if (log) {{ fputs(\"start\\n\", log); fclose(log); }}\n\
+             }}\n\
+             __attribute__((noinline)) static void remember(size_t n) {{\n\
+                 char *volatile p = malloc(n); p[0] = 1; p = 0;\n\
+             }}\n\
+             #define SEED(c) \\\n\
+                 __attribute__((noinline)) static int on_##c(size_t n) {{ return n > 1000; }}\n\
+             SEED(A) SEED(B) SEED(C) SEED(D) SEED(E)\n\
+             int bhf_run_one(const uint8_t *d, size_t n) {{\n\
+                 /* What a process that ran an input before would know. */\n\
+                 if (!getenv(\"BHF_FRAMED\") && seen++) abort();\n\
+                 if (n < 2) return 0;\n\
+                 if (n > 3 && d[0] == 'L' && d[1] == 'E' && d[2] == 'A' && d[3] == 'K')\n\
+                     remember(n);\n\
+                 if (d[0] == 'A') return on_A(n);\n\
+                 if (d[0] == 'B') return on_B(n);\n\
+                 if (d[0] == 'C') return on_C(n);\n\
+                 if (d[0] == 'D') return on_D(n);\n\
+                 if (d[0] == 'E') return on_E(n);\n\
+                 return 0;\n\
+             }}\n",
+            starts = starts.display(),
+        )
+    }
+
+    struct Pass {
+        summary: serde_json::Value,
+        starts: usize,
+        found: Vec<serde_json::Value>,
+        _root: TestDir,
+    }
+
+    impl Pass {
+        fn count(&self, field: &str) -> u64 {
+            self.summary["fresh_reruns"][field]
+                .as_u64()
+                .unwrap_or_else(|| panic!("no {field}: {}", self.summary))
+        }
+    }
+
+    fn pass(name: &str, start_up: &str, seed_names: &[&str], env: &[(&str, &str)]) -> Pass {
+        let root = temp_dir(name);
+        let work = root.join("work");
+        let starts = root.join("starts.log");
+        build_harness(&work, "H-FORKED", &counting_target(&starts, start_up), true);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_bhf"));
+        command
+            .arg("fuzz")
+            .arg(&work)
+            .args(["--harness", "H-FORKED", "--engine", "builtin"])
+            .args(["--fork-server", "--iterations", "50", "--sandbox", "none"])
+            .env_remove("BHF_FRESH_FORKS")
+            .envs(env.iter().copied());
+        for seed in seeds(&root, seed_names) {
+            command.arg("--seed-file").arg(seed);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let summary =
+            serde_json::from_slice(&fs::read(work.join("fuzz_runs/H-FORKED-latest.json")).unwrap())
+                .unwrap();
+        // Nothing is left of the directories the re-runs ran in.
+        let left: Vec<_> = fs::read_dir(work.join("fuzz_scratch"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        Pass {
+            summary,
+            starts: fs::read_to_string(&starts)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            found: findings(&work),
+            _root: root,
+        }
+    }
+
+    const SEEDS: [&str; 5] = ["A1", "B2", "C3", "D4", "E5"];
+
+    /// The re-runs of a pass are forks of one process that has run no input,
+    /// started once for all of them.
+    #[test]
+    fn the_reruns_of_a_pass_take_one_process_start() {
+        if !clang_runs() || !several_cpus() {
+            eprintln!("skipping: needs clang and a second CPU");
+            return;
+        }
+        let pass = pass("one-start", "", &SEEDS, &[]);
+        assert!(pass.count("checked") >= 5, "{}", pass.summary);
+        assert_eq!(pass.count("forked"), pass.count("checked"));
+        assert_eq!(pass.count("unchecked"), 0);
+        assert_eq!(pass.starts, 1);
+        assert!(pass.found.is_empty(), "{:?}", pass.found);
+    }
+
+    /// A target that runs a thread from its start on, or an operator who asks
+    /// for it, gets a process for each re-run.
+    #[test]
+    fn reruns_that_cannot_be_forked_get_a_process_each() {
+        if !clang_runs() || !several_cpus() {
+            eprintln!("skipping: needs clang and a second CPU");
+            return;
+        }
+        let threaded = pass(
+            "threaded",
+            "pthread_t thread; pthread_create(&thread, 0, idle, 0);",
+            &SEEDS,
+            &[],
+        );
+        let asked_for = pass("no-forks", "", &SEEDS, &[("BHF_FRESH_FORKS", "0")]);
+        // The threaded one was started once more, to be asked.
+        for (pass, asked) in [(threaded, 1), (asked_for, 0)] {
+            let checked = pass.count("checked");
+            assert!(checked >= 5, "{}", pass.summary);
+            assert_eq!(pass.count("forked"), 0);
+            assert_eq!(pass.starts as u64, checked + asked, "{}", pass.summary);
+            assert!(pass.found.is_empty(), "{:?}", pass.found);
+        }
+    }
+
+    /// A leak only shows when its process ends. It is a finding, with the
+    /// allocation's source line, though the re-run that saw it did not
+    /// symbolize, and one finding however many inputs leak there.
+    #[test]
+    fn a_leak_seen_by_a_forked_rerun_is_one_symbolized_finding() {
+        if !clang_runs() || !several_cpus() {
+            eprintln!("skipping: needs clang and a second CPU");
+            return;
+        }
+        let pass = pass(
+            "leak",
+            "",
+            &[
+                "A1",
+                "LEAK",
+                "B2",
+                "LEAKLEAK",
+                "C3",
+                "LEAK of thirty-two bytes and more",
+            ],
+            &[],
+        );
+        assert_eq!(pass.count("forked"), pass.count("checked"));
+        assert!(pass.count("reports") >= 1, "{}", pass.summary);
+        assert_eq!(pass.found.len(), 1, "{:?}", pass.found);
+        let leak = &pass.found[0];
+        assert_eq!(leak["rule_id"], "BHF-208", "{leak}");
+        let log =
+            fs::read_to_string(Path::new(leak["dir"].as_str().unwrap()).join("sanitizer.log"))
+                .unwrap();
+        assert!(log.contains("in remember "), "{log}");
+        assert!(log.contains("target.c:"), "{log}");
+    }
 }

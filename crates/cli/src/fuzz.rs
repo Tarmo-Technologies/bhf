@@ -20,15 +20,17 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::fresh_rerun::{FreshReruns, Placement, RerunContext};
+use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, PASS_BOUNDS};
 
 mod calibration;
 mod children;
 mod collector_replay;
 mod comparisons;
 mod extension_stage;
+mod fresh_forks;
 mod honggfuzz;
 mod libafl;
 mod libfuzzer;
@@ -1269,6 +1271,10 @@ pub(crate) struct FreshRerunSummary {
     pub(crate) submitted: usize,
     /// Re-runs that completed.
     pub(crate) checked: usize,
+    /// Re-runs forked from one harness process that had run nothing, rather
+    /// than each in a process started for it.
+    #[serde(default)]
+    pub(crate) forked: usize,
     /// Re-runs that produced a crash report the fork-server run did not.
     pub(crate) reports: usize,
     /// Inputs still unchecked when the pass ended. They stay in the corpus and
@@ -2931,6 +2937,7 @@ fn campaign_fresh_reruns<'a>(
     Some(FreshRerunSummary {
         submitted: reruns.iter().map(|reruns| reruns.submitted).sum(),
         checked: reruns.iter().map(|reruns| reruns.checked).sum(),
+        forked: reruns.iter().map(|reruns| reruns.forked).sum(),
         reports: reruns.iter().map(|reruns| reruns.reports).sum(),
         unchecked,
         unchecked_dir: (unchecked > 0).then(|| unchecked_dir.to_path_buf()),
@@ -6713,12 +6720,22 @@ fn run_builtin_with_progress(
     // `corpus/<harness>/unchecked/` instead. Inputs a previous pass left there
     // go first: a clean one joins the queue, a crashing one is reported.
     let mut fresh_reruns: Option<FreshReruns<FreshRerunResult>> = None;
+    let mut fresh_rerun_job: Option<Arc<FreshRerunJob>> = None;
+    macro_rules! fresh_reruns {
+        () => {
+            fresh_reruns.get_or_insert_with(|| {
+                let (reruns, job) = start_fresh_reruns(&prepared, pass_deadline, handshake_timeout);
+                fresh_rerun_job = Some(job);
+                reruns
+            })
+        };
+    }
     let mut fresh_rerun_summary = FreshRerunSummary::default();
     let unchecked_dir = corpus::manager::unchecked_dir(&prepared.work_dir, &prepared.harness_id);
-    let carried_over = if driver_harness && fork_server.is_some() {
+    let mut carried_over = if driver_harness && fork_server.is_some() {
         read_unchecked_inputs(&unchecked_dir)
     } else {
-        Vec::new()
+        VecDeque::new()
     };
     // The files of the carried-over inputs not settled yet, by input.
     let mut carried_over_files: HashMap<u64, PathBuf> = carried_over
@@ -6826,15 +6843,21 @@ fn run_builtin_with_progress(
             }
         };
     }
-    if !carried_over.is_empty() {
-        let reruns =
-            fresh_reruns.get_or_insert_with(|| start_fresh_reruns(&prepared, pass_deadline));
-        for (_, input) in carried_over {
-            if sent_for_rerun.insert(crash_input_key(&input)) {
-                arrived.extend(reruns.submit(input));
+    // Send the carried-over inputs that `$fits` in the queue.
+    macro_rules! send_carried_over {
+        ($fits:expr) => {
+            while let Some((_, input)) = carried_over.front() {
+                let reruns = fresh_reruns!();
+                if !$fits(&*reruns, input.len()) {
+                    break;
+                }
+                if let Some((_, input)) = carried_over.pop_front() {
+                    if sent_for_rerun.insert(crash_input_key(&input)) {
+                        arrived.extend(reruns.submit(input));
+                    }
+                }
             }
-        }
-        adopt_fresh_reruns!(std::mem::take(&mut arrived));
+        };
     }
     // In this last part of the pass, the loop stops early enough for the
     // outstanding re-runs to finish inside `--time`.
@@ -6875,6 +6898,9 @@ fn run_builtin_with_progress(
                 break;
             }
         }
+
+        // Before the pass's own finds, as far as the queue takes them.
+        send_carried_over!(FreshReruns::has_room_for);
 
         if std::mem::take(&mut ran_aside) {
             if let Some(cov) = cov_tracker.as_mut() {
@@ -7616,9 +7642,7 @@ fn run_builtin_with_progress(
             && !input.is_empty()
             && sent_for_rerun.insert(crash_input_key(&input))
         {
-            let reruns =
-                fresh_reruns.get_or_insert_with(|| start_fresh_reruns(&prepared, pass_deadline));
-            arrived.extend(reruns.submit(input.clone()));
+            arrived.extend(fresh_reruns!().submit(input.clone()));
         } else if let Some(reruns) = fresh_reruns.as_mut() {
             arrived.extend(reruns.take_checked());
         }
@@ -7683,6 +7707,12 @@ fn run_builtin_with_progress(
     // findings), then keep what is still unchecked for the next pass, out of
     // the queue.
     adopt_fresh_reruns!(std::mem::take(&mut arrived));
+    if !finding_cap_reached!() {
+        send_carried_over!(|_: &FreshReruns<FreshRerunResult>, _| {
+            pass_deadline.is_none_or(|deadline| Instant::now() < deadline)
+        });
+        adopt_fresh_reruns!(std::mem::take(&mut arrived));
+    }
     let wait = if finding_cap_reached!() {
         Some(Duration::ZERO)
     } else {
@@ -7702,7 +7732,10 @@ fn run_builtin_with_progress(
     unchecked_inputs.retain(|input| unchecked_keys.insert(crash_input_key(input)));
     if let Some(reruns) = fresh_reruns.take() {
         fresh_rerun_summary.submitted = reruns.submitted();
-        fresh_rerun_summary.unchecked = unchecked_inputs.len();
+        fresh_rerun_summary.forked = fresh_rerun_job.as_ref().map_or(0, |job| job.forked());
+        // Those of the last pass that this one did not come to are where they
+        // were.
+        fresh_rerun_summary.unchecked = unchecked_inputs.len() + carried_over.len();
         match save_unchecked_inputs(&unchecked_dir, &unchecked_inputs) {
             Ok(0) => {}
             Ok(left_out) => bhfeprintln!(
@@ -7714,13 +7747,13 @@ fn run_builtin_with_progress(
                 bhfeprintln!("bhf fuzz: warning: could not save unchecked inputs: {error}");
             }
         }
-        if !unchecked_inputs.is_empty() {
+        if fresh_rerun_summary.unchecked > 0 {
             fresh_rerun_summary.unchecked_dir = Some(unchecked_dir.clone());
             bhfeprintln!(
                 "bhf fuzz: {} new corpus input(s) were not re-run in a fresh process \
                  before the pass ended; they are kept out of the corpus queue, in {}, \
                  for the next pass to check first",
-                unchecked_inputs.len(),
+                fresh_rerun_summary.unchecked,
                 unchecked_dir.display()
             );
         }
@@ -9688,43 +9721,53 @@ fn max_event_delta_bytes() -> u64 {
 }
 
 fn read_bounded_head_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let head_cap = cap / 2;
-    let tail_cap = cap.saturating_sub(head_cap);
-    let mut head = Vec::with_capacity(head_cap);
-    let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap);
-    let mut truncated = false;
+    let mut text = BoundedText::new(cap);
     let mut chunk = [0_u8; 64 * 1024];
-    while let Ok(read) = reader.read(&mut chunk) {
-        if read == 0 {
-            break;
-        }
-        let mut bytes = &chunk[..read];
-        if head.len() < head_cap {
-            let take = bytes.len().min(head_cap - head.len());
-            head.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-        }
-        if !bytes.is_empty() {
-            if tail.len().saturating_add(bytes.len()) > tail_cap {
-                let excess = tail
-                    .len()
-                    .saturating_add(bytes.len())
-                    .saturating_sub(tail_cap);
-                let remove = excess.min(tail.len());
-                tail.drain(..remove);
-                truncated = true;
-                if bytes.len() > tail_cap {
-                    bytes = &bytes[bytes.len() - tail_cap..];
-                }
-            }
-            tail.extend(bytes);
+    while let Ok(read @ 1..) = reader.read(&mut chunk) {
+        text.push(&chunk[..read]);
+    }
+    text.into_bytes()
+}
+
+/// Output that arrives in pieces, kept up to a size: its start and its end,
+/// with a line where the middle was left out.
+struct BoundedText {
+    head: Vec<u8>,
+    head_cap: usize,
+    tail: VecDeque<u8>,
+    tail_cap: usize,
+    truncated: bool,
+}
+
+impl BoundedText {
+    fn new(cap: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            head_cap: cap / 2,
+            tail: VecDeque::new(),
+            tail_cap: cap - cap / 2,
+            truncated: false,
         }
     }
-    if truncated {
-        head.extend_from_slice(b"\n[bhf: diagnostic output truncated]\n");
+
+    fn push(&mut self, bytes: &[u8]) {
+        let (head, rest) = bytes.split_at(bytes.len().min(self.head_cap - self.head.len()));
+        self.head.extend_from_slice(head);
+        let excess = (self.tail.len() + rest.len()).saturating_sub(self.tail_cap);
+        self.truncated |= excess > 0;
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail
+            .extend(&rest[rest.len().saturating_sub(self.tail_cap)..]);
     }
-    head.extend(tail);
-    head
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = self.head;
+        if self.truncated {
+            bytes.extend_from_slice(b"\n[bhf: diagnostic output truncated]\n");
+        }
+        bytes.extend(self.tail);
+        bytes
+    }
 }
 
 fn read_bounded_file_head_tail(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
@@ -10019,6 +10062,17 @@ fn run_with_timeout(
     }
 }
 
+/// The line that ends the stderr of a run killed at its time limit, which is
+/// how [`single_input_outcome`] knows one.
+fn timed_out_note(timeout: Duration) -> String {
+    format!("\nbhf: harness exceeded per-input timeout of {timeout:?} - killed\n")
+}
+
+/// [`timed_out_note`] for a run killed at `--rss-limit-mb`.
+fn too_big_note(rss_limit_mb: usize, rss_mb: usize) -> String {
+    format!("\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB (used {rss_mb} MB) - killed\n")
+}
+
 /// One run of [`run_with_timeout`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_timeout_once(
@@ -10128,11 +10182,9 @@ fn run_with_timeout_once(
                         )
                     })?;
                     let mut output = collected_child_output(status, stderr_reader);
-                    let marker = format!(
-                        "\nbhf: harness exceeded per-input timeout of {:?} - killed\n",
-                        timeout
-                    );
-                    output.stderr.extend_from_slice(marker.as_bytes());
+                    output
+                        .stderr
+                        .extend_from_slice(timed_out_note(timeout).as_bytes());
                     return Ok(output);
                 }
                 if rss_limit_mb > 0 {
@@ -10146,11 +10198,9 @@ fn run_with_timeout_once(
                                 )
                             })?;
                             let mut output = collected_child_output(status, stderr_reader);
-                            let marker = format!(
-                                "\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB \
-                                 (used {rss} MB) - killed\n"
-                            );
-                            output.stderr.extend_from_slice(marker.as_bytes());
+                            output
+                                .stderr
+                                .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
                             return Ok(output);
                         }
                     }
@@ -10243,11 +10293,19 @@ fn run_c_libfuzzer_single_input_in(
         tweaks,
     );
     let elapsed = exec_start.elapsed();
-    let output = output.inspect_err(|_| {
-        let _ = fs::remove_file(&input_path);
-    })?;
     let _ = fs::remove_file(&input_path);
+    single_input_outcome(runner, &output?, elapsed, per_input_timeout, deadline)
+}
 
+/// What a run of `runner`'s harness on one input came to, from how its process
+/// ended after `elapsed` and what it wrote to stderr.
+fn single_input_outcome(
+    runner: &replay_min::HarnessRunner,
+    output: &std::process::Output,
+    elapsed: Duration,
+    per_input_timeout: Duration,
+    deadline: Option<Duration>,
+) -> Result<HarnessRun, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Deadline oracle (opt-in; unchanged when `deadline` is None). A run that
     // overran the response budget D is a real BHF-555 timing finding, NOT the
@@ -10717,6 +10775,22 @@ const IN_LOOP_ASAN_DEFAULTS: &str =
 /// go last, so these win. ASan's options start with [`IN_LOOP_ASAN_DEFAULTS`],
 /// which the operator's own values replace.
 fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
+    let mut env = quick_report_env(env, symbolize);
+    if symbolize {
+        return env;
+    }
+    for (key, value) in env.iter_mut() {
+        if key == "ASAN_OPTIONS" {
+            *value = corpus::sanitizer_options::merge(Some(IN_LOOP_ASAN_DEFAULTS), value);
+        }
+    }
+    env
+}
+
+/// [`in_loop_env`] with a sanitizer's own settings otherwise, for a run in a
+/// process of its own: one input frees little, and a leak is told apart by the
+/// stack that allocated it.
+fn quick_report_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     if symbolize {
         return env;
@@ -10727,9 +10801,6 @@ fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String
             "ASAN_OPTIONS" | "HWASAN_OPTIONS" | "UBSAN_OPTIONS" | "MSAN_OPTIONS" | "TSAN_OPTIONS"
         ) {
             *value = corpus::sanitizer_options::merge(Some(value), "symbolize=0:abort_on_error=0");
-        }
-        if key == "ASAN_OPTIONS" {
-            *value = corpus::sanitizer_options::merge(Some(IN_LOOP_ASAN_DEFAULTS), value);
         }
     }
     env
@@ -13815,47 +13886,99 @@ fn stdout_readable_within(_stdout: &std::process::ChildStdout, _timeout_ms: i32)
 type FreshRerunResult = Result<Option<HarnessRun>, String>;
 
 /// Start the fresh-process re-runs for this pass (see `crate::fresh_rerun`),
-/// placed by [`fresh_rerun_placement`].
+/// placed by [`fresh_rerun_placement`]. `handshake_timeout` is what the
+/// harness gets to start in, once, to fork them.
 fn start_fresh_reruns(
     prepared: &PreparedFuzzRun,
     pass_deadline: Option<Instant>,
-) -> FreshReruns<FreshRerunResult> {
-    let runner = prepared.runner.clone();
-    let work_dir = prepared.work_dir.clone();
-    let env = fresh_rerun_env(&prepared.extra_env);
-    let (timeout, rss_limit_mb, deadline) = (
-        prepared.per_input_timeout,
-        prepared.rss_limit_mb,
-        prepared.deadline,
-    );
-    let placement = fresh_rerun_placement(usable_cpus(), deadline.is_some());
-    let drain_from = pass_deadline.zip(prepared.time).map(|(end, budget)| {
-        end.checked_sub(fresh_rerun_drain_window(budget))
-            .unwrap_or(end)
+    handshake_timeout: Duration,
+) -> (FreshReruns<FreshRerunResult>, Arc<FreshRerunJob>) {
+    let env = quick_report_env(&fresh_rerun_env(&prepared.extra_env), in_loop_symbolize());
+    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some());
+    let job = Arc::new(FreshRerunJob {
+        runner: prepared.runner.clone(),
+        work_dir: prepared.work_dir.clone(),
+        limits: FreshRerunLimits {
+            timeout: prepared.per_input_timeout,
+            rss_limit_mb: prepared.rss_limit_mb,
+            deadline: prepared.deadline,
+            pass_deadline,
+            lower_priority: placement.lower_priority,
+            drain_from: pass_deadline.zip(prepared.time).map(|(end, budget)| {
+                end.checked_sub(fresh_rerun_drain_window(budget))
+                    .unwrap_or(end)
+            }),
+        },
+        always_check_leaks: leak_check_asked_for(
+            std::env::var("ASAN_OPTIONS").ok().as_deref(),
+            std::env::var("LSAN_OPTIONS").ok().as_deref(),
+        ),
+        forks: std::sync::Mutex::new(ForkedReruns {
+            forks: fresh_forks::Forks::of(
+                &prepared.runner,
+                &prepared.work_dir,
+                env.clone(),
+                handshake_timeout,
+            ),
+            dir: None,
+            forked: 0,
+        }),
+        env,
     });
-    FreshReruns::start(
-        move |input: &[u8], context: &RerunContext<'_>| {
-            run_fresh_rerun(
-                &runner,
-                &work_dir,
-                input,
-                &env,
-                FreshRerunLimits {
-                    timeout,
-                    rss_limit_mb,
-                    deadline,
-                    pass_deadline,
-                    lower_priority: placement.lower_priority,
-                    drain_from,
-                },
-                context,
-            )
+    let reruns = FreshReruns::start(
+        {
+            let job = Arc::clone(&job);
+            move |input: &[u8], context: &RerunContext<'_>| job.run(input, context)
         },
         placement.workers,
-        crate::fresh_rerun::MAX_OUTSTANDING_INPUTS,
-        crate::fresh_rerun::MAX_OUTSTANDING_BYTES,
-    )
+        PASS_BOUNDS,
+    );
+    (reruns, job)
 }
+
+/// Whether the operator's own `ASAN_OPTIONS` or `LSAN_OPTIONS` ask for the leak
+/// check, which then runs at the end of every fresh re-run.
+fn leak_check_asked_for(asan: Option<&str>, lsan: Option<&str>) -> bool {
+    [asan, lsan]
+        .into_iter()
+        .flatten()
+        .any(|options| options.contains("detect_leaks=1") || options.contains("detect_leaks=true"))
+}
+
+/// What re-runs an input in a fresh process.
+struct FreshRerunJob {
+    runner: replay_min::HarnessRunner,
+    work_dir: PathBuf,
+    env: Vec<(String, String)>,
+    limits: FreshRerunLimits,
+    /// See [`leak_check_asked_for`].
+    always_check_leaks: bool,
+    /// Held while a re-run is forked. One asked for meanwhile, by the loop for
+    /// itself, does not wait: it gets a process of its own.
+    forks: std::sync::Mutex<ForkedReruns>,
+}
+
+/// The re-runs that are forks of one harness process ([`fresh_forks`]).
+struct ForkedReruns {
+    forks: fresh_forks::Forks,
+    /// The directory they run in, one after the other, empty before each.
+    dir: Option<PathBuf>,
+    /// How many there were.
+    forked: usize,
+}
+
+impl Drop for ForkedReruns {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// One in this many forked re-runs looks for leaks though its heap balances:
+/// a run can also lose a block that the target's start-up allocated. The first
+/// one looks too, for what the start-up itself lost.
+const LEAK_CHECK_EVERY: usize = 32;
 
 /// Where a pass's fresh re-runs run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13963,18 +14086,25 @@ struct FreshRerunLimits {
 /// unset). Once either has come, the loop may be about to wait for the re-run
 /// and has nothing left to give way to, and an unprivileged Unix process could
 /// not raise a nice back later: lowered then, a re-run on a busy machine takes
-/// many times as long and the pass ends before it is checked.
+/// many times as long and the pass ends before it is checked. Nor does one with
+/// more than [`LOWERED_BACKLOG`] others waiting behind it: beside a loop that
+/// leaves no CPU idle, lowered re-runs never catch up.
 fn fresh_rerun_starts_lowered(
     background: bool,
     limits: &FreshRerunLimits,
     draining: bool,
+    waiting: usize,
     now: Instant,
 ) -> bool {
     background
         && limits.lower_priority
         && !draining
+        && waiting <= LOWERED_BACKLOG
         && limits.drain_from.is_none_or(|from| now < from)
 }
+
+/// See [`fresh_rerun_starts_lowered`].
+const LOWERED_BACKLOG: usize = 16;
 
 #[cfg(test)]
 #[test]
@@ -13990,13 +14120,17 @@ fn a_fresh_rerun_the_pass_may_wait_for_runs_at_normal_priority() {
     };
     let later = Some(now + Duration::from_secs(5));
     let earlier = Some(now - Duration::from_millis(1));
-    let lowered = |background, lower_priority, drain_from, draining| {
+    let lowered_with = |background, lower_priority, drain_from, draining, waiting| {
         fresh_rerun_starts_lowered(
             background,
             &limits(lower_priority, drain_from),
             draining,
+            waiting,
             now,
         )
+    };
+    let lowered = |background, lower_priority, drain_from, draining| {
+        lowered_with(background, lower_priority, drain_from, draining, 0)
     };
     // Before the drain window, beside the running loop: lowered.
     assert!(lowered(true, true, later, false));
@@ -14005,75 +14139,168 @@ fn a_fresh_rerun_the_pass_may_wait_for_runs_at_normal_priority() {
     assert!(!lowered(true, true, later, true));
     assert!(!lowered(true, true, None, true));
     assert!(!lowered(true, true, earlier, false));
+    // Neither with a backlog behind it.
+    assert!(lowered_with(true, true, later, false, LOWERED_BACKLOG));
+    assert!(!lowered_with(true, true, later, false, LOWERED_BACKLOG + 1));
     // Never lowered where the placement does not lower, or inline.
     assert!(!lowered(true, false, later, false));
     assert!(!lowered(false, true, later, false));
 }
 
-/// Re-run `input` in a fresh process, in a scratch directory of its own (a
-/// target can keep files in its working directory, and a background re-run
-/// runs beside the fork-server), within what is left of the pass. A re-run the
-/// end of the pass cuts short, or that the pass cancels, is `Ok(None)`.
-fn run_fresh_rerun(
-    runner: &replay_min::HarnessRunner,
-    work_dir: &Path,
-    input: &[u8],
-    env: &[(String, String)],
-    limits: FreshRerunLimits,
-    context: &RerunContext<'_>,
-) -> FreshRerunResult {
-    use std::sync::atomic::Ordering;
-    let left = limits
-        .pass_deadline
-        .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    let timeout = left.map_or(limits.timeout, |left| limits.timeout.min(left));
-    if timeout.is_zero() || context.cancelled.load(Ordering::SeqCst) {
-        return Ok(None);
+impl FreshRerunJob {
+    /// Re-run `input` in a process that ran nothing before it, in a scratch
+    /// directory of its own (a target can keep files in its working directory,
+    /// and a background re-run runs beside the fork-server), within what is
+    /// left of the pass. A re-run the end of the pass cuts short, or that the
+    /// pass cancels, is `Ok(None)`.
+    fn run(&self, input: &[u8], context: &RerunContext<'_>) -> FreshRerunResult {
+        use std::sync::atomic::Ordering;
+        let limits = &self.limits;
+        let left = limits
+            .pass_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let timeout = left.map_or(limits.timeout, |left| limits.timeout.min(left));
+        if timeout.is_zero() || context.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let low_priority = fresh_rerun_starts_lowered(
+            context.placement == Placement::Background,
+            limits,
+            context.draining.load(Ordering::SeqCst),
+            context.waiting,
+            Instant::now(),
+        );
+        let started = Instant::now();
+        let run = match self.run_forked(input, timeout, low_priority, context) {
+            Some(run) => run,
+            None => self.run_alone(input, timeout, low_priority, context),
+        };
+        if context.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let run = run?;
+        // Killed at the end of the pass rather than at its own timeout: the
+        // input was not checked.
+        if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
+            return Ok(None);
+        }
+        Ok(Some(run))
     }
-    let scratch = fresh_rerun_scratch(work_dir)?;
-    let mut env: Vec<(String, String)> = env
-        .iter()
-        .filter(|(key, _)| !SCRATCH_TEMP_VARS.contains(&key.as_str()))
-        .cloned()
-        .collect();
-    for key in SCRATCH_TEMP_VARS {
-        env.push(((*key).to_owned(), scratch.display().to_string()));
+
+    /// The re-run as a fork of the harness process kept for them; `None` when
+    /// it needs a process of its own.
+    fn run_forked(
+        &self,
+        input: &[u8],
+        timeout: Duration,
+        lowered: bool,
+        context: &RerunContext<'_>,
+    ) -> Option<Result<HarnessRun, String>> {
+        let mut reruns = self.forks.try_lock().ok()?;
+        if !reruns.forks.available() {
+            return None;
+        }
+        let dir = match reruns.dir.take() {
+            Some(dir) => dir,
+            None => fresh_rerun_scratch(&self.work_dir).ok()?,
+        };
+        let check_leaks = self.always_check_leaks || reruns.forked.is_multiple_of(LEAK_CHECK_EVERY);
+        let started = Instant::now();
+        let ended = reruns.forks.run(
+            input,
+            &fresh_forks::ForkedRun {
+                dir: Some(&dir),
+                timeout,
+                rss_limit_mb: self.limits.rss_limit_mb,
+                lowered,
+                leak_gate: !check_leaks,
+                cancel: Some(context.cancelled),
+            },
+        );
+        let elapsed = started.elapsed();
+        // Nothing the run started is left to write to its directory.
+        if emptied(&dir) {
+            reruns.dir = Some(dir);
+        }
+        match ended {
+            fresh_forks::Forked::Ran(output) => {
+                reruns.forked += 1;
+                Some(single_input_outcome(
+                    &self.runner,
+                    &output,
+                    elapsed,
+                    timeout,
+                    self.limits.deadline,
+                ))
+            }
+            fresh_forks::Forked::Cancelled => Some(Err("the re-run was cancelled".to_owned())),
+            fresh_forks::Forked::NotRun => None,
+        }
     }
-    let background = context.placement == Placement::Background;
-    let low_priority = fresh_rerun_starts_lowered(
-        background,
-        &limits,
-        context.draining.load(Ordering::SeqCst),
-        Instant::now(),
-    );
-    let started = Instant::now();
-    let run = run_c_libfuzzer_single_input_in(
-        runner,
-        work_dir,
-        &scratch,
-        input,
-        &env,
-        timeout,
-        limits.rss_limit_mb,
-        limits.deadline,
-        SpawnTweaks {
-            low_priority,
-            cancel: background.then_some(context.cancelled),
-            restore_priority: background.then_some(context.draining),
-            ..SpawnTweaks::default()
-        },
-    );
-    let _ = fs::remove_dir_all(&scratch);
-    if context.cancelled.load(Ordering::SeqCst) {
-        return Ok(None);
+
+    /// The re-run in a process started for it.
+    fn run_alone(
+        &self,
+        input: &[u8],
+        timeout: Duration,
+        low_priority: bool,
+        context: &RerunContext<'_>,
+    ) -> Result<HarnessRun, String> {
+        let scratch = fresh_rerun_scratch(&self.work_dir)?;
+        let mut env: Vec<(String, String)> = self
+            .env
+            .iter()
+            .filter(|(key, _)| !SCRATCH_TEMP_VARS.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        for key in SCRATCH_TEMP_VARS {
+            env.push(((*key).to_owned(), scratch.display().to_string()));
+        }
+        let background = context.placement == Placement::Background;
+        let run = run_c_libfuzzer_single_input_in(
+            &self.runner,
+            &self.work_dir,
+            &scratch,
+            input,
+            &env,
+            timeout,
+            self.limits.rss_limit_mb,
+            self.limits.deadline,
+            SpawnTweaks {
+                low_priority,
+                cancel: background.then_some(context.cancelled),
+                restore_priority: background.then_some(context.draining),
+                ..SpawnTweaks::default()
+            },
+        );
+        let _ = fs::remove_dir_all(&scratch);
+        run
     }
-    let run = run?;
-    // Killed at the end of the pass rather than at its own timeout: the input
-    // was not checked.
-    if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
-        return Ok(None);
+
+    /// How many re-runs were forks.
+    fn forked(&self) -> usize {
+        self.forks.lock().map_or(0, |reruns| reruns.forked)
     }
-    Ok(Some(run))
+}
+
+/// Remove what is in `dir`. Whether it is there and empty now.
+fn emptied(dir: &Path) -> bool {
+    let clear = || -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    };
+    let empty = clear().is_ok();
+    if !empty {
+        let _ = fs::remove_dir_all(dir);
+    }
+    empty
 }
 
 /// The temp-dir variables a fresh re-run points at its own scratch directory.
@@ -14130,7 +14357,7 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
 
 /// The most inputs kept unchecked for one harness. Past it a pass leaves the
 /// rest out, which never queues them: nothing unchecked reaches the queue.
-const MAX_SAVED_UNCHECKED_INPUTS: usize = 4 * crate::fresh_rerun::MAX_OUTSTANDING_INPUTS;
+const MAX_SAVED_UNCHECKED_INPUTS: usize = 1024;
 
 /// The file an unchecked input is kept in: named by its sha256, like a queue
 /// entry, so saving it twice keeps one copy.
@@ -14141,11 +14368,11 @@ fn unchecked_input_path(dir: &Path, input: &[u8]) -> PathBuf {
     ))
 }
 
-/// Up to one re-run queue's worth of the inputs an earlier pass left
-/// unchecked in `dir`, with their files, by file name.
-fn read_unchecked_inputs(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+/// The inputs an earlier pass left unchecked in `dir`, with their files, by
+/// file name.
+fn read_unchecked_inputs(dir: &Path) -> VecDeque<(PathBuf, Vec<u8>)> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return VecDeque::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
@@ -14155,7 +14382,7 @@ fn read_unchecked_inputs(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     paths.sort();
     paths
         .into_iter()
-        .take(crate::fresh_rerun::MAX_OUTSTANDING_INPUTS)
+        .take(MAX_SAVED_UNCHECKED_INPUTS)
         .filter_map(|path| fs::read(&path).ok().map(|bytes| (path, bytes)))
         .collect()
 }
@@ -16309,7 +16536,7 @@ int bhf_run_one(const uint8_t *data, size_t size) {
 mod engine_list_tests {
     use super::{
         afl_cmplog_binary, parse_engine_list, read_bounded_head_tail, read_seed_file_prefix,
-        resolve_afl_fuzz, AflMode, FuzzEngine,
+        resolve_afl_fuzz, AflMode, BoundedText, FuzzEngine,
     };
     use std::path::Path;
 
@@ -16323,6 +16550,23 @@ mod engine_list_tests {
             .windows("diagnostic output truncated".len())
             .any(|window| window == b"diagnostic output truncated"));
         assert!(output.len() <= 16 + 64);
+    }
+
+    /// What is kept does not depend on the pieces the output came in, and
+    /// output that fits is kept as it is.
+    #[test]
+    fn bounded_text_is_the_same_however_it_arrives() {
+        let input: Vec<u8> = (0_u8..100).collect();
+        for (cap, len) in [(16, 100), (17, 40), (16, 17), (16, 16), (16, 5), (0, 9)] {
+            let input = &input[..len];
+            let whole = read_bounded_head_tail(input, cap);
+            assert_eq!(whole == input, len <= cap, "{cap} of {len}");
+            for piece in [1, 3, 8, 15, 64] {
+                let mut text = BoundedText::new(cap);
+                input.chunks(piece).for_each(|bytes| text.push(bytes));
+                assert_eq!(text.into_bytes(), whole, "{cap} of {len} in {piece}s");
+            }
+        }
     }
 
     #[test]

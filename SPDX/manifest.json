@@ -1895,6 +1895,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/fresh_forks.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/honggfuzz.rs",
       "license": "Apache-2.0"
     },
@@ -3100,6 +3104,10 @@
     },
     {
       "path": "crates/cli/tests/discovery_memory_ceiling.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/driver_fresh_forks.rs",
       "license": "Apache-2.0"
     },
     {
