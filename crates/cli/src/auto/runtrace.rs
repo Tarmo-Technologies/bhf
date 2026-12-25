@@ -128,14 +128,17 @@ pub enum RuntraceEvent {
     },
     /// Unknown event variant in the log (forward compat).
     Unknown { raw: String },
+    /// The target asked for `names` more names in events of the kind `of`
+    /// (`file_missing`) than are listed. No log holds this event: it ends a
+    /// list that [`crate::auto::event_list`] has cut.
+    NamesLeftOut { of: String, names: usize },
 }
 
 /// Parse a runtrace JSONL log into events. Lines that fail to
 /// parse are returned as `RuntraceEvent::Unknown` so the consumer
-/// can surface them without dropping signal.
+/// can surface them without dropping signal. A log above the parse
+/// cap is read up to the last line that ends within it.
 pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
-    use std::io::Read;
-
     let max_parse_bytes = crate::resource_limits::dynamic_bytes(
         "BHF_MAX_RUNTRACE_PARSE_BYTES",
         512,
@@ -145,19 +148,20 @@ pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
     ) as u64;
     let file = std::fs::File::open(path)
         .with_context(|| format!("open runtrace log {}", path.display()))?;
+    read_events(file, max_parse_bytes)
+        .with_context(|| format!("read runtrace log {}", path.display()))
+}
+
+fn read_events(log: impl std::io::Read, max_bytes: u64) -> std::io::Result<Vec<RuntraceEvent>> {
+    use std::io::Read;
+
     let mut bytes = Vec::new();
-    file.take(max_parse_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read runtrace log {}", path.display()))?;
-    if bytes.len() as u64 > max_parse_bytes {
-        anyhow::bail!(
-            "runtrace log {} is above the {} MiB parse cap",
-            path.display(),
-            max_parse_bytes / (1024 * 1024)
-        );
+    log.take(max_bytes).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == max_bytes {
+        let whole_lines = bytes.iter().rposition(|byte| *byte == b'\n');
+        bytes.truncate(whole_lines.map_or(0, |end| end + 1));
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(parse_str(&text))
+    Ok(parse_str(&String::from_utf8_lossy(&bytes)))
 }
 
 /// The event of the line the runtrace shim writes when it first opens a log
@@ -921,7 +925,8 @@ fn oracle_runtime_event(
         | RuntraceEvent::LibraryLoad { .. }
         | RuntraceEvent::SqlQuery { .. }
         | RuntraceEvent::DestructiveFsOp { .. }
-        | RuntraceEvent::Unknown { .. } => None,
+        | RuntraceEvent::Unknown { .. }
+        | RuntraceEvent::NamesLeftOut { .. } => None,
     }
 }
 
@@ -1456,7 +1461,8 @@ pub fn to_collector_event(
         | RuntraceEvent::FormatString { .. }
         | RuntraceEvent::RuntimeCheck { .. }
         | RuntraceEvent::SqlQuery { .. }
-        | RuntraceEvent::Unknown { .. } => return None,
+        | RuntraceEvent::Unknown { .. }
+        | RuntraceEvent::NamesLeftOut { .. } => return None,
     };
 
     // The ONLY source of taint for a collector sink: the cross-execution gate.
@@ -2037,6 +2043,20 @@ mod tests {
                     && message == "len < cap"
                     && source == "parser.c:42:parse_frame"
         ));
+    }
+
+    /// A log above the parse cap gives the events of the lines within it: a
+    /// target that logs a lot would otherwise look like one that logs nothing.
+    #[test]
+    fn a_log_above_the_parse_cap_is_read_up_to_it() {
+        let line = "{\"e\":\"getenv\",\"n\":\"ACME\",\"r\":null}\n";
+        let log = line.repeat(3);
+        let count = |max: usize| read_events(log.as_bytes(), max as u64).unwrap().len();
+        assert_eq!(count(log.len() + 1), 3);
+        assert_eq!(count(log.len()), 3);
+        assert_eq!(count(log.len() - 1), 2);
+        assert_eq!(count(line.len() + 5), 1);
+        assert_eq!(count(line.len() - 1), 0);
     }
 
     #[test]
@@ -3089,7 +3109,10 @@ mod tests {
         let exec = to_collector_event(&events[0], &ctx, 1, 1.0, &gate).unwrap();
         assert_eq!(exec.kind, EventKind::ProcessCreate);
         assert_eq!(exec.process.image.as_deref(), Some("/bin/sh -c pwned"));
-        assert!(exec.is_tainted(), "a confirmed input-derived exec carries taint");
+        assert!(
+            exec.is_tainted(),
+            "a confirmed input-derived exec carries taint"
+        );
         assert_eq!(exec.taint_offset, Some(3));
 
         let lib = to_collector_event(&events[1], &ctx, 2, 2.0, &gate).unwrap();
@@ -3192,9 +3215,14 @@ mod tests {
             taint_offset: None,
         };
         let direct = oracle_runtime_event(&runtrace).unwrap();
-        let collector_ev =
-            to_collector_event(&runtrace, &adapter_ctx(), 1, 1.0, &CollectorTaintGate::empty())
-                .unwrap();
+        let collector_ev = to_collector_event(
+            &runtrace,
+            &adapter_ctx(),
+            1,
+            1.0,
+            &CollectorTaintGate::empty(),
+        )
+        .unwrap();
         let via_collector = runtime_collector::to_oracle_event(&collector_ev, root).unwrap();
         match (direct, via_collector) {
             (

@@ -74,6 +74,15 @@ pub fn action_for(key: u8) -> Action {
     }
 }
 
+/// What a key does while the corpora are replayed, after the sweep: its cap, time
+/// per target, forced pass and progress block are over.
+pub fn replay_action_for(key: u8) -> Action {
+    match action_for(key) {
+        action @ (Action::Quit | Action::Pause | Action::Jobs(_)) => action,
+        _ => Action::Ignore,
+    }
+}
+
 /// Apply an action, returning the line to echo to the operator (`None` for keys
 /// that change nothing). Pure with respect to the terminal: the caller prints.
 pub fn apply(action: Action, status: &RunStatus) -> Option<String> {
@@ -196,6 +205,7 @@ pub fn apply(action: Action, status: &RunStatus) -> Option<String> {
 /// Live keyboard reader. Restores the terminal on drop, including on the error
 /// paths out of a run.
 pub struct Controls {
+    status: Arc<RunStatus>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     #[cfg(unix)]
@@ -205,18 +215,37 @@ pub struct Controls {
 impl Controls {
     /// Start reading keys, or return `None` when there is no controlling
     /// terminal (CI, `| tee`, a cron run) — where a key reader would both be
-    /// useless and risk consuming another process's stdin.
-    pub fn start(status: Arc<RunStatus>, console: Arc<Console>) -> Option<Self> {
-        Self::start_impl(status, console)
+    /// useless and risk consuming another process's stdin. `action_for` says
+    /// what each key does.
+    pub fn start(
+        status: Arc<RunStatus>,
+        console: Arc<Console>,
+        action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
+        Self::start_impl(status, console, action_for)
     }
 
     #[cfg(unix)]
-    fn start_impl(status: Arc<RunStatus>, console: Arc<Console>) -> Option<Self> {
+    fn start_impl(
+        status: Arc<RunStatus>,
+        console: Arc<Console>,
+        action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        Self::read_keys(tty, status, console, action_for)
+    }
+
+    /// Read keys from `tty` until dropped.
+    #[cfg(unix)]
+    fn read_keys(
+        tty: std::fs::File,
+        status: Arc<RunStatus>,
+        console: Arc<Console>,
+        action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
         use std::io::Read;
 
-        let tty = std::fs::File::open("/dev/tty").ok()?;
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&tty);
-        let restore = RawMode::enter(fd)?;
+        let restore = RawMode::enter(&tty)?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_status = Arc::clone(&status);
@@ -243,6 +272,7 @@ impl Controls {
             .ok()?;
         status.set_controls_live(true);
         Some(Self {
+            status,
             stop,
             handle: Some(handle),
             restore: Some(restore),
@@ -250,7 +280,11 @@ impl Controls {
     }
 
     #[cfg(not(unix))]
-    fn start_impl(_status: Arc<RunStatus>, _console: Arc<Console>) -> Option<Self> {
+    fn start_impl(
+        _status: Arc<RunStatus>,
+        _console: Arc<Console>,
+        _action_for: fn(u8) -> Action,
+    ) -> Option<Self> {
         None
     }
 }
@@ -263,6 +297,7 @@ impl Drop for Controls {
         }
         #[cfg(unix)]
         drop(self.restore.take());
+        self.status.set_controls_live(false);
     }
 }
 
@@ -270,15 +305,19 @@ impl Drop for Controls {
 /// original settings back when dropped.
 #[cfg(unix)]
 pub struct RawMode {
-    fd: std::os::unix::io::RawFd,
+    /// A descriptor of the guard's own: the reader closes the one it reads the
+    /// keys from when it ends, before the settings are put back.
+    tty: std::fs::File,
     original: libc::termios,
 }
 
 #[cfg(unix)]
 impl RawMode {
-    fn enter(fd: std::os::unix::io::RawFd) -> Option<Self> {
-        // SAFETY: `fd` is an open descriptor for /dev/tty for the lifetime of the
-        // guard; `termios` is POD and the calls only read/write that struct.
+    fn enter(tty: &std::fs::File) -> Option<Self> {
+        let tty = tty.try_clone().ok()?;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
+        // SAFETY: `fd` is open for the lifetime of the guard; `termios` is POD
+        // and the calls only read/write that struct.
         unsafe {
             let mut original: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(fd, &mut original) != 0 {
@@ -294,7 +333,7 @@ impl RawMode {
             if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
                 return None;
             }
-            Some(Self { fd, original })
+            Some(Self { tty, original })
         }
     }
 }
@@ -302,9 +341,10 @@ impl RawMode {
 #[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&self.tty);
         // SAFETY: same descriptor and POD struct as in `enter`.
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            libc::tcsetattr(fd, libc::TCSANOW, &self.original);
         }
     }
 }
@@ -331,6 +371,78 @@ mod tests {
         assert_eq!(action_for(b'f'), Action::Force);
         assert_eq!(action_for(b'v'), Action::Verbose);
         assert_eq!(action_for(b'x'), Action::Ignore);
+    }
+
+    /// Nothing is left of the sweep for its other keys to change.
+    #[test]
+    fn during_the_replays_the_keys_stop_pause_and_change_the_jobs() {
+        let does_something: String = (b' '..=b'~')
+            .filter(|key| replay_action_for(*key) != Action::Ignore)
+            .map(char::from)
+            .collect();
+        assert_eq!(does_something, "+-=PQ_pq");
+        assert_eq!(replay_action_for(b'q'), Action::Quit);
+        assert_eq!(replay_action_for(b'-'), Action::Jobs(-1));
+    }
+
+    /// A terminal: the end that keeps it alive, and the one keys are read from.
+    #[cfg(unix)]
+    fn terminal() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // SAFETY: plain calls on a descriptor that is checked and owned here;
+        // the name is copied before `ptsname` is called again.
+        let (master, name) = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let master = std::fs::File::from_raw_fd(fd);
+            assert_eq!((libc::grantpt(fd), libc::unlockpt(fd)), (0, 0));
+            let name = std::ffi::CStr::from_ptr(libc::ptsname(fd));
+            (master, name.to_str().unwrap().to_owned())
+        };
+        let keys = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name)
+            .unwrap();
+        (master, keys)
+    }
+
+    /// Whether `terminal` hands over whole lines and echoes what is typed.
+    #[cfg(unix)]
+    fn is_as_a_shell_needs_it(terminal: &std::fs::File) -> bool {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(terminal);
+        // SAFETY: an open descriptor and a plain struct that the call fills.
+        let settings = unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd, &mut settings), 0);
+            settings.c_lflag
+        };
+        let both = libc::ICANON | libc::ECHO;
+        assert!([0, both].contains(&(settings & both)), "{settings:#x}");
+        settings & both == both
+    }
+
+    /// A run reads keys twice, during the sweep and during the replays.
+    #[test]
+    #[cfg(unix)]
+    fn the_terminal_is_as_it_was_when_the_keys_are_no_longer_read() {
+        let (_master, tty) = terminal();
+        let status = Arc::new(RunStatus::new(1, 1));
+        assert!(is_as_a_shell_needs_it(&tty));
+        for _ in 0..2 {
+            let controls = Controls::read_keys(
+                tty.try_clone().unwrap(),
+                Arc::clone(&status),
+                Arc::new(Console::new()),
+                action_for,
+            );
+            assert!(!is_as_a_shell_needs_it(&tty));
+            assert!(status.controls_live());
+            drop(controls.expect("a terminal to read keys from"));
+            assert!(is_as_a_shell_needs_it(&tty));
+            assert!(!status.controls_live());
+        }
     }
 
     #[test]

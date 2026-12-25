@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Cap corpus inputs replayed per harness so a huge queue can't stall the run.
 const MAX_INPUTS: usize = 2000;
@@ -260,33 +260,23 @@ fn run_one(bin: &Path, input: &Path) -> Run {
             }
         }
     };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Run {
-                    exit: exit_code(&status),
-                    timed_out: false,
-                }
-            }
-            Ok(None) => {
-                if start.elapsed() >= REPLAY_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Run {
-                        exit: -1,
-                        timed_out: true,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                return Run {
-                    exit: -2,
-                    timed_out: false,
-                }
+    match replay_min::process::wait_exit_within(&mut child, REPLAY_TIMEOUT) {
+        Ok(Some(status)) => Run {
+            exit: exit_code(&status),
+            timed_out: false,
+        },
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Run {
+                exit: -1,
+                timed_out: true,
             }
         }
+        Err(_) => Run {
+            exit: -2,
+            timed_out: false,
+        },
     }
 }
 
@@ -393,6 +383,20 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each input is compared as soon as the harness exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_blocks_until_the_harness_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.sh");
+        std::fs::write(&input, "sleep 0.4; exit 3\n").unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let run = run_one(Path::new("/bin/sh"), &input);
+            assert_eq!((run.exit, run.timed_out), (3, false));
+        });
+        assert!(waits <= 8, "a 400 ms replay took {waits} waits");
+    }
 
     #[test]
     fn parse_spec_splits_and_derives_cxx() {

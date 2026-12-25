@@ -88,11 +88,11 @@ The flags are grouped by purpose below. `bhf auto --help` prints the same flags,
 | `--per-target-finding-count <N>` | unset (collect all) | Stop a target once it has N distinct findings (crash signatures), or when its `--per-target-time` is spent, whichever comes first. Checked during a pass; the remaining passes are skipped. `1` matches libFuzzer's stop-on-first-crash |
 | `--iterations <N>` | unset | Cap each pass at N executions, like libFuzzer's `-runs`. Unset or `0` lets `--per-target-time` decide |
 | `--total-time <SECS>` | unset | Deprecated alias of `--per-target-time`, hidden from `--help`. When set, it overrides `--per-target-time` |
-| `--campaign-time <SECS>` | unset (no cap) | Budget for the whole sweep, counted from the first build attempt. Once it is spent, `auto` starts no new target, lets the running ones finish, and reports how many of the discovered targets it reached. Discovery is not charged to it but has its own limit of half the budget (at least 30 s); files not parsed by then are skipped, with a note. With `--min-target-time`, the budget is split across targets instead (see [Split a fixed budget](#split-a-fixed-budget-across-targets)) |
+| `--campaign-time <SECS>` | unset (no cap) | Budget for the whole sweep, counted from the first build attempt. Once it is spent, `auto` starts no new target, lets the running ones finish, and reports how many of the discovered targets it reached. The [corpus replays after the sweep](#corpus-replays-after-the-sweep) may start for a quarter of the budget longer, counted from the end of the sweep when that is later. Discovery is not charged to it but has its own limit of half the budget (at least 30 s); files not parsed by then are skipped, with a note. With `--min-target-time`, the budget is split across targets instead (see [Split a fixed budget](#split-a-fixed-budget-across-targets)) |
 | `--min-target-time <SECS>` | unset | Split mode, valid only with `--campaign-time`: each attempted target gets `max(min, campaign / N)` seconds of fuzzing, and only the top `floor(campaign / per_target)` ranked targets are attempted; the rest are logged as unfuzzed. Overrides `--per-target-time` |
 | `--max-targets <N>` | unset (every viable target) | Stop once N targets have reached the fuzz phase. Candidates that do not build or have unsupported parameters do not count, so lower-ranked viable targets fill their places. The sweep also stops at the `--campaign-time` deadline or when candidates run out. `--dry-run` prints the plan; `--list-targets` still prints the full ranked list. Config key `max-targets` |
 | `--max-attempts <N>` | unset | Stop after inspecting (building or attempting) N ranked candidates, however many of them fuzzed. Use it on a large legacy tree where most candidates do not build, so the `--max-targets` backfill cannot work through all of them |
-| `--jobs <N>` / `-j <N>` | half the host's cores, from 1 to 8 (`BHF_DEFAULT_JOBS` overrides) | Build and fuzz up to N targets at once; `--jobs 1` runs one at a time. Ada targets build one at a time regardless, since they share the staged source tree. Each fuzzing child may use up to `--rss-limit-mb`, so with both defaults the children alone can use more than half the host's memory; bhf, the compilers and the OS need room on top. Results are merged in a fixed order whatever order the jobs finish in. Config key `jobs` |
+| `--jobs <N>` / `-j <N>` | half the host's cores, from 1 to 8 (`BHF_DEFAULT_JOBS` overrides) | Build and fuzz up to N targets at once, and [replay their corpora](#corpus-replays-after-the-sweep) up to N at once after the sweep; `--jobs 1` runs one at a time. Ada targets build one at a time regardless, since they share the staged source tree. Each fuzzing child may use up to `--rss-limit-mb`, so with both defaults the children alone can use more than half the host's memory; bhf, the compilers and the OS need room on top. Results are merged in a fixed order whatever order the jobs finish in. Config key `jobs` |
 | `--workers-per-target <N>` | `1` | Run each builtin fuzz pass of a target as N `bhf fuzz` workers, each in its own copy of the work dir. Workers share the corpus entries they keep every `BHF_SYNC_INTERVAL_MS` (default 10000), as `bhf fuzz --workers` does, and their queues and findings merge into the target's (`corpus/<id>/queue`, `results/findings`) when the pass ends; the worker copies are then removed. `fuzz_runs/<id>-latest.json` gains a `workers` block (each worker's executions, queue entries and the peer entries it ran); its `hangs`, `fresh_reruns` and `symcc` counts are summed over the workers and its `stability` is the least stable worker's. `run.json` and `run.md` count all workers' executions and hangs, and with `--symcc` each worker's `symcc-import.log` lines are appended to `<work>/symcc-import.log`. With `--jobs J` that is up to J × N fuzz processes, each with its own `--rss-limit-mb`. A cross-built target run under an emulator, and the AFL++ engine, use one worker. `--per-target-finding-count` is checked between passes, not inside one |
 | `--passes <SET>` | `empty,rng,fuzz` | Run only these passes, comma-separated (`empty`, `rng`, `fuzz`; `fuzz` is the `fuzz_driven` pass), in the order given. The passes share `--per-target-time`, so `--passes fuzz` gives the fuzz-driven pass the whole budget instead of a third of it. Cannot be combined with `--single-pass`; ignored with `--deps-only` |
 | `--single-pass` | off | Same as `--passes fuzz` |
@@ -275,7 +275,7 @@ bhf deletes each Rust Cargo `target/` tree as soon as the final replay harness i
 bhf clean bhf_work --compact
 ```
 
-At startup, `auto` also removes the private Cargo target trees older releases left behind, and at the end of a run it compacts scratch data. The work-directory ceiling (`--max-work-dir-mb`, 4096 MiB by default) counts allocated filesystem blocks, does not follow symlinks, and stops admitting new targets instead of deleting evidence. Targets already running finish, so parallel runs can overshoot it by their final artifacts. The report records when the ceiling stopped the campaign; `--max-work-dir-mb 0` disables it.
+At startup, `auto` also removes the private Cargo target trees older releases left behind, and at the end of a run it compacts scratch data. The work-directory ceiling (`--max-work-dir-mb`, 4096 MiB by default) counts allocated filesystem blocks, does not follow symlinks, and stops admitting new targets instead of deleting evidence. `auto` measures the whole directory once the harness and corpus directories of the targets finished since the last measurement fill half of the room that was left, and at the latest after 100 targets. Targets already running finish, so parallel runs can overshoot it by their final artifacts. The report records when the ceiling stopped the campaign; `--max-work-dir-mb 0` disables it.
 
 ## Harness setup
 
@@ -327,7 +327,7 @@ Each memory-aware default can be raised when a target needs more:
 | `BHF_MAX_CORPUS_BYTES` | Mutation corpus bytes of standalone `bhf fuzz` |
 | `BHF_MAX_SOURCE_FILE_BYTES`, `BHF_MAX_FILE_BYTES` | Largest source file admitted by discovery and by static analysis |
 | `BHF_MAX_SUBPROCESS_OUTPUT_BYTES`, `BHF_MAX_HARNESS_OUTPUT_BYTES` | Build-command and target-diagnostic output captured per stream |
-| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log |
+| `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log (of a longer log, the first part is read) |
 | `BHF_MAX_SINK_TRACKING_BYTES`, `BHF_MAX_SINK_SUBJECTS` | Tainted-sink evidence kept across executions |
 | `BHF_MAX_EXTERNAL_TOOL_OUTPUT_BYTES` | External analyzer JSON and SARIF captured |
 
@@ -353,6 +353,18 @@ When a run both scans statically and fuzzes (`--static`, or the static analysis 
 - **No match.** The static finding keeps `confirmation: static` and its confidence, since a site the fuzzer did not reach can still be reachable. The one exception is a static finding in a function whose fuzzed entry was shown not to be attacker-reachable (input reachability `reachability_unproven` or `output_serializer`): its verdict becomes `lab_only`.
 
 Every row of `findings.csv` and every SARIF result carries a `confirmation` value (`static`, `fuzz`, `runtime` or `fuzz_confirmed`), and the `run.json` summary counts the `fuzz_confirmed` findings. A `fuzz_confirmed` finding is a static finding at the same file and line as a crash or oracle hit the fuzzer produced.
+
+## Corpus replays after the sweep
+
+After the sweep, `auto` runs the inputs of each target's queue again, each in a process of its own in the harness's directory, for what the fuzzed build does not measure: the [MSan and TSan replays](sanitizers.md#the-memorysanitizer-replay), the CFI and RealtimeSanitizer replays when they are selected, a memory profile on Linux, a capability profile under the runtrace shim, and the [coverage report](#coverage-report).
+
+- **How many at once.** Up to `--jobs` targets are replayed at the same time, but one after another while less memory is free than `--rss-limit-mb`. The replays of one target run one after another. The findings are numbered in the order of the targets, whichever is done first.
+- **Which first.** The targets this run fuzzed, best-ranked first, then those it took over from an earlier run (`--resume`).
+- **Which first.** The corpora that no run has replayed, best-ranked target first, those of this run's targets before those `--resume` took over. Then the ones that changed or were built again since they were replayed, and then the others, each time beginning with the one replayed the longest ago.
+- **When they stop.** After `q`, pressed during the sweep or during the replays, no further target is replayed. With `--campaign-time` as a deadline (without `--min-target-time`), none is started once a quarter of the budget (at least 10 seconds, at most 2 minutes) has passed since its end, or since the end of a sweep that took longer. A target whose replays have started is finished: the deadline cuts off none of its builds and runs.
+- **What was left out.** The run prints how many corpora it did not replay, why, and what they are UNMEASURED for, and `run.md` and `summary.txt` repeat it. `run.json` names the harnesses in `summary.corpora_not_replayed`, counts them among the [bug classes the run could not observe](sanitizers.md#bug-classes-a-run-could-not-observe), and lists in each target's `fidelity` only the sanitizers its corpus ran under. The same command with `--resume` replays them first, so repeated runs get to every corpus however few one of them has time for. What an earlier run found out about a corpus that is not replayed again stays: its findings, its entry in `auto/capabilities.json` and its lines in `auto/sanitizer-replay.jsonl`.
+
+On a terminal, the keys `p`, `+` and `-` pause the replays and change `--jobs` as they do during the sweep. A sweep that ends while it is paused leaves the replays paused too: the run says so and waits for `p`.
 
 ## Coverage report
 
@@ -616,7 +628,7 @@ Each `built_and_fuzzed` target in `run.json` carries a `targets[].stub_execution
 
 ### `needed_for_build`
 
-Lists every prosthetic the sweep applied and everything it could not supply, one entry per resource, each with a `referenced_by_targets` array and a `count`. There are four layers:
+Lists every prosthetic the sweep applied and everything it could not supply, one entry per resource, each with a `referenced_by_targets` array. There are four layers:
 
 | Layer | Contents |
 |---|---|
@@ -625,6 +637,8 @@ Lists every prosthetic the sweep applied and everything it could not supply, one
 | C: run time, observed during fuzzing | Environment variables, missing files, missing devices, network endpoints, `dlopen` and `gethostbyname` failures |
 | D: unrecoverable | Build-time repairs bhf could not synthesise (a struct returned by value without a declaration, for example) |
 
+A target that makes the name of a file or a variable out of its input asks for a new one with almost every execution. The run-time lists (layer C) therefore hold at most 100 names of a kind from one target and 1,000 for the run, and `needed_for_build.left_out` says how many more were asked for, by list (`missing_files`, `environment_variables_faked`, `network_endpoints`, `dlopen_failures`) and counted for each target. Of one target's names, those that are string constants of its harness are kept first, then those it asked for most often; of the run's, those that most targets asked for. The events in `targets[].outcome.runtrace_events` are cut at the same 100 names of a kind, and a `names_left_out` event at the end of the list says how many names of which kind are missing from it.
+
 ### `missing-deps`
 
 `auto` writes the dependency checkpoint (`auto/missing-deps.json` and `missing-deps.txt`) before build probing or target discovery, refreshes it right after an opted-in build probe, and replaces it atomically after every completed target, parallel jobs included. The JSON carries `complete` and `completed_targets`, so you can tell a final list from the last checkpoint an interrupted or out-of-memory run left. The last terminal line of a run points at the text file, with the counts of blocking and substituted entries.
@@ -632,6 +646,8 @@ Lists every prosthetic the sweep applied and everything it could not supply, one
 The text report lists first the compatible compilers, target runtimes and emulators, generated-source and code-generation tools, unfetched Git submodules, and declared Alire sources that are absent. Each row has a basis (`declared`, `observed` or `inferred`) and its evidence. bhf reports the exact path, URL, version, output or tool when project metadata or diagnostics give it, and does not guess a proprietary vendor, version, ABI or semantics for an unidentified missing type.
 
 Every `failed_build` target has at least one entry. Each unresolved final diagnostic (a missing header, type, symbol or build-configuration macro, a malformed or generated declarator, or any unclassified error) is recorded as a still-blocking entry with a hint on how to obtain what is missing. A missing header that a configure or CMake step generates (c-ares' `ares_build.h`, for example) is recognised by a sibling `.in`, `.dist`, `.cmake` or `.cmake.in` template, and its hint is to run the project's configure step or use `--probe-build`, not an `apt-file` search. `--deps-only` writes this manifest without the fuzz phase, and `--install-deps` fetches the still-blocking entries.
+
+Names that targets asked for while they ran have the limits described under [needed_for_build](#needed_for_build). `left_out` in the JSON and a line at the top of the text say how many are not listed. A name can hold any byte of a fuzz input; the text report shows control characters as escapes.
 
 A compile error in a file of the project's own tree, such as an undeclared identifier in `src/bad.c`, is a `source_error` entry named by the file, line and message (`bad.c:3: use of undeclared identifier 'x'`). It is counted apart from the external dependencies ("1 compile error in the project's own source"), and `bug-report.md` files the target as `[failed-build]`, not as a bhf `[codegen-bug]`. A lookup error in the generated harness driver or its `repairs/` is still a code-generation defect. The manifest says "the tree built against its own sources" only when no target failed to build.
 

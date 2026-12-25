@@ -12,7 +12,12 @@ use crate::auto::attempt::{
     stub_execution_summary, AttemptResult, AttemptTrace, Outcome, PassRun, StubExecution,
 };
 use crate::auto::candidate::{Candidate, Lang};
+use crate::auto::event_list::NAMES_PER_RUN;
+use crate::auto::lanes;
 use crate::auto::repair::Repair;
+use crate::auto::replays::NotReplayed;
+use crate::auto::sanitizer_replay::ReplayLane;
+use crate::auto::source_names::SourceNames;
 use anyhow::Result;
 use multicore_fuzz::{Sanitizer, SanitizerSelection};
 use serde::{Deserialize, Serialize};
@@ -161,6 +166,10 @@ struct Summary {
     /// C/C++ targets it fuzzed, and what would. Empty when it fuzzed none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unobservable_classes: Vec<UnobservableClass>,
+    /// The corpora the replays after the sweep left out: the run was stopped,
+    /// or its time was up. Absent when none was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpora_not_replayed: Option<NotReplayed>,
     /// Of the targets, how many are harnesses the project ships
     /// (`targets[].provided_harness`). 0 (omitted) when none was.
     #[serde(skip_serializing_if = "is_zero")]
@@ -174,12 +183,57 @@ struct UnobservableClass {
     description: &'static str,
     /// The fuzzed languages it went unobserved in (`c`, `c++`).
     languages: Vec<&'static str>,
+    /// In how many targets, when it was observed in others of the language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<usize>,
     /// What would observe it.
     needs: &'static str,
 }
 
+/// A C or C++ target that was fuzzed.
+#[derive(Debug, Clone)]
+struct FuzzedTarget {
+    language: &'static str,
+    /// The sanitizer lanes its corpus was not replayed through.
+    not_replayed: Vec<&'static str>,
+}
+
+/// The C and C++ targets that `results` fuzzed.
+fn fuzzed_native_targets(
+    results: &[AttemptResult],
+    replay_lanes: &[ReplayLane],
+) -> Vec<FuzzedTarget> {
+    let realtime = replay_lanes.contains(&ReplayLane::Realtime);
+    let fuzzed = results.iter().filter(|r| {
+        matches!(
+            r.outcome,
+            Outcome::BuiltAndFuzzed { .. } | Outcome::BuiltNotEntered { .. }
+        )
+    });
+    fuzzed
+        .filter_map(|r| {
+            let language = match r.candidate.lang {
+                Lang::C => "c",
+                Lang::Cpp => "c++",
+                _ => return None,
+            };
+            let recorded = lanes::read(&r.harness_dir);
+            let mut not_replayed = vec![lanes::MSAN, lanes::TSAN, lanes::CFI];
+            if realtime && crate::auto::rtsan::is_nonblocking(&r.harness_dir) {
+                not_replayed.push(lanes::RTSAN);
+            }
+            not_replayed.retain(|lane| !lanes::is_built(&recorded, lane));
+            Some(FuzzedTarget {
+                language,
+                not_replayed,
+            })
+        })
+        .collect()
+}
+
 /// The bug classes the sanitizer lanes of a run with `selection` and
-/// `replay_lanes` could not detect in C and C++ targets, when it fuzzed them.
+/// `replay_lanes` could not detect in the C and C++ targets it `fuzzed`: in any
+/// target of a language, or in those whose corpus the lane did not replay.
 /// The fuzzed build has ASan and UBSan, plus LeakSanitizer on supported hosts,
 /// unless `--sanitizers` says otherwise; the MemorySanitizer and
 /// ThreadSanitizer replays run by default where their runtimes exist and are
@@ -188,12 +242,10 @@ struct UnobservableClass {
 /// confusion needs the CFI replay.
 fn unobservable_classes(
     selection: &SanitizerSelection,
-    replay_lanes: &[crate::auto::sanitizer_replay::ReplayLane],
-    fuzzed_c: bool,
-    fuzzed_cpp: bool,
+    replay_lanes: &[ReplayLane],
+    fuzzed: &[FuzzedTarget],
     msan_libcxx: bool,
 ) -> Vec<UnobservableClass> {
-    use crate::auto::sanitizer_replay::ReplayLane;
     let selected = |sanitizer: Sanitizer| match selection {
         SanitizerSelection::Default => {
             matches!(sanitizer, Sanitizer::Asan | Sanitizer::Ubsan)
@@ -220,13 +272,17 @@ fn unobservable_classes(
     };
     let cfi = !cfg!(windows) && replay_lanes.contains(&ReplayLane::Cfi);
     let realtime = !cfg!(windows) && replay_lanes.contains(&ReplayLane::Realtime);
-    // (class, description, observed in C, observed in C++, what would)
+    // A selected `msan` or `tsan` is the fuzzed build's: it needs no replay.
+    let by_replay = |lane| matches!(selection, SanitizerSelection::Default).then_some(lane);
+    // (class, description, observed in C, observed in C++, by the replay of
+    // which lane, what would)
     let classes = [
         (
             "memory-errors",
             "out-of-bounds accesses and use after free",
             selected(Sanitizer::Asan),
             selected(Sanitizer::Asan),
+            None,
             "--sanitizers asan",
         ),
         (
@@ -234,6 +290,7 @@ fn unobservable_classes(
             "integer overflow, invalid shifts, misaligned and null accesses",
             selected(Sanitizer::Ubsan),
             selected(Sanitizer::Ubsan),
+            None,
             "--sanitizers ubsan",
         ),
         (
@@ -241,6 +298,7 @@ fn unobservable_classes(
             "memory allocated and never freed",
             selected(Sanitizer::Lsan),
             selected(Sanitizer::Lsan),
+            None,
             "--sanitizers lsan (or asan)",
         ),
         (
@@ -248,6 +306,7 @@ fn unobservable_classes(
             "reads of memory never written",
             replayed(Sanitizer::Msan),
             replayed(Sanitizer::Msan) && msan_libcxx,
+            by_replay(lanes::MSAN),
             "--sanitizers msan (C++ also needs BHF_MSAN_LIBCXX, an MSan-instrumented libc++)",
         ),
         (
@@ -255,6 +314,7 @@ fn unobservable_classes(
             "unsynchronized access to memory shared between threads",
             replayed(Sanitizer::Tsan),
             false,
+            by_replay(lanes::TSAN),
             "--sanitizers tsan (C only)",
         ),
         (
@@ -262,6 +322,7 @@ fn unobservable_classes(
             "casts to the wrong class and calls through a function pointer or vtable of the wrong type",
             cfi,
             cfi,
+            Some(lanes::CFI),
             "--sanitizers cfi",
         ),
         (
@@ -269,28 +330,48 @@ fn unobservable_classes(
             "allocations, locks and blocking calls in an interrupt handler or task that must not block",
             realtime,
             realtime,
+            Some(lanes::RTSAN),
             "--sanitizers realtime (clang 20+), with the nonblocking targets named by --nonblocking",
         ),
     ];
-    classes
-        .into_iter()
-        .filter_map(|(class, description, in_c, in_cpp, needs)| {
-            let mut languages = Vec::new();
-            if fuzzed_c && !in_c {
-                languages.push("c");
+    let mut unobserved = Vec::new();
+    for (class, description, in_c, in_cpp, replay, needs) in classes {
+        let (observed, not_observed): (Vec<_>, Vec<_>) =
+            fuzzed.iter().partition(|target| match target.language {
+                "c" => in_c,
+                _ => in_cpp,
+            });
+        let left_out: Vec<_> = observed
+            .into_iter()
+            .filter(|target| replay.is_some_and(|lane| target.not_replayed.contains(&lane)))
+            .collect();
+        let count = left_out.len();
+        for (targets, count, needs) in [
+            (not_observed, None, needs),
+            (left_out, Some(count), NEEDS_REPLAY),
+        ] {
+            let mut languages: Vec<_> = targets.iter().map(|target| target.language).collect();
+            languages.sort_unstable();
+            languages.dedup();
+            if !languages.is_empty() {
+                unobserved.push(UnobservableClass {
+                    class,
+                    description,
+                    languages,
+                    targets: count,
+                    needs,
+                });
             }
-            if fuzzed_cpp && !in_cpp {
-                languages.push("c++");
-            }
-            (!languages.is_empty()).then_some(UnobservableClass {
-                class,
-                description,
-                languages,
-                needs,
-            })
-        })
-        .collect()
+        }
+    }
+    unobserved
 }
+
+/// What would observe a bug class in targets whose corpus was not replayed for
+/// it.
+const NEEDS_REPLAY: &str = "a replay of their corpora: `bhf auto --resume` with the same work \
+                            directory replays those that were left out, and `targets[].lanes` in \
+                            `run.json` names the builds that failed";
 
 /// CC-1: campaign-level fidelity rollup for `run.json`'s summary. `dimensions`
 /// is the worst case per dimension across every fuzzed target, so a single
@@ -393,12 +474,145 @@ struct NeededForBuild {
     /// manifest with an "acquire" hint (#5).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     harness_codegen_errors: Vec<Aggregated>,
+    /// How many more names the targets asked for at run time than a list
+    /// holds, by the list's name and counted for each target.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    left_out: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Debug, Serialize)]
 struct Aggregated {
     name: String,
     referenced_by_targets: Vec<String>,
+}
+
+/// The [`NeededForBuild`] lists of names that targets asked for while they
+/// ran, as `run.json` calls them.
+const ENV_LIST: &str = "environment_variables_faked";
+const FILE_LIST: &str = "missing_files";
+const ENDPOINT_LIST: &str = "network_endpoints";
+const DLOPEN_LIST: &str = "dlopen_failures";
+
+/// What targets asked for while they ran and did not get.
+#[derive(Debug, Default)]
+struct AskedAtRunTime {
+    env: AskedNames,
+    files: AskedNames,
+    endpoints: AskedNames,
+    dlopen: AskedNames,
+}
+
+/// Names of one kind.
+#[derive(Debug, Default)]
+struct AskedNames {
+    names: BTreeMap<String, AskedBy>,
+    /// How many more the targets' own lists left out.
+    left_out: usize,
+}
+
+#[derive(Debug, Default)]
+struct AskedBy {
+    targets: Vec<String>,
+    /// How far down a target's list the name is, where it is highest.
+    place: usize,
+}
+
+impl AskedAtRunTime {
+    /// Add what `target` asked for in its `events`, once for each target.
+    fn add(&mut self, events: &[crate::auto::runtrace::RuntraceEvent], target: &str) {
+        use crate::auto::runtrace::RuntraceEvent as E;
+        for (place, event) in events.iter().enumerate() {
+            let (names, name) = match event {
+                E::EnvVarMissing { name, .. } => (&mut self.env, name),
+                E::FileMissing { path, .. } => (&mut self.files, path),
+                E::NetworkUnreachable { address, .. } if !address.is_empty() => {
+                    (&mut self.endpoints, address)
+                }
+                E::DlopenFailed { library } => (&mut self.dlopen, library),
+                E::NamesLeftOut { of, names } => {
+                    match of.as_str() {
+                        "env_var_missing" => self.env.left_out += names,
+                        "file_missing" => self.files.left_out += names,
+                        "network_unreachable" => self.endpoints.left_out += names,
+                        "dlopen_failed" => self.dlopen.left_out += names,
+                        _ => {}
+                    }
+                    continue;
+                }
+                // The taint-sink events are always emitted (tainted or not, so
+                // the cross-execution tracker can suppress constants) and are
+                // consumed by the sink oracles, not here.
+                E::NetworkUnreachable { .. }
+                | E::EnvVarAccess { .. }
+                | E::FileOpened { .. }
+                | E::FileClosed { .. }
+                | E::FileDeleted { .. }
+                | E::PathChecked { .. }
+                | E::InsecurePermissions { .. }
+                | E::InsecureTempFile { .. }
+                | E::CommandExecuted { .. }
+                | E::ProcessExec { .. }
+                | E::NetworkEgress { .. }
+                | E::LibraryLoad { .. }
+                | E::SqlQuery { .. }
+                | E::DestructiveFsOp { .. }
+                | E::FormatString { .. }
+                | E::RuntimeCheck { .. }
+                | E::Unknown { .. } => continue,
+            };
+            names.add(name, target, place);
+        }
+    }
+
+    /// Fill the ledger's lists of run-time names.
+    fn list_in(self, needed: &mut NeededForBuild) {
+        for (key, asked, list) in [
+            (ENV_LIST, self.env, &mut needed.environment_variables_faked),
+            (FILE_LIST, self.files, &mut needed.missing_files),
+            (ENDPOINT_LIST, self.endpoints, &mut needed.network_endpoints),
+            (DLOPEN_LIST, self.dlopen, &mut needed.dlopen_failures),
+        ] {
+            let (names, left_out) = asked.listed();
+            *list = names;
+            if left_out > 0 {
+                needed.left_out.insert(key, left_out);
+            }
+        }
+    }
+}
+
+impl AskedNames {
+    fn add(&mut self, name: &str, target: &str, place: usize) {
+        let by = self.names.entry(name.to_owned()).or_insert(AskedBy {
+            targets: Vec::new(),
+            place,
+        });
+        by.place = by.place.min(place);
+        if by.targets.last().is_none_or(|last| last != target) {
+            by.targets.push(target.to_owned());
+        }
+    }
+
+    /// The names to list for the run, sorted, and how many are left out. Of
+    /// more than [`NAMES_PER_RUN`] names, those that most targets asked for
+    /// are kept first, then those that a target asked for early.
+    fn listed(self) -> (Vec<Aggregated>, usize) {
+        let mut names: Vec<(String, AskedBy)> = self.names.into_iter().collect();
+        let more = names.len().saturating_sub(NAMES_PER_RUN);
+        if more > 0 {
+            names.sort_by_key(|(_, by)| (std::cmp::Reverse(by.targets.len()), by.place));
+            names.truncate(NAMES_PER_RUN);
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let listed = names
+            .into_iter()
+            .map(|(name, by)| Aggregated {
+                name,
+                referenced_by_targets: by.targets,
+            })
+            .collect();
+        (listed, self.left_out + more)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -577,27 +791,13 @@ fn effective_sanitizer_names(sel: &SanitizerSelection) -> Vec<String> {
     }
 }
 
-/// CC-1: whether the ThreadSanitizer corpus-replay lane runs for this selection —
-/// mirrors [`crate::auto::cli`]'s replay gate (Default runs the historical
-/// matrix; `Set` runs it only when TSan is selected). The replay is C-only, so
-/// callers additionally gate on dialect.
-fn tsan_replay_runs(sel: &SanitizerSelection) -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    match sel {
-        SanitizerSelection::Default => true,
-        SanitizerSelection::None => false,
-        SanitizerSelection::Set(set) => set.contains(&Sanitizer::Tsan),
-    }
-}
-
 /// CC-1: derive a target's structured [`actionability::Fidelity`] from facts the
 /// report already holds. `None` for a target that never fuzzed — there is no
 /// execution to characterize. The host stub-isolation lane is a NATIVE build (it
 /// keeps host sanitizers), so its sanitizer/concurrency facts come from the run
-/// selection just like a plain native target; only its platform ISA / RTOS /
-/// hardware are faked, which `platform_stub` carries.
+/// selection and the replays of its corpus just like a plain native target's;
+/// only its platform ISA / RTOS / hardware are faked, which `platform_stub`
+/// carries.
 fn target_fidelity(
     r: &AttemptResult,
     sanitizers: &SanitizerSelection,
@@ -610,16 +810,17 @@ fn target_fidelity(
     }
     let mut facts = actionability::FidelityFacts::host();
     facts.platform_stub = r.outcome.platform_stub();
-    // The TSan replay is C-only (the C++ Makefile has no `tsan` target); other
-    // dialects never exercise concurrency, so gate on both the run selection and
-    // the target dialect.
-    let tsan_ran = tsan_replay_runs(sanitizers) && matches!(r.candidate.lang, Lang::C);
     let mut names = effective_sanitizer_names(sanitizers);
-    if tsan_ran && !names.iter().any(|n| n == "tsan") {
-        names.push("tsan".to_owned());
+    let recorded = lanes::read(&r.harness_dir);
+    for lane in [lanes::MSAN, lanes::TSAN] {
+        if lanes::is_built(&recorded, lane) && !names.iter().any(|name| name == lane) {
+            names.push(lane.to_owned());
+        }
     }
+    // Only the C harness has a TSan build.
+    facts.tsan_ran =
+        matches!(r.candidate.lang, Lang::C) && names.iter().any(|name| name == lanes::TSAN);
     facts.sanitizers = names;
-    facts.tsan_ran = tsan_ran;
     facts.fuzzing_build_mode = harness_fuzzing_build_mode(&r.harness_dir);
     // #288: the browser globals the JS driver stood in for.
     facts.environment_shim = std::fs::read_to_string(
@@ -848,17 +1049,19 @@ fn annotate_findings_with_fidelity(
             .copied()
             .unwrap_or(&static_record);
         let mut fidelity = with_discovery_sanitizers(fidelity, obj.get("discovery"));
-        // An MSan corpus-replay finding ran under the harness's MSan build,
-        // not the sanitizers its fuzz passes armed.
-        let msan = obj
-            .get("exception")
-            .and_then(|exception| exception.get("sanitizer"))
-            .and_then(serde_json::Value::as_str)
-            == Some("msan");
-        if msan {
+        // An MSan or TSan corpus-replay finding ran under that build of the
+        // harness, not the sanitizers its fuzz passes armed.
+        let exception = obj.get("exception");
+        let named = |key: &str| exception?.get(key)?.as_str();
+        if named("sanitizer") == Some("msan") {
             fidelity.sanitizers = actionability::FidelityDimension::exercised(
                 "ran under msan (the MSan build replayed the corpus)",
             );
+        }
+        if named("name") == Some("ThreadSanitizer") {
+            let ran = "ran under tsan (the TSan build replayed the corpus)";
+            fidelity.sanitizers = actionability::FidelityDimension::exercised(ran);
+            fidelity.concurrency = actionability::FidelityDimension::exercised(ran);
         }
         // A SEGV on a fixed device-register address is the missing device: an
         // environment result, at low severity, with the peripheral unexercised.
@@ -1365,7 +1568,7 @@ pub fn write_reports(
     stopped_by_operator: bool,
 ) -> Result<()> {
     write_reports_with_output_limit(
-        source_root,
+        &SourceNames::new(source_root, work_dir),
         results,
         work_dir,
         started_at,
@@ -1380,12 +1583,13 @@ pub fn write_reports(
         false,
         &SanitizerSelection::Default,
         &[],
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn write_reports_with_output_limit(
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
     work_dir: &Path,
     started_at: &str,
@@ -1401,12 +1605,13 @@ pub fn write_reports_with_output_limit(
     stopped_by_operator: bool,
     output_limit_reached: bool,
     // CC-1: the run's sanitizer selection, so each target's fidelity record
-    // reports which sanitizers were actually armed and whether a TSan
-    // (concurrency) pass ran.
+    // reports which sanitizers were actually armed.
     sanitizers: &SanitizerSelection,
     // #297: the sanitizers run only as corpus replays (`cfi`).
-    replay_lanes: &[crate::auto::sanitizer_replay::ReplayLane],
+    replay_lanes: &[ReplayLane],
+    not_replayed: Option<&NotReplayed>,
 ) -> Result<()> {
+    let source_root = source_names.root();
     let auto_dir = work_dir.join("auto");
     std::fs::create_dir_all(&auto_dir)?;
 
@@ -1452,6 +1657,7 @@ pub fn write_reports_with_output_limit(
         stopped_by_operator,
         output_limit_reached,
         resumed,
+        corpora_not_replayed: not_replayed.cloned(),
         ..Summary::default()
     };
     let mut needed = NeededForBuild::default();
@@ -1464,10 +1670,7 @@ pub fn write_reports_with_output_limit(
     let mut bag_ada_stub_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut bag_libs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut bag_gpr_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_env: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_endpoints: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut bag_dlopen: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut asked = AskedAtRunTime::default();
     let mut bag_ada_units: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // #5: harness/codegen build errors, kept OUT of the missing-dependency
     // manifest so they are never framed to the user as an external dep to acquire.
@@ -1486,6 +1689,7 @@ pub fn write_reports_with_output_limit(
 
     for r in results {
         let id = r.candidate.harness_id.clone();
+        asked.add(r.outcome.runtrace_events(), &id);
         match &r.outcome {
             Outcome::Built { repairs, .. } => {
                 summary.built += 1;
@@ -1502,10 +1706,7 @@ pub fn write_reports_with_output_limit(
                 );
             }
             Outcome::BuiltAndFuzzed {
-                repairs,
-                passes,
-                runtrace_events,
-                ..
+                repairs, passes, ..
             } => {
                 summary.built += 1;
                 summary.built_and_fuzzed += 1;
@@ -1534,14 +1735,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
                 );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
-                );
             }
             // #95: built + ran fuzz passes but the entry-instrumented harness
             // never observed target entry. It genuinely built (so it counts as
@@ -1549,11 +1742,7 @@ pub fn write_reports_with_output_limit(
             // do NOT count toward the headline (a crash without target entry is a
             // decode/stub artifact). Repairs + runtrace evidence are still
             // aggregated for the manifest.
-            Outcome::BuiltNotEntered {
-                repairs,
-                runtrace_events,
-                ..
-            } => {
+            Outcome::BuiltNotEntered { repairs, .. } => {
                 summary.built += 1;
                 summary.built_not_entered += 1;
                 aggregate_repairs(
@@ -1566,14 +1755,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_units,
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
-                );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
                 );
             }
             Outcome::FailedBuild {
@@ -1696,11 +1877,7 @@ pub fn write_reports_with_output_limit(
                     }
                 }
             }
-            Outcome::UnrecoverableRuntime {
-                repairs,
-                runtrace_events,
-                ..
-            } => {
+            Outcome::UnrecoverableRuntime { repairs, .. } => {
                 summary.unrecoverable_runtime += 1;
                 aggregate_repairs(
                     repairs,
@@ -1712,14 +1889,6 @@ pub fn write_reports_with_output_limit(
                     &mut bag_ada_stub_units,
                     &mut bag_ada_stub_symbols,
                     &mut bag_macros,
-                );
-                aggregate_runtrace(
-                    runtrace_events,
-                    &id,
-                    &mut bag_env,
-                    &mut bag_files,
-                    &mut bag_endpoints,
-                    &mut bag_dlopen,
                 );
             }
             // M22: discovered + statically analyzed but not fuzzed. Counted
@@ -1790,10 +1959,7 @@ pub fn write_reports_with_output_limit(
     needed.stubbed_ada_symbols = drain_bag(bag_ada_stub_symbols);
     needed.missing_libraries = drain_bag(bag_libs);
     needed.missing_gpr_imports = drain_bag(bag_gpr_imports);
-    needed.environment_variables_faked = drain_bag(bag_env);
-    needed.missing_files = drain_bag(bag_files);
-    needed.network_endpoints = drain_bag(bag_endpoints);
-    needed.dlopen_failures = drain_bag(bag_dlopen);
+    asked.list_in(&mut needed);
     needed.missing_ada_units = drain_bag(bag_ada_units);
     needed.harness_codegen_errors = drain_bag(bag_codegen);
 
@@ -1878,20 +2044,10 @@ pub fn write_reports_with_output_limit(
         .collect();
     crate::auto::build_fidelity::annotate_findings(work_dir, &fabricated_by_harness);
 
-    let fuzzed = |lang: Lang| {
-        results.iter().any(|r| {
-            r.candidate.lang == lang
-                && matches!(
-                    r.outcome,
-                    Outcome::BuiltAndFuzzed { .. } | Outcome::BuiltNotEntered { .. }
-                )
-        })
-    };
     summary.unobservable_classes = unobservable_classes(
         sanitizers,
         replay_lanes,
-        fuzzed(Lang::C),
-        fuzzed(Lang::Cpp),
+        &fuzzed_native_targets(results, replay_lanes),
         crate::auto::msan::msan_libcxx_available(),
     );
     let run_json = RunJson {
@@ -2079,7 +2235,7 @@ pub fn write_reports_with_output_limit(
     // marked stubbed (build continued) or still-blocking, with an acquisition
     // hint. One trip instead of build-hit-copy-repeat.
     let mut manifest =
-        build_dependency_manifest(&run_json.needed_for_build, source_root, &failed_error_text);
+        build_dependency_manifest(&run_json.needed_for_build, source_names, &failed_error_text);
     // #418: guarantee no opaque `failed_build`. Fold every failed target's final
     // unresolved diagnostics into the manifest as still-blocking entries (with
     // remediation), and ensure each failed target contributes at least one entry.
@@ -2087,27 +2243,37 @@ pub fn write_reports_with_output_limit(
         &mut manifest,
         &failed_targets,
         &failed_std_preludes,
-        source_root,
+        source_names,
     );
     // Targets that SKIPPED on an opaque IDL type never reached the build, so their
     // missing CORBA stub headers aren't in the ledger. Scan skipped targets'
     // sources for unresolved `*C.h`/`*S.h` includes and record the missing IDL —
     // turning a silent skip into "bring bank.idl".
-    add_idl_deps_from_skipped_targets(&mut manifest, source_root, results);
+    add_idl_deps_from_skipped_targets(&mut manifest, source_names, results);
     // Merge the early declaration/toolchain seed and every incrementally
     // checkpointed semantic requirement. The run-start checkpoint overwrites any
     // prior run, so this cannot resurrect stale entries from an older campaign.
-    if let Some(checkpoint) = load_dependency_manifest(work_dir) {
+    if let Some(mut checkpoint) = load_dependency_manifest(work_dir) {
+        // What the targets asked for while they ran is in the ledger, cut to
+        // the names that matter over the whole run. The checkpoint has the
+        // names that came first.
+        checkpoint
+            .entries
+            .retain(|entry| !entry.kind.is_asked_for_at_run_time());
         manifest.merge_from(&checkpoint);
     }
-    add_semantic_requirements_from_results(&mut manifest, source_root, results);
+    add_semantic_requirements_from_results(&mut manifest, source_names, results);
     manifest.mark_checkpoint(results.len(), true);
     write_dependency_manifest_files(work_dir, &manifest)?;
     let source_errors = manifest.source_error_count();
     let dependencies = manifest.entries.len() - source_errors;
     if dependencies > 0 {
+        let left_out = match manifest.left_out_count() {
+            0 => String::new(),
+            names => format!("; {names} more names asked for at run time are not listed"),
+        };
         bhfeprintln!(
-            "bhf auto: {} external dependenc{} needed ({} still blocking, {} stubbed) — see {}",
+            "bhf auto: {} external dependenc{} needed ({} still blocking, {} stubbed{left_out}) — see {}",
             dependencies,
             if dependencies == 1 { "y" } else { "ies" },
             manifest.blocking_count() - source_errors,
@@ -2164,7 +2330,7 @@ pub(crate) fn disk_only_finding_ids(work_dir: &Path) -> Vec<String> {
 /// continued) or it is still blocking (the user must supply the real thing).
 fn build_dependency_manifest(
     needed: &NeededForBuild,
-    source_root: &Path,
+    source_names: &SourceNames,
     failed_error_text: &str,
 ) -> crate::auto::dep_manifest::DependencyManifest {
     use crate::auto::dep_manifest::{DepKind, DependencyManifest};
@@ -2200,25 +2366,10 @@ fn build_dependency_manifest(
         &mut m,
     );
     add(DepKind::AdaUnit, &needed.missing_ada_units, false, &mut m);
-    // A missing filesystem path is classified more precisely so the user knows
-    // what to recreate: a dangling symlink, a path on a network mount (NFS/SMB),
-    // or a plain file/dir.
-    for a in &needed.missing_files {
-        // An llvm-debuginfod client cache file (`~/.cache/llvm-debuginfod/...`) is
-        // a transient lookup artifact, not a real build input — the build/fuzz
-        // completes without it. Mark it non-blocking (stubbed) so the manifest
-        // doesn't mislabel it "still blocking".
-        m.push(
-            classify_missing_path(&a.name),
-            a.name.clone(),
-            a.referenced_by_targets.clone(),
-            is_debuginfod_cache(&a.name),
-        );
-    }
     // Build-time env vars the project's GPR requires via `external("VAR")` with
     // no default (gprbuild errors without them) — recorded so they travel with
     // the rest of the missing-dependency set.
-    for var in required_gpr_externals(source_root) {
+    for var in required_gpr_externals(source_names.root()) {
         m.push(
             DepKind::EnvVar,
             var,
@@ -2245,7 +2396,7 @@ fn build_dependency_manifest(
             // template is found, push_merge_with_hint falls back to the per-kind
             // default (which still special-cases generated-header *names*).
             None => {
-                let hint = configure_template_hint(source_root, &a.name);
+                let hint = configure_template_hint(source_names, &a.name);
                 let kind = if hint.is_some()
                     || crate::auto::dep_manifest::is_configure_generated_header(&a.name)
                 {
@@ -2285,25 +2436,53 @@ fn build_dependency_manifest(
     );
     add(DepKind::Symbol, &needed.stubbed_symbols_blind, true, &mut m);
     add(DepKind::AdaUnit, &needed.stubbed_ada_units, true, &mut m);
-    add(
-        DepKind::EnvVar,
-        &needed.environment_variables_faked,
-        true,
-        &mut m,
-    );
-    add(
-        DepKind::NetworkEndpoint,
-        &needed.network_endpoints,
-        true,
-        &mut m,
-    );
-    add(
-        DepKind::DlopenLibrary,
-        &needed.dlopen_failures,
-        true,
-        &mut m,
-    );
+    push_run_time_names(&mut m, needed);
     m
+}
+
+/// Add what targets asked for while they ran. A file they did not find is
+/// classified, so the user knows what to recreate (a dangling symlink, a path
+/// on a network mount, or a plain file or directory), and still blocks them.
+/// An llvm-debuginfod client cache file (`~/.cache/llvm-debuginfod/...`) does
+/// not: it is a transient lookup artifact, and the run completes without it.
+/// bhf fakes the rest.
+fn push_run_time_names(
+    manifest: &mut crate::auto::dep_manifest::DependencyManifest,
+    needed: &NeededForBuild,
+) {
+    use crate::auto::dep_manifest::DepKind;
+    for file in &needed.missing_files {
+        manifest.push_run_time_name(
+            classify_missing_path(&file.name),
+            &file.name,
+            &file.referenced_by_targets,
+            is_debuginfod_cache(&file.name),
+        );
+    }
+    for (kind, names) in [
+        (DepKind::EnvVar, &needed.environment_variables_faked),
+        (DepKind::NetworkEndpoint, &needed.network_endpoints),
+        (DepKind::DlopenLibrary, &needed.dlopen_failures),
+    ] {
+        for asked in names {
+            manifest.push_run_time_name(kind, &asked.name, &asked.referenced_by_targets, true);
+        }
+    }
+    for (list, names) in &needed.left_out {
+        *manifest.left_out.entry(left_out_kind(list)).or_default() += names;
+    }
+}
+
+/// The kind a name the ledger's `list` left out would have had. (A missing
+/// path is told from a dangling symlink or a share only when it is listed.)
+fn left_out_kind(list: &str) -> crate::auto::dep_manifest::DepKind {
+    use crate::auto::dep_manifest::DepKind;
+    match list {
+        ENV_LIST => DepKind::EnvVar,
+        ENDPOINT_LIST => DepKind::NetworkEndpoint,
+        DLOPEN_LIST => DepKind::DlopenLibrary,
+        _ => DepKind::FilePath,
+    }
 }
 
 /// Fold every failed target's FINAL unresolved diagnostics into the manifest as
@@ -2324,7 +2503,7 @@ fn record_failed_build_blockers(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     failed_targets: &[(String, Vec<build_classifier::BuildErrorKind>)],
     std_preludes: &StdPreludes,
-    source_root: &Path,
+    source_names: &SourceNames,
 ) {
     use crate::auto::dep_manifest::DepKind;
     use build_classifier::BuildErrorKind as E;
@@ -2348,7 +2527,9 @@ fn record_failed_build_blockers(
                 had_codegen = true;
                 continue;
             }
-            if let Some(error) = source_error(err, source_root).filter(|_| standard.is_empty()) {
+            if let Some(error) =
+                source_error(err, source_names.root()).filter(|_| standard.is_empty())
+            {
                 manifest.push_merge_with_hint(
                     DepKind::SourceError,
                     error,
@@ -2375,7 +2556,7 @@ fn record_failed_build_blockers(
                     // point at the configure step. Otherwise the default per-kind
                     // hint (which already special-cases generated-header names)
                     // applies.
-                    let hint = configure_template_hint(source_root, path);
+                    let hint = configure_template_hint(source_names, path);
                     let kind = if hint.is_some()
                         || crate::auto::dep_manifest::is_configure_generated_header(path)
                     {
@@ -2797,49 +2978,15 @@ fn first_error_line(tail: &str) -> String {
 /// return a remediation naming that template and the configure step. `None` when
 /// no template is found — the caller then falls back to the per-kind default
 /// hint (which still special-cases generated-header *names*).
-fn configure_template_hint(source_root: &Path, header: &str) -> Option<String> {
+fn configure_template_hint(source_names: &SourceNames, header: &str) -> Option<String> {
     let leaf = header.rsplit(['/', '\\']).next().unwrap_or(header);
-    let template = find_generation_template(source_root, leaf)?;
+    let template = source_names.template_of(leaf)?;
     Some(format!(
         "configure-generated: run the project's configure step (`./configure` / `cmake` / \
          `autoreconf -i && ./configure`) to produce '{leaf}' from '{}', then re-run bhf with \
          --probe-build / --consent-build; or copy the generated '{leaf}' into the tree",
         template.display()
     ))
-}
-
-/// Bounded walk for a generation template named after `leaf` (`<leaf>.in`,
-/// `<leaf>.dist`, `<leaf>.cmake`, `<leaf>.cmake.in`). Returns the first match
-/// relative to `root` when possible.
-fn find_generation_template(root: &Path, leaf: &str) -> Option<std::path::PathBuf> {
-    let candidates = [
-        format!("{leaf}.in"),
-        format!("{leaf}.dist"),
-        format!("{leaf}.cmake"),
-        format!("{leaf}.cmake.in"),
-    ];
-    let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > 200_000 {
-                return None;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if candidates.iter().any(|c| c == name) {
-                    return Some(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Record missing IDL interfaces for targets that were SKIPPED (e.g. an opaque
@@ -2851,11 +2998,10 @@ fn find_generation_template(root: &Path, leaf: &str) -> Option<std::path::PathBu
 /// not a missing IDL) is not flagged.
 fn add_idl_deps_from_skipped_targets(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
 ) {
     use crate::auto::dep_manifest::{corba_generated_idl, DepKind};
-    let present = header_basenames_present(source_root);
     let mut ordered: Vec<&AttemptResult> = results.iter().collect();
     ordered.sort_by(|a, b| a.candidate.harness_id.cmp(&b.candidate.harness_id));
     for r in ordered {
@@ -2867,17 +3013,18 @@ fn add_idl_deps_from_skipped_targets(
         };
         for include in scan_include_targets(&text) {
             let leaf = include.rsplit(['/', '\\']).next().unwrap_or(&include);
-            if present.contains(leaf) {
+            let Some(idl) = corba_generated_idl(leaf) else {
+                continue;
+            };
+            if source_names.has_header(leaf) {
                 continue; // header is in the tree — not a missing-IDL case
             }
-            if let Some(idl) = corba_generated_idl(leaf) {
-                manifest.push_merge(
-                    DepKind::IdlInterface,
-                    idl,
-                    vec![r.candidate.harness_id.clone()],
-                    false,
-                );
-            }
+            manifest.push_merge(
+                DepKind::IdlInterface,
+                idl,
+                vec![r.candidate.harness_id.clone()],
+                false,
+            );
         }
     }
 }
@@ -2887,7 +3034,7 @@ fn add_idl_deps_from_skipped_targets(
 /// small manifest from completed results makes the checkpoint deterministic and
 /// avoids keeping mutable dependency state in worker threads.
 pub fn write_dependency_checkpoint(
-    source_root: &Path,
+    source_names: &SourceNames,
     work_dir: &Path,
     seed: &crate::auto::dep_manifest::DependencyManifest,
     results: &[AttemptResult],
@@ -2897,9 +3044,9 @@ pub fn write_dependency_checkpoint(
     let mut ordered: Vec<&AttemptResult> = results.iter().collect();
     ordered.sort_by(|a, b| a.candidate.harness_id.cmp(&b.candidate.harness_id));
     for result in ordered {
-        add_checkpoint_result(&mut manifest, source_root, result);
+        add_checkpoint_result(&mut manifest, source_names, result);
     }
-    add_idl_deps_from_skipped_targets(&mut manifest, source_root, results);
+    add_idl_deps_from_skipped_targets(&mut manifest, source_names, results);
     manifest.mark_checkpoint(results.len(), false);
     write_dependency_manifest_files(work_dir, &manifest)?;
     Ok(manifest)
@@ -2921,13 +3068,13 @@ pub fn finalize_dependency_checkpoint(
 /// target while preserving the same merge semantics as a reconstructed resume
 /// checkpoint.
 pub fn checkpoint_dependency_result(
-    source_root: &Path,
+    source_names: &SourceNames,
     work_dir: &Path,
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     result: &AttemptResult,
 ) -> Result<()> {
-    add_checkpoint_result(manifest, source_root, result);
-    add_idl_deps_from_skipped_targets(manifest, source_root, std::slice::from_ref(result));
+    add_checkpoint_result(manifest, source_names, result);
+    add_idl_deps_from_skipped_targets(manifest, source_names, std::slice::from_ref(result));
     manifest.mark_checkpoint(manifest.completed_targets.saturating_add(1), false);
     write_dependency_manifest_files(work_dir, manifest)
 }
@@ -3008,7 +3155,22 @@ fn missing_language_package(outcome: &Outcome) -> Option<String> {
 
 fn add_checkpoint_result(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
+    result: &AttemptResult,
+) {
+    add_build_requirements(manifest, source_names, result);
+    add_runtrace_requirements(
+        manifest,
+        &result.candidate.harness_id,
+        result.outcome.runtrace_events(),
+    );
+}
+
+/// What the build of a target needed: everything but the names it asked for
+/// while it ran.
+fn add_build_requirements(
+    manifest: &mut crate::auto::dep_manifest::DependencyManifest,
+    source_names: &SourceNames,
     result: &AttemptResult,
 ) {
     use crate::auto::dep_manifest::{DepKind, RequirementBasis};
@@ -3050,14 +3212,14 @@ fn add_checkpoint_result(
     for repair in repairs {
         match repair {
             Repair::HeaderPlaceholder { virtual_path } => {
-                add_missing_header_requirement(manifest, source_root, virtual_path, &id, true)
+                add_missing_header_requirement(manifest, source_names, virtual_path, &id, true)
             }
             Repair::ConfigHeaderSynth { virtual_path } => manifest.push_merge_detailed(
                 DepKind::GeneratedSource,
                 virtual_path.clone(),
                 vec![id.clone()],
                 true,
-                configure_template_hint(source_root, virtual_path),
+                configure_template_hint(source_names, virtual_path),
                 RequirementBasis::Observed,
                 Some("BHF synthesized a minimal configuration header".to_owned()),
             ),
@@ -3252,7 +3414,7 @@ fn add_checkpoint_result(
                 manifest,
                 &[(id.clone(), last_errors.clone())],
                 &preludes,
-                source_root,
+                source_names,
             );
         }
         Outcome::UnrecoverableLink { missing, .. } => {
@@ -3265,15 +3427,6 @@ fn add_checkpoint_result(
                 manifest.push_merge(kind, name.clone(), vec![id.clone()], false);
             }
         }
-        Outcome::BuiltAndFuzzed {
-            runtrace_events, ..
-        }
-        | Outcome::BuiltNotEntered {
-            runtrace_events, ..
-        }
-        | Outcome::UnrecoverableRuntime {
-            runtrace_events, ..
-        } => add_runtrace_requirements(manifest, &id, runtrace_events),
         Outcome::ReportOnly { reason, .. } => {
             if reason.contains("external SDK/framework") {
                 manifest.push_merge_detailed(
@@ -3291,6 +3444,9 @@ fn add_checkpoint_result(
             }
         }
         Outcome::Built { .. }
+        | Outcome::BuiltAndFuzzed { .. }
+        | Outcome::BuiltNotEntered { .. }
+        | Outcome::UnrecoverableRuntime { .. }
         | Outcome::UnsupportedParams { .. }
         | Outcome::UnsafeBuildPath { .. }
         | Outcome::UnsupportedSetup { .. }
@@ -3302,7 +3458,7 @@ fn add_checkpoint_result(
 
 fn add_missing_header_requirement(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     header: &str,
     id: &str,
     stubbed: bool,
@@ -3322,7 +3478,7 @@ fn add_missing_header_requirement(
         );
         return;
     }
-    let generated_hint = configure_template_hint(source_root, header);
+    let generated_hint = configure_template_hint(source_names, header);
     if generated_hint.is_some() || is_configure_generated_header(header) {
         manifest.push_merge_detailed(
             DepKind::GeneratedSource,
@@ -3345,40 +3501,17 @@ fn add_missing_header_requirement(
     }
 }
 
+/// Add the names a target asked for while it ran and did not get.
 fn add_runtrace_requirements(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
     id: &str,
     events: &[crate::auto::runtrace::RuntraceEvent],
 ) {
-    use crate::auto::dep_manifest::DepKind;
-    use crate::auto::runtrace::RuntraceEvent;
-    for event in events {
-        match event {
-            RuntraceEvent::EnvVarMissing { name, .. } => {
-                manifest.push_merge(DepKind::EnvVar, name.clone(), vec![id.to_owned()], true)
-            }
-            RuntraceEvent::FileMissing { path, .. } => manifest.push_merge(
-                classify_missing_path(path),
-                path.clone(),
-                vec![id.to_owned()],
-                is_debuginfod_cache(path),
-            ),
-            RuntraceEvent::NetworkUnreachable { address, .. } if !address.is_empty() => manifest
-                .push_merge(
-                    DepKind::NetworkEndpoint,
-                    address.clone(),
-                    vec![id.to_owned()],
-                    true,
-                ),
-            RuntraceEvent::DlopenFailed { library } => manifest.push_merge(
-                DepKind::DlopenLibrary,
-                library.clone(),
-                vec![id.to_owned()],
-                true,
-            ),
-            _ => {}
-        }
-    }
+    let mut asked = AskedAtRunTime::default();
+    asked.add(events, id);
+    let mut needed = NeededForBuild::default();
+    asked.list_in(&mut needed);
+    push_run_time_names(manifest, &needed);
 }
 
 /// Add semantic substitutions that the aggregate `NeededForBuild` ledger cannot
@@ -3387,39 +3520,12 @@ fn add_runtrace_requirements(
 /// merge by kind+name.
 fn add_semantic_requirements_from_results(
     manifest: &mut crate::auto::dep_manifest::DependencyManifest,
-    source_root: &Path,
+    source_names: &SourceNames,
     results: &[AttemptResult],
 ) {
     for result in results {
-        add_checkpoint_result(manifest, source_root, result);
+        add_build_requirements(manifest, source_names, result);
     }
-}
-
-/// Set of header file basenames present anywhere under `root` (bounded walk).
-fn header_basenames_present(root: &Path) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > 200_000 {
-                return out;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".h") || name.ends_with(".hpp") || name.ends_with(".hxx") {
-                    out.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Extract the targets of `#include "x"` / `#include <x>` directives from C/C++
@@ -3687,54 +3793,6 @@ fn aggregate_repairs(
     }
 }
 
-fn aggregate_runtrace(
-    events: &[crate::auto::runtrace::RuntraceEvent],
-    id: &str,
-    env: &mut BTreeMap<String, Vec<String>>,
-    files: &mut BTreeMap<String, Vec<String>>,
-    endpoints: &mut BTreeMap<String, Vec<String>>,
-    dlopen: &mut BTreeMap<String, Vec<String>>,
-) {
-    use crate::auto::runtrace::RuntraceEvent;
-    for ev in events {
-        match ev {
-            RuntraceEvent::EnvVarMissing { name, .. } => {
-                push_unique_reference(env, name.clone(), id);
-            }
-            RuntraceEvent::EnvVarAccess { .. } => {}
-            RuntraceEvent::FileMissing { path, .. } => {
-                push_unique_reference(files, path.clone(), id);
-            }
-            RuntraceEvent::NetworkUnreachable { address, .. } => {
-                if !address.is_empty() {
-                    push_unique_reference(endpoints, address.clone(), id);
-                }
-            }
-            RuntraceEvent::DlopenFailed { library } => {
-                push_unique_reference(dlopen, library.clone(), id);
-            }
-            // The taint-sink events are always emitted (tainted or not, so the
-            // cross-execution tracker can suppress constants) and are consumed
-            // by the sink oracles, not this missing-dependency aggregation.
-            RuntraceEvent::FileOpened { .. }
-            | RuntraceEvent::FileClosed { .. }
-            | RuntraceEvent::FileDeleted { .. }
-            | RuntraceEvent::PathChecked { .. }
-            | RuntraceEvent::InsecurePermissions { .. }
-            | RuntraceEvent::InsecureTempFile { .. }
-            | RuntraceEvent::CommandExecuted { .. }
-            | RuntraceEvent::ProcessExec { .. }
-            | RuntraceEvent::NetworkEgress { .. }
-            | RuntraceEvent::LibraryLoad { .. }
-            | RuntraceEvent::SqlQuery { .. }
-            | RuntraceEvent::DestructiveFsOp { .. }
-            | RuntraceEvent::FormatString { .. }
-            | RuntraceEvent::RuntimeCheck { .. }
-            | RuntraceEvent::Unknown { .. } => {}
-        }
-    }
-}
-
 fn push_unique_reference(bag: &mut BTreeMap<String, Vec<String>>, name: String, id: &str) {
     let refs = bag.entry(name).or_default();
     if !refs.iter().any(|existing| existing == id) {
@@ -3793,11 +3851,15 @@ fn render_md(r: &RunJson<'_>) -> String {
              so their absence from the findings says nothing about them."
         );
         for class in &r.summary.unobservable_classes {
+            let targets = class
+                .targets
+                .map(|targets| format!(", {targets} target(s)"));
             let _ = writeln!(
                 s,
-                "- {} ({}): {}; needs {}",
+                "- {} ({}{}): {}; needs {}",
                 class.class,
                 class.languages.join(", "),
+                targets.unwrap_or_default(),
                 class.description,
                 class.needs
             );
@@ -3841,6 +3903,9 @@ fn render_md(r: &RunJson<'_>) -> String {
             "  (of {} ranked; {} {reason})",
             r.summary.discovered_total, r.summary.dropped_by_cap
         );
+    }
+    if let Some(not_replayed) = &r.summary.corpora_not_replayed {
+        let _ = writeln!(s, "Not replayed: {not_replayed}");
     }
     let _ = writeln!(s, "Built:      {}", r.summary.built);
     let _ = writeln!(s, "Failed:     {}", r.summary.failed_build);
@@ -4126,22 +4191,26 @@ fn render_md(r: &RunJson<'_>) -> String {
         );
         if any_delta_c {
             let _ = writeln!(s, "\n### Runtime resources observed during fuzzing");
-            md_section(
-                &mut s,
-                "Environment variables (auto-injected)",
-                &r.needed_for_build.environment_variables_faked,
-            );
-            md_section(&mut s, "Missing files", &r.needed_for_build.missing_files);
-            md_section(
-                &mut s,
-                "Network endpoints unreachable",
-                &r.needed_for_build.network_endpoints,
-            );
-            md_section(
-                &mut s,
-                "dlopen failures",
-                &r.needed_for_build.dlopen_failures,
-            );
+            let needed = &r.needed_for_build;
+            for (title, list, names) in [
+                (
+                    "Environment variables (auto-injected)",
+                    ENV_LIST,
+                    &needed.environment_variables_faked,
+                ),
+                ("Missing files", FILE_LIST, &needed.missing_files),
+                (
+                    "Network endpoints unreachable",
+                    ENDPOINT_LIST,
+                    &needed.network_endpoints,
+                ),
+                ("dlopen failures", DLOPEN_LIST, &needed.dlopen_failures),
+            ] {
+                md_section(&mut s, title, names);
+                if let Some(names) = needed.left_out.get(list) {
+                    let _ = writeln!(s, "  - {names} more names, not listed");
+                }
+            }
         }
     }
     // #5: harness/codegen build errors are a distinct category — bhf's own
@@ -4322,7 +4391,7 @@ fn md_section(s: &mut String, title: &str, bag: &[Aggregated]) {
         let _ = writeln!(
             s,
             "  - {}    used by {} target(s)",
-            entry.name,
+            crate::terminal_text::terminal_safe(&entry.name),
             entry.referenced_by_targets.len()
         );
     }
@@ -4358,7 +4427,6 @@ mod tests {
 
     #[test]
     fn the_classes_no_lane_could_observe_are_listed() {
-        use crate::auto::sanitizer_replay::ReplayLane;
         let names = |classes: Vec<UnobservableClass>| {
             classes
                 .into_iter()
@@ -4383,12 +4451,16 @@ mod tests {
                 ("realtime-safety", vec!["c", "c++"]),
             ]
         };
+        let fuzzed = |language, not_replayed: &[&'static str]| FuzzedTarget {
+            language,
+            not_replayed: not_replayed.to_vec(),
+        };
+        let both = [fuzzed("c", &[]), fuzzed("c++", &[lanes::TSAN])];
         assert_eq!(
             names(unobservable_classes(
                 &SanitizerSelection::Default,
                 &[],
-                true,
-                true,
+                &both,
                 false,
             )),
             default_without_msan_libcxx
@@ -4414,8 +4486,7 @@ mod tests {
             names(unobservable_classes(
                 &SanitizerSelection::Default,
                 &[],
-                true,
-                true,
+                &both,
                 true,
             )),
             default_with_msan_libcxx
@@ -4440,20 +4511,65 @@ mod tests {
             names(unobservable_classes(
                 &SanitizerSelection::Set(vec![Sanitizer::Asan]),
                 &[ReplayLane::Cfi, ReplayLane::Realtime],
-                true,
-                false,
+                &both[..1],
                 false,
             )),
             asan_with_replay_requests
         );
-        assert!(
-            unobservable_classes(&SanitizerSelection::None, &[], false, false, false).is_empty()
-        );
-        let none = unobservable_classes(&SanitizerSelection::None, &[], true, false, false);
+        assert!(unobservable_classes(&SanitizerSelection::None, &[], &[], false).is_empty());
+        let none = unobservable_classes(&SanitizerSelection::None, &[], &both[..1], false);
         assert_eq!(none.len(), 7);
         assert!(none
             .iter()
             .any(|c| c.class == "type-confusion" && c.needs == "--sanitizers cfi"));
+    }
+
+    /// A class that a replay looks for is unobserved in the targets whose
+    /// corpus it did not run. In a `--sanitizers msan` run the fuzzed build
+    /// looks for uninitialized reads, and no replay has to.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_class_is_unobserved_in_the_targets_that_were_not_replayed() {
+        let fuzzed = |language, not_replayed: &[&'static str]| FuzzedTarget {
+            language,
+            not_replayed: not_replayed.to_vec(),
+        };
+        let targets = [
+            fuzzed("c", &[]),
+            fuzzed("c", &[lanes::MSAN, lanes::TSAN, lanes::CFI]),
+            fuzzed("c", &[lanes::TSAN]),
+            fuzzed("c++", &[lanes::MSAN, lanes::TSAN]),
+        ];
+        let listed = |selection: &SanitizerSelection, msan_libcxx: bool| {
+            unobservable_classes(selection, &[ReplayLane::Cfi], &targets, msan_libcxx)
+                .into_iter()
+                .map(|class| (class.class, class.languages.join("+"), class.targets))
+                .collect::<Vec<_>>()
+        };
+        let entry = |class, languages: &str, targets| (class, languages.to_owned(), targets);
+        assert_eq!(
+            listed(&SanitizerSelection::Default, false),
+            [
+                entry("uninitialized-reads", "c++", None),
+                entry("uninitialized-reads", "c", Some(1)),
+                entry("data-races", "c++", None),
+                entry("data-races", "c", Some(2)),
+                entry("type-confusion", "c", Some(1)),
+                entry("realtime-safety", "c+c++", None),
+            ]
+        );
+        let with_libcxx = listed(&SanitizerSelection::Default, true);
+        assert_eq!(
+            with_libcxx[0],
+            entry("uninitialized-reads", "c+c++", Some(2))
+        );
+        let msan = listed(&SanitizerSelection::Set(vec![Sanitizer::Msan]), true);
+        assert!(
+            !msan
+                .iter()
+                .any(|(class, ..)| *class == "uninitialized-reads"),
+            "{msan:?}"
+        );
     }
 
     use super::*;
@@ -4750,7 +4866,7 @@ mod tests {
             ..Default::default()
         };
         let failed = "MissingType { name: \"utf8_iterator\" }\n";
-        let m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), failed);
+        let m = build_dependency_manifest(&needed, &no_source(), failed);
         let entry = |n: &str| m.entries.iter().find(|e| e.name == n).unwrap();
         assert!(
             !entry("utf8_iterator").stubbed,
@@ -4767,8 +4883,8 @@ mod tests {
     #[test]
     fn an_nu1101_failure_is_a_missing_sharpfuzz_package() {
         use build_classifier::BuildErrorKind;
-        let root = tempfile::tempdir().unwrap();
-        let mut m = build_dependency_manifest(&NeededForBuild::default(), root.path(), "");
+        let names = no_source();
+        let mut m = build_dependency_manifest(&NeededForBuild::default(), &names, "");
         let failed = vec![(
             "H-S0001".to_owned(),
             vec![BuildErrorKind::MissingPackage {
@@ -4776,7 +4892,7 @@ mod tests {
                 version: Some("2.3.0".to_owned()),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), root.path());
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let entry = m
             .entries
             .iter()
@@ -4812,9 +4928,10 @@ mod tests {
         assert_eq!(source_error(&error("/w/harnesses/H-1/main.c"), root), None);
         assert_eq!(source_error(&error("/usr/include/stdio.h"), root), None);
 
-        let mut m = build_dependency_manifest(&NeededForBuild::default(), root, "");
+        let names = SourceNames::new(root, &root.join("work"));
+        let mut m = build_dependency_manifest(&NeededForBuild::default(), &names, "");
         let failed = vec![("H-BAD".to_owned(), vec![in_tree])];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), root);
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let entries: Vec<_> = m
             .entries
             .iter()
@@ -4835,15 +4952,15 @@ mod tests {
         use build_classifier::BuildErrorKind;
         let temp = tempfile::tempdir().unwrap();
         let needed = NeededForBuild::default();
-        let project_root = temp.path();
-        let mut m = build_dependency_manifest(&needed, project_root, "");
+        let names = SourceNames::new(temp.path(), &temp.path().join("work"));
+        let mut m = build_dependency_manifest(&needed, &names, "");
         let failed = vec![(
             "H-CARES".to_owned(),
             vec![BuildErrorKind::MissingHeader {
                 path: "ares_build.h".to_owned(),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), project_root);
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &names);
         let e = m
             .entries
             .iter()
@@ -4882,7 +4999,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![
             (
                 "H-OTHER".to_owned(),
@@ -4908,7 +5025,7 @@ mod tests {
             // still must not be silent.
             ("H-EMPTY".to_owned(), vec![]),
         ];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         for id in ["H-OTHER", "H-SYM", "H-LIB", "H-EMPTY"] {
             assert!(
                 manifest_reference_count(&m, id) >= 1,
@@ -4952,7 +5069,7 @@ mod tests {
     fn extra_member_qualification_names_the_declaration_and_the_flags() {
         use build_classifier::BuildErrorKind;
         let needed = NeededForBuild::default();
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![(
             "H-WIDGET".to_owned(),
             vec![BuildErrorKind::ExtraQualification {
@@ -4961,7 +5078,7 @@ mod tests {
                 member: "name".to_owned(),
             }],
         )];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         let text = m.render_text();
         assert!(text.contains("src/widget.h:136"), "{text}");
         assert!(text.contains("member 'name'"), "{text}");
@@ -4980,7 +5097,7 @@ mod tests {
         // the missing-dependency manifest with an acquire hint.
         use build_classifier::BuildErrorKind;
         let needed = NeededForBuild::default();
-        let mut m = build_dependency_manifest(&needed, &PathBuf::from("/tmp"), "");
+        let mut m = build_dependency_manifest(&needed, &no_source(), "");
         let failed = vec![
             (
                 "H-YAML".to_owned(),
@@ -4995,7 +5112,7 @@ mod tests {
                 }],
             ),
         ];
-        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &PathBuf::from("/tmp"));
+        record_failed_build_blockers(&mut m, &failed, &StdPreludes::new(), &no_source());
         assert_eq!(
             manifest_reference_count(&m, "H-YAML"),
             0,
@@ -5062,12 +5179,12 @@ mod tests {
     fn configure_template_hint_names_in_tree_template() {
         let dir = crate::test_support::TestDir::new("tmpl");
         std::fs::write(dir.join("ares_build.h.in"), "/* template */\n").unwrap();
-        let hint = configure_template_hint(&dir, "ares_build.h").expect("template found");
+        let names = SourceNames::new(&dir, &dir.join("work"));
+        let hint = configure_template_hint(&names, "ares_build.h").expect("template found");
         assert!(hint.contains("ares_build.h.in"), "{hint}");
         assert!(hint.contains("configure"), "{hint}");
         // No template -> fall back to the per-kind default (None here).
-        assert!(configure_template_hint(&dir, "totally_unrelated.h").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(configure_template_hint(&names, "totally_unrelated.h").is_none());
     }
 
     #[test]
@@ -5140,6 +5257,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A tree without files.
+    fn no_source() -> SourceNames {
+        SourceNames::new(Path::new("/no-such-tree"), Path::new("/no-such-work-dir"))
+    }
+
     fn cand(id: &str) -> Candidate {
         Candidate {
             harness_id: id.to_owned(),
@@ -5153,6 +5275,121 @@ mod tests {
             input_reachability: None,
             input_reachability_basis: None,
             dialect: None,
+        }
+    }
+
+    /// Two C targets were fuzzed, and only the corpus of one was replayed: the
+    /// reports say of which sanitizers each target ran under, what was left out
+    /// and what is unmeasured for it. A finding that a replay of the other one
+    /// made in an earlier run still ran under that replay's build.
+    #[test]
+    #[cfg(not(windows))]
+    fn the_reports_say_which_corpora_were_not_replayed() {
+        let work = crate::test_support::TestDir::new("report-left-out");
+        let fuzzed = |harness: &str| AttemptResult {
+            candidate: cand(harness),
+            outcome: Outcome::BuiltAndFuzzed {
+                repairs: vec![],
+                retries: 0,
+                per_pass_budget_secs: 60,
+                total_wall_budget_secs: 60,
+                executions_per_sec: 9.0,
+                passes: vec![],
+                runtrace_events: vec![],
+            },
+            harness_dir: work.join("harnesses").join(harness),
+        };
+        let results = [fuzzed("H-REPLAYED"), fuzzed("H-LEFT")];
+        for result in &results {
+            std::fs::create_dir_all(&result.harness_dir).unwrap();
+        }
+        for lane in [lanes::MSAN, lanes::TSAN] {
+            lanes::record(&results[0].harness_dir, lane, lanes::LaneStatus::built());
+        }
+        let race = corpus::layout::finding_dir(&work, "F-TSAN-0000");
+        std::fs::create_dir_all(&race).unwrap();
+        let finding = serde_json::json!({
+            "id": "F-TSAN-0000",
+            "harness_id": "H-LEFT",
+            "rule_id": "BHF-556",
+            "classification": "unhandled",
+            "exception": { "name": "ThreadSanitizer" },
+        });
+        std::fs::write(race.join("finding.json"), finding.to_string()).unwrap();
+        let not_replayed = NotReplayed {
+            harness_ids: vec!["H-LEFT".to_owned()],
+            because: "the run was stopped".to_owned(),
+            unmeasured_for: vec!["data races".to_owned(), "source coverage".to_owned()],
+        };
+        write_reports_with_output_limit(
+            &SourceNames::new(Path::new("/src"), &work),
+            &results,
+            &work,
+            "T0",
+            "T1",
+            false,
+            actionability::RunMode::Reporting,
+            0,
+            0,
+            false,
+            false,
+            true,
+            false,
+            &SanitizerSelection::Default,
+            &[],
+            Some(&not_replayed),
+        )
+        .unwrap();
+
+        let read = |path: PathBuf| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let run = read(work.join("auto/run.json"));
+        let fidelity = |place: usize| {
+            let fidelity = &run["targets"][place]["fidelity"];
+            let of = |key: &str| fidelity[key].clone();
+            (
+                of("concurrency")["status"].clone(),
+                of("sanitizers")["reason"].clone(),
+            )
+        };
+        assert_eq!(
+            fidelity(0),
+            ("exercised".into(), "ran under asan+ubsan+msan+tsan".into())
+        );
+        assert_eq!(
+            fidelity(1),
+            ("not_exercised".into(), "ran under asan+ubsan".into())
+        );
+        let summary = &run["summary"];
+        assert_eq!(
+            summary["corpora_not_replayed"],
+            serde_json::json!({
+                "harness_ids": ["H-LEFT"],
+                "because": "the run was stopped",
+                "unmeasured_for": ["data races", "source coverage"],
+            })
+        );
+        let races = summary["unobservable_classes"].as_array().unwrap();
+        let races = races.iter().find(|class| class["class"] == "data-races");
+        assert_eq!(races.unwrap()["targets"], 1, "{summary:#}");
+
+        let md = std::fs::read_to_string(work.join("auto/run.md")).unwrap();
+        for line in [
+            "Not replayed: the corpora of 1 target(s) were not replayed after the sweep, because \
+             the run was stopped; they are UNMEASURED for: data races, source coverage",
+            "- data-races (c, 1 target(s)): ",
+        ] {
+            assert!(md.contains(line), "{line}\n{md}");
+        }
+
+        let finding = read(race.join("finding.json"));
+        for ran in ["sanitizers", "concurrency"] {
+            assert_eq!(
+                finding["fidelity"][ran]["reason"],
+                "ran under tsan (the TSan build replayed the corpus)",
+                "{finding:#}"
+            );
         }
     }
 
@@ -5883,7 +6120,8 @@ mod tests {
             vec!["preflight: C".to_owned()],
             false,
         );
-        let mut durable = write_dependency_checkpoint(&source, &work, &seed, &[]).unwrap();
+        let names = SourceNames::new(&source, &work);
+        let mut durable = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
         let initial = load_dependency_manifest(&work).expect("initial checkpoint");
         assert_eq!(initial.completed_targets, 0);
         assert!(!initial.complete);
@@ -5898,7 +6136,7 @@ mod tests {
             },
             harness_dir: work.join("harnesses/H-C-CHECKPOINT"),
         };
-        checkpoint_dependency_result(&source, &work, &mut durable, &result).unwrap();
+        checkpoint_dependency_result(&names, &work, &mut durable, &result).unwrap();
         let checkpoint = load_dependency_manifest(&work).expect("target checkpoint");
         assert_eq!(checkpoint.completed_targets, 1);
         assert!(
@@ -5926,6 +6164,46 @@ mod tests {
             .flatten()
             .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp-")));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A skipped target that includes a generated CORBA stub the tree lacks
+    /// needs its IDL. The tree is read for the first such include, not for the
+    /// targets before it nor again for those after it.
+    #[test]
+    fn the_tree_is_read_once_for_the_includes_of_skipped_targets() {
+        let work = crate::test_support::TestDir::new("skipped-includes");
+        let source = work.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let names = SourceNames::new(&source, &work);
+        let seed = crate::auto::dep_manifest::DependencyManifest::new();
+        let mut manifest = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
+        let mut skip = |id: &str, include: &str| {
+            let mut candidate = cand(id);
+            candidate.source_path = work.join(id);
+            std::fs::write(&candidate.source_path, format!("#include \"{include}\"\n")).unwrap();
+            let result = AttemptResult {
+                candidate,
+                outcome: Outcome::UnsupportedParams {
+                    reason: "opaque type".to_owned(),
+                },
+                harness_dir: work.join("harnesses").join(id),
+            };
+            checkpoint_dependency_result(&names, &work, &mut manifest, &result).unwrap();
+            manifest
+                .entries
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.referenced_by.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(skip("H-1", "stdio.h"), []);
+        std::fs::write(source.join("presentC.h"), "").unwrap();
+        assert_eq!(skip("H-2", "gen/presentC.h"), []);
+        let bank = ("bank.idl".to_owned(), vec!["H-3".to_owned()]);
+        assert_eq!(skip("H-3", "bankC.h"), std::slice::from_ref(&bank));
+        std::fs::write(source.join("lateS.h"), "").unwrap();
+        let late = ("late.idl".to_owned(), vec!["H-4".to_owned()]);
+        assert_eq!(skip("H-4", "lateS.h"), [bank, late]);
     }
 
     #[test]
@@ -6108,14 +6386,15 @@ mod tests {
         );
 
         let work = temp.path().join("checkpoint");
+        let names = SourceNames::new(&source, &work);
         let mut durable = write_dependency_checkpoint(
-            &source,
+            &names,
             &work,
             &crate::auto::dep_manifest::DependencyManifest::new(),
             &[],
         )
         .unwrap();
-        checkpoint_dependency_result(&source, &work, &mut durable, &result).unwrap();
+        checkpoint_dependency_result(&names, &work, &mut durable, &result).unwrap();
         check(
             &load_dependency_manifest(&work).expect("checkpoint manifest"),
             "checkpoint",
@@ -6402,7 +6681,7 @@ mod tests {
         let work_guard = crate::test_support::TestDir::new("report-output-cap");
         let work = work_guard.join("work");
         write_reports_with_output_limit(
-            Path::new("/src"),
+            &SourceNames::new(Path::new("/src"), &work),
             std::slice::from_ref(&result),
             &work,
             "T0",
@@ -6417,6 +6696,7 @@ mod tests {
             true,
             &SanitizerSelection::Default,
             &[],
+            None,
         )
         .unwrap();
         let json: serde_json::Value =
@@ -6611,20 +6891,15 @@ mod tests {
     #[test]
     fn aggregates_runtrace_events_across_targets() {
         use crate::auto::runtrace::RuntraceEvent;
-        let mut env = BTreeMap::new();
-        let mut files = BTreeMap::new();
-        let mut endpoints = BTreeMap::new();
-        let mut dlopen = BTreeMap::new();
-        aggregate_runtrace(
+        let env = |name: &str| RuntraceEvent::EnvVarMissing {
+            api: "getenv".to_owned(),
+            name: name.to_owned(),
+        };
+        let mut asked = AskedAtRunTime::default();
+        asked.add(
             &[
-                RuntraceEvent::EnvVarMissing {
-                    api: "getenv".to_owned(),
-                    name: "ACME".to_owned(),
-                },
-                RuntraceEvent::EnvVarMissing {
-                    api: "getenv".to_owned(),
-                    name: "ACME".to_owned(),
-                },
+                env("ACME"),
+                env("ACME"),
                 RuntraceEvent::FileMissing {
                     syscall: "open".to_owned(),
                     path: "/etc/x.conf".to_owned(),
@@ -6632,27 +6907,121 @@ mod tests {
                 },
             ],
             "H-C0001",
-            &mut env,
-            &mut files,
-            &mut endpoints,
-            &mut dlopen,
         );
-        aggregate_runtrace(
-            &[RuntraceEvent::EnvVarMissing {
-                api: "getenv".to_owned(),
-                name: "ACME".to_owned(),
-            }],
-            "H-C0002",
-            &mut env,
-            &mut files,
-            &mut endpoints,
-            &mut dlopen,
-        );
+        asked.add(&[env("ACME")], "H-C0002");
+        let mut needed = NeededForBuild::default();
+        asked.list_in(&mut needed);
+        let vars = &needed.environment_variables_faked;
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].name, "ACME");
+        assert_eq!(vars[0].referenced_by_targets, ["H-C0001", "H-C0002"]);
+        assert_eq!(needed.missing_files.len(), 1);
+        assert_eq!(needed.missing_files[0].name, "/etc/x.conf");
+        assert!(needed.left_out.is_empty());
+    }
+
+    /// Targets that make file names out of their input ask for thousands.
+    /// Every report lists as many as a person can read, the name that all of
+    /// them ask for among them, and says how many it leaves out, which
+    /// writing the checkpoint and the final report over it does not double.
+    #[test]
+    fn names_made_up_from_inputs_do_not_fill_the_reports() {
+        use crate::auto::runtrace::RuntraceEvent;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let work = temp.path().join("work");
+        let missing = |path: String| RuntraceEvent::FileMissing {
+            syscall: "open".to_owned(),
+            path,
+            taint_offset: None,
+        };
+        let results: Vec<AttemptResult> = ["H-C-ONE", "H-C-TWO"]
+            .into_iter()
+            .map(|id| {
+                let mut events: Vec<RuntraceEvent> = (0..1500)
+                    .map(|i| missing(format!("/profiles/{id}/{i}\n")))
+                    .collect();
+                events.push(missing("/etc/acme.conf".to_owned()));
+                events.push(RuntraceEvent::NamesLeftOut {
+                    of: "file_missing".to_owned(),
+                    names: 40_000,
+                });
+                AttemptResult {
+                    candidate: cand(id),
+                    outcome: Outcome::UnrecoverableRuntime {
+                        repairs: vec![],
+                        consecutive_crashes: 3,
+                        reason: "crashed".to_owned(),
+                        runtrace_events: events,
+                    },
+                    harness_dir: work.join("harnesses").join(id),
+                }
+            })
+            .collect();
+        let seed = crate::auto::dep_manifest::DependencyManifest::new();
+        let names = SourceNames::new(&source, &work);
+        let mut durable = write_dependency_checkpoint(&names, &work, &seed, &[]).unwrap();
+        for result in &results {
+            checkpoint_dependency_result(&names, &work, &mut durable, result).unwrap();
+        }
+        let left_out = 2 * 40_000 + 3001 - NAMES_PER_RUN;
+        let checkpoint = load_dependency_manifest(&work).expect("checkpoint");
+        assert_eq!(checkpoint.entries.len(), NAMES_PER_RUN);
+        // The checkpoint counts a name for each target that asks for it.
+        assert_eq!(checkpoint.left_out[&DepKind::FilePath], left_out + 1);
+
+        write_reports(
+            &source,
+            &results,
+            &work,
+            "T0",
+            "T1",
+            false,
+            actionability::RunMode::Reporting,
+            0,
+            0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(work.join("auto/run.json")).unwrap()).unwrap();
+        let needed = &run["needed_for_build"];
+        let files = needed["missing_files"].as_array().unwrap();
+        assert_eq!(files.len(), NAMES_PER_RUN);
+        let fixed = files.iter().find(|file| file["name"] == "/etc/acme.conf");
         assert_eq!(
-            env.get("ACME").unwrap(),
-            &vec!["H-C0001".to_owned(), "H-C0002".to_owned()]
+            fixed.unwrap()["referenced_by_targets"],
+            serde_json::json!(["H-C-ONE", "H-C-TWO"])
         );
-        assert_eq!(files.get("/etc/x.conf").unwrap().len(), 1);
+        assert_eq!(needed["left_out"]["missing_files"], left_out);
+
+        let manifest = load_dependency_manifest(&work).expect("final manifest");
+        assert_eq!(manifest.entries.len(), NAMES_PER_RUN);
+        assert!(manifest.has(DepKind::FilePath, "/etc/acme.conf"));
+        assert_eq!(manifest.left_out[&DepKind::FilePath], left_out);
+        let text = std::fs::read_to_string(work.join("auto/missing-deps.txt")).unwrap();
+        assert!(
+            text.contains(&format!("{left_out} more names that targets asked for")),
+            "{}",
+            &text[..800]
+        );
+        let md = std::fs::read_to_string(work.join("auto/run.md")).unwrap();
+        assert!(
+            md.contains(&format!("{left_out} more names, not listed")),
+            "{}",
+            &md[..800]
+        );
+        // One line for each name, whatever is in it.
+        let listed = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("/profiles/"))
+                .count()
+        };
+        assert_eq!(listed(&text), NAMES_PER_RUN - 1);
+        assert_eq!(listed(&md), NAMES_PER_RUN - 1);
     }
 
     #[test]

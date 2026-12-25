@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod capture;
 pub mod differential;
 pub mod interrupt;
 pub mod minimize;

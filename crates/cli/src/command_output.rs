@@ -4,10 +4,15 @@
 //! stdout or stderr. Source-controlled build/import code can print forever, so
 //! `Command::output` is not safe at this trust boundary.
 
-use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use replay_min::capture::{output_within, Keep};
+use replay_min::process;
+use std::io;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// The last line of the stderr of a subprocess that was killed at its bound.
+pub(crate) const TIMED_OUT: &str = "bhf: subprocess exceeded its wall-clock timeout";
 
 fn max_stream_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
@@ -24,87 +29,6 @@ pub(crate) struct BoundedOutput {
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
     pub(crate) timed_out: bool,
-}
-
-#[cfg(unix)]
-fn prepare_child(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn prepare_child(_command: &mut Command) {}
-
-#[cfg(unix)]
-fn kill_child_tree(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_child_tree(child: &mut std::process::Child) {
-    let _ = child.kill();
-}
-
-/// Read `reader` to the end, keeping at most `cap` bytes (its head and tail),
-/// and copy every chunk to `forward` as it arrives when one is given.
-fn read_head_tail_forwarding(
-    mut reader: impl Read,
-    cap: usize,
-    mut forward: Option<impl Write>,
-) -> (Vec<u8>, bool) {
-    let head_cap = cap / 2;
-    let tail_cap = cap.saturating_sub(head_cap);
-    let mut head = Vec::with_capacity(head_cap);
-    let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap);
-    let mut truncated = false;
-    let mut chunk = [0_u8; 64 * 1024];
-    while let Ok(read) = reader.read(&mut chunk) {
-        if read == 0 {
-            break;
-        }
-        if let Some(sink) = forward.as_mut() {
-            // Forwarding is best effort: a closed terminal must not stop the
-            // capture the caller still needs.
-            let _ = sink.write_all(&chunk[..read]);
-            let _ = sink.flush();
-        }
-        let mut bytes = &chunk[..read];
-        if head.len() < head_cap {
-            let take = bytes.len().min(head_cap - head.len());
-            head.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-        }
-        if !bytes.is_empty() {
-            if tail.len().saturating_add(bytes.len()) > tail_cap {
-                let excess = tail
-                    .len()
-                    .saturating_add(bytes.len())
-                    .saturating_sub(tail_cap);
-                tail.drain(..excess.min(tail.len()));
-                truncated = true;
-                if bytes.len() > tail_cap {
-                    bytes = &bytes[bytes.len() - tail_cap..];
-                }
-            }
-            tail.extend(bytes);
-        }
-    }
-    if truncated {
-        head.extend_from_slice(b"\n[bhf: subprocess output truncated]\n");
-    }
-    head.extend(tail);
-    (head, truncated)
 }
 
 /// A whole-run deadline that every subprocess is clamped to.
@@ -132,7 +56,28 @@ static CAMPAIGN_GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new(
 /// per-subprocess ceiling.
 static CAMPAIGN_TOTAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
-fn campaign_grace() -> Duration {
+/// Whether the campaign's end cuts no subprocess off: see [`outlast_campaign`].
+static OUTLASTS: AtomicBool = AtomicBool::new(false);
+
+/// As long as it is there, the campaign's end cuts no subprocess off.
+pub(crate) struct OutlastsCampaign(());
+
+/// For work that no longer starts once the campaign is over, but is finished
+/// when it has: a build or a run that is cut off would pass for one that fails.
+/// What any one subprocess may take still bounds it.
+pub(crate) fn outlast_campaign() -> OutlastsCampaign {
+    OUTLASTS.store(true, Ordering::SeqCst);
+    OutlastsCampaign(())
+}
+
+impl Drop for OutlastsCampaign {
+    fn drop(&mut self) {
+        OUTLASTS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// How long after the campaign's deadline its work may still go on.
+pub(crate) fn campaign_grace() -> Duration {
     *CAMPAIGN_GRACE.get().unwrap_or(&Duration::from_secs(120))
 }
 
@@ -176,9 +121,13 @@ fn clamp_to_campaign(timeout: Duration) -> Duration {
     let Some(deadline) = CAMPAIGN_DEADLINE.get() else {
         return timeout;
     };
-    let remaining = (*deadline + campaign_grace())
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_secs(5));
+    let remaining = if OUTLASTS.load(Ordering::SeqCst) {
+        Duration::MAX
+    } else {
+        (*deadline + campaign_grace())
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5))
+    };
     // No SINGLE subprocess may take more than a quarter of the campaign, even
     // while the whole budget is still unspent. Remaining-time alone does not stop
     // the FIRST build from eating everything: on AdaCore/gnat-llvm one generated
@@ -209,14 +158,16 @@ fn per_call_ceiling() -> Duration {
 /// Beyond the mess, it breaks `--resume`: a write into the scanned tree changes
 /// the source identity the next run compares against, so a run can invalidate its
 /// own fingerprint. The harness's own directory is under the work dir, so writes
-/// stay with the run that caused them.
+/// stay with the run that caused them, and out of the way of the other harnesses
+/// that run at the same time.
 pub(crate) fn run_target_beside_binary(command: &mut Command, binary: &std::path::Path) {
     if let Some(dir) = binary.parent().filter(|dir| dir.is_dir()) {
         command.current_dir(dir);
     }
 }
 
-/// A command that runs `binary`, killed after `seconds` by coreutils `timeout`
+/// A command that runs the target `binary` in its own directory
+/// ([`run_target_beside_binary`]), killed after `seconds` by coreutils `timeout`
 /// where that is on `PATH`. Callers run it with [`bounded_replay_output`],
 /// whose bound is the only one where no wrapper runs; the wrapper makes sure
 /// the binary itself dies (`timeout` signals the program it execs). Never on
@@ -224,7 +175,7 @@ pub(crate) fn run_target_beside_binary(command: &mut Command, binary: &std::path
 /// (`System32\timeout.exe`), which rejects `-s KILL` and runs nothing, so a
 /// replay through it saw no crash at all.
 pub(crate) fn killed_after(binary: &std::path::Path, seconds: u32) -> Command {
-    if cfg!(unix) && which::which("timeout").is_ok() {
+    let mut command = if cfg!(unix) && which::which("timeout").is_ok() {
         let mut command = Command::new("timeout");
         command
             .arg("-s")
@@ -234,7 +185,9 @@ pub(crate) fn killed_after(binary: &std::path::Path, seconds: u32) -> Command {
         command
     } else {
         Command::new(binary)
-    }
+    };
+    run_target_beside_binary(&mut command, binary);
+    command
 }
 
 /// Run a command to completion with INHERITED stdio (so compiler output still
@@ -336,11 +289,31 @@ pub(crate) fn output_with_timeout_teed(
 ) -> io::Result<(Output, bool)> {
     capture_impl(
         command,
+        None,
         clamp_to_campaign(timeout),
         max_stream_bytes(),
         true,
     )
     .map(|captured| (captured.output, captured.timed_out))
+}
+
+/// Run a command that answers what it reads from its stdin, bounded like
+/// [`output_with_timeout`]. The answers are read while `questions` are written:
+/// a caller that writes them all first waits for the command to take the rest,
+/// and the command for its answers to be read.
+pub(crate) fn answers_with_timeout(
+    command: &mut Command,
+    questions: Vec<u8>,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> io::Result<BoundedOutput> {
+    capture_impl(
+        command,
+        Some(questions),
+        clamp_to_campaign(timeout),
+        max_stream_bytes,
+        false,
+    )
 }
 
 /// Variant for consumers (notably external analyzer JSON) that need to reject a
@@ -350,65 +323,41 @@ pub(crate) fn capture_with_timeout(
     timeout: Duration,
     max_stream_bytes: usize,
 ) -> io::Result<BoundedOutput> {
-    capture_impl(command, timeout, max_stream_bytes, false)
+    capture_impl(command, None, timeout, max_stream_bytes, false)
 }
 
+/// Run `command` with `input`, if any, on its stdin.
 fn capture_impl(
     command: &mut Command,
+    input: Option<Vec<u8>>,
     timeout: Duration,
     max_stream_bytes: usize,
     tee: bool,
 ) -> io::Result<BoundedOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    prepare_child(command);
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    process::isolate_process_group(command);
     let mut child = spawn_riding_out_transients(command)?;
-    let stdout = child.stdout.take().map(|pipe| {
-        std::thread::spawn(move || {
-            read_head_tail_forwarding(pipe, max_stream_bytes, tee.then(io::stdout))
-        })
-    });
-    let stderr = child.stderr.take().map(|pipe| {
-        std::thread::spawn(move || {
-            read_head_tail_forwarding(pipe, max_stream_bytes, tee.then(io::stderr))
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Err(error) => {
-                kill_child_tree(&mut child);
-                let _ = child.wait();
-                // Reaping closes the pipes so the readers cannot remain blocked.
-                let _ = stdout.and_then(|reader| reader.join().ok());
-                let _ = stderr.and_then(|reader| reader.join().ok());
-                return Err(error);
-            }
-            Ok(Some(status)) => break (status, false),
-            Ok(None) if Instant::now() >= deadline => {
-                kill_child_tree(&mut child);
-                break (child.wait()?, true);
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    };
-    let (stdout, stdout_truncated) = stdout
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    let (mut stderr, stderr_truncated) = stderr
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    if timed_out {
-        stderr.extend_from_slice(b"\nbhf: subprocess exceeded its wall-clock timeout\n");
+    if let Some(input) = input {
+        // The writer ends with the child, which closes the pipe.
+        drop(process::feed_stdin(&mut child, input));
+    }
+    let mut ran = output_within(child, timeout, Keep::Ends(max_stream_bytes), tee)?;
+    if ran.timed_out {
+        let note = format!("\n{TIMED_OUT}\n");
+        ran.stderr.bytes.extend_from_slice(note.as_bytes());
     }
     Ok(BoundedOutput {
         output: Output {
-            status,
-            stdout,
-            stderr,
+            status: ran.status,
+            stdout: ran.stdout.bytes,
+            stderr: ran.stderr.bytes,
         },
-        stdout_truncated,
-        stderr_truncated,
-        timed_out,
+        stdout_truncated: ran.stdout.truncated,
+        stderr_truncated: ran.stderr.truncated,
+        timed_out: ran.timed_out,
     })
 }
 
@@ -559,6 +508,53 @@ mod tests {
         assert_eq!(output.stderr, b"err");
     }
 
+    /// The answers fill their pipe while the questions are still being written.
+    #[test]
+    #[cfg(unix)]
+    fn a_command_is_answered_while_it_is_asked() {
+        let questions = vec![b'?'; 1 << 20];
+        let answers = answers_with_timeout(
+            &mut Command::new("cat"),
+            questions.clone(),
+            Duration::from_secs(30),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(!answers.timed_out);
+        assert!(answers.output.stdout == questions);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_takes_no_question_is_killed_at_its_bound() {
+        let started = Instant::now();
+        let answers = answers_with_timeout(
+            Command::new("sleep").arg("30"),
+            vec![b'?'; 1 << 20],
+            Duration::from_millis(200),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(answers.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Waiting blocks until the child exits: a sleep between looks adds its
+    /// length to every replay.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_capture_blocks_until_the_child_exits() {
+        let waits = crate::test_support::waits_during(|| {
+            let output = output_with_timeout(
+                Command::new("sh").args(["-c", "echo said; sleep 0.4"]),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            assert_eq!(output.stdout, b"said\n");
+        });
+        assert!(waits <= 8, "a 400 ms child took {waits} waits to capture");
+    }
+
     #[test]
     #[cfg(unix)]
     fn timeout_reaps_descendants_holding_capture_pipes() {
@@ -573,47 +569,95 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stderr).contains("wall-clock timeout"));
     }
 
+    /// A build that leaves a compiler server running, which keeps the build's
+    /// stdout and stderr, ends when the build does, and what it said is kept.
     #[test]
+    #[cfg(unix)]
+    fn a_helper_that_keeps_the_pipes_does_not_hold_up_a_build() {
+        type Run = fn(&mut Command, Duration) -> io::Result<(Output, bool)>;
+        for run in [output_with_timeout_flagged as Run, output_with_timeout_teed] {
+            let started = Instant::now();
+            let (output, timed_out) = run(
+                Command::new("sh").args([
+                    "-c",
+                    "sleep 20 & echo $!; echo 'undefined reference' >&2; exit 2",
+                ]),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            let took = started.elapsed();
+            let helper = String::from_utf8(output.stdout).unwrap();
+            let ended = Command::new("kill").arg(helper.trim()).status().unwrap();
+            assert!(took < Duration::from_secs(10), "{took:?}");
+            assert!(ended.success(), "the helper was left alone");
+            assert!(!timed_out);
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(output.stderr, b"undefined reference\n");
+        }
+    }
+
+    /// Each stream says for itself whether bytes were left out.
+    #[test]
+    #[cfg(unix)]
     fn bounded_capture_reports_truncation() {
-        let (bytes, truncated) =
-            read_head_tail_forwarding(&b"0123456789abcdef"[..], 8, None::<io::Sink>);
-        assert!(truncated);
-        assert!(bytes.starts_with(b"0123"));
-        assert!(bytes.ends_with(b"cdef"));
-        // A forwarding sink sees every byte, not just the kept head and tail.
-        let mut forwarded = Vec::new();
-        let (kept, _) =
-            read_head_tail_forwarding(&b"0123456789abcdef"[..], 8, Some(&mut forwarded));
-        assert_eq!(kept, bytes);
-        assert_eq!(forwarded, b"0123456789abcdef");
+        for (script, truncated) in [
+            (
+                "printf 0123456789abcdef; printf 01234567 >&2",
+                (true, false),
+            ),
+            (
+                "printf 01234567; printf 0123456789abcdef >&2",
+                (false, true),
+            ),
+        ] {
+            let captured = capture_with_timeout(
+                Command::new("sh").args(["-c", script]),
+                Duration::from_secs(20),
+                8,
+            )
+            .unwrap();
+            assert_eq!(
+                (captured.stdout_truncated, captured.stderr_truncated),
+                truncated
+            );
+            let (cut, whole) = if truncated.0 {
+                (captured.output.stdout, captured.output.stderr)
+            } else {
+                (captured.output.stderr, captured.output.stdout)
+            };
+            assert_eq!(whole, b"01234567");
+            assert_eq!(cut, b"0123\n[bhf: subprocess output truncated]\ncdef");
+        }
     }
 
     #[test]
     fn a_campaign_deadline_clamps_subprocess_timeouts_but_grants_a_grace() {
+        let build = Duration::from_secs(1800);
         // Without a deadline the caller's timeout is used verbatim.
-        assert_eq!(
-            clamp_to_campaign(Duration::from_secs(1800)),
-            Duration::from_secs(1800)
-        );
+        assert_eq!(clamp_to_campaign(build), build);
 
         // With one, a generous build timeout is cut to what is left plus the
         // grace: a 30-minute compile must not outlive a two-minute campaign.
         set_campaign_deadline(
-            Instant::now() + Duration::from_secs(60),
-            Some(Duration::from_secs(60)),
+            Instant::now() + Duration::from_secs(2),
+            Some(Duration::from_secs(48)),
         );
-        let clamped = clamp_to_campaign(Duration::from_secs(1800));
-        // The grace is a quarter of the campaign (15s here), not a flat two
-        // minutes, so a small budget is not doubled by the margin.
-        assert!(
-            clamped <= Duration::from_secs(60) + campaign_grace(),
-            "clamped to {clamped:?}"
-        );
-        assert_eq!(campaign_grace(), Duration::from_secs(15));
+        // The grace is a quarter of the campaign, not a flat two minutes, so a
+        // small budget is not doubled by the margin.
+        assert_eq!(campaign_grace(), Duration::from_secs(12));
+        let left = Duration::from_secs(2) + campaign_grace();
+        let clamped = clamp_to_campaign(build);
+        assert!(clamped <= left, "clamped to {clamped:?}");
         assert!(
             clamped >= Duration::from_secs(5),
             "a floor keeps work possible"
         );
+        // Work that is finished once it has started is not cut off at the end.
+        // The most that one subprocess may take still bounds it.
+        let outlasts = outlast_campaign();
+        assert_eq!(clamp_to_campaign(build), Duration::from_secs(15));
+        drop(outlasts);
+        assert!(clamp_to_campaign(build) <= left);
         // A timeout shorter than the remaining budget is left alone.
         assert_eq!(
             clamp_to_campaign(Duration::from_secs(3)),

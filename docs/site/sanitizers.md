@@ -320,7 +320,7 @@ A report becomes a finding under the rule ASan gives the same bug (BHF-201 for a
 
 ## The MemorySanitizer replay
 
-MemorySanitizer (MSan) cannot share a build with ASan. Unless `--sanitizers` leaves `msan` out, `bhf auto` therefore builds a separate MSan variant of each C and C++ harness (`make msan`) after the fuzz passes and replays the saved corpus through it. A read of uninitialized memory whose report's faulting frame is in the target's own source becomes a BHF-212 (CWE-457) finding; reports in bhf's driver, the C runtime or a system library are dropped. A C++ harness needs an MSan-instrumented libc++: see [C++ under the MSan replay](#c-under-the-msan-replay).
+MemorySanitizer (MSan) cannot share a build with ASan. Unless `--sanitizers` leaves `msan` out, `bhf auto` therefore builds a separate MSan variant of each C and C++ harness (`make msan`) after the fuzz passes and replays the saved corpus through it. A read of uninitialized memory whose report's faulting frame is in the target's own source becomes a BHF-212 (CWE-457) finding; reports in bhf's driver, the C runtime or a system library are dropped. A C++ harness needs an MSan-instrumented libc++: see [C++ under the MSan replay](#c-under-the-msan-replay). A harness whose MSan build fails is named in the run's output, and its corpus is counted as unmeasured for uninitialized reads.
 
 ### C++ under the MSan replay
 
@@ -337,11 +337,11 @@ export BHF_MSAN_LIBCXX=/opt/msan-libcxx
 
 Use the LLVM release of the clang that builds the harnesses. Without `BHF_MSAN_LIBCXX` a C++ harness's `make msan` stops with that message, the replay skips it, and the run lists uninitialized reads as unobservable in C++.
 
-On a kernel with 32 bits of mmap randomization, an MSan process sometimes lands in an address-space layout that clashes with its shadow memory and re-runs itself with randomization off; a container's default seccomp profile refuses that (`MemorySanitizer: CHECK failed: msan_linux.cpp ... ADDR_NO_RANDOMIZE`). The process stopped before it ran the input, so bhf runs it again, up to 8 times.
+On a kernel with 32 bits of mmap randomization, an MSan process sometimes lands in an address-space layout that clashes with its shadow memory and re-runs itself with randomization off; a container's default seccomp profile refuses that (`MemorySanitizer: CHECK failed: msan_linux.cpp ... ADDR_NO_RANDOMIZE`), and so does firejail's, the sandbox `bhf replay` uses where it is installed (`FATAL: MemorySanitizer can not mmap the shadow memory`). The process stopped before it ran the input, so bhf runs it again, up to 8 times.
 
 ## The ThreadSanitizer replay
 
-Unless `--sanitizers` leaves `tsan` out, `bhf auto` builds each C harness's ThreadSanitizer (TSan) variant (`make tsan`) and replays the saved corpus through it. The C++ harnesses have no TSan build. A race shows up only when the target starts threads while it handles one input. A data race whose report names a frame in the target's own source becomes a BHF-556 (CWE-362) finding. The run summary says what the replay could not conclude:
+Unless `--sanitizers` leaves `tsan` out, `bhf auto` builds each C harness's ThreadSanitizer (TSan) variant (`make tsan`) and replays the saved corpus through it. The C++ harnesses have no TSan build. A race shows up only when the target starts threads while it handles one input. A data race whose report names a frame in the target's own source becomes a BHF-556 (CWE-362) finding. A harness whose TSan build fails is named in the run's output, and its corpus is counted as unmeasured for data races. The run summary says what the replay could not conclude:
 
 - **unmeasured:** inputs whose TSan run never completed (a timeout, or a start that failed on every retry), inputs that hung under the MSan replay, and the rest of a corpus whose replay reached the harness's budget. bhf counts them as unexamined, not as race-free.
 - **unattributed:** races TSan reported with no symbolized frame, so no source location. Install `llvm-symbolizer` or keep debug info to locate them.
@@ -369,7 +369,7 @@ After the fuzz passes, each marked C/C++ harness is built with `-fsanitize=realt
 
 ## Bounds of the MSan, TSan, CFI and RealtimeSanitizer replays
 
-Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A run past it is a hang under that sanitizer: it is not run again, and the replay that comes next (TSan, after MSan) skips that input. A harness's replay stops when it has taken the harness's `--per-target-time`. Every run is a line of `auto/sanitizer-replay.jsonl`: the sanitizer, harness, input, `elapsed_ms`, `timeout_ms` and the outcome (`completed`, `timeout`, `spawn_failed` or `skipped_known_hang`).
+Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A run past it is a hang under that sanitizer: it is not run again, and the replay of the same harness that comes next (TSan, after MSan) skips that input. A harness's replay stops when it has taken the harness's `--per-target-time`. Up to `--jobs` harnesses are replayed at the same time, and a run that is stopped or out of time leaves out the rest and says so: see [Corpus replays after the sweep](auto.md#corpus-replays-after-the-sweep). Every run is a line of `auto/sanitizer-replay.jsonl`: the sanitizer, harness, input, `elapsed_ms`, `timeout_ms` and the outcome (`completed`, `timeout`, `spawn_failed` or `skipped_known_hang`). The lines an earlier run wrote about a harness stay until the harness is replayed again.
 
 ## Bug classes a run could not observe
 
@@ -386,6 +386,8 @@ Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A 
 | real-time unsafe calls | the RealtimeSanitizer replay |
 
 For a class listed there, the absence of findings says nothing about the target.
+
+A replay can also miss some of the targets: their build for it failed, or the run was stopped or out of time before it got to them. The class is then listed for those, with their number (`targets`). `summary.corpora_not_replayed` names the harnesses that were not replayed at all, and each target's `lanes` the builds that failed and why.
 
 ## When to use which
 

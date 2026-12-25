@@ -125,5 +125,5 @@ fn an_ada_target_gets_a_report_of_its_subprograms() {
         !lcov.contains("main.adb"),
         "the harness is not in the report: {lcov}"
     );
-    assert!(stderr.contains("line coverage"), "{stderr}");
+    assert!(stderr.contains("bhf auto: line coverage"), "{stderr}");
 }

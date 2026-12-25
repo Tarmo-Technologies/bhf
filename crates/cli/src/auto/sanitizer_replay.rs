@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The bounds the post-fuzz MemorySanitizer, ThreadSanitizer and
-//! control-flow-integrity corpus replays share, the log of what each replayed
-//! run did, and the sanitizers `bhf auto` runs only as a replay.
+//! What the post-fuzz MemorySanitizer, ThreadSanitizer, control-flow-integrity
+//! and RealtimeSanitizer corpus replays share: the build of a harness for a
+//! sanitizer, the bounds on its runs, and the sanitizers `bhf auto` runs only
+//! as a replay.
 //!
 //! Each replayed input runs at most `min(--timeout, 30 s)`, and a run that
 //! times out is not retried: the input is a hang under that sanitizer, and an
-//! input that hung under one is not replayed under the other. A harness's
-//! replay stops at its per-target budget (`--per-target-time`). Every run is a
-//! line of `auto/sanitizer-replay.jsonl`.
+//! input that hung a harness under one is not replayed on it under the other.
+//! A harness's replay stops at its per-target budget (`--per-target-time`).
+//! Every run is a line of the [`replay_log`](crate::auto::replay_log).
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::io::Write;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
+
+use crate::auto::lanes::{self, LaneStatus};
+use crate::auto::replay_log::ReplayLog;
+use crate::auto::replays::Target;
 
 /// A sanitizer `bhf auto --sanitizers` runs only as a corpus replay through a
 /// build of its own, never in the fuzzed build (#297): control-flow integrity
@@ -87,15 +92,16 @@ pub fn validate_host(lanes: &[ReplayLane], os: &str) -> Result<(), String> {
 /// The longest one replayed input may run, whatever `--timeout` says.
 pub(crate) const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The command that replays one input on the sanitizer build `bin`, its
-/// symbolizer kept off the network. On stock Ubuntu `DEBUGINFOD_URLS` names a
-/// server, and the symbolizer then fetches debug info for every report: that
-/// took seconds here and, on a CI runner, longer than the run's timeout, so
-/// the report counted as a hang and was no finding. Local symbolization still
-/// names the target's frames.
+/// The command that replays one input on the sanitizer build `bin`, in the
+/// build's directory, its symbolizer kept off the network. On stock Ubuntu
+/// `DEBUGINFOD_URLS` names a server, and the symbolizer then fetches debug info
+/// for every report: that took seconds here and, on a CI runner, longer than
+/// the run's timeout, so the report counted as a hang and was no finding. Local
+/// symbolization still names the target's frames.
 pub(crate) fn replay_command(bin: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(bin);
     command.env("DEBUGINFOD_URLS", "");
+    crate::command_output::run_target_beside_binary(&mut command, bin);
     command
 }
 
@@ -129,9 +135,6 @@ pub(crate) fn with_symbolizer(options: &str) -> String {
     }
 }
 
-/// The file every replayed run is logged to, under the work dir.
-pub(crate) const REPLAY_LOG: &str = "auto/sanitizer-replay.jsonl";
-
 /// The per-input run timeout for a replay: `--timeout`, capped at
 /// [`MAX_RUN_TIMEOUT`], which is also the default.
 pub(crate) fn run_timeout(timeout: Option<Duration>) -> Duration {
@@ -164,29 +167,154 @@ impl RunOutcome {
     }
 }
 
+/// What came of the replay of one target's corpus through a sanitizer build.
+#[derive(Default)]
+pub(crate) enum LaneReplay<T = Sites> {
+    /// The target has no corpus, or no such build.
+    #[default]
+    Nothing,
+    /// The build failed: the corpus was not replayed.
+    Unbuilt,
+    /// The corpus was replayed, and showed this.
+    Ran(T),
+}
+
+impl<T> LaneReplay<T> {
+    /// What the runs showed, when there were any.
+    pub(crate) fn ran(&self) -> Option<&T> {
+        match self {
+            LaneReplay::Ran(shown) => Some(shown),
+            LaneReplay::Nothing | LaneReplay::Unbuilt => None,
+        }
+    }
+
+    pub(crate) fn is_unbuilt(&self) -> bool {
+        matches!(self, LaneReplay::Unbuilt)
+    }
+}
+
+impl LaneReplay {
+    /// The places to write findings for, when the sanitizer reported any.
+    pub(crate) fn reported(&self) -> Option<&Sites> {
+        self.ran().filter(|sites| !sites.reports.is_empty())
+    }
+}
+
+/// The places in the target that a sanitizer reported.
+pub(crate) struct Sites {
+    /// The build that ran the corpus, which `bhf replay` runs again.
+    pub(crate) binary: PathBuf,
+    /// For each file and line, the first queue entry that showed it and the
+    /// sanitizer's report.
+    pub(crate) reports: BTreeMap<(String, u64), (PathBuf, String)>,
+}
+
+/// The corpus of `target` and its build for the sanitizer `lane`, which `make
+/// <lane> <variables>` makes; what came of the replay when there is none to
+/// run. The harness's [`lanes`] record whether it built.
+pub(crate) fn build<T>(
+    target: &Target,
+    lane: &str,
+    variables: &[String],
+) -> Result<(Vec<PathBuf>, PathBuf), LaneReplay<T>> {
+    let inputs = target.inputs();
+    if inputs.is_empty() || !target.is_built() || !has_build(&target.dir, lane) {
+        return Err(LaneReplay::Nothing);
+    }
+    let name = format!("main_{lane}");
+    let made = crate::command_output::output_with_timeout(
+        Command::new("make")
+            .arg(lane)
+            .args(variables)
+            .current_dir(&target.dir),
+        Duration::from_secs(600),
+    );
+    let binary = crate::auto::layout::harness_exe(&target.dir, &name);
+    let failure = match made {
+        Ok(made) if made.status.success() && binary.is_file() => None,
+        Ok(made) => Some(
+            [made.stderr, made.stdout]
+                .map(|out| String::from_utf8_lossy(&out).into_owned())
+                .join("\n"),
+        ),
+        Err(error) => Some(format!("error: {error}")),
+    };
+    let status = match &failure {
+        None => LaneStatus::built(),
+        Some(output) => LaneStatus::failed(&name, output),
+    };
+    lanes::record(&target.dir, lane, status);
+    match failure {
+        None => Ok((inputs, binary)),
+        Some(_) => Err(LaneReplay::Unbuilt),
+    }
+}
+
+/// Whether the harness in `harness_dir` can be built for the sanitizer `lane`
+/// on this host. A C++ harness has no ThreadSanitizer build, and one for
+/// MemorySanitizer only with an instrumented libc++. The Makefile of a harness
+/// that links another language's program with flags of its own passes them to
+/// the fuzzed build alone.
+pub(crate) fn has_build(harness_dir: &Path, lane: &str) -> bool {
+    let makefile = std::fs::read_to_string(harness_dir.join("Makefile")).unwrap_or_default();
+    let has_rule = makefile
+        .lines()
+        .filter(|line| !line.starts_with(['\t', '#']))
+        .filter_map(|line| line.split_once(':'))
+        .any(|(targets, _)| targets.split_whitespace().any(|target| target == lane));
+    let lacks_libcxx = lane == lanes::MSAN
+        && harness_dir.join("main.cpp").is_file()
+        && !crate::auto::msan::msan_libcxx_available();
+    has_rule && !lacks_libcxx && !harness_dir.join(crate::build::LANE_LDFLAGS_FILE).is_file()
+}
+
+/// Names the harnesses that did not build with `flag`, when there are any:
+/// their corpus was not replayed for `what`.
+pub(crate) fn unbuilt_note(unbuilt: &[String], flag: &str, what: &str) -> Option<String> {
+    const NAMED: usize = 5;
+    let (named, more) = unbuilt.split_at(unbuilt.len().min(NAMED));
+    let more = match more.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    (!unbuilt.is_empty()).then(|| {
+        format!(
+            "{} harness(es) did not build with {flag}: {}{more}; their corpus is UNMEASURED for \
+             {what}",
+            unbuilt.len(),
+            named.join(", ")
+        )
+    })
+}
+
+/// How many of `all` targets were replayed: `3`, or `2 of 3`.
+pub(crate) fn share(replayed: usize, all: usize) -> String {
+    if replayed == all {
+        all.to_string()
+    } else {
+        format!("{replayed} of {all}")
+    }
+}
+
 /// The bounds of one `bhf auto` run's sanitizer replays.
 pub struct ReplayBounds {
     pub(crate) run_timeout: Duration,
     /// How long one harness's replay may take, per sanitizer.
     pub(crate) per_harness: Duration,
-    /// SHA-256 of each input that timed out under a sanitizer.
+    /// The [`digest`] of each input that timed out under a sanitizer.
     hangs: Mutex<HashSet<[u8; 32]>>,
-    log: Option<PathBuf>,
+    log: Option<ReplayLog>,
 }
 
 impl ReplayBounds {
     /// Bounds for the replays: runs of `min(timeout, 30 s)`, `per_harness` per
     /// harness and sanitizer, logged under `work_dir` when given.
     pub fn new(timeout: Option<Duration>, per_harness: Duration, work_dir: Option<&Path>) -> Self {
-        let log = work_dir.map(|dir| dir.join(REPLAY_LOG));
-        if let Some(log) = &log {
-            let _ = std::fs::remove_file(log);
-        }
         Self {
             run_timeout: run_timeout(timeout),
             per_harness,
             hangs: Mutex::new(HashSet::new()),
-            log,
+            log: work_dir.map(ReplayLog::open),
         }
     }
 
@@ -201,19 +329,34 @@ impl ReplayBounds {
         }
     }
 
-    pub(crate) fn is_known_hang(&self, input: &[u8]) -> bool {
+    /// Whether `input` hung the harness under a sanitizer. What hung another
+    /// harness says nothing about this one, and depends on which was replayed
+    /// first.
+    pub(crate) fn is_known_hang(&self, harness_id: &str, input: &[u8]) -> bool {
         self.hangs
             .lock()
-            .is_ok_and(|hangs| hangs.contains(&digest(input)))
+            .is_ok_and(|hangs| hangs.contains(&digest(harness_id, input)))
     }
 
-    pub(crate) fn note_hang(&self, input: &[u8]) {
+    pub(crate) fn note_hang(&self, harness_id: &str, input: &[u8]) {
         if let Ok(mut hangs) = self.hangs.lock() {
-            hangs.insert(digest(input));
+            hangs.insert(digest(harness_id, input));
         }
     }
 
-    /// Append one run to the replay log.
+    /// Drop what an earlier run logged about the harnesses that
+    /// `is_superseded` names.
+    pub(crate) fn drop_earlier_runs(&self, is_superseded: impl Fn(&str) -> bool) {
+        if let Some(log) = &self.log {
+            if let Err(error) = log.drop_earlier(is_superseded) {
+                bhfeprintln!(
+                    "warning: the sanitizer replay log keeps an earlier run's lines: {error}"
+                );
+            }
+        }
+    }
+
+    /// Log one replayed run.
     pub(crate) fn log_run(
         &self,
         sanitizer: &str,
@@ -225,29 +368,24 @@ impl ReplayBounds {
         let Some(log) = &self.log else {
             return;
         };
-        let line = serde_json::json!({
+        log.append(&serde_json::json!({
             "sanitizer": sanitizer,
             "harness": harness_id,
             "input": input.file_name().map(|name| name.to_string_lossy()),
             "elapsed_ms": elapsed.as_millis() as u64,
             "timeout_ms": self.run_timeout.as_millis() as u64,
             "outcome": outcome.as_str(),
-        });
-        if let Some(parent) = log.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-        {
-            let _ = writeln!(file, "{line}");
-        }
+        }));
     }
 }
 
-fn digest(input: &[u8]) -> [u8; 32] {
-    Sha256::digest(input).into()
+fn digest(harness_id: &str, input: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(harness_id)
+        .chain_update([0])
+        .chain_update(input)
+        .finalize()
+        .into()
 }
 
 #[cfg(test)]
@@ -319,12 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn an_input_that_hung_once_is_a_known_hang() {
+    fn an_input_that_hung_once_is_a_known_hang_of_its_harness() {
         let bounds = ReplayBounds::unbounded(Duration::from_secs(1));
-        assert!(!bounds.is_known_hang(b"spin"));
-        bounds.note_hang(b"spin");
-        assert!(bounds.is_known_hang(b"spin"));
-        assert!(!bounds.is_known_hang(b"other"));
+        assert!(!bounds.is_known_hang("H-1", b"spin"));
+        bounds.note_hang("H-1", b"spin");
+        assert!(bounds.is_known_hang("H-1", b"spin"));
+        assert!(!bounds.is_known_hang("H-1", b"other"));
+        assert!(!bounds.is_known_hang("H-2", b"spin"));
     }
 
     #[test]
@@ -342,15 +481,76 @@ mod tests {
             Duration::from_millis(1004),
             RunOutcome::TimedOut,
         );
-        let text = std::fs::read_to_string(dir.join(REPLAY_LOG)).unwrap();
+        let log = dir.join(crate::auto::replay_log::REPLAY_LOG);
+        let text = std::fs::read_to_string(log).unwrap();
         let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(line["sanitizer"], "tsan");
         assert_eq!(line["input"], "id-1");
         assert_eq!(line["elapsed_ms"], 1004);
         assert_eq!(line["timeout_ms"], 1000);
         assert_eq!(line["outcome"], "timeout");
-        // A new run starts a new log.
-        let _again = ReplayBounds::new(None, Duration::from_secs(60), Some(dir.path()));
-        assert!(!dir.join(REPLAY_LOG).exists());
+    }
+
+    /// The build of a harness for a sanitizer: which harness has one, and what
+    /// its lanes say when it fails.
+    #[test]
+    #[cfg(unix)]
+    fn a_harness_is_built_for_the_sanitizers_its_makefile_has() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(temp.path(), "H-1");
+        let queue = temp.path().join("corpus/H-1/queue");
+        std::fs::create_dir_all(&target.dir).unwrap();
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("seed"), "input").unwrap();
+        let makefile = ".PHONY: tsan rtsan\n\
+                        msan cfi: main_$(LANE)\n\
+                        \techo 'm.c:1:1: error: planted' >&2; exit $(FAIL)\n\
+                        \ttrue rtsan: no rule\n";
+        std::fs::write(target.dir.join("Makefile"), makefile).unwrap();
+
+        let make = |lane: &str, fail: &str| {
+            let variables = [format!("LANE={lane}"), format!("FAIL={fail}")];
+            build::<Sites>(&target, lane, &variables)
+        };
+        // The fuzzed build is not there: neither is a corpus of it.
+        assert!(matches!(make("msan", "0"), Err(LaneReplay::Nothing)));
+        std::fs::write(target.dir.join("main"), "").unwrap();
+        std::fs::write(target.dir.join("main_msan"), "").unwrap();
+        std::fs::write(target.dir.join("main_cfi"), "").unwrap();
+        for lane in ["tsan", "rtsan"] {
+            assert!(matches!(make(lane, "0"), Err(LaneReplay::Nothing)));
+        }
+        let (inputs, binary) = make("msan", "0").ok().unwrap();
+        assert_eq!(inputs, [queue.join("seed")]);
+        assert_eq!(binary, target.dir.join("main_msan"));
+        assert!(make("cfi", "1").err().unwrap().is_unbuilt());
+        let recorded = lanes::read(&target.dir);
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded["msan"].built);
+        assert_eq!(
+            recorded["cfi"].reason.as_deref(),
+            Some("make main_cfi failed: m.c:1:1: error: planted")
+        );
+
+        // Its link flags do not reach the other builds.
+        std::fs::write(target.dir.join(crate::build::LANE_LDFLAGS_FILE), "-lcob").unwrap();
+        assert!(!has_build(&target.dir, "msan"));
+    }
+
+    #[test]
+    fn harnesses_that_did_not_build_are_named() {
+        let ids: Vec<String> = (1..=7).map(|id| format!("H-{id}")).collect();
+        let note = |unbuilt: usize| unbuilt_note(&ids[..unbuilt], "-fsanitize=x", "races");
+        assert_eq!(note(0), None);
+        assert_eq!(
+            note(2).unwrap(),
+            "2 harness(es) did not build with -fsanitize=x: H-1, H-2; their corpus is \
+             UNMEASURED for races"
+        );
+        assert_eq!(
+            note(7).unwrap(),
+            "7 harness(es) did not build with -fsanitize=x: H-1, H-2, H-3, H-4, H-5 and 2 \
+             more; their corpus is UNMEASURED for races"
+        );
     }
 }

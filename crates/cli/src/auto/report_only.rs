@@ -15,6 +15,7 @@
 
 use crate::auto::attempt::Outcome;
 use crate::auto::candidate::Candidate;
+use crate::auto::static_scans::StaticScans;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -24,10 +25,16 @@ use std::path::Path;
 /// and the number of findings emitted.
 ///
 /// `findings_root` is the same directory the fuzz path's `FindingEmitter` uses;
-/// findings land at `findings_root/results/findings/<id>/finding.json`.
-pub fn emit_report_only(candidate: &Candidate, reason: String, findings_root: &Path) -> Outcome {
+/// findings land at `findings_root/results/findings/<id>/finding.json`. `scans`
+/// holds what the run has scanned so far.
+pub fn emit_report_only(
+    candidate: &Candidate,
+    reason: String,
+    findings_root: &Path,
+    scans: &StaticScans,
+) -> Outcome {
     let dialect = candidate.dialect.map(|d| d.as_str().to_owned());
-    let finding_ids = write_static_findings(candidate, findings_root).unwrap_or_default();
+    let finding_ids = write_static_findings(candidate, findings_root, scans).unwrap_or_default();
     Outcome::ReportOnly {
         reason,
         dialect,
@@ -40,31 +47,25 @@ pub fn emit_report_only(candidate: &Candidate, reason: String, findings_root: &P
 /// as a minimal corpus-format `finding.json` the report loader accepts. Returns
 /// the finding ids written, or `None` if the scan could not run (which degrades
 /// to a report-only entry with zero static findings — the reason still stands).
-fn write_static_findings(candidate: &Candidate, findings_root: &Path) -> Option<Vec<String>> {
+fn write_static_findings(
+    candidate: &Candidate,
+    findings_root: &Path,
+    scans: &StaticScans,
+) -> Option<Vec<String>> {
     let source = candidate.source_path.as_path();
     // Scan the source file's directory (the scanner walks a tree), then keep only
     // hits on this candidate's own file so a shared directory does not attribute
     // a neighbor's weakness to this target.
     let scan_root = source.parent().unwrap_or(Path::new("."));
-    let options = static_analysis::StaticScanOptions {
-        root: scan_root.to_path_buf(),
-        out_dir: findings_root.join("report-only-scan"),
-        suppressions_path: None,
-        baseline_path: None,
-        policy_path: None,
-        enabled_rules: BTreeSet::new(),
-        disabled_rules: BTreeSet::new(),
-        emit_sarif: false,
-    };
-    let report = static_analysis::scan(&options).ok()?;
+    let findings = scans.findings_under(scan_root)?;
 
     let source_canon = std::fs::canonicalize(source).ok();
     let findings_dir = corpus::layout::findings_dir(findings_root);
     let mut written: Vec<String> = Vec::new();
-    for f in report
-        .findings
+    for f in findings
         .iter()
-        .filter(|f| same_file(&f.location.path, source, source_canon.as_deref()))
+        .filter(|(path, _)| same_file(path, source, source_canon.as_deref()))
+        .flat_map(|(_, in_file)| in_file)
     {
         // The id is derived from WHAT was found, not from which target was being
         // harnessed when it was found. A file's static findings belong to the
@@ -491,6 +492,52 @@ mod tests {
         );
     }
 
+    /// The targets of a directory share one scan of it, each takes the findings
+    /// of its own file from it, and a target that comes later sees the files as
+    /// the first one did.
+    #[test]
+    fn targets_of_one_directory_share_its_scan() {
+        let weak = "#include <string.h>\nint f(char *d, char *s){ strcpy(d, s); return 0; }\n";
+        let src = temp_dir("shared");
+        for file in ["one.c", "two.c"] {
+            std::fs::write(src.join(file), weak).unwrap();
+        }
+        let work = temp_dir("shared-work");
+        let scans = StaticScans::default();
+        let ids_for = |file: &str| {
+            let candidate = legacy_candidate(&src.join(file), "f");
+            match emit_report_only(&candidate, "legacy".to_owned(), &work, &scans) {
+                Outcome::ReportOnly { finding_ids, .. } => finding_ids,
+                other => panic!("expected ReportOnly, got {other:?}"),
+            }
+        };
+        let id = |file: &str, line| {
+            format!(
+                "F-RO-BHF-401-{:08X}",
+                static_finding_fingerprint(file, line)
+            )
+        };
+        assert_eq!(ids_for("one.c"), [id("one.c", 2)]);
+        std::fs::write(src.join("two.c"), format!("{weak}{weak}")).unwrap();
+        assert_eq!(ids_for("two.c"), [id("two.c", 2)]);
+    }
+
+    fn legacy_candidate(source: &Path, name: &str) -> Candidate {
+        Candidate {
+            harness_id: "H-C0001".to_owned(),
+            lang: Lang::C,
+            source_path: source.to_path_buf(),
+            line: 1,
+            name: name.to_owned(),
+            score: 50,
+            is_static: false,
+            foreign_guard: None,
+            input_reachability: None,
+            input_reachability_basis: None,
+            dialect: Some(lang_profile::Dialect::CKAndR),
+        }
+    }
+
     #[test]
     fn report_only_emits_cwe_tagged_static_finding() {
         let src_dir = temp_dir("src");
@@ -502,25 +549,14 @@ mod tests {
         )
         .unwrap();
 
-        let candidate = Candidate {
-            harness_id: "H-C0001".to_owned(),
-            lang: Lang::C,
-            source_path: src.clone(),
-            line: 1,
-            name: "copy".to_owned(),
-            score: 50,
-            is_static: false,
-            foreign_guard: None,
-            input_reachability: None,
-            input_reachability_basis: None,
-            dialect: Some(lang_profile::Dialect::CKAndR),
-        };
+        let candidate = legacy_candidate(&src, "copy");
 
         let work = temp_dir("work");
         let outcome = emit_report_only(
             &candidate,
             "K&R C: legacy dialect — discovered and statically analyzed, not fuzzed".to_owned(),
             &work,
+            &StaticScans::default(),
         );
 
         let count = match &outcome {

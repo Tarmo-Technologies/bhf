@@ -1511,6 +1511,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/event_list.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/external_tools.rs",
       "license": "Apache-2.0"
     },
@@ -1607,6 +1611,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/permits.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/php.rs",
       "license": "Apache-2.0"
     },
@@ -1640,6 +1648,18 @@
     },
     {
       "path": "crates/cli/src/auto/repair.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replay_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replay_record.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replays.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1700,6 +1720,14 @@
     },
     {
       "path": "crates/cli/src/auto/sink_oracle.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/source_names.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/static_scans.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2847,6 +2875,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_replay_stage.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_resume_build_context.rs",
       "license": "Apache-2.0"
     },
@@ -2932,6 +2964,10 @@
     },
     {
       "path": "crates/cli/tests/auto_spaced_paths.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_static_only_targets.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4884,6 +4920,10 @@
     },
     {
       "path": "crates/replay_min/Cargo.toml",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/capture.rs",
       "license": "Apache-2.0"
     },
     {

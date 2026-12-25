@@ -65,7 +65,12 @@ fn pre_cpp98_report_only_emits_cwe_finding() {
         .expect("pre-C++98 function discovered");
 
     let work = tmp("pre98-work");
-    let outcome = emit_report_only(cpp, "pre-C++98 (test)".to_owned(), &work);
+    let outcome = emit_report_only(
+        cpp,
+        "pre-C++98 (test)".to_owned(),
+        &work,
+        &Default::default(),
+    );
     let count = match &outcome {
         cli::auto::attempt::Outcome::ReportOnly {
             static_findings, ..

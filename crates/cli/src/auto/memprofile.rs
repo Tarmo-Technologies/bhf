@@ -18,10 +18,12 @@
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use crate::auto::replays::{Replayed, Target};
 
 /// Cap the corpus inputs profiled per harness so a huge queue can't stall the run.
 const MAX_INPUTS: usize = 512;
@@ -39,58 +41,39 @@ const REPLAY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE_BUDGET: Duration = Duration::from_secs(30);
 
 struct Sample {
-    input: std::path::PathBuf,
+    input: PathBuf,
     input_len: u64,
     peak_kb: u64,
+    /// bhf's own peak when the replay had ended. The count of a child process
+    /// starts at its parent's, so a peak up to this one is not the input's.
+    own_peak_kb: u64,
 }
 
-/// Profile every C/C++ harness's corpus, writing a BHF-558 finding for the worst
-/// disproportionate-memory input per harness. Returns the number of findings written.
-pub fn run_mem_profile(work_dir: &Path) -> usize {
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return 0;
-    };
-    let mut written = 0usize;
-    let mut index = 0usize;
-    for entry in harnesses.flatten() {
-        let hdir = entry.path();
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        written += profile_one(work_dir, &hdir, &harness_id, &mut index);
-    }
-    written
+/// The input of a target's corpus that took far more memory than the others.
+pub(crate) struct Excess {
+    worst: Sample,
+    baseline_kb: u64,
 }
 
-fn profile_one(work_dir: &Path, hdir: &Path, harness_id: &str, index: &mut usize) -> usize {
+/// Profile a target's corpus for the input that takes the most memory out of
+/// proportion to its size.
+pub(crate) fn profile(target: &Target) -> Option<Excess> {
     // The ASan `main` built during fuzzing is the replay binary; the bhf C/Ada
     // driver replays a single input passed as argv[1].
-    let bin = crate::auto::layout::harness_exe(hdir, "main");
+    let bin = crate::auto::layout::harness_exe(&target.dir, "main");
     if !bin.is_file() {
-        return 0;
+        return None;
     }
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let Ok(inputs) = std::fs::read_dir(&queue) else {
-        return 0;
-    };
 
     let deadline = Instant::now() + PROFILE_BUDGET;
     let mut samples: Vec<Sample> = Vec::new();
-    for entry in inputs.flatten() {
+    for input in target.inputs() {
         if samples.len() >= MAX_INPUTS || Instant::now() >= deadline {
             break;
         }
-        let input = entry.path();
         let Ok(meta) = input.metadata() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
         let Some(peak_kb) = run_and_peak_rss_kb(&bin, &input) else {
             // A timeout or spawn/reap failure makes this best-effort profile
             // incomplete. Do not multiply the delay across the remaining corpus.
@@ -100,36 +83,50 @@ fn profile_one(work_dir: &Path, hdir: &Path, harness_id: &str, index: &mut usize
             input,
             input_len: meta.len(),
             peak_kb,
+            own_peak_kb: own_peak_rss_kb(),
         });
     }
 
     // Need a baseline (the harness's fixed overhead) to attribute excess to an input.
     if samples.len() < 2 {
-        return 0;
+        return None;
     }
-    let baseline_kb = samples.iter().map(|s| s.peak_kb).min().unwrap_or(0);
+    let baseline_kb = samples.iter().map(|s| s.peak_kb).min()?;
 
     // The worst amplifying input, if any, is this harness's one finding.
     let worst = samples
-        .iter()
+        .into_iter()
         .filter(|s| is_disproportionate(s, baseline_kb))
-        .max_by_key(|s| s.peak_kb.saturating_sub(baseline_kb));
-    let Some(worst) = worst else {
-        return 0;
-    };
+        .max_by_key(|s| s.peak_kb)?;
+    Some(Excess { worst, baseline_kb })
+}
 
-    let id = format!("F-MEM-{:04}", *index);
-    *index += 1;
-    if write_mem_finding(work_dir, &id, harness_id, worst, baseline_kb) {
-        1
-    } else {
-        0
+/// Write a BHF-558 finding for each target with an input that took memory out of
+/// proportion. Returns the number of findings written.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
+    let mut numbers = replayed.numbers(work_dir, "F-MEM-");
+    let mut written = 0;
+    for (target, seen) in replayed.targets() {
+        let Some(excess) = &seen.memory else {
+            continue;
+        };
+        written += usize::from(write_mem_finding(
+            work_dir,
+            &numbers.next_id(),
+            &target.harness_id,
+            &excess.worst,
+            excess.baseline_kb,
+        ));
     }
+    written
 }
 
 /// Whether a sample's peak memory is both far above baseline and amplified relative
 /// to the input size.
 fn is_disproportionate(sample: &Sample, baseline_kb: u64) -> bool {
+    if sample.peak_kb <= sample.own_peak_kb {
+        return false;
+    }
     let excess_kb = sample.peak_kb.saturating_sub(baseline_kb);
     if excess_kb / 1024 < MIN_EXCESS_MB {
         return false;
@@ -150,50 +147,36 @@ fn run_and_peak_rss_kb(bin: &Path, input: &Path) -> Option<u64> {
 fn run_and_peak_rss_kb_with_timeout(bin: &Path, input: &Path, timeout: Duration) -> Option<u64> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    use std::time::Instant;
 
     let mut command = Command::new(bin);
-    command
+    crate::command_output::run_target_beside_binary(&mut command, bin);
+    let child = command
         .arg(input)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // A sanitizer symbolizer or another descendant must not outlive a timed-out
         // replay, so isolate the entire invocation in its own process group.
-        .process_group(0);
-    let child = command.spawn().ok()?;
-    let pid = child.id() as libc::pid_t;
-    // Reap via wait4 to read rusage; std's Child does not reap on drop, so there is no
-    // double-reap. Keep the Child alive until after wait4 so its pid can't be reused.
-    let mut status: libc::c_int = 0;
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let deadline = Instant::now() + timeout;
-    loop {
-        let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
-        if reaped == pid {
-            drop(child);
-            return Some(usage.ru_maxrss.max(0) as u64);
-        }
-        if reaped < 0 {
-            drop(child);
-            return None;
-        }
-        if Instant::now() >= deadline {
-            // A negative pid addresses the process group created above.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::wait4(pid, &mut status, 0, &mut usage);
-            }
-            drop(child);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let usage = replay_min::process::wait_for_usage(child, timeout).ok()??;
+    Some(usage.ru_maxrss.max(0) as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn run_and_peak_rss_kb(_bin: &Path, _input: &Path) -> Option<u64> {
     None
+}
+
+/// This process's own peak resident set in KiB; 0 where `/proc` does not say.
+fn own_peak_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next())
+        .and_then(|kb| kb.parse().ok())
+        .unwrap_or(0)
 }
 
 fn write_mem_finding(
@@ -265,9 +248,10 @@ mod tests {
 
     fn sample(len: u64, peak_kb: u64) -> Sample {
         Sample {
-            input: std::path::PathBuf::from("x"),
+            input: PathBuf::from("x"),
             input_len: len,
             peak_kb,
+            own_peak_kb: 0,
         }
     }
 
@@ -329,6 +313,61 @@ mod tests {
         );
     }
 
+    /// bhf takes 300 MB more memory while the first input runs, so the count of
+    /// the second one starts 300 MB higher.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_bhf_itself_takes_is_not_an_inputs_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(temp.path(), "H-C0001");
+        let queue = temp.path().join("corpus/H-C0001/queue");
+        std::fs::create_dir_all(&target.dir).unwrap();
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("1"), b"first").unwrap();
+        std::fs::write(queue.join("2"), b"second").unwrap();
+        let (running, grown) = (temp.path().join("running"), temp.path().join("grown"));
+        let main = target.dir.join("main");
+        let script = format!(
+            "#!/bin/sh\n\
+             touch '{}'\n\
+             for i in $(seq 200); do [ -e '{}' ] && break; sleep 0.1; done\n",
+            running.display(),
+            grown.display()
+        );
+        std::fs::write(&main, script).unwrap();
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let excess = std::thread::scope(|scope| {
+            let profile = scope.spawn(|| profile(&target));
+            while !running.exists() && !profile.is_finished() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let taken = std::hint::black_box(vec![1u8; 300 << 20]);
+            std::fs::write(&grown, "").unwrap();
+            let excess = profile.join().unwrap();
+            drop(taken);
+            excess
+        });
+        assert!(
+            excess.is_none(),
+            "bhf's own memory was taken for an input's"
+        );
+    }
+
+    /// A replay is measured as soon as the harness exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_profiled_replay_blocks_until_the_harness_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.sh");
+        std::fs::write(&input, "sleep 0.4\n").unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let peak = run_and_peak_rss_kb(Path::new("/bin/sh"), &input);
+            assert!(peak.is_some_and(|kb| kb > 0), "{peak:?}");
+        });
+        assert!(waits <= 8, "a 400 ms replay took {waits} waits to measure");
+    }
+
     /// The memory finding's testcase is the queue entry it profiled, and its
     /// lineage is that entry's, from the record beside the queue.
     #[test]
@@ -348,8 +387,7 @@ mod tests {
         );
         let worst = Sample {
             input,
-            input_len: 5,
-            peak_kb: 400 * 1024,
+            ..sample(5, 400 * 1024)
         };
         assert!(write_mem_finding(
             work,

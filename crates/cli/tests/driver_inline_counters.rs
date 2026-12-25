@@ -9,6 +9,8 @@
 
 #![cfg(any(unix, windows))]
 
+mod support;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,7 +29,7 @@ fn have(tool: &str) -> bool {
     if !found {
         eprintln!("skipping: {tool} unavailable");
     }
-    found
+    support::require_tool(found, tool)
 }
 
 /// The driver under test. `BHF_TEST_DRIVER` names another one, such as the last

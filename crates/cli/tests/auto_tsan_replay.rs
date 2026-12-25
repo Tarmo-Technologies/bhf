@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// End-to-end ThreadSanitizer corpus-replay: `run_tsan_replay` builds a harness's
-// `make tsan` variant, replays its corpus through it, and writes a BHF-556 data-race
+// End-to-end ThreadSanitizer corpus-replay: the replays of a run build a harness's
+// `make tsan` variant, replay its corpus through it, and write a BHF-556 data-race
 // finding whose faulting frame lands in a TARGET source (not the bhf driver /
 // system libs). Uses a real racy fixture — two unsynchronized writes to a shared
 // global across a spawned thread, ordered in time so TSan reports them on every
@@ -13,8 +13,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use cli::auto::replays::{Lanes, Replays};
+use cli::auto::run_status::RunStatus;
 use cli::auto::sanitizer_replay::ReplayBounds;
-use cli::auto::tsan::run_tsan_replay;
+use cli::auto::tsan::{self, TsanReplay};
 
 #[path = "../src/test_support.rs"]
 mod test_support;
@@ -50,6 +52,22 @@ const RACE_C: &str = "#include <pthread.h>\n\
          g_shared = 2;\n\
          pthread_join(t, 0);\n\
      }\n";
+
+fn run_tsan_replay(work: &Path) -> TsanReplay {
+    let replays = Replays {
+        work_dir: work,
+        source_root: None,
+        lanes: Lanes {
+            tsan: true,
+            ..Lanes::default()
+        },
+        bounds: &ReplayBounds::new(None, Duration::MAX, None),
+        status: &RunStatus::new(1, 1),
+        start_until: None,
+        target_memory: 0,
+    };
+    tsan::write_findings(work, &replays.run(&[]))
+}
 
 fn clang_has_tsan() -> bool {
     let Ok(probe_dir) = TestDir::try_new("tsan-probe") else {
@@ -214,6 +232,8 @@ fn tsan_replay_writes_bhf556_for_target_source_data_race() {
     let race_c = target_dir.join("race.c");
     std::fs::write(&race_c, RACE_C).unwrap();
 
+    // Only a harness that was built is replayed.
+    std::fs::write(hdir.join("main"), "").unwrap();
     // The harness "driver" (analog of bhf's generated main.c) just invokes the
     // target; the bhf driver passes the replayed input as argv[1], which this
     // fixture ignores — the race is unconditional.
@@ -229,7 +249,7 @@ fn tsan_replay_writes_bhf556_for_target_source_data_race() {
     )
     .unwrap();
 
-    // A minimal Makefile exposing the `tsan` target `run_tsan_replay` invokes.
+    // A minimal Makefile exposing the `tsan` target the replay invokes.
     std::fs::write(
         hdir.join("Makefile"),
         format!(
@@ -244,7 +264,7 @@ fn tsan_replay_writes_bhf556_for_target_source_data_race() {
     // Any corpus input drives the (unconditional) race.
     std::fs::write(queue.join("seed"), b"anything").unwrap();
 
-    let replay = run_tsan_replay(&work, &ReplayBounds::new(None, Duration::MAX, None));
+    let replay = run_tsan_replay(&work);
     let written = replay.findings;
     if written == 0 {
         let binary = hdir.join("main_tsan");
@@ -374,6 +394,7 @@ fn a_race_tsan_misses_on_the_first_run_is_found_by_the_rerun() {
     }
     let race_c = target_dir.join("race.c");
     std::fs::write(&race_c, RACE_C).unwrap();
+    std::fs::write(hdir.join("main"), "").unwrap();
     let marker = tmp.join("ran-once");
     std::fs::write(
         hdir.join("main.c"),
@@ -407,7 +428,7 @@ fn a_race_tsan_misses_on_the_first_run_is_found_by_the_rerun() {
     .unwrap();
     std::fs::write(queue.join("seed"), b"anything").unwrap();
 
-    let replay = run_tsan_replay(&work, &ReplayBounds::new(None, Duration::MAX, None));
+    let replay = run_tsan_replay(&work);
     if replay.unmeasured > 0 {
         eprintln!("skip: ThreadSanitizer never completed a replay run: {replay:?}");
         let _ = std::fs::remove_dir_all(&tmp);

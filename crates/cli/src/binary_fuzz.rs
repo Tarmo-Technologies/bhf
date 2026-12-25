@@ -6,6 +6,7 @@ use crate::runner::SandboxModeArg;
 use crate::runtime_oracles::RuntimeOracles;
 use anyhow::{anyhow, Context};
 use clap::ValueEnum;
+use replay_min::capture::{output_within, Keep};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -2044,6 +2045,10 @@ fn close_fd(fd: i32) {
 #[cfg(not(unix))]
 fn close_fd(_fd: i32) {}
 
+/// How much of what an execution writes to stderr is kept: its beginning and
+/// its end, where a sanitizer's report is.
+const MAX_REPORT_BYTES: usize = 1024 * 1024;
+
 fn run_binary_once(
     inv: &TargetInvocation,
     mode: BinaryInputMode,
@@ -2118,27 +2123,12 @@ fn run_binary_once(
     let writer = (mode == BinaryInputMode::Stdin)
         .then(|| replay_min::process::feed_stdin(&mut child, input.to_vec()))
         .flatten();
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait()? {
-            Some(_) => break,
-            None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
+    let output = output_within(child, timeout, Keep::Ends(MAX_REPORT_BYTES), false)?;
     // A target that exits before reading all of its input closes the pipe;
     // its exit status, not the write, is the result.
     if let Some(writer) = writer {
         let _ = replay_min::process::join_bounded(writer, replay_min::process::DRAIN_GRACE);
     }
-    let output = child.wait_with_output()?;
     let input_path = input_file
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned());
@@ -2150,7 +2140,8 @@ fn run_binary_once(
     }
     let exit_code = output.status.code();
     let signal = termination_signal(&output.status);
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr.bytes).into_owned();
+    let timed_out = output.timed_out;
     let signature = crash_signature(timed_out, signal, exit_code, &stderr, input_path.as_deref());
     let oracle_events = match oracle {
         Some((_, log)) => {
@@ -3123,6 +3114,64 @@ mod tests {
             "signature distinguishes the signal, got {}",
             run.signature
         );
+    }
+
+    /// An execution of a black-box target ends when the target exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binary_run_blocks_until_the_target_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let invocation = TargetInvocation {
+            binary: PathBuf::from("/bin/sh"),
+            runner: None,
+            runner_args: Vec::new(),
+            target_args: Vec::new(),
+        };
+        let waits = crate::test_support::waits_during(|| {
+            let run = run_binary_once(
+                &invocation,
+                BinaryInputMode::File,
+                b"echo said >&2; sleep 0.4; exit 3\n",
+                &BTreeMap::new(),
+                Duration::from_secs(20),
+                dir.path(),
+                None,
+            )
+            .expect("run the target");
+            assert_eq!((run.exit_code, run.stderr.as_str()), (Some(3), "said\n"));
+        });
+        assert!(waits <= 8, "a 400 ms run took {waits} waits");
+    }
+
+    /// A report that does not fit in a pipe is read while the target runs, and
+    /// a process the target leaves behind does not hold up the next execution.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_run_reads_a_long_report_and_does_not_wait_for_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let invocation = TargetInvocation {
+            binary: PathBuf::from("/bin/sh"),
+            runner: None,
+            runner_args: Vec::new(),
+            target_args: Vec::new(),
+        };
+        let started = Instant::now();
+        let run = run_binary_once(
+            &invocation,
+            BinaryInputMode::File,
+            b"sleep 20 & echo $! >&2; head -c 200000 /dev/zero | tr '\\0' x >&2; exit 3\n",
+            &BTreeMap::new(),
+            Duration::from_secs(8),
+            dir.path(),
+            None,
+        )
+        .expect("run the target");
+        let took = started.elapsed();
+        let (helper, report) = run.stderr.split_once('\n').unwrap();
+        let _ = Command::new("kill").arg(helper).status();
+        assert_eq!((run.exit_code, run.timeout), (Some(3), false));
+        assert_eq!(report.len(), 200_000);
+        assert!(took < Duration::from_secs(6), "{took:?}");
     }
 
     /// A stdin target that never reads an input larger than the pipe buffer

@@ -307,6 +307,42 @@ fn comparator_bundle_bytes_scrub_resolved_secrets_before_sending() {
     );
 }
 
+/// Each case is observed as soon as its process exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn spawn_capture_blocks_until_the_child_exits() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "cat; sleep 0.4"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let waits = crate::test_support::waits_during(|| {
+        let outcome = spawn_capture(cmd, b"case", Duration::from_secs(20)).expect("child spawns");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.stdout, b"case");
+    });
+    assert!(waits <= 8, "a 400 ms child took {waits} waits");
+}
+
+/// A process that a case leaves behind with its pipes does not hold up the next.
+#[cfg(unix)]
+#[test]
+fn spawn_capture_does_not_wait_for_helpers() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 20 & echo $!; exit 3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let started = std::time::Instant::now();
+    let outcome = spawn_capture(cmd, b"case", Duration::from_secs(60)).expect("child spawns");
+    let took = started.elapsed();
+    let helper = String::from_utf8(outcome.stdout).unwrap();
+    let ended = Command::new("kill").arg(helper.trim()).status().unwrap();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(ended.success(), "the helper was left alone");
+    assert_eq!(outcome.exit_code, Some(3));
+}
+
 /// Finding #1 (stdio deadlock): a child that streams far more than a pipe buffer
 /// to stdout while ignoring a large stdin must NOT deadlock — the concurrent
 /// drain/feed completes in milliseconds and captures the full output. The pre-fix
@@ -327,7 +363,7 @@ fn spawn_capture_drains_large_output_without_deadlock() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         // A generous spawn timeout: if the deadlock regressed, spawn_capture would
         // only return after this elapses — but the recv_timeout below fires first.
         let outcome = spawn_capture(cmd, &big_stdin, Duration::from_secs(30));

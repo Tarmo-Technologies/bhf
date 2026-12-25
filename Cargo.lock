@@ -487,8 +487,8 @@ name = "compiler_adapter"
 version = "0.6.1"
 dependencies = [
  "ada_parser",
- "libc",
  "regex",
+ "replay_min",
  "serde",
  "tempfile",
  "thiserror",

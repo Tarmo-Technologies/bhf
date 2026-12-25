@@ -1002,6 +1002,32 @@ pub struct AttemptTrace {
 }
 
 impl Outcome {
+    /// What the runtrace shim recorded while the target ran, empty for a
+    /// target that did not.
+    pub fn runtrace_events(&self) -> &[crate::auto::runtrace::RuntraceEvent] {
+        match self {
+            Outcome::BuiltAndFuzzed {
+                runtrace_events, ..
+            }
+            | Outcome::BuiltNotEntered {
+                runtrace_events, ..
+            }
+            | Outcome::UnrecoverableRuntime {
+                runtrace_events, ..
+            } => runtrace_events,
+            Outcome::Built { .. }
+            | Outcome::FailedBuild { .. }
+            | Outcome::UnrecoverableLink { .. }
+            | Outcome::SanitizerRuntimeUnavailable { .. }
+            | Outcome::UnsupportedParams { .. }
+            | Outcome::UnsafeBuildPath { .. }
+            | Outcome::UnsupportedSetup { .. }
+            | Outcome::MissingToolchain { .. }
+            | Outcome::ConsentRequired { .. }
+            | Outcome::ReportOnly { .. } => &[],
+        }
+    }
+
     pub fn attempt_trace(&self) -> AttemptTrace {
         let repair_details = |repairs: &[Repair], retries: usize| {
             (retries > 0 || !repairs.is_empty(), repairs.len())
@@ -1661,11 +1687,17 @@ pub fn attempt(
 fn report_only_attempt(
     candidate: &Candidate,
     work_dir: &Path,
+    decl_index: &DeclarationIndex,
     reason: String,
 ) -> Result<AttemptResult> {
     let harness_dir = crate::auto::layout::harness_dir(work_dir, &candidate.harness_id);
     std::fs::create_dir_all(&harness_dir)?;
-    let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+    let outcome = crate::auto::report_only::emit_report_only(
+        candidate,
+        reason,
+        work_dir,
+        &decl_index.static_scans,
+    );
     Ok(AttemptResult {
         candidate: candidate.clone(),
         outcome,
@@ -1734,7 +1766,12 @@ fn attempt_unclassified(
                     dialect.label()
                 )
             };
-            let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: candidate.clone(),
                 outcome,
@@ -1901,8 +1938,12 @@ fn attempt_unclassified(
                     missing.join(", ")
                 );
                 let harness_dir = result.harness_dir.clone();
-                let outcome =
-                    crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    &result.candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: result.candidate,
                     outcome,
@@ -1967,8 +2008,12 @@ fn attempt_unclassified(
                 evidence
             );
             let harness_dir = result.harness_dir.clone();
-            let outcome =
-                crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                &result.candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: result.candidate,
                 outcome,
@@ -3315,8 +3360,12 @@ fn run_attempt(
                      statically analyzed, not fuzzed",
                     candidate.name
                 );
-                let outcome =
-                    crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: candidate.clone(),
                     outcome,
@@ -3420,7 +3469,7 @@ fn run_attempt(
             == Some(harness_gen::compiler_family::CompilerFamily::Gcc)
         {
             let reason = crate::auto::preflight::windows_gcc_refusal(env_var, compiler);
-            return report_only_attempt(candidate, work_dir, reason);
+            return report_only_attempt(candidate, work_dir, decl_index, reason);
         }
     }
     let cross_runner = match &strategy {
@@ -3532,8 +3581,12 @@ fn run_attempt(
             Ok(()) => {}
             Err(reason) => {
                 if generation_error_is_report_only(&reason) {
-                    let outcome =
-                        crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                    let outcome = crate::auto::report_only::emit_report_only(
+                        candidate,
+                        reason,
+                        work_dir,
+                        &decl_index.static_scans,
+                    );
                     return Ok(AttemptResult {
                         candidate: candidate.clone(),
                         outcome,
@@ -3912,7 +3965,8 @@ fn run_attempt(
                     bhfeprintln!("bhf auto: note: {note}");
                 }
                 let mut pass_runs: Vec<PassRun> = Vec::new();
-                let mut events: Vec<crate::auto::runtrace::RuntraceEvent> = Vec::new();
+                let mut events = crate::auto::event_list::EventList::default();
+                let program = crate::auto::layout::harness_exe(&harness_dir, "main");
                 let mut env_injected: Vec<(String, String)> = Vec::new();
                 let mut consecutive_crashes = 0_usize;
                 let mut last_fuzz_error = None;
@@ -3962,7 +4016,7 @@ fn run_attempt(
                                 reason: format!(
                                     "exceeded absolute per-target cap of {absolute_cap:?}"
                                 ),
-                                runtrace_events: events.clone(),
+                                runtrace_events: events.listed(&program),
                             },
                             harness_dir,
                         });
@@ -4053,7 +4107,7 @@ fn run_attempt(
                         options.sanitizers.runtime_set(),
                         Some(&tick),
                     );
-                    let (summary, mut ev) = match result {
+                    let (summary, ev) = match result {
                         Ok(p) => {
                             consecutive_crashes = 0;
                             p
@@ -4094,7 +4148,7 @@ fn run_attempt(
                                         reason: format!(
                                             "{consecutive_crashes} consecutive fuzz passes failed"
                                         ),
-                                        runtrace_events: events.clone(),
+                                        runtrace_events: events.listed(&program),
                                     },
                                     harness_dir,
                                 });
@@ -4170,13 +4224,14 @@ fn run_attempt(
                             bhfeprintln!("bhf auto: warning: stamp {fid} runtime_mode: {error}");
                         }
                     }
-                    events.append(&mut ev);
-                    crate::auto::runtrace::dedupe_in_place(&mut events);
+                    events.add(ev);
                     // After pass 1, collect env-var injections for
                     // subsequent passes. Skip when --no-stubs disabled
                     // prosthetics altogether.
                     if pass_idx == 0 && !options.no_stubs {
-                        env_injected = env_injections_from_events(&events);
+                        env_injected = env_injections_from_events(
+                            &events.cut_to(crate::auto::event_list::FAKED_VARIABLES, &program),
+                        );
                         for (k, v) in &env_injected {
                             manifest.repairs.push(Repair::EnvVarInjection {
                                 name: k.clone(),
@@ -4461,7 +4516,7 @@ fn run_attempt(
                                 repairs: manifest.repairs.clone(),
                                 consecutive_crashes,
                                 reason,
-                                runtrace_events: events.clone(),
+                                runtrace_events: events.listed(&program),
                             },
                             harness_dir,
                         });
@@ -4570,7 +4625,7 @@ fn run_attempt(
                             per_pass_budget_secs: per_pass_budget.as_secs(),
                             total_wall_budget_secs: total_wall_budget.as_secs(),
                             executions_per_sec,
-                            runtrace_events: events,
+                            runtrace_events: events.listed(&program),
                             entry_miss,
                             reason,
                         },
@@ -4643,7 +4698,7 @@ fn run_attempt(
                         per_pass_budget_secs: per_pass_budget.as_secs(),
                         total_wall_budget_secs: total_wall_budget.as_secs(),
                         executions_per_sec,
-                        runtrace_events: events,
+                        runtrace_events: events.listed(&program),
                     },
                     harness_dir,
                 });
