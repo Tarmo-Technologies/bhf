@@ -1731,6 +1731,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/sink_subjects.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/storage.rs",
       "license": "Apache-2.0"
     },

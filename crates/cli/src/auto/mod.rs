@@ -83,6 +83,7 @@ pub mod script_load_roots;
 pub(crate) mod seed_manifest;
 pub mod shim_path;
 pub mod sink_oracle;
+mod sink_subjects;
 pub mod storage;
 pub mod triage;
 pub mod tsan;

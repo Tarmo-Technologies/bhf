@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::auto::sink_subjects::{Candidate, SinkSubjects};
+
 #[derive(Debug, Clone, PartialEq, Eq, std::hash::Hash, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuntraceEvent {
@@ -447,6 +449,10 @@ pub enum SinkClass {
     SqlQuery,
 }
 
+impl SinkClass {
+    const COUNT: usize = Self::SqlQuery as usize + 1;
+}
+
 /// A dangerous sink confirmed fuzz-controlled across a run (#422), ready for
 /// oracle emission. `input` is a representative testcase that drove the tainted
 /// sink, attached to the finding. `subject` is the tainted value that reached
@@ -458,14 +464,6 @@ pub struct ConfirmedSink {
     pub subject: String,
     pub taint_offset: u32,
     pub input: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-struct SinkStat {
-    api: String,
-    taint_offset: Option<u32>,
-    untainted_seen: bool,
-    representative_input: Vec<u8>,
 }
 
 /// Project a runtrace event onto a single-execution sink observation
@@ -545,8 +543,12 @@ fn sink_observation(event: &RuntraceEvent) -> Option<(SinkClass, &str, &str, Opt
 /// without disturbing the live tracker it keeps folding into.
 #[derive(Debug, Clone)]
 pub struct SinkTaintTracker {
-    entries: BTreeMap<(SinkClass, String), SinkStat>,
+    classes: BTreeMap<SinkClass, SinkSubjects>,
+    /// The shell commands with shell syntax that ran untainted, and their API.
+    constant_commands: BTreeMap<String, String>,
     dropped_entries: usize,
+    /// For how many subjects a class has room, so that one that gets another
+    /// subject from every input does not take it from the others.
     entry_limit: usize,
     subject_bytes: usize,
     representative_input_bytes: usize,
@@ -573,7 +575,7 @@ fn sink_tracker_limits() -> (usize, usize, usize) {
         .saturating_add(representative_input_bytes)
         .saturating_add(512)
         .max(1);
-    let derived_entries = (budget / estimated_entry_bytes).clamp(1024, 65_536);
+    let derived_entries = (budget / estimated_entry_bytes).clamp(1024, 65_536) / SinkClass::COUNT;
     let entry_limit =
         crate::resource_limits::env_usize("BHF_MAX_SINK_SUBJECTS").unwrap_or(derived_entries);
     (entry_limit, subject_bytes, representative_input_bytes)
@@ -583,7 +585,8 @@ impl Default for SinkTaintTracker {
     fn default() -> Self {
         let (entry_limit, subject_bytes, representative_input_bytes) = sink_tracker_limits();
         Self {
-            entries: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            constant_commands: BTreeMap::new(),
             dropped_entries: 0,
             entry_limit,
             subject_bytes,
@@ -592,15 +595,20 @@ impl Default for SinkTaintTracker {
     }
 }
 
-fn bounded_sink_subject(subject: &str, max_bytes: usize) -> String {
-    if subject.len() <= max_bytes {
-        return subject.to_owned();
-    }
-    let mut end = max_bytes;
+fn bounded_sink_subject(subject: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(subject.len());
     while !subject.is_char_boundary(end) {
         end -= 1;
     }
-    subject[..end].to_owned()
+    &subject[..end]
+}
+
+/// Whether `command` is one a shell runs (`system`, `popen`) with syntax only a
+/// shell gives a meaning.
+fn is_shell_command_with_syntax(class: SinkClass, api: &str, command: &str) -> bool {
+    class == SinkClass::ProcessExec
+        && matches!(api, "system" | "popen")
+        && finding_rules::oracle_registry::has_shell_metacharacters(command)
 }
 
 impl SinkTaintTracker {
@@ -611,79 +619,64 @@ impl SinkTaintTracker {
             let Some((class, api, subject, taint)) = sink_observation(event) else {
                 continue;
             };
-            let key = (class, bounded_sink_subject(subject, self.subject_bytes));
-            if !self.entries.contains_key(&key) && self.entries.len() >= self.entry_limit {
-                self.dropped_entries = self.dropped_entries.saturating_add(1);
+            let subject = bounded_sink_subject(subject, self.subject_bytes);
+            let subjects = self.classes.entry(class).or_default();
+            let Some(taint_offset) = taint else {
+                if subjects.note_constant(subject)
+                    && self.constant_commands.len() < self.entry_limit
+                    && is_shell_command_with_syntax(class, api, subject)
+                {
+                    let command = subject.to_owned();
+                    self.constant_commands.insert(command, api.to_owned());
+                }
                 continue;
-            }
-            let stat = self.entries.entry(key).or_insert_with(|| SinkStat {
-                api: api.to_owned(),
-                taint_offset: None,
-                untainted_seen: false,
-                representative_input: Vec::new(),
-            });
-            match taint {
-                Some(offset) => {
-                    if stat.taint_offset.is_none() {
-                        stat.taint_offset = Some(offset);
-                        // A sink seen untainted is never confirmed: it needs
-                        // no input to show for it.
-                        if !stat.untainted_seen {
-                            stat.representative_input =
-                                input[..input.len().min(self.representative_input_bytes)].to_vec();
-                        }
-                        stat.api = api.to_owned();
-                    }
-                }
-                None => {
-                    stat.untainted_seen = true;
-                    stat.representative_input = Vec::new();
-                }
-            }
+            };
+            let input = &input[..input.len().min(self.representative_input_bytes)];
+            let candidate = || Candidate {
+                taint_offset,
+                input: input.to_vec(),
+            };
+            self.dropped_entries +=
+                subjects.note_tainted(api, subject, self.entry_limit, candidate);
         }
     }
 
     /// Sinks confirmed fuzz-controlled: tainted at least once, never seen
-    /// untainted. Deterministically ordered by `(class, subject)`.
+    /// untainted. In a fixed order: one of each class and API, then the next of
+    /// each, so that a caller that takes only some leaves none of them out.
     pub fn confirmed(&self) -> Vec<ConfirmedSink> {
-        self.entries
-            .iter()
-            .filter_map(|((class, subject), stat)| {
-                let taint_offset = stat.taint_offset?;
-                if stat.untainted_seen {
-                    return None;
-                }
-                Some(ConfirmedSink {
-                    class: *class,
-                    api: stat.api.clone(),
-                    subject: subject.clone(),
-                    taint_offset,
-                    input: stat.representative_input.clone(),
-                })
-            })
-            .collect()
+        self.clone().into_confirmed()
     }
 
-    /// Consume the tracker and move retained evidence into the result. Production
-    /// calls this once at campaign end so large representative inputs are not
-    /// duplicated at peak RSS merely to emit findings.
+    /// As [`confirmed`](Self::confirmed), moving the retained evidence into the
+    /// result. Production calls this once at campaign end so large
+    /// representative inputs are not duplicated at peak RSS merely to emit
+    /// findings.
     pub fn into_confirmed(self) -> Vec<ConfirmedSink> {
-        self.entries
+        let mut sinks: Vec<_> = self
+            .classes
             .into_iter()
-            .filter_map(|((class, subject), stat)| {
-                let taint_offset = stat.taint_offset?;
-                if stat.untainted_seen {
-                    return None;
-                }
-                Some(ConfirmedSink {
-                    class,
-                    api: stat.api,
-                    subject,
-                    taint_offset,
-                    input: stat.representative_input,
-                })
+            .flat_map(|(class, subjects)| {
+                let by_api = subjects.into_candidates().into_iter();
+                by_api.map(move |(api, candidates)| (class, api, candidates.into_iter()))
             })
-            .collect()
+            .collect();
+        let mut confirmed = Vec::new();
+        while !sinks.is_empty() {
+            sinks.retain_mut(|(class, api, candidates)| {
+                let next = candidates.next();
+                let more = next.is_some();
+                confirmed.extend(next.map(|(subject, candidate)| ConfirmedSink {
+                    class: *class,
+                    api: api.clone(),
+                    subject,
+                    taint_offset: candidate.taint_offset,
+                    input: candidate.input,
+                }));
+                more
+            });
+        }
+        confirmed
     }
 
     /// The shell commands (`system`/`popen`) the run executed that hold
@@ -692,22 +685,18 @@ impl SinkTaintTracker {
     /// which the command-injection heuristic (BHF-304) does not report. As
     /// `(api, command)`, ordered by command.
     pub fn constant_shell_commands(&self) -> Vec<(&str, &str)> {
-        self.entries
+        self.constant_commands
             .iter()
-            .filter(|((class, command), stat)| {
-                *class == SinkClass::ProcessExec
-                    && matches!(stat.api.as_str(), "system" | "popen")
-                    && stat.untainted_seen
-                    && finding_rules::oracle_registry::has_shell_metacharacters(command)
-            })
-            .map(|((_, command), stat)| (stat.api.as_str(), command.as_str()))
+            .map(|(command, api)| (api.as_str(), command.as_str()))
             .collect()
     }
 
+    /// How many tainted subjects had no room.
     pub fn dropped_entries(&self) -> usize {
         self.dropped_entries
     }
 
+    /// For how many tainted subjects each class of sinks has room.
     pub fn entry_limit(&self) -> usize {
         self.entry_limit
     }
@@ -718,12 +707,12 @@ impl SinkTaintTracker {
     /// echoed into one input, or any hit the #59 path withholds) is absent from
     /// the gate, so the adapter will never present it as taint-confirmed.
     pub fn collector_gate(&self) -> CollectorTaintGate {
+        let confirmed = self.classes.iter().flat_map(|(class, subjects)| {
+            let confirmed = subjects.confirmed();
+            confirmed.map(|subject| (*class, subject.clone()))
+        });
         CollectorTaintGate {
-            confirmed: self
-                .confirmed()
-                .into_iter()
-                .map(|c| (c.class, c.subject))
-                .collect(),
+            confirmed: confirmed.collect(),
             subject_bytes: self.subject_bytes,
         }
     }
@@ -771,7 +760,8 @@ impl CollectorTaintGate {
     fn confirmed_taint(&self, event: &RuntraceEvent) -> Option<u32> {
         let (class, _api, subject, taint) = sink_observation(event)?;
         let offset = taint?;
-        let key = (class, bounded_sink_subject(subject, self.subject_bytes));
+        let subject = bounded_sink_subject(subject, self.subject_bytes);
+        let key = (class, subject.to_owned());
         self.confirmed.contains(&key).then_some(offset)
     }
 }
@@ -1653,43 +1643,99 @@ mod tests {
 
     #[test]
     fn sink_tracker_bounds_distinct_subjects_and_representative_inputs() {
-        let mut tracker = SinkTaintTracker {
-            entries: BTreeMap::new(),
-            dropped_entries: 0,
+        let small = SinkTaintTracker {
             entry_limit: 4,
             subject_bytes: 16,
             representative_input_bytes: 8,
+            ..SinkTaintTracker::default()
         };
+        let mut tracker = small.clone();
         for index in 0..=tracker.entry_limit {
-            tracker.observe(
-                &[RuntraceEvent::FileMissing {
-                    syscall: "open".to_owned(),
-                    path: format!("/tmp/{index}"),
-                    taint_offset: Some(0),
-                }],
-                b"x",
-            );
+            tracker.observe(&[opened("open", format!("/tmp/{index}"), Some(0))], b"x");
         }
-
-        assert_eq!(tracker.entries.len(), tracker.entry_limit);
+        assert_eq!(tracker.confirmed().len(), tracker.entry_limit);
         assert_eq!(tracker.dropped_entries(), 1);
 
-        let mut representative = SinkTaintTracker {
-            entries: BTreeMap::new(),
-            dropped_entries: 0,
-            entry_limit: 4,
-            subject_bytes: 16,
-            representative_input_bytes: 8,
-        };
-        representative.observe(
-            &[RuntraceEvent::FileMissing {
-                syscall: "open".to_owned(),
-                path: "/tmp/large".to_owned(),
-                taint_offset: Some(0),
-            }],
-            &vec![b'x'; representative.representative_input_bytes + 1],
-        );
+        let mut representative = small;
+        let large = opened("open", "/tmp/a-large-subject".to_owned(), Some(0));
+        representative.observe(&[large], &[b'x'; 9]);
+        assert_eq!(representative.confirmed()[0].subject, "/tmp/a-large-sub");
         assert_eq!(representative.confirmed()[0].input.len(), 8);
+    }
+
+    fn opened(api: &str, path: String, taint_offset: Option<u32>) -> RuntraceEvent {
+        RuntraceEvent::FileMissing {
+            syscall: api.to_owned(),
+            path,
+            taint_offset,
+        }
+    }
+
+    /// A tracker for which `open` was given more subjects than there is room
+    /// for, and `system` and `fopen` one each after that.
+    fn tracker_after_a_noisy_open(taint_offset: Option<u32>) -> SinkTaintTracker {
+        let mut tracker = SinkTaintTracker::default();
+        for n in 0..=tracker.entry_limit() {
+            tracker.observe(&[opened("open", format!("/spool/{n}"), taint_offset)], b"x");
+        }
+        let late = [
+            RuntraceEvent::CommandExecuted {
+                api: "system".to_owned(),
+                command: "rm late".to_owned(),
+                taint_offset: Some(0),
+            },
+            opened("fopen", "/from/input".to_owned(), Some(0)),
+        ];
+        tracker.observe(&late, b"rm late /from/input");
+        tracker
+    }
+
+    fn sinks(confirmed: &[ConfirmedSink]) -> BTreeSet<(SinkClass, &str)> {
+        let sinks = confirmed.iter().map(|sink| (sink.class, sink.api.as_str()));
+        sinks.collect()
+    }
+
+    /// A target that opens another file for every input fills what the tracker
+    /// keeps, with names of its own as well as with names from the input. A
+    /// sink of another class, or another API, still has room.
+    #[test]
+    fn a_noisy_sink_leaves_room_for_the_others() {
+        let late = [
+            (SinkClass::OpenPath, "fopen"),
+            (SinkClass::ProcessExec, "system"),
+        ];
+        let constants = tracker_after_a_noisy_open(None).into_confirmed();
+        assert_eq!(sinks(&constants), BTreeSet::from(late));
+        let tainted = tracker_after_a_noisy_open(Some(0)).into_confirmed();
+        let open = (SinkClass::OpenPath, "open");
+        assert_eq!(sinks(&tainted), BTreeSet::from([open, late[0], late[1]]));
+    }
+
+    /// The engine emits a limited number of the confirmed sinks, and one
+    /// finding for each API.
+    #[test]
+    fn the_confirmed_sinks_start_with_one_of_each_api() {
+        let confirmed = tracker_after_a_noisy_open(Some(0)).into_confirmed();
+        assert_eq!(sinks(&confirmed[..3]).len(), 3);
+    }
+
+    /// A subject the target used without the input holding it is a constant,
+    /// however many came before it, and whenever the input repeats it.
+    #[test]
+    fn a_subject_seen_untainted_is_never_confirmed() {
+        let mut tracker = tracker_after_a_noisy_open(Some(0));
+        let constants = 2 * tracker.entry_limit();
+        for taint_offset in [None, Some(0)] {
+            for n in 0..constants {
+                let path = format!("/spool/{n}");
+                tracker.observe(&[opened("open", path, taint_offset)], b"x");
+            }
+        }
+        let late = [
+            (SinkClass::OpenPath, "fopen"),
+            (SinkClass::ProcessExec, "system"),
+        ];
+        assert_eq!(sinks(&tracker.into_confirmed()), BTreeSet::from(late));
     }
 
     #[test]
@@ -2281,16 +2327,7 @@ mod tests {
             tracker.confirmed().is_empty(),
             "a path also opened untainted must be suppressed (program constant)"
         );
-        // A sink that cannot be confirmed keeps no input, whichever of the
-        // two it was seen as first.
-        let held = |tracker: &SinkTaintTracker| -> usize {
-            tracker
-                .entries
-                .values()
-                .map(|stat| stat.representative_input.len())
-                .sum()
-        };
-        assert_eq!(held(&tracker), 0);
+        // Whichever of the two it was seen as first.
         let mut untainted_first = SinkTaintTracker::default();
         for taint_offset in [None, Some(7)] {
             untainted_first.observe(
@@ -2303,7 +2340,6 @@ mod tests {
             );
         }
         assert!(untainted_first.confirmed().is_empty());
-        assert_eq!(held(&untainted_first), 0);
     }
 
     #[test]

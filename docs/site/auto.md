@@ -328,7 +328,7 @@ Each memory-aware default can be raised when a target needs more:
 | `BHF_MAX_SOURCE_FILE_BYTES`, `BHF_MAX_FILE_BYTES` | Largest source file admitted by discovery and by static analysis |
 | `BHF_MAX_SUBPROCESS_OUTPUT_BYTES`, `BHF_MAX_HARNESS_OUTPUT_BYTES` | Build-command and target-diagnostic output captured per stream |
 | `BHF_MAX_EVENT_DELTA_BYTES`, `BHF_MAX_RUNTRACE_PARSE_BYTES` | Runtrace data admitted per execution and per log; a log with more events is read up to the limit, with a warning |
-| `BHF_MAX_SINK_TRACKING_BYTES`, `BHF_MAX_SINK_SUBJECTS` | Tainted-sink evidence kept across executions |
+| `BHF_MAX_SINK_TRACKING_BYTES`, `BHF_MAX_SINK_SUBJECTS` | Tainted-sink evidence kept across executions: all of it, and the number of tainted values for each class of sink (opened paths, commands, network addresses, ...) |
 | `BHF_MAX_EXTERNAL_TOOL_OUTPUT_BYTES` | External analyzer JSON and SARIF captured |
 
 Values are in bytes, except `BHF_MAX_CORPUS_ENTRIES` and `BHF_MAX_SINK_SUBJECTS`, which are counts. Other overrides are named in the warning printed when their limit is reached. These limits apply to data bhf keeps, so a run can briefly use more because parsers, compilers, reports, other workers and allocator overhead are live at the same time. Use an OS or cgroup memory limit when you need a hard ceiling.
