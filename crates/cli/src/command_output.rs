@@ -8,7 +8,11 @@ use replay_min::capture::{output_within, Keep};
 use replay_min::process;
 use std::io;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// The last line of the stderr of a subprocess that was killed at its bound.
+pub(crate) const TIMED_OUT: &str = "bhf: subprocess exceeded its wall-clock timeout";
 
 fn max_stream_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
@@ -51,6 +55,26 @@ static CAMPAIGN_GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new(
 /// The operator's whole campaign budget, used to size the grace and the
 /// per-subprocess ceiling.
 static CAMPAIGN_TOTAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Whether the campaign's end cuts no subprocess off: see [`outlast_campaign`].
+static OUTLASTS: AtomicBool = AtomicBool::new(false);
+
+/// As long as it is there, the campaign's end cuts no subprocess off.
+pub(crate) struct OutlastsCampaign(());
+
+/// For work that no longer starts once the campaign is over, but is finished
+/// when it has: a build or a run that is cut off would pass for one that fails.
+/// What any one subprocess may take still bounds it.
+pub(crate) fn outlast_campaign() -> OutlastsCampaign {
+    OUTLASTS.store(true, Ordering::SeqCst);
+    OutlastsCampaign(())
+}
+
+impl Drop for OutlastsCampaign {
+    fn drop(&mut self) {
+        OUTLASTS.store(false, Ordering::SeqCst);
+    }
+}
 
 /// How long after the campaign's deadline its work may still go on.
 pub(crate) fn campaign_grace() -> Duration {
@@ -97,9 +121,13 @@ fn clamp_to_campaign(timeout: Duration) -> Duration {
     let Some(deadline) = CAMPAIGN_DEADLINE.get() else {
         return timeout;
     };
-    let remaining = (*deadline + campaign_grace())
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_secs(5));
+    let remaining = if OUTLASTS.load(Ordering::SeqCst) {
+        Duration::MAX
+    } else {
+        (*deadline + campaign_grace())
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5))
+    };
     // No SINGLE subprocess may take more than a quarter of the campaign, even
     // while the whole budget is still unspent. Remaining-time alone does not stop
     // the FIRST build from eating everything: on AdaCore/gnat-llvm one generated
@@ -318,9 +346,8 @@ fn capture_impl(
     }
     let mut ran = output_within(child, timeout, Keep::Ends(max_stream_bytes), tee)?;
     if ran.timed_out {
-        ran.stderr
-            .bytes
-            .extend_from_slice(b"\nbhf: subprocess exceeded its wall-clock timeout\n");
+        let note = format!("\n{TIMED_OUT}\n");
+        ran.stderr.bytes.extend_from_slice(note.as_bytes());
     }
     Ok(BoundedOutput {
         output: Output {
@@ -605,30 +632,32 @@ mod tests {
 
     #[test]
     fn a_campaign_deadline_clamps_subprocess_timeouts_but_grants_a_grace() {
+        let build = Duration::from_secs(1800);
         // Without a deadline the caller's timeout is used verbatim.
-        assert_eq!(
-            clamp_to_campaign(Duration::from_secs(1800)),
-            Duration::from_secs(1800)
-        );
+        assert_eq!(clamp_to_campaign(build), build);
 
         // With one, a generous build timeout is cut to what is left plus the
         // grace: a 30-minute compile must not outlive a two-minute campaign.
         set_campaign_deadline(
-            Instant::now() + Duration::from_secs(60),
-            Some(Duration::from_secs(60)),
+            Instant::now() + Duration::from_secs(2),
+            Some(Duration::from_secs(48)),
         );
-        let clamped = clamp_to_campaign(Duration::from_secs(1800));
-        // The grace is a quarter of the campaign (15s here), not a flat two
-        // minutes, so a small budget is not doubled by the margin.
-        assert!(
-            clamped <= Duration::from_secs(60) + campaign_grace(),
-            "clamped to {clamped:?}"
-        );
-        assert_eq!(campaign_grace(), Duration::from_secs(15));
+        // The grace is a quarter of the campaign, not a flat two minutes, so a
+        // small budget is not doubled by the margin.
+        assert_eq!(campaign_grace(), Duration::from_secs(12));
+        let left = Duration::from_secs(2) + campaign_grace();
+        let clamped = clamp_to_campaign(build);
+        assert!(clamped <= left, "clamped to {clamped:?}");
         assert!(
             clamped >= Duration::from_secs(5),
             "a floor keeps work possible"
         );
+        // Work that is finished once it has started is not cut off at the end.
+        // The most that one subprocess may take still bounds it.
+        let outlasts = outlast_campaign();
+        assert_eq!(clamp_to_campaign(build), Duration::from_secs(15));
+        drop(outlasts);
+        assert!(clamp_to_campaign(build) <= left);
         // A timeout shorter than the remaining budget is left alone.
         assert_eq!(
             clamp_to_campaign(Duration::from_secs(3)),

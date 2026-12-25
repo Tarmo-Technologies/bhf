@@ -1651,6 +1651,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/replay_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replay_record.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/replays.rs",
       "license": "Apache-2.0"
     },

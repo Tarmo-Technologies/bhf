@@ -82,15 +82,28 @@ pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
         }
     }
     if !profiles.is_empty() {
-        let out = json!({ "schema": "bhf.capabilities/v1", "harnesses": profiles });
-        let dir = work_dir.join("auto");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(
-            dir.join("capabilities.json"),
-            serde_json::to_vec_pretty(&out).unwrap_or_default(),
-        );
+        write_profiles(work_dir, replayed, &profiles);
     }
     written
+}
+
+/// Write `profiles` to `auto/capabilities.json`, beside those an earlier run
+/// made of the harnesses that this one did not replay.
+fn write_profiles(work_dir: &Path, replayed: &Replayed, profiles: &[&Value]) {
+    let path = work_dir.join("auto/capabilities.json");
+    let earlier: Value = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let kept = earlier["harnesses"].as_array().into_iter().flatten();
+    let kept = kept.filter(|profile| {
+        let harness_id = profile["harness_id"].as_str();
+        harness_id.is_some_and(|harness_id| replayed.keeps_records_of(work_dir, harness_id))
+    });
+    let harnesses: Vec<&Value> = profiles.iter().copied().chain(kept).collect();
+    let out = json!({ "schema": "bhf.capabilities/v1", "harnesses": harnesses });
+    let bytes = serde_json::to_vec_pretty(&out).unwrap_or_default();
+    let _ = crate::auto::report::atomic_write(&path, &bytes);
 }
 
 /// A capability: an OS action keyed by kind + normalized operand.
@@ -801,6 +814,34 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The profile of a harness that this run did not replay is still the last
+    /// there is of it. Nothing is known of one that is no longer there.
+    #[test]
+    fn the_profiles_of_harnesses_that_were_left_out_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        for id in ["H-1", "H-2"] {
+            std::fs::create_dir_all(Target::new(work, id).dir).unwrap();
+        }
+        let profile = |id: &str, run: usize| json!({ "harness_id": id, "corpus_inputs": run });
+        let write = |replayed: &[&str], run: usize| {
+            let profiles: Vec<Value> = replayed.iter().map(|id| profile(id, run)).collect();
+            let targets = replayed.iter().map(|id| Target::new(work, id)).collect();
+            let profiles: Vec<&Value> = profiles.iter().collect();
+            write_profiles(work, &Replayed::of(targets), &profiles);
+            let path = work.join("auto/capabilities.json");
+            let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(written["schema"], "bhf.capabilities/v1");
+            written["harnesses"].clone()
+        };
+        let first = write(&["H-1", "H-2", "H-gone"], 1);
+        assert_eq!(first.as_array().unwrap().len(), 3);
+        assert_eq!(
+            write(&["H-2"], 2),
+            json!([profile("H-2", 2), profile("H-1", 1)])
+        );
+    }
 
     #[test]
     fn classify_maps_exec_and_taints_path() {

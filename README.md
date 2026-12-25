@@ -216,7 +216,7 @@ bhf auto /path/to/source-tree \
 |---|---|
 | `--jobs 4` | Targets built and fuzzed at once. Budget `jobs × --rss-limit-mb` of RAM, plus memory for bhf, the compilers and the OS. |
 | `--per-target-time 60` | Fuzzing time per target, in seconds. |
-| `--campaign-time 3600` | Cap on the whole sweep, in seconds; no new target starts after it, and the corpus replays that follow start for at most 2 minutes more. |
+| `--campaign-time 3600` | Cap on the whole sweep, in seconds; no new target starts after it, and the corpus replays that follow start for at most 2 minutes after it, or after a sweep that ends later. |
 | `--max-targets 40` | Stop once 40 targets have been fuzzed. Targets that fail to build do not count. |
 | `--unsafe-search-and-run-build-commands` | Run the tree's own build to recover its compile flags. This executes code from the tree: trusted sources only. |
 | `--force` | Retry the targets that did not fuzz, with fabricated inputs and stubs. Their findings are marked low-confidence. |

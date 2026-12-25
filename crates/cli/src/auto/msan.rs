@@ -11,21 +11,19 @@
 //!
 //! Best-effort and FP-gated: only a report whose FAULTING frame lands in a target
 //! source (not the bhf driver, the C runtime, or a system library) is emitted,
-//! so noise from uninstrumented libc paths is dropped. Missing `make`/corpus, a
-//! failed MSan build all skip cleanly. A C++ harness builds only with an
-//! MSan-instrumented libc++ (`BHF_MSAN_LIBCXX`, its install prefix, which the
-//! full image sets, #323): without one its `make msan` fails and it is
-//! skipped.
+//! so noise from uninstrumented libc paths is dropped. A harness that has no
+//! corpus or whose MSan build fails is skipped, and the run names the latter.
+//! A C++ harness builds only with an MSan-instrumented libc++
+//! (`BHF_MSAN_LIBCXX`, its install prefix, which the full image sets, #323).
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
-use crate::auto::sanitizer_replay::{LaneReplay, ReplayBounds, RunOutcome, Sites};
+use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome, Sites};
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't
 /// stall the run; the coverage-diverse queue front is what matters for MSan.
@@ -56,6 +54,15 @@ pub(crate) fn msan_libcxx_available() -> bool {
         .is_some_and(|prefix| prefix.join("include/c++/v1").is_dir() && prefix.join("lib").is_dir())
 }
 
+/// What an MSan replay of a run found and could not do.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MsanReplay {
+    /// Findings written.
+    pub findings: usize,
+    /// Harnesses whose MSan build failed: their corpus was not replayed.
+    pub unbuilt: Vec<String>,
+}
+
 /// Replay a C or C++ target's corpus through its MSan build, within `bounds`,
 /// for the sites that read uninitialized memory.
 pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
@@ -64,23 +71,10 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
         dir: hdir,
         ..
     } = target;
-    let inputs = target.inputs();
-    if inputs.is_empty() || !hdir.join("Makefile").is_file() {
-        return LaneReplay::Nothing;
-    }
-    // Build the MSan variant. A C++ harness needs BHF_MSAN_LIBCXX, which make
-    // takes from the environment: without it, or on a genuine MSan build error
-    // (a missing instrumented dependency), the harness is skipped.
-    let built = crate::command_output::output_with_timeout(
-        Command::new("make").arg("msan").current_dir(hdir),
-        Duration::from_secs(600),
-    )
-    .map(|o| o.status.success())
-    .unwrap_or(false);
-    let bin = crate::auto::layout::harness_exe(hdir, "main_msan");
-    if !built || !bin.is_file() {
-        return LaneReplay::Unbuilt;
-    }
+    let (inputs, bin) = match sanitizer_replay::build(target, crate::auto::lanes::MSAN, &[]) {
+        Ok(ready) => ready,
+        Err(replay) => return replay,
+    };
 
     let mut reports: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
     let started = Instant::now();
@@ -108,7 +102,7 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
         let mut run = Err(std::io::Error::other("not run"));
         for _ in 0..MSAN_START_ATTEMPTS {
             run = crate::command_output::output_with_timeout_flagged(
-                crate::auto::sanitizer_replay::replay_command(&bin)
+                sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("MSAN_OPTIONS", "halt_on_error=1:exitcode=86:print_stats=0"),
                 bounds.run_timeout,
@@ -143,18 +137,20 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
                 .or_insert_with(|| (path, stderr.into_owned()));
         }
     }
-    LaneReplay::Sites(Sites {
+    LaneReplay::Ran(Sites {
         binary: bin,
         reports,
     })
 }
 
 /// Write a BHF-212 finding per target and site that read uninitialized memory.
-/// Returns the number of findings written.
-pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> MsanReplay {
     let mut numbers = replayed.numbers(work_dir, "F-MSAN-");
-    let mut written = 0;
+    let mut total = MsanReplay::default();
     for (target, seen) in replayed.targets() {
+        if seen.msan.is_unbuilt() {
+            total.unbuilt.push(target.harness_id.clone());
+        }
         let Some(sites) = seen.msan.reported() else {
             continue;
         };
@@ -166,7 +162,7 @@ pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
                 report: report.clone(),
                 binary: Some(sites.binary.clone()),
             };
-            written += usize::from(write_msan_finding(
+            total.findings += usize::from(write_msan_finding(
                 work_dir,
                 &numbers.next_id(),
                 &target.harness_id,
@@ -177,7 +173,7 @@ pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
             ));
         }
     }
-    written
+    total
 }
 
 /// The first stack frame in an MSan report that lands in a TARGET source — not the
@@ -409,6 +405,7 @@ mod tests {
             b"CHILD",
             "/seeds/seed.bin",
         );
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "msan:\n\tchmod +x main_msan\n").unwrap();
         let bin = hdir.join("main_msan");
         std::fs::write(
@@ -429,7 +426,8 @@ mod tests {
             ..Lanes::default()
         };
         let bounds = ReplayBounds::unbounded(Duration::from_secs(30));
-        assert_eq!(write_findings(work, &replay_all(work, lanes, &bounds)), 1);
+        let replayed = replay_all(work, lanes, &bounds);
+        assert_eq!(write_findings(work, &replayed).findings, 1);
         let record: serde_json::Value = serde_json::from_slice(
             &std::fs::read(work.join("results/findings/F-MSAN-0000/finding.json")).unwrap(),
         )

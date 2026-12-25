@@ -2,9 +2,9 @@
 
 //! The extra build lanes of a C/C++ harness that are built after `main` has
 //! built and can fail on their own: the source-coverage lane (`make cov`) that
-//! line coverage is measured with, the AFL++ lane (`make afl`) and the WinAFL
-//! lane (`make winafl`). A lost
-//! lane is recorded in the harness dir (`lanes.json`), so `run.json`
+//! line coverage is measured with, the AFL++ lane (`make afl`), the WinAFL
+//! lane (`make winafl`) and those of the sanitizer replays (`make msan`). A
+//! lost lane is recorded in the harness dir (`lanes.json`), so `run.json`
 //! (`targets[].lanes`), `summary.txt` and `run.md` say what it cost instead of
 //! staying silent.
 //!
@@ -18,6 +18,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::command_output::TIMED_OUT;
+
 /// The per-harness record, beside the harness's Makefile.
 pub(crate) const LANES_FILE: &str = "lanes.json";
 
@@ -27,6 +29,12 @@ pub(crate) const COVERAGE: &str = "cov";
 pub(crate) const AFL: &str = "afl";
 /// The WinAFL lane (`make winafl`, `main_winafl`), built for `--engine winafl`.
 pub(crate) const WINAFL: &str = "winafl";
+/// The lanes the corpus is replayed through after the fuzz passes, each a build
+/// (`make msan`, `main_msan`) under one sanitizer.
+pub(crate) const MSAN: &str = "msan";
+pub(crate) const TSAN: &str = "tsan";
+pub(crate) const RTSAN: &str = "rtsan";
+pub(crate) const CFI: &str = "cfi";
 
 /// Whether one lane built, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +89,7 @@ impl LaneStatus {
 }
 
 /// The first line of a build's output that reports an error: a compiler or
-/// linker diagnostic, else make's own `Error` line.
+/// linker diagnostic, else make's own `Error` line, else that it was cut off.
 pub(crate) fn first_error_line(output: &str) -> Option<String> {
     const MAX_CHARS: usize = 240;
     let lines: Vec<&str> = output.lines().map(str::trim).collect();
@@ -94,7 +102,8 @@ pub(crate) fn first_error_line(output: &str) -> Option<String> {
                 || line.contains("cannot find -l")
         })
         .or_else(|| lines.iter().find(|line| line.contains("Error ")))
-        .or_else(|| lines.iter().find(|line| line.contains("error")))?;
+        .or_else(|| lines.iter().find(|line| line.contains("error")))
+        .or_else(|| lines.iter().find(|line| line.contains(TIMED_OUT)))?;
     let mut line: String = pick.chars().take(MAX_CHARS).collect();
     if pick.chars().count() > MAX_CHARS {
         line.push('…');
@@ -143,6 +152,10 @@ pub(crate) fn unavailable(
                 COVERAGE => "line coverage unavailable".to_owned(),
                 AFL => "AFL++ fuzzing unavailable".to_owned(),
                 WINAFL => "WinAFL fuzzing unavailable".to_owned(),
+                MSAN => "MemorySanitizer replay unavailable".to_owned(),
+                TSAN => "ThreadSanitizer replay unavailable".to_owned(),
+                RTSAN => "RealtimeSanitizer replay unavailable".to_owned(),
+                CFI => "control-flow integrity replay unavailable".to_owned(),
                 other => format!("{other} lane unavailable"),
             };
             let earlier = if !status.recorded_before(run_started_at) {
@@ -183,6 +196,14 @@ mod tests {
         assert_eq!(
             LaneStatus::failed("main_afl", "make: *** [Makefile:9: main_afl] Error 127\n").reason,
             Some("make main_afl failed: make: *** [Makefile:9: main_afl] Error 127".to_owned())
+        );
+        assert_eq!(
+            LaneStatus::failed(
+                "main_msan",
+                &format!("clang -o main_msan main.c\n{TIMED_OUT}\n")
+            )
+            .reason,
+            Some(format!("make main_msan failed: {TIMED_OUT}"))
         );
     }
 

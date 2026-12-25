@@ -273,7 +273,8 @@ pub struct AutoArgs {
     /// indexing takes minutes still gets fuzzed. Once it passes, bhf starts no
     /// new target (the running ones finish) and reports how many of the
     /// discovered targets it reached. The corpus replays after the sweep may
-    /// start for a quarter of the limit longer (10 seconds to 2 minutes). With
+    /// start for a quarter of the limit longer (10 seconds to 2 minutes),
+    /// counted from the end of the sweep when that is later. With
     /// `--min-target-time` it is instead the total fuzzing time, divided across
     /// the targets attempted. Without it, every target runs its own
     /// `--per-target-time`.
@@ -1044,6 +1045,13 @@ fn resolve_auto_seeds(
         }
     }
     seeds.into_iter().map(|seed| seed.bytes).collect()
+}
+
+/// Say which harnesses have no build for a sanitizer's replay of their corpus.
+fn say_unbuilt(replay: &str, unbuilt: &[String], flag: &str, what: &str) {
+    if let Some(note) = crate::auto::sanitizer_replay::unbuilt_note(unbuilt, flag, what) {
+        bhfeprintln!("bhf auto: {replay} — {note}");
+    }
 }
 
 fn sanitizer_replay_enabled(
@@ -3357,10 +3365,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         },
         bounds: &ReplayBounds::new(args.timeout, options.per_target_time, Some(&work)),
         status: &status,
-        // The time that what is running at the campaign's deadline gets to end:
-        // a run that uses its whole budget would have nothing replayed otherwise.
-        start_until: campaign_deadline
-            .map(|deadline| deadline + crate::command_output::campaign_grace()),
+        start_until: campaign_deadline.map(crate::auto::replays::last_start),
         target_memory: (args.rss_limit_mb as u64).saturating_mul(1024 * 1024),
     };
     let controls = Controls::start(status.clone(), console.clone(), controls::replay_action_for);
@@ -3368,17 +3373,27 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     let replayed = replays.run(&replay_order);
     crate::auto::discovery::bhfprof("auto:replays", _treplays);
     drop(controls);
+    if let Some(not_replayed) = replayed.not_replayed() {
+        bhfeprintln!("bhf auto: {not_replayed}");
+    }
 
     // MemorySanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate MSan build to surface uninitialized-memory reads (CWE-457) that
     // ASan/UBSan miss — no second fuzz loop. Written before the confirmation join so
     // an MSan crash can also confirm a static finding at the same site.
     let msan = crate::auto::msan::write_findings(&work, &replayed);
-    if msan > 0 {
+    if msan.findings > 0 {
         bhfeprintln!(
-            "bhf auto: MemorySanitizer — {msan} uninitialized-memory read(s) found by corpus replay"
+            "bhf auto: MemorySanitizer — {} uninitialized-memory read(s) found by corpus replay",
+            msan.findings
         );
     }
+    say_unbuilt(
+        "MemorySanitizer",
+        &msan.unbuilt,
+        "-fsanitize=memory",
+        "uninitialized reads",
+    );
 
     // ThreadSanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate TSan build to surface data races (CWE-362) that ASan/UBSan miss — no
@@ -3432,6 +3447,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             tsan.found_on_recheck
         );
     }
+    say_unbuilt(
+        "ThreadSanitizer",
+        &tsan.unbuilt,
+        "-fsanitize=thread",
+        "data races",
+    );
 
     // Memory-consumption profile (C/C++): replay the corpus in fresh processes and
     // flag an input whose peak resident set is far above baseline and amplified vs its
@@ -3452,27 +3473,13 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         ),
         Some(Ok(_)) => {
             let rtsan = crate::auto::rtsan::write_findings(&work, &replayed);
-            bhfeprintln!(
-                "bhf auto: RealtimeSanitizer — {} real-time unsafe call(s) found by corpus \
-                 replay of {} nonblocking target(s)",
-                rtsan.findings,
-                rtsan.nonblocking
+            bhfeprintln!("bhf auto: RealtimeSanitizer — {}", rtsan.headline());
+            say_unbuilt(
+                "RealtimeSanitizer",
+                &rtsan.unbuilt,
+                "-fsanitize=realtime",
+                "real-time unsafe calls",
             );
-            if rtsan.nonblocking == 0 {
-                bhfeprintln!(
-                    "bhf auto: RealtimeSanitizer — no target was marked nonblocking; name \
-                     them with --nonblocking (the default marks interrupt handlers and \
-                     RTOS task bodies)"
-                );
-            }
-            if !rtsan.unbuilt.is_empty() {
-                bhfeprintln!(
-                    "bhf auto: RealtimeSanitizer — {} harness(es) did not build with \
-                     -fsanitize=realtime: {}; their corpus is UNMEASURED",
-                    rtsan.unbuilt.len(),
-                    rtsan.unbuilt.join(", ")
-                );
-            }
         }
     }
 
@@ -3480,19 +3487,13 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // since its build is a whole-program LTO link.
     if cfi_enabled {
         let cfi = crate::auto::cfi::write_findings(&work, &replayed);
-        bhfeprintln!(
-            "bhf auto: control-flow integrity — {} violation(s) found by corpus replay",
-            cfi.findings
+        bhfeprintln!("bhf auto: control-flow integrity — {}", cfi.headline());
+        say_unbuilt(
+            "control-flow integrity",
+            &cfi.unbuilt,
+            "-fsanitize=cfi (it needs clang and an LTO link)",
+            "type confusion",
         );
-        if !cfi.unbuilt.is_empty() {
-            bhfeprintln!(
-                "bhf auto: control-flow integrity — {} harness(es) did not build with \
-                 -fsanitize=cfi (it needs clang and an LTO link): {}; their corpus is \
-                 UNMEASURED for type confusion",
-                cfi.unbuilt.len(),
-                cfi.unbuilt.join(", ")
-            );
-        }
     }
 
     // JVM sink-reachability oracle: the coverage agent records input-reachable
@@ -3540,6 +3541,8 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             "bhf auto: capability profiling — {capabilities} input-triggered capability finding(s) (BHF-668)"
         );
     }
+    // The last of what the replays saw is on disk.
+    replayed.record();
 
     // #484: fuzz-confirmation join. Match static findings (--static / report-only)
     // against the run's runtime crashes + oracle hits by source site; upgrade the
@@ -5125,7 +5128,6 @@ impl AutoSummary {
         }
 
         if !self.fabricated_build_context.is_empty() {
-            const SHOWN: usize = 5;
             let _ = writeln!(
                 s,
                 "  ⚠ Build context: {} target(s) compiled only with headers/macro values bhf \
@@ -5133,16 +5135,7 @@ impl AutoSummary {
                  targets[].build_fidelity)",
                 self.fabricated_build_context.len()
             );
-            for line in self.fabricated_build_context.iter().take(SHOWN) {
-                let _ = writeln!(s, "      {line}");
-            }
-            if self.fabricated_build_context.len() > SHOWN {
-                let _ = writeln!(
-                    s,
-                    "      … {} more",
-                    self.fabricated_build_context.len() - SHOWN
-                );
-            }
+            s.push_str(&first_few(&self.fabricated_build_context));
         }
 
         if !self.lost_lanes.is_empty() {
@@ -5151,9 +5144,7 @@ impl AutoSummary {
                 "  ⚠ Build lanes: {} lane(s) did not build (run.md, run.json targets[].lanes)",
                 self.lost_lanes.len()
             );
-            for line in &self.lost_lanes {
-                let _ = writeln!(s, "      {line}");
-            }
+            s.push_str(&first_few(&self.lost_lanes));
         }
 
         let _ = writeln!(s);
@@ -5176,6 +5167,21 @@ impl AutoSummary {
         let _ = writeln!(s, "  summary:   {}", auto_dir.join("summary.txt").display());
         s
     }
+}
+
+/// The first of a warning's `lines`, one below the other, and how many more
+/// there are.
+fn first_few(lines: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut few: String = lines
+        .iter()
+        .take(SHOWN)
+        .map(|line| format!("      {line}\n"))
+        .collect();
+    if lines.len() > SHOWN {
+        few.push_str(&format!("      … {} more\n", lines.len() - SHOWN));
+    }
+    few
 }
 
 /// `2m 14s` for a minute or more, `14.3s` below that.
@@ -8053,6 +8059,37 @@ mod tests {
         // No fuzz wall measured → no throughput line (guarded on > 0).
         assert!(!out.contains("Throughput:"), "{out}");
         assert!(out.contains("0 built+fuzzed, 5 skipped"), "{out}");
+    }
+
+    /// The summary of a run without targets.
+    fn empty_summary() -> AutoSummary {
+        AutoSummary::collect(
+            Path::new("/s"),
+            Path::new("/w"),
+            actionability::RunMode::Reporting,
+            std::time::Duration::from_secs(1),
+            "2000-01-01T00:00:00+00:00",
+            &[],
+            0,
+            0,
+            false,
+        )
+    }
+
+    /// A lane that fails for every target does not push the rest of the
+    /// summary off the screen.
+    #[test]
+    fn render_names_the_first_of_the_lost_lanes() {
+        let summary = AutoSummary {
+            lost_lanes: (1..=7).map(|lane| format!("lane {lane}")).collect(),
+            ..empty_summary()
+        };
+        let out = summary.render();
+        assert!(
+            out.contains("Build lanes: 7 lane(s) did not build"),
+            "{out}"
+        );
+        assert!(out.contains("      lane 5\n      … 2 more\n"), "{out}");
     }
 
     #[test]

@@ -69,6 +69,8 @@ pub mod provided;
 pub mod python_build;
 pub mod recipe_mining;
 pub mod repair;
+pub(crate) mod replay_log;
+pub(crate) mod replay_record;
 pub mod replays;
 pub mod report;
 pub mod report_only;

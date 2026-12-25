@@ -232,6 +232,8 @@ fn tsan_replay_writes_bhf556_for_target_source_data_race() {
     let race_c = target_dir.join("race.c");
     std::fs::write(&race_c, RACE_C).unwrap();
 
+    // Only a harness that was built is replayed.
+    std::fs::write(hdir.join("main"), "").unwrap();
     // The harness "driver" (analog of bhf's generated main.c) just invokes the
     // target; the bhf driver passes the replayed input as argv[1], which this
     // fixture ignores — the race is unconditional.
@@ -392,6 +394,7 @@ fn a_race_tsan_misses_on_the_first_run_is_found_by_the_rerun() {
     }
     let race_c = target_dir.join("race.c");
     std::fs::write(&race_c, RACE_C).unwrap();
+    std::fs::write(hdir.join("main"), "").unwrap();
     let marker = tmp.join("ran-once");
     std::fs::write(
         hdir.join("main.c"),
