@@ -14254,7 +14254,7 @@ fn cmake_targets_for_source(
             continue;
         }
         let owns_source = cmake_values_without_scopes(&command.args, 1).any(|token| {
-            if cmake_token_is_dynamic(token) || !looks_like_cpp_source_token(token) {
+            if cmake_token_is_dynamic(token) {
                 return false;
             }
             let resolved = if Path::new(token).is_absolute() {
@@ -23810,6 +23810,27 @@ int parse_record(const unsigned char *data, size_t size) {
             )),
             "{flags:?}"
         );
+    }
+
+    /// The definitions of the target that lists a C source apply to it, and
+    /// those of another target do not.
+    #[test]
+    fn c_build_flags_apply_the_definitions_of_the_target_of_the_source() {
+        let root = temp_dir("cmake-c-target-definitions");
+        let source = root.join("src/parser.c");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(&source, "int parse(void) { return 0; }\n").unwrap();
+        fs::write(
+            root.join("CMakeLists.txt"),
+            "add_library(legacy STATIC src/parser.c)\n\
+             target_compile_definitions(legacy PRIVATE MODE=1)\n\
+             add_library(modern STATIC src/other.c)\n\
+             target_compile_definitions(modern PRIVATE MODE=2)\n",
+        )
+        .unwrap();
+        let flags = c_build_flags_for_source(&source);
+        let provenance = format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_CMAKE}");
+        assert_eq!(flags, ["-DMODE=1".to_owned(), provenance]);
     }
 
     /// A Makefile's defines for C compiles apply, read without running make;
