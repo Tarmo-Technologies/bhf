@@ -238,6 +238,12 @@ impl ForkServer {
         outcome
     }
 
+    /// Whether its processes are forks, and one for a single input takes no start
+    /// of the harness.
+    pub(super) fn forks(&self) -> bool {
+        matches!(self.process, Process::Forked(_))
+    }
+
     /// Run `input` in a process that has run nothing and runs nothing else, at
     /// the loop's own priority, in the harness's scratch directory: how it ended,
     /// what it wrote to stderr, and how long it took. `None` when that takes a

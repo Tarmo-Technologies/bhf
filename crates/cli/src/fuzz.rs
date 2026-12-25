@@ -6505,11 +6505,20 @@ fn run_builtin_with_progress(
     // came up, or when the harness speaks the framed protocol and so was
     // given the whole handshake. A pass shorter than the start-up (a short
     // `bhf auto` pass on a loaded host) still fuzzes for its budget once the
-    // harness is ready, or once bhf gave up on it. A campaign's orchestrator
-    // allows each worker this wait ([`campaign_kill_grace`]).
+    // harness is ready, or once bhf gave up on it. Neither is the start of the
+    // process that runs the empty input, where the fork-server cannot fork it.
+    // A campaign's orchestrator allows each worker these waits
+    // ([`campaign_kill_grace`]).
+    let start_up = starting.elapsed();
+    let empty_input_start_up = match &fork_server {
+        Some(server) if !server.forks() && pool.iter().any(|entry| entry.bytes.is_empty()) => {
+            start_up
+        }
+        _ => Duration::ZERO,
+    };
     let pass_deadline = match pass_deadline {
         Some(deadline) if fork_wanted && (forkserver_started || speaks_framed) => {
-            Some(deadline + starting.elapsed())
+            Some(deadline + start_up + empty_input_start_up)
         }
         deadline => deadline,
     };
@@ -7310,16 +7319,30 @@ fn run_builtin_with_progress(
         } else if let (true, Some(cached)) = (input.is_empty(), &empty_input_run) {
             cached.clone()
         } else {
-            let run = run_harness_with_protocol(
-                &prepared.runner,
-                &prepared.work_dir,
-                &input,
-                &prepared.loop_env,
-                prepared.per_input_timeout,
-                prepared.rss_limit_mb,
-                protocol,
-                prepared.deadline,
-            )?;
+            // The empty input, where there is a fork-server: in one more fork,
+            // or in a process started for it, which has that time as well.
+            let forked = fork_server.as_mut().and_then(|server| {
+                server.run_alone(&input, prepared.per_input_timeout, prepared.rss_limit_mb)
+            });
+            let run = match forked {
+                Some((output, elapsed)) => single_input_outcome(
+                    &prepared.runner,
+                    &output,
+                    elapsed,
+                    prepared.per_input_timeout,
+                    prepared.deadline,
+                )?,
+                None => run_harness_with_protocol(
+                    &prepared.runner,
+                    &prepared.work_dir,
+                    &input,
+                    &prepared.loop_env,
+                    prepared.per_input_timeout + empty_input_start_up,
+                    prepared.rss_limit_mb,
+                    protocol,
+                    prepared.deadline,
+                )?,
+            };
             if input.is_empty() {
                 empty_input_run = Some(run.clone());
             } else if fork_wanted && speaks_framed {
@@ -13504,22 +13527,23 @@ fn fork_handshake_waits_for_a_slow_start_of_a_framed_harness() {
 
 /// How long past a campaign's `--time` its orchestrator lets a worker run
 /// before it stops it: [`multicore_fuzz::DEFAULT_KILL_GRACE`] for the end of
-/// its pass, plus the wait for its fork-server to start, which a worker's
-/// `--time` does not count (#432). `timeout` is the campaign's `--timeout`.
+/// its pass, plus the wait for its fork-server to start and for the process of
+/// the empty input, which a worker's `--time` does not count (#432). `timeout`
+/// is the campaign's `--timeout`.
 fn campaign_kill_grace(timeout: Option<Duration>) -> Duration {
     let start_up = fork_handshake_timeout(timeout.unwrap_or(PER_INPUT_TIMEOUT), None, true);
-    multicore_fuzz::DEFAULT_KILL_GRACE.saturating_add(start_up)
+    multicore_fuzz::DEFAULT_KILL_GRACE.saturating_add(start_up.saturating_mul(2))
 }
 
 #[cfg(test)]
 #[test]
 fn a_campaign_lets_its_workers_start_their_fork_servers() {
     let secs = Duration::from_secs;
-    // The 5 s for the end of a pass, and the 10 s every framed harness may
-    // take to start, or the longer `--timeout` it is given.
-    assert_eq!(campaign_kill_grace(None), secs(15));
-    assert_eq!(campaign_kill_grace(Some(secs(1))), secs(15));
-    assert_eq!(campaign_kill_grace(Some(secs(30))), secs(35));
+    // The 5 s for the end of a pass, and twice the 10 s every framed harness
+    // may take to start, or the longer `--timeout` it is given.
+    assert_eq!(campaign_kill_grace(None), secs(25));
+    assert_eq!(campaign_kill_grace(Some(secs(1))), secs(25));
+    assert_eq!(campaign_kill_grace(Some(secs(30))), secs(65));
 }
 
 /// The inputs a run ran in a fresh process each because the fork-server of

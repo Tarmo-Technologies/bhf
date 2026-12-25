@@ -233,7 +233,7 @@ fn an_exit_is_the_end_of_a_run() {
                if (data[0] == 'B') { if (size > 2) exit(1); exit(3); }\n\
                if (data[0] == 'C') { volatile int more = on_a(size); (void)more; _exit(0); }\n\
                if (data[0] & 1) exit(0);";
-    let seeds = ["A1", "B2", "B23", "C3", "D4", "E5"];
+    let seeds = ["", "A1", "B2", "B23", "C3", "D4", "E5"];
     let args = ["--iterations", "300"];
     let forked = pass("exit", "", run, &seeds, &args, With::Forks);
     let started = pass("exit", "", run, &seeds, &args, With::Starts);
@@ -242,8 +242,9 @@ fn an_exit_is_the_end_of_a_run() {
     assert!(started.starts("loop") > 40, "{:?}", started.starts);
     assert_eq!(forked.starts("loop"), 0, "{:?}", forked.starts);
     assert!(forked.starts("forks") <= 2, "{:?}", forked.starts);
-    // The empty input's.
-    assert!(forked.starts("alone") <= 1, "{:?}", forked.starts);
+    // The empty input runs in a process of its own, which is a fork as well.
+    assert_eq!(forked.starts("alone"), 0, "{:?}", forked.starts);
+    assert_eq!(forked.number("executions"), started.number("executions"));
     let ends = &forked.summary["execution"]["process_ends"];
     assert!(ends["exited"].as_u64() > Some(40), "{ends}");
     assert_eq!(ends["crashed"].as_u64(), Some(0), "{ends}");

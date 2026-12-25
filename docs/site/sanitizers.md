@@ -224,7 +224,7 @@ At a lower priority a re-run takes a CPU only when the loop leaves one idle. On 
 - **End of a pass.** In the drain window at the end of `--time` (a quarter of it, but at least 5 s, and all of a shorter pass) the loop stops issuing inputs once the outstanding re-runs, at the time re-runs have taken so far, need what is left; a re-run still going at `--time` is stopped. A re-run that starts in that window does not run at a lower priority: the pass may be about to wait for it. A pass without `--time` waits for every re-run. A pass that stopped at its finding count does not wait, and a crash a re-run reports after that count is reached is kept for the next pass instead of reported.
 - **Unchecked inputs.** Inputs a pass could not check are counted in `fresh_reruns.unchecked` of `fuzz_runs/<harness>-latest.json` and kept in `corpus/<harness>/unchecked/`, beside the queue (up to 1,024 of them; `bhf auto` keeps `corpus/` between runs). The next fork-server pass on that work dir re-runs them first, as many as the bounds above let in at a time: a clean one joins the queue and a crashing one is reported. A `--workers` campaign hands them to its workers and collects what the workers leave unchecked back there, never into its queue.
 - **Seeds.** A seed a fork-server pass never got to run is not added to the queue by that pass.
-- **The empty input** always runs in a fresh process; bhf runs it once per pass and reuses the result.
+- **The empty input** always runs in a fresh process, a fork where the others are; bhf runs it once per pass and reuses the result.
 
 ### Crashes without a sanitizer report
 
