@@ -103,19 +103,18 @@ impl Arguments {
             let path = resolve_path(directory, name);
             let is_read = left > 0 && tree.holds(&path);
             left = left.saturating_sub(1);
-            match read_bytes(&path, MAX_RESPONSE_BYTES) {
-                Ok(bytes) if is_read => {
-                    let text = decode_response_file(&bytes);
-                    let inner = if speaks_cl {
-                        split_windows_command_line(&text)
-                    } else {
-                        tokenize_response_file(&text)
-                    };
-                    for word in inner.into_iter().rev() {
-                        queue.push_front(word);
-                    }
-                }
-                _ => self.left_out.push(word),
+            let content = is_read.then(|| read_bytes(&path, MAX_RESPONSE_BYTES).ok());
+            let Some(content) = content.flatten() else {
+                self.left_out.push(word);
+                continue;
+            };
+            let text = decode_response_file(&content);
+            let inner = match speaks_cl {
+                true => split_windows_command_line(&text),
+                false => tokenize_response_file(&text),
+            };
+            for word in inner.into_iter().rev() {
+                queue.push_front(word);
             }
         }
         out

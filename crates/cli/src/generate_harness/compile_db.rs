@@ -165,7 +165,7 @@ pub(crate) fn has_compile_command(databases: &[PathBuf], source: &Path) -> bool 
 /// The project headers the source of `entry` includes itself, by path key.
 fn headers_included_by(entry: &CompileCommandEntry) -> Vec<String> {
     let owner = compile_command_source_path(entry);
-    if !is_c_or_cpp_translation_unit(&owner) {
+    if !is_c_or_cpp_translation_unit(&owner) || !owner.is_file() {
         return Vec::new();
     }
     let Ok(source) = crate::source_text::read_source_text(&owner) else {

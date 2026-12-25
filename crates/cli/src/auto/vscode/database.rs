@@ -716,6 +716,31 @@ mod tests {
         assert!(arguments.starts_with(flags), "{arguments}");
     }
 
+    /// Opening a named pipe waits for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        write(&root, ".vscode/c_cpp_properties.json", SETTINGS);
+        write(&root, "a.c", "#include \"inner.h\"\n");
+        write(&root, "db/x.h", "");
+        let row = json!([{"directory": root, "file": "db/b.c", "arguments": ["cc", "db/b.c"]}]);
+        write(&root, "db/compile_commands.json", &row.to_string());
+        for pipe in ["pipe", "other.c", "inner.h", "db/b.c"] {
+            let mut mkfifo = std::process::Command::new("mkfifo");
+            assert!(mkfifo.arg(root.join(pipe)).status().unwrap().success());
+        }
+        std::os::unix::fs::symlink("pipe", root.join("linked.c")).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let import = import_on(Platform::Linux, &root);
+            sender.send(arguments(&root, &import, "other.c"))
+        });
+        let limit = std::time::Duration::from_secs(20);
+        assert_eq!(receiver.recv_timeout(limit), Ok(None), "the import ends");
+    }
+
     /// The editor starts every folder with settings like these.
     #[test]
     fn settings_that_add_nothing_to_a_build_give_no_entry() {

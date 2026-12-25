@@ -198,14 +198,10 @@ impl<'a> HeaderSearch<'a> {
     }
 
     /// A header is read when it lies in the tree or in a directory the
-    /// configuration names.
+    /// configuration names. Opening what is no regular file may never end.
     fn may_read(&self, file: &Path) -> bool {
-        self.tree.holds(file)
-            || self
-                .plain
-                .iter()
-                .chain(self.recursive)
-                .any(|dir| file.starts_with(dir))
+        let mut named = self.plain.iter().chain(self.recursive);
+        file.is_file() && (self.tree.holds(file) || named.any(|dir| file.starts_with(dir)))
     }
 
     /// The file that an `#include` of `name` in a file of `from` names, or

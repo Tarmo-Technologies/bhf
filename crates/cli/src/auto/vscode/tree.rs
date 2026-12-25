@@ -74,7 +74,8 @@ impl Tree {
         }
     }
 
-    /// The entries of `dir` with whether each is a directory, by name.
+    /// The files, links and directories in `dir` with whether each is a
+    /// directory, by name.
     fn entries(&self, dir: &Path) -> Vec<(PathBuf, bool)> {
         let left = self.entries_left.get();
         let mut entries: Vec<(PathBuf, bool)> = std::fs::read_dir(dir)
@@ -82,7 +83,11 @@ impl Tree {
             .flatten()
             .flatten()
             .take(left)
-            .filter_map(|entry| Some((entry.path(), entry.file_type().ok()?.is_dir())))
+            .filter_map(|entry| {
+                let kind = entry.file_type().ok()?;
+                let is_dir = kind.is_dir();
+                (is_dir || kind.is_file() || kind.is_symlink()).then(|| (entry.path(), is_dir))
+            })
             .collect();
         entries.sort();
         self.entries_left
