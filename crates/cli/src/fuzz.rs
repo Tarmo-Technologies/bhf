@@ -7144,14 +7144,21 @@ fn run_builtin_with_progress(
         {
             break;
         }
-        // Near the end, stop issuing inputs once the re-runs still out need
-        // the time that is left.
+        // Near the end, issue no more inputs while the re-runs still out look
+        // like needing the time that is left. What they do not take of it is the
+        // loop's again.
         if let (Some(deadline), Some(window), Some(reruns)) =
-            (pass_deadline, drain_window, fresh_reruns.as_ref())
+            (pass_deadline, drain_window, fresh_reruns.as_mut())
         {
             let left = deadline.saturating_duration_since(Instant::now());
             if left <= window && left <= reruns.drain_estimate(prepared.per_input_timeout) {
-                break;
+                arrived.extend(reruns.wait_for_one(left.min(DRAIN_LOOK)));
+                adopt_fresh_reruns!(std::mem::take(&mut arrived));
+                if finding_cap_reached!() {
+                    break;
+                }
+                next_iteration = iteration;
+                continue;
             }
         }
 
@@ -13500,7 +13507,7 @@ const FORK_STARTUP_FLOOR: Duration = Duration::from_secs(10);
 const FIRST_INPUT_FLOOR: Duration = Duration::from_secs(2);
 
 /// The last part of a pass (one over this share of `--time`) in which the loop
-/// stops issuing inputs once the fresh re-runs still out need the time left.
+/// issues no inputs while the fresh re-runs still out need the time left.
 const FRESH_RERUN_DRAIN_SHARE: u32 = 4;
 /// The least of a pass the loop may give to its fresh re-runs: all of a
 /// shorter pass. A quarter of a pass of a few seconds is too little to check
@@ -13511,10 +13518,14 @@ const FRESH_RERUN_DRAIN_SHARE: u32 = 4;
 /// it would outlast a short pass.
 const FRESH_RERUN_DRAIN_FLOOR: Duration = Duration::from_secs(5);
 
+/// How long the loop waits for a re-run at a time, between two looks at whether
+/// it is to stop.
+const DRAIN_LOOK: Duration = Duration::from_millis(50);
+
 /// How much of the end of a `budget`-long pass the loop may give to the fresh
 /// re-runs still out: [`FRESH_RERUN_DRAIN_SHARE`] of it, but at least
 /// [`FRESH_RERUN_DRAIN_FLOOR`], and all of a pass shorter than that. Within it
-/// the loop stops issuing inputs once their measured re-run time
+/// the loop issues no inputs while their measured re-run time
 /// ([`FreshReruns::drain_estimate`]) needs what is left.
 fn fresh_rerun_drain_window(budget: Duration) -> Duration {
     (budget / FRESH_RERUN_DRAIN_SHARE).max(budget.min(FRESH_RERUN_DRAIN_FLOOR))
@@ -14366,13 +14377,13 @@ struct FreshRerunLimits {
 
 /// Whether a re-run starting at `now` starts its process at a lower priority.
 /// Only a background one does, where the placement lowers re-runs, and only
-/// before the pass's drain window and while the loop still runs (`draining`
-/// unset). Once either has come, the loop may be about to wait for the re-run
-/// and has nothing left to give way to, and an unprivileged Unix process could
-/// not raise a nice back later: lowered then, a re-run on a busy machine takes
-/// many times as long and the pass ends before it is checked. Nor does one with
-/// more than [`LOWERED_BACKLOG`] others waiting behind it: beside a loop that
-/// leaves no CPU idle, lowered re-runs never catch up.
+/// before the pass's drain window and while the loop has not waited for one
+/// (`draining` unset). Once either has come, the loop may be about to wait for
+/// the re-run, which then has nothing left to give way to, and an unprivileged
+/// Unix process could not raise a nice back later: lowered then, a re-run on a
+/// busy machine takes many times as long and the pass ends before it is checked.
+/// Nor does one with more than [`LOWERED_BACKLOG`] others waiting behind it:
+/// beside a loop that leaves no CPU idle, lowered re-runs never catch up.
 fn fresh_rerun_starts_lowered(
     background: bool,
     limits: &FreshRerunLimits,

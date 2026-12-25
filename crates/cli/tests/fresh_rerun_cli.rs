@@ -403,6 +403,44 @@ fn workers_with_slow_fresh_reruns_finish_and_keep_unchecked_inputs_out_of_the_qu
 /// The empty input runs in a fresh process once per pass; repeated empty
 /// inputs reuse that run instead of each starting a process.
 #[cfg(unix)]
+/// The end of a pass is for the re-runs that are still out, for as long as they
+/// may need it. One that takes long has all of them look so, and once they are
+/// done after all, the pass goes on with the time they left.
+#[test]
+#[cfg(unix)]
+fn a_pass_goes_on_once_its_reruns_are_done() {
+    if !clang_runs() || !several_cpus() {
+        eprintln!("skipping: clang or a second CPU unavailable");
+        return;
+    }
+    let root = temp_dir("goes-on");
+    let work = root.join("work");
+    let slow_once = format!(
+        "#include <fcntl.h>\n#include <unistd.h>\n\
+         static void slow_once(size_t size) {{\n\
+             int mark;\n\
+             if (getenv(\"BHF_FRAMED\") || size == 0) return;\n\
+             mark = open(\"{}\", O_CREAT | O_EXCL | O_WRONLY, 0600);\n\
+             if (mark < 0) return;\n\
+             close(mark);\n\
+             usleep(900000);\n\
+         }}\n",
+        root.join("was-slow").display()
+    );
+    let target = five_branch_target(0)
+        .replace("slow_when_fresh();\n", "slow_once(size);\n")
+        .replace("int bhf_run_one(", &format!("{slow_once}int bhf_run_one("));
+    build_harness(&work, "H-GOES-ON", &target, true);
+    let seeds = seeds(&root, &FIVE_SEEDS[..4]);
+    let seeds: Vec<&Path> = seeds.iter().map(PathBuf::as_path).collect();
+    let (code, summary) = fuzz(&work, "H-GOES-ON", &seeds, &["--time", "4s"]);
+    assert_eq!(code, 0, "{summary:#}");
+    assert!(root.join("was-slow").exists(), "{summary:#}");
+    assert_eq!(summary["fresh_reruns"]["unchecked"], 0, "{summary:#}");
+    let elapsed = summary["elapsed_secs"].as_f64().unwrap();
+    assert!(elapsed > 3.5, "{elapsed} s of 4: {summary:#}");
+}
+
 #[test]
 fn the_empty_input_runs_in_a_fresh_process_once_per_pass() {
     use std::os::unix::fs::PermissionsExt;

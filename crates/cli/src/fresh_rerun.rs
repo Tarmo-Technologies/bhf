@@ -66,8 +66,8 @@ pub(crate) struct RerunContext<'a> {
     /// Set once the pass has given up on this re-run: the job should stop
     /// its process and return.
     pub(crate) cancelled: &'a AtomicBool,
-    /// Set once the fuzz loop has stopped and only re-runs are left: a job
-    /// that lowered its process's priority can raise it back.
+    /// Set once the fuzz loop waits for re-runs, late in a pass or at its end: a
+    /// job that lowered its process's priority can raise it back.
     pub(crate) draining: &'a AtomicBool,
     /// How many inputs were waiting for a worker when this one's turn came.
     pub(crate) waiting: usize,
@@ -103,7 +103,8 @@ struct Shared {
     work: Condvar,
     /// The final wait ran out: workers stop what they run and exit.
     cancelled: AtomicBool,
-    /// The final wait began: the loop no longer competes with the re-runs.
+    /// The loop waits for the re-runs, and does not compete with them. It may go
+    /// on after a wait late in a pass, but only with what time they leave.
     draining: AtomicBool,
 }
 
@@ -255,6 +256,24 @@ impl<R: Send + 'static> FreshReruns<R> {
             done.push(self.account(result));
         }
         done
+    }
+
+    /// Wait at most `within` for a re-run to finish: those that have.
+    pub(crate) fn wait_for_one(&mut self, within: Duration) -> Vec<Checked<R>> {
+        self.shared.draining.store(true, Ordering::SeqCst);
+        match self.results.recv_timeout(within) {
+            Ok(result) => {
+                let mut done = vec![self.account(result)];
+                done.extend(self.take_checked());
+                done
+            }
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
+            // No worker is left that would answer.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(within);
+                Vec::new()
+            }
+        }
     }
 
     /// About how long the outstanding re-runs still need: each one counted
@@ -654,30 +673,67 @@ mod tests {
         );
     }
 
-    /// Once the pass starts its final wait, a running job is told the loop
-    /// has stopped.
+    /// Once the loop waits for it, at the end of a pass or before that, a
+    /// running job is told so.
     #[test]
-    fn a_running_rerun_learns_when_the_final_wait_begins() {
-        let told = Arc::new(AtomicBool::new(false));
-        let seen = told.clone();
+    fn a_running_rerun_learns_when_the_loop_waits_for_it() {
+        type Wait = fn(&mut FreshReruns<usize>) -> Vec<Checked<usize>>;
+        let at_the_end: Wait = |reruns| reruns.finish(Some(Duration::from_secs(10))).checked;
+        let before: Wait = |reruns| reruns.wait_for_one(Duration::from_secs(10));
+        for wait in [at_the_end, before] {
+            let told = Arc::new(AtomicBool::new(false));
+            let seen = told.clone();
+            let mut reruns = FreshReruns::start(
+                move |input: &[u8], context: &RerunContext<'_>| {
+                    let give_up = Instant::now() + Duration::from_secs(5);
+                    while !context.draining.load(Ordering::SeqCst) && Instant::now() < give_up {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    seen.store(context.draining.load(Ordering::SeqCst), Ordering::SeqCst);
+                    input.len()
+                },
+                1,
+                bounds(8, 1 << 20),
+            );
+            assert!(reruns.submit(b"waits".to_vec()).is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!told.load(Ordering::SeqCst), "not before the wait");
+            assert_eq!(inputs(&wait(&mut reruns)), [b"waits".to_vec()]);
+            assert!(told.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A wait for one that is still running ends when its time is up, and those
+    /// that are done are there at once.
+    #[test]
+    fn a_wait_for_one_takes_what_is_done_and_no_longer_than_it_may() {
         let mut reruns = FreshReruns::start(
-            move |input: &[u8], context: &RerunContext<'_>| {
-                let give_up = Instant::now() + Duration::from_secs(30);
-                while !context.draining.load(Ordering::SeqCst) && Instant::now() < give_up {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                seen.store(context.draining.load(Ordering::SeqCst), Ordering::SeqCst);
+            |input: &[u8], _: &RerunContext<'_>| {
+                std::thread::sleep(Duration::from_millis(if input == b"slow" {
+                    1500
+                } else {
+                    1
+                }));
                 input.len()
             },
             1,
             bounds(8, 1 << 20),
         );
-        assert!(reruns.submit(b"waits".to_vec()).is_empty());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!told.load(Ordering::SeqCst), "not before the final wait");
-        let finished = reruns.finish(Some(Duration::from_secs(10)));
-        assert_eq!(finished.checked.len(), 1);
-        assert!(told.load(Ordering::SeqCst));
+        for input in [&b"a"[..], b"b", b"slow"] {
+            assert!(reruns.submit(input.to_vec()).is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        let done = reruns.wait_for_one(Duration::from_secs(10));
+        assert_eq!(inputs(&done), [b"a".to_vec(), b"b".to_vec()]);
+        assert!(began.elapsed() < Duration::from_millis(500));
+        let began = Instant::now();
+        assert!(reruns.wait_for_one(Duration::from_millis(50)).is_empty());
+        assert!(began.elapsed() < Duration::from_millis(1000));
+        assert_eq!(
+            inputs(&reruns.wait_for_one(Duration::from_secs(10))),
+            [b"slow".to_vec()]
+        );
     }
 
     /// With no bound, the end of a pass waits for every re-run.
