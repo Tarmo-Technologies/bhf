@@ -204,7 +204,10 @@ pub(super) struct PersistentLimits {
 
 /// What became of an input a persistent process was fed.
 pub(super) enum Fed {
-    Ran,
+    Ran {
+        /// It left more blocks on the heap than it found there.
+        kept_memory: bool,
+    },
     /// It ran, and the target ended the process, with `exit()` or `_exit()`.
     Exited(ExitStatus),
     /// The process ended with a signal, or with an error: its status, and a
@@ -278,7 +281,7 @@ impl Persistent {
         let new = had.is_none().then_some(&self.limits);
         let fed = self.zygote.feed(new, input, limit);
         match fed {
-            Fed::Ran => self.runs += 1,
+            Fed::Ran { .. } => self.runs += 1,
             Fed::Gone => {
                 self.process = None;
                 self.standing.ended(self.runs);
@@ -426,8 +429,8 @@ use linux::Zygote;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::{
-        apply_runaway_rlimits, kill_process_group, max_captured_stderr_bytes, sandbox_loader_env,
-        BoundedText, SCRATCH_TEMP_VARS,
+        apply_runaway_rlimits, fork_server::RAN_AND_KEPT, kill_process_group,
+        max_captured_stderr_bytes, sandbox_loader_env, BoundedText, SCRATCH_TEMP_VARS,
     };
     use super::{Answer, Fed, ForkedRun, PersistentLimits, Place, Start};
     use std::io::{Read, Write};
@@ -451,8 +454,8 @@ mod linux {
     const DISMISSED: u32 = 5;
     /// In a frame, in place of its size: no more inputs for the process.
     const NO_MORE: u32 = u32::MAX;
-    /// A persistent process's answer to an input: it ran. Any other byte is
-    /// followed by how the process ended.
+    /// A persistent process's answer to an input: it ran. Any other byte but
+    /// [`RAN_AND_KEPT`] is followed by how the process ended.
     const RAN: u8 = 1;
 
     /// How often a wait looks at whether it was cancelled.
@@ -719,7 +722,7 @@ mod linux {
                 return Fed::Gone;
             }
             match self.process_ended(limit) {
-                Ended::NotYet => Fed::Ran,
+                Ended::NotYet { kept_memory } => Fed::Ran { kept_memory },
                 Ended::As(EXITED, status, _) => Fed::Exited(ExitStatus::from_raw(status as i32)),
                 Ended::As(ENDED, status, stderr) => {
                     let status = ExitStatus::from_raw(status as i32);
@@ -774,8 +777,10 @@ mod linux {
             if self.answers.read_exact(&mut first).is_err() {
                 return Ended::Unknown;
             }
-            if first[0] == RAN {
-                return Ended::NotYet;
+            if let [RAN | RAN_AND_KEPT] = first {
+                return Ended::NotYet {
+                    kept_memory: first == [RAN_AND_KEPT],
+                };
             }
             let mut answer = [0u8; 8];
             if self.answers.read_exact(&mut answer).is_err() {
@@ -825,7 +830,9 @@ mod linux {
 
     /// How a persistent process ended.
     enum Ended {
-        NotYet,
+        NotYet {
+            kept_memory: bool,
+        },
         /// In the driver's words, with what it wrote to stderr.
         As(u32, u32, Vec<u8>),
         /// The process that would say is gone too.

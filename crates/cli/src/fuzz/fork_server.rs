@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// What bhf's driver answers an input with that left more blocks on the heap
+/// than it found there (`BHF_RAN_AND_KEPT` in `c_runtime/bhf_driver.c`). After
+/// any other, and from any other harness, the byte is another one.
+pub(super) const RAN_AND_KEPT: u8 = 2;
+
 /// What became of an input the persistent process was given. After anything but
 /// [`Self::Ran`] it takes a new process ([`ForkServer::start_over`]).
 pub(super) enum ForkOutcome {
@@ -195,7 +200,10 @@ impl ForkServer {
         let outcome = match &mut self.process {
             Process::Started(harness) => harness.run_one(input),
             Process::Forked(process) => match process.feed(input) {
-                zygote::Fed::Ran => ForkOutcome::Ran(Box::default()),
+                zygote::Fed::Ran { kept_memory } => ForkOutcome::Ran(Box::new(HarnessRun {
+                    kept_memory,
+                    ..HarnessRun::default()
+                })),
                 zygote::Fed::Exited(status) => {
                     self.ends.exited.fetch_add(1, Ordering::Relaxed);
                     if self.in_step {

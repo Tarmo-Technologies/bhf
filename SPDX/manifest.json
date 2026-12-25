@@ -1899,6 +1899,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/heap_watch.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/honggfuzz.rs",
       "license": "Apache-2.0"
     },
@@ -3252,6 +3256,10 @@
     },
     {
       "path": "crates/cli/tests/fuzz_lane_flag_conflicts.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/fuzz_leaks.rs",
       "license": "Apache-2.0"
     },
     {

@@ -182,17 +182,22 @@ impl Loop {
     }
 
     fn answered(&mut self) -> bool {
+        self.answer().is_some()
+    }
+
+    fn answer(&mut self) -> Option<u8> {
         let mut byte = [0u8];
-        self.child
-            .stdout
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut byte)
-            .is_ok()
+        let answers = self.child.stdout.as_mut().unwrap();
+        answers.read_exact(&mut byte).is_ok().then_some(byte[0])
     }
 
     /// Whether the harness answered the input, rather than ended.
     fn run(&mut self, input: &[u8]) -> bool {
+        self.feed(input).is_some()
+    }
+
+    /// The byte it answers `input` with, unless it ended.
+    fn feed(&mut self, input: &[u8]) -> Option<u8> {
         let mut frame = u32::try_from(input.len()).unwrap().to_ne_bytes().to_vec();
         frame.extend_from_slice(input);
         self.child
@@ -201,7 +206,7 @@ impl Loop {
             .unwrap()
             .write_all(&frame)
             .unwrap();
-        self.answered()
+        self.answer()
     }
 }
 
@@ -384,6 +389,36 @@ fn the_loop_shares_its_pipes_with_nothing_the_target_starts() {
     }
     let expected = looped.child.id().to_ne_bytes().repeat(8);
     assert_eq!(harness.read("pids"), expected, "one process has them all");
+}
+
+/// An input that left more blocks on the heap than it found there is answered
+/// with a 2, by a harness that could look for leaks: one may be lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_loop_says_when_an_input_kept_memory() {
+    if !have("clang") {
+        return;
+    }
+    let source = "#include <stdlib.h>\n\
+         static void *kept[8]; static int count;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           void *volatile block = malloc(40);\n\
+           if (size && data[0] == 'k') { kept[count++] = block; return 0; }\n\
+           if (size && data[0] == 'l') return 0;\n\
+           if (size && data[0] == 'f') free(kept[--count]);\n\
+           free(block);\n\
+           return 0;\n\
+         }\n";
+    for (flags, kept) in [(&["-fsanitize=address"][..], 2), (&[][..], 1)] {
+        let harness = Harness::clang(flags, &[], source);
+        let mut looped = Loop::start(harness.command());
+        let answers = [b"-", b"k", b"-", b"f", b"l", b"-"].map(|input| looped.feed(input));
+        assert_eq!(
+            answers,
+            [1, kept, 1, 1, kept, 1].map(Some),
+            "built with {flags:?}"
+        );
+    }
 }
 
 const ENDS: &str = "#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n\

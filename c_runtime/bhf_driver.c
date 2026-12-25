@@ -1904,32 +1904,39 @@ BHF_NOCOV static void bhf_fatal_signal_install(void) {
 #define BHF_FATAL_SIGNAL_INSTALL() ((void)0)
 #endif
 
-/* The heap blocks an input leaves allocated, for an engine that asks: a run
- * that freed all it allocated has nothing for LeakSanitizer to find, and the
- * check costs a one-input process as much as the rest of it. A sanitizer
- * runtime calls the hooks for every block it hands out and takes back; without
- * one there is no leak check either. The thread that runs the inputs keeps its
- * own count, and any others share one. */
+/* The heap blocks an input leaves allocated. A run that freed all it allocated
+ * has nothing for LeakSanitizer to find, and the check costs a one-input process
+ * as much as the rest of it; one that did not, in a process that goes on, may
+ * have lost a block. A sanitizer runtime calls the hooks for every block it
+ * hands out and takes back; without one there is no leak check either. The
+ * thread that runs the inputs keeps its own count, and any others share one. */
+#define BHF_RAN 1          /* the answer to an input of a process that goes on */
+#define BHF_RAN_AND_KEPT 2 /* the same: it left more blocks than it found */
 #if defined(__linux__) && !defined(_WIN32)
 extern int __sanitizer_install_malloc_and_free_hooks(
     void (*malloc_hook)(const volatile void *, size_t),
     void (*free_hook)(const volatile void *)) __attribute__((weak));
+extern int __lsan_do_recoverable_leak_check(void) __attribute__((weak));
 static __thread int bhf_heap_own_thread;
 static uint64_t bhf_heap_own, bhf_heap_others;
-/* What a block counts for: as good as unique, so that one block lost and
- * another freed in its place do not add up to nothing. */
-#define BHF_HEAP_WORTH(block) \
-    (((uint64_t)(uintptr_t)(block) * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(uintptr_t)(block) >> 4))
+/* What a block counts for. In the lower 24 bits one, so that a sum has the
+ * number of blocks there. In the others a number as good as unique, so that one
+ * block lost and another freed in its place do not add up to nothing. */
+BHF_NOCOV static uint64_t bhf_heap_worth(const volatile void *block) {
+    uint64_t worth = (uint64_t)(uintptr_t)block * 0x9e3779b97f4a7c15ull;
+    worth = (worth ^ (worth >> 29)) * 0xbf58476d1ce4e5b9ull;
+    return (worth & ~(uint64_t)0xffffff) | 1u;
+}
 BHF_NOCOV static void bhf_heap_add(uint64_t worth) {
     if (bhf_heap_own_thread) bhf_heap_own += worth;
     else __atomic_fetch_add(&bhf_heap_others, worth, __ATOMIC_RELAXED);
 }
 BHF_NOCOV static void bhf_heap_on_malloc(const volatile void *block, size_t size) {
     (void)size;
-    bhf_heap_add(BHF_HEAP_WORTH(block));
+    bhf_heap_add(bhf_heap_worth(block));
 }
 BHF_NOCOV static void bhf_heap_on_free(const volatile void *block) {
-    bhf_heap_add(0 - BHF_HEAP_WORTH(block));
+    bhf_heap_add(0 - bhf_heap_worth(block));
 }
 /* Count the heap from here on, in the thread that runs the inputs. Whether the
  * build has a runtime to count with. */
@@ -1942,9 +1949,17 @@ BHF_NOCOV static void bhf_heap_begin(void) {
     bhf_heap_own = 0;
     __atomic_store_n(&bhf_heap_others, 0, __ATOMIC_RELAXED);
 }
+BHF_NOCOV static uint64_t bhf_heap_sum(void) {
+    return bhf_heap_own + __atomic_load_n(&bhf_heap_others, __ATOMIC_RELAXED);
+}
 /* Whether the blocks freed since bhf_heap_begin() are the ones allocated. */
-BHF_NOCOV static int bhf_heap_balances(void) {
-    return bhf_heap_own + __atomic_load_n(&bhf_heap_others, __ATOMIC_RELAXED) == 0;
+BHF_NOCOV static int bhf_heap_balances(void) { return bhf_heap_sum() == 0; }
+/* The answer to the input that ran since bhf_heap_begin(). */
+BHF_NOCOV static unsigned char bhf_heap_answer(void) {
+    /* Below zero when more were freed. */
+    const uint32_t blocks = (uint32_t)bhf_heap_sum() & 0xffffffu;
+    const int kept = blocks != 0 && blocks < 0x800000u;
+    return kept && __lsan_do_recoverable_leak_check ? BHF_RAN_AND_KEPT : BHF_RAN;
 }
 /* LeakSanitizer asks the program, as the process ends, whether to look for
  * leaks. Weak: a target's own answer stands. */
@@ -1952,6 +1967,10 @@ static int bhf_leaks_ruled_out = 0;
 __attribute__((weak)) BHF_NOCOV int __lsan_is_turned_off(void) {
     return bhf_leaks_ruled_out;
 }
+#else
+#define bhf_heap_count() ((void)0)
+#define bhf_heap_begin() ((void)0)
+#define bhf_heap_answer() ((unsigned char)BHF_RAN)
 #endif
 
 /* Overwrite the part of the stack the target's frames were on. LeakSanitizer
@@ -2205,9 +2224,9 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
  *   [the path][the input]
  * and is answered with two u32, how it went and a value. For a persistent
  * process the first is the time limit of its first input, and no path or input
- * follows but the frames. It answers each input with a byte, 1; when it has
- * ended, which a frame of size BHF_NO_MORE has it do, the zygote sends a byte, 0,
- * and the answer. The stderr of a fresh run is
+ * follows but the frames. It answers each input with a byte, BHF_RAN or
+ * BHF_RAN_AND_KEPT; when it has ended, which a frame of size BHF_NO_MORE has it
+ * do, the zygote sends a byte, 0, and the answer. The stderr of a fresh run is
  * the zygote's, and all of it is written before the answer; of what a persistent
  * process writes there, only a sanitizer's report is. Kept in step with
  * crates/cli/src/fuzz/zygote.rs. */
@@ -2404,7 +2423,6 @@ BHF_NOCOV static int bhf_has_grown(void) {
 /* A persistent process: runs the framed inputs, and does not return. */
 __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct bhf_zygote *zygote,
                                                                   uint32_t flags) {
-    const unsigned char sync = 1;
     /* A word that a process forked from this one finds cleared. */
     volatile int *own = (volatile int *)bhf_map_own(4096, MAP_PRIVATE);
     int report;
@@ -2423,17 +2441,20 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
     bhf_leaks_ruled_out = 1;
     for (;;) {
         uint32_t size = 0, now;
+        unsigned char ran;
         uint8_t *input = bhf_next_input(zygote->requests, &size);
         if (!input) _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
         now = bhf_now_ms();
         bhf_watched->started = now ? now : 1;
+        bhf_heap_begin();
         bhf_run_framed(input, size);
         /* A target that forked and returned twice: one process goes on. */
         if (!*own) _exit(0);
+        ran = bhf_heap_answer();
         bhf_watched->started = 0;
         bhf_watched->done++;
         free(input);
-        if (write(zygote->answers, &sync, 1) != 1) _exit(0);
+        if (write(zygote->answers, &ran, 1) != 1) _exit(0);
         if (bhf_watched->done % BHF_GROWN_EVERY == 0 && !(flags & BHF_ZYGOTE_KEPT)
             && bhf_has_grown()) {
             bhf_watched->renewed = 1;
@@ -2586,9 +2607,9 @@ BHF_NOCOV int main(int argc, char **argv) {
     BHF_ENDS_INSTALL();
     /* Persistent fork-server framed protocol (BHF_FRAMED=1): write a ready
      * byte, then loop reading {u32 LE length, bytes} and replying one sync byte
-     * per input (#427). */
+     * per input (#427), BHF_RAN or BHF_RAN_AND_KEPT. */
     if (getenv("BHF_FRAMED")) {
-        const unsigned char sync = 1;
+        const unsigned char ready = BHF_RAN;
         int requests, answers;
 #ifndef _WIN32
         const pid_t self = bhf_pid();
@@ -2598,18 +2619,22 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_framed = 1;
         bhf_c8_flush();
         bhf_input_running = 0;
-        if (bhf_write(answers, &sync, 1) != 1) return 1;
+        bhf_heap_count();
+        if (bhf_write(answers, &ready, 1) != 1) return 1;
         for (;;) {
             uint32_t len;
+            unsigned char ran;
             uint8_t *input = bhf_next_input(requests, &len);
             if (!input) break;
+            bhf_heap_begin();
             bhf_run_framed(input, len);
 #ifndef _WIN32
             /* A target that forked and returned twice: one process goes on. */
             if (bhf_pid() != self) _exit(0);
 #endif
+            ran = bhf_heap_answer();
             free(input);
-            if (bhf_write(answers, &sync, 1) != 1) break;
+            if (bhf_write(answers, &ran, 1) != 1) break;
         }
         return 0;
     }

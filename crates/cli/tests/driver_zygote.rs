@@ -27,6 +27,10 @@ const LEAKS_WHEN_UNBALANCED: u32 = 2;
 const PERSISTENT: u32 = 4;
 const NEVER_RENEWED: u32 = 8;
 
+/// What a persistent process answers an input with.
+const RAN: u8 = 1;
+const RAN_AND_KEPT: u8 = 2;
+
 const ENDED: u32 = 0;
 const EXITED: u32 = 1;
 const TIMED_OUT: u32 = 2;
@@ -325,6 +329,15 @@ impl Zygote {
 
     /// Run `input` in that process. How the process ended, when it did.
     fn feed(&mut self, input: &[u8]) -> Option<Run> {
+        match self.fed(input) {
+            RAN | RAN_AND_KEPT => None,
+            0 => Some(self.answer()),
+            other => panic!("{other} is neither"),
+        }
+    }
+
+    /// Run `input` in that process, and what byte it is answered with.
+    fn fed(&mut self, input: &[u8]) -> u8 {
         let mut frame = u32::try_from(input.len()).unwrap().to_ne_bytes().to_vec();
         frame.extend_from_slice(input);
         self.child
@@ -335,11 +348,7 @@ impl Zygote {
             .unwrap();
         let mut sync = [0u8];
         self.read_exact(&mut sync);
-        match sync[0] {
-            1 => None,
-            0 => Some(self.answer()),
-            other => panic!("{other} is neither"),
-        }
+        sync[0]
     }
 }
 
@@ -805,6 +814,77 @@ fn a_run_that_freed_what_it_allocated_can_do_without_the_leak_check() {
     // A process started on the input's file always checks.
     let alone = harness.run_file(b"x");
     assert!(String::from_utf8_lossy(&alone.stderr).contains("Direct leak of 66 byte(s)"));
+}
+
+/// Each input may keep the block it allocates, lose it, or free one an earlier
+/// input kept, in a thread of its own or not.
+const KEEPS: &str = "#include <pthread.h>\n\
+     static void *kept[64];\n\
+     static int count;\n\
+     static void *volatile passed;\n\
+     static void *allocate(void *unused) { passed = malloc(40); return unused; }\n\
+     static void *release(void *unused) { free(passed); return unused; }\n\
+     static void in_a_thread(void *(*run)(void *)) {\n\
+       pthread_t thread;\n\
+       pthread_create(&thread, 0, run, 0);\n\
+       pthread_join(thread, 0);\n\
+     }\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       void *volatile block = malloc(40);\n\
+       switch (size ? data[0] : 0) {\n\
+         case 'k': kept[count++] = block; return 0;\n\
+         case 's': free(kept[count - 1]); kept[count - 1] = block; return 0;\n\
+         case 'f': free(kept[--count]); break;\n\
+         case 'l': return 0;\n\
+         case 'a': in_a_thread(allocate); free(passed); break;\n\
+         case 'r': passed = malloc(40); in_a_thread(release); break;\n\
+         default: break;\n\
+       }\n\
+       free(block);\n\
+       return 0;\n\
+     }\n";
+
+/// An input that leaves more blocks on the heap than it found there may have
+/// lost one. The engine is told, by processes that can look for leaks.
+#[test]
+fn a_persistent_process_says_when_an_input_kept_memory() {
+    if !clang_runs() {
+        return;
+    }
+    let answers = |compiler: &str, flags: &[&str]| {
+        let harness = Harness::build_with(compiler, flags, KEEPS);
+        let mut process = harness.start();
+        process.persist(Duration::from_secs(20), Limits::default());
+        // The first thread leaves its stack for the next one.
+        for warm_up in [b"a", b"r"] {
+            process.fed(warm_up);
+        }
+        [
+            b"-", b"k", b"k", b"-", b"s", b"f", b"-", b"l", b"a", b"r", b"l", b"f",
+        ]
+        .map(|input| process.fed(input))
+    };
+    let told = [
+        RAN,
+        RAN_AND_KEPT,
+        RAN_AND_KEPT,
+        RAN,
+        RAN,
+        RAN,
+        RAN,
+        RAN_AND_KEPT,
+        RAN,
+        RAN,
+        RAN_AND_KEPT,
+        RAN,
+    ];
+    assert_eq!(answers("clang", &["-fsanitize=address"]), told);
+    if compiler_runs("gcc") {
+        assert_eq!(answers("gcc", &["-fsanitize=address"]), told);
+    }
+    // Nothing counts the blocks, or nothing could tell a leak.
+    assert_eq!(answers("clang", &[]), [RAN; 12]);
+    assert_eq!(answers("clang", &["-fsanitize=thread"]), [RAN; 12]);
 }
 
 /// A target with its own `__lsan_is_turned_off` keeps it.

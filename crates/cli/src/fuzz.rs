@@ -32,6 +32,7 @@ mod collector_replay;
 mod comparisons;
 mod extension_stage;
 mod fork_server;
+mod heap_watch;
 mod honggfuzz;
 mod libafl;
 mod libfuzzer;
@@ -47,6 +48,7 @@ use calibration::{Calibration, StabilitySummary};
 use children::{Makings, Materials};
 use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
 use fork_server::{ForkOutcome, ForkServer, ServerPlan};
+use heap_watch::HeapWatch;
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
 use resident::ResidentSize;
@@ -1341,6 +1343,10 @@ pub(crate) struct FreshRerunSummary {
     pub(crate) forked: usize,
     /// Re-runs that produced a crash report the fork-server run did not.
     pub(crate) reports: usize,
+    /// Of the inputs queued, those that reached nothing new, and were to be
+    /// looked into for the memory they kept ([`heap_watch`]).
+    #[serde(default)]
+    pub(crate) kept_memory: usize,
     /// Inputs still unchecked when the pass ended. They stay in the corpus and
     /// are saved in `unchecked_dir`; the next pass on this work dir re-runs
     /// them first.
@@ -1814,6 +1820,9 @@ struct HarnessRun {
     /// The per-input timeout the run was killed at, when it did not finish
     /// within it (#207): a hang to confirm, not yet a finding.
     hung: Option<Duration>,
+    /// It ran in the persistent process, and left more blocks on the heap than
+    /// it found there ([`heap_watch`]).
+    kept_memory: bool,
 }
 
 /// Classify a non-success harness exit (called only when `!status.success()` and
@@ -3031,6 +3040,7 @@ fn campaign_fresh_reruns<'a>(
         checked: reruns.iter().map(|reruns| reruns.checked).sum(),
         forked: reruns.iter().map(|reruns| reruns.forked).sum(),
         reports: reruns.iter().map(|reruns| reruns.reports).sum(),
+        kept_memory: reruns.iter().map(|reruns| reruns.kept_memory).sum(),
         unchecked,
         unchecked_dir: (unchecked > 0).then(|| unchecked_dir.to_path_buf()),
     })
@@ -5561,6 +5571,30 @@ impl CoverageTracker {
         Some(Self::copy_map(self.cnt_map, self.bound.min(self.cnt_len)))
     }
 
+    /// The path of the last run, by its hit counts: a number for the set of
+    /// edges it hit, however often each. `None` when the harness does not count
+    /// them.
+    fn path_of_run(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.cnt_map.is_null() || self.counts_off {
+            return None;
+        }
+        // SAFETY: as in `input_grew_buckets`.
+        let counts = unsafe {
+            std::slice::from_raw_parts(self.cnt_map as *const u64, self.bound.min(self.cnt_len) / 8)
+        };
+        let mut path = std::hash::DefaultHasher::new();
+        for (index, block) in counts.chunks(MAP_BLOCK_WORDS).enumerate() {
+            if block.iter().fold(0, |any, word| any | word) == 0 {
+                continue;
+            }
+            for (word, hits) in block.iter().enumerate().filter(|(_, hits)| **hits != 0) {
+                (index * MAP_BLOCK_WORDS + word, nonzero_byte_flags(*hits)).hash(&mut path);
+            }
+        }
+        Some(path.finish())
+    }
+
     fn copy_map(map: *const u8, len: usize) -> Vec<u8> {
         // SAFETY: the callers pass one of the tracker's mappings and at most
         // its length.
@@ -5870,6 +5904,9 @@ impl CoverageTracker {
     }
     fn publish(&mut self) {}
     fn edges_of_run(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn path_of_run(&self) -> Option<u64> {
         None
     }
     fn begin_rerun(&mut self) {}
@@ -6794,6 +6831,7 @@ fn run_builtin_with_progress(
     // coverage varies from run to run can make progress twice: its second
     // re-run would only repeat the first, and the pass would count it twice.
     let mut sent_for_rerun: HashSet<u64> = HashSet::new();
+    let mut heap_watch = HeapWatch::for_runs_with(&prepared.extra_env);
     // Inputs this pass leaves unchecked: still running when it ended, cut
     // short by its end, or held back once the finding cap was reached.
     let mut unchecked_inputs: Vec<Vec<u8>> = Vec::new();
@@ -6859,12 +6897,16 @@ fn run_builtin_with_progress(
                     Some(report) => {
                         fresh_rerun_summary.checked += 1;
                         fresh_rerun_summary.reports += 1;
+                        let known = finding_ids.len();
                         emit_sanitizer_report!(
                             &input,
                             report,
                             fresh.stderr.as_deref(),
                             lineage.of_bytes(&input)
                         );
+                        if finding_ids.len() > known {
+                            heap_watch.found_something_on(key);
+                        }
                         if stops_the_harness(report) {
                             if crashing_inputs.len() < finding_dedup_limit {
                                 crashing_inputs.insert(key);
@@ -7700,6 +7742,45 @@ fn run_builtin_with_progress(
         if let Some(making) = making {
             makings.ran(making, keep || finding_ids.len() > findings_before);
         }
+        // An input that reached nothing new, and left more on the heap than it
+        // found there, may be the first to have lost a block: `heap_watch`.
+        if let (true, Some(cov), Some(fork)) = (
+            run.kept_memory && !made_progress && !stopped && !ran_aside,
+            cov_tracker.as_mut(),
+            fork_server.as_mut(),
+        ) {
+            if heap_watch.worth_another_run(executions, || cov.path_of_run()) {
+                cov.begin_run();
+                let again = fork.run_one(&input);
+                let keeps = match &again {
+                    ForkOutcome::Ran(again) => {
+                        cov.note_run();
+                        again.kept_memory
+                    }
+                    // What it does on its own is worth knowing then too.
+                    _ => {
+                        cov.discard_run();
+                        true
+                    }
+                };
+                if !matches!(again, ForkOutcome::Ran(_)) {
+                    fork_server = restart_fork_server(
+                        &prepared,
+                        fork_server.take(),
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
+                    );
+                }
+                let key = crash_input_key(&input);
+                let reruns = fresh_reruns!();
+                if keeps && reruns.has_room_for(input.len()) && sent_for_rerun.insert(key) {
+                    heap_watch.looks_into(key);
+                    arrived.extend(reruns.submit(input.clone()));
+                }
+            }
+        }
         // #416: a persistent fork-server `Ran` cannot observe a fault that the warm
         // process masks but a fresh process aborts on — a crash gated on per-process
         // state (lazy-init globals, allocator / container-annotation state: the
@@ -7855,6 +7936,7 @@ fn run_builtin_with_progress(
     if let Some(reruns) = fresh_reruns.take() {
         fresh_rerun_summary.submitted = reruns.submitted();
         fresh_rerun_summary.forked = fresh_rerun_job.as_ref().map_or(0, |job| job.forked());
+        fresh_rerun_summary.kept_memory = heap_watch.looked_into();
         // Those of the last pass that this one did not come to are where they
         // were.
         fresh_rerun_summary.unchecked = unchecked_inputs.len() + carried_over.len();
@@ -10463,8 +10545,6 @@ fn single_input_outcome(
             // Announced only once fresh re-runs confirm it (#209).
             let overrun = deadline_overrun(deadline, elapsed);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(corpus::SanitizerReport {
                     // Synthesized like the RSS-limit OOM report: the rule_id is what
                     // classifies it, and there is no real sanitizer stack to attach.
@@ -10479,9 +10559,7 @@ fn single_input_outcome(
                     message: format!("harness {overrun}"),
                     ..Default::default()
                 }),
-                stderr: None,
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
     }
@@ -10491,12 +10569,9 @@ fn single_input_outcome(
         }
         if let Some(report) = corpus::parse_sanitizer_report(&stderr) {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(report),
                 stderr: Some(stderr.to_string()),
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // A timed-out input is not a fuzz failure - it just means this
@@ -10507,23 +10582,15 @@ fn single_input_outcome(
         // finding (libFuzzer saves OOM units), surfaced via a synthesized report.
         if stderr.contains("exceeded RSS limit") {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(rss_limit_report()),
-                stderr: None,
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         if stderr.contains("exceeded per-input timeout") {
             bhfeprintln!("bhf: input hung beyond {:?}", per_input_timeout);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
                 hung: Some(per_input_timeout),
+                ..HarnessRun::default()
             });
         }
         // Hands-off robustness (#15): a diagnosed assertion/panic SIGABRT or a
@@ -10533,12 +10600,8 @@ fn single_input_outcome(
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
                 rejected: true,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
@@ -10549,22 +10612,12 @@ fn single_input_outcome(
         // crash lost). A real ASan/UBSan bug is still classified precisely by its
         // report above; this is the fallback for an unlocalized signal crash.
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
             sanitizer: Some(fatal_signal_report(&output.status, &stderr)),
             stderr: Some(stderr.to_string()),
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         });
     }
-    Ok(HarnessRun {
-        events: Vec::new(),
-        testcases: Vec::new(),
-        sanitizer: None,
-        stderr: None,
-        rejected: false,
-        hung: None,
-    })
+    Ok(HarnessRun::default())
 }
 
 fn load_cmplog_for_run(
@@ -12236,12 +12289,8 @@ fn run_harness_with_protocol(
         // hanging the engine; the pass confirms the hang (#207).
         let _ = fs::remove_file(&events_path);
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
-            sanitizer: None,
-            stderr: None,
-            rejected: false,
             hung: Some(per_input_timeout),
+            ..HarnessRun::default()
         });
     };
     if !status.success() {
@@ -12257,12 +12306,9 @@ fn run_harness_with_protocol(
         if let Some(report) = corpus::parse_sanitizer_report(&stderr) {
             let _ = fs::remove_file(&events_path);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(report),
                 stderr: Some(stderr.to_string()),
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // Hands-off robustness (#15): a diagnosed assertion/panic SIGABRT or a
@@ -12272,12 +12318,8 @@ fn run_harness_with_protocol(
         let _ = fs::remove_file(&events_path);
         if is_input_rejection(&status, &stderr) {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
                 rejected: true,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no report is a
@@ -12285,12 +12327,9 @@ fn run_harness_with_protocol(
         // it + keeps the cascade fuzzing) rather than a hard error that aborts the
         // whole pass. Precise ASan/UBSan bugs still classify via their report above.
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
             sanitizer: Some(fatal_signal_report(&status, &stderr)),
             stderr: Some(stderr.to_string()),
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         });
     }
 
@@ -12310,14 +12349,7 @@ fn run_harness_with_protocol(
             // when stdin was empty and the AdaFuzz.Input loop exited
             // immediately). Treat as a zero-event clean run rather than a
             // hard error.
-            return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
-                hung: None,
-            });
+            return Ok(HarnessRun::default());
         }
         Err(error) => {
             return Err(format!(
@@ -12337,10 +12369,7 @@ fn run_harness_with_protocol(
     Ok(HarnessRun {
         events,
         testcases,
-        sanitizer: None,
-        stderr: None,
-        rejected: false,
-        hung: None,
+        ..HarnessRun::default()
     })
 }
 
@@ -13574,11 +13603,9 @@ fn fork_run_timeout_ms(timeout: Duration) -> i32 {
     timeout.as_millis().clamp(1, i32::MAX as u128) as i32
 }
 
-/// What waiting for one sync byte from the harness gave.
+/// Why waiting for one sync byte from the harness gave none.
 #[derive(Debug, PartialEq, Eq)]
-enum SyncByte {
-    /// The byte arrived.
-    Received,
+enum NoSyncByte {
     /// The pipe closed: the harness exited or died.
     Closed,
     /// Nothing arrived in time; the harness is still running.
@@ -13618,7 +13645,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let started = Instant::now();
     assert_eq!(
         read_sync_byte(silent.stdout.as_mut().unwrap(), Duration::from_millis(200)),
-        SyncByte::TimedOut
+        Err(NoSyncByte::TimedOut)
     );
     let waited = started.elapsed();
     assert!(waited >= Duration::from_millis(150), "{waited:?}");
@@ -13629,7 +13656,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let mut writer = shell("echo ready", "echo ready");
     assert_eq!(
         read_sync_byte(writer.stdout.as_mut().unwrap(), Duration::from_secs(3)),
-        SyncByte::Received
+        Ok(b'r')
     );
     let _ = writer.wait();
 
@@ -13639,7 +13666,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let _ = exited.wait();
     assert_eq!(
         read_sync_byte(exited.stdout.as_mut().unwrap(), Duration::from_secs(3)),
-        SyncByte::Closed
+        Err(NoSyncByte::Closed)
     );
 }
 
@@ -13654,32 +13681,25 @@ fn fork_server_wait_inherits_short_pass_budget() {
 /// Wait at most `timeout` for the harness's next sync byte on its stdout. The
 /// thread blocks until the harness writes or exits (`poll` on Unix, one
 /// overlapped read on Windows), so a reply wakes it at once even on a loaded
-/// machine.
-fn read_sync_byte(stdout: &mut std::process::ChildStdout, timeout: Duration) -> SyncByte {
-    match read_harness_byte(stdout, timeout) {
-        Ok(_) => SyncByte::Received,
-        Err(outcome) => outcome,
-    }
-}
-
-/// [`read_sync_byte`], keeping the byte: the ready byte says how the harness
-/// reads its frames ([`TEXT_FRAMES_READY`]). `Err` is never `Received`.
-fn read_harness_byte(
+/// machine. The first byte says how the harness reads its frames
+/// ([`TEXT_FRAMES_READY`]), and one after an input may say what it kept
+/// ([`fork_server::RAN_AND_KEPT`]).
+fn read_sync_byte(
     stdout: &mut std::process::ChildStdout,
     timeout: Duration,
-) -> Result<u8, SyncByte> {
+) -> Result<u8, NoSyncByte> {
     use std::io::Read;
     #[cfg(windows)]
     if let Some(outcome) = win_pipe::read_byte_within(stdout, timeout) {
         return outcome;
     }
     if !stdout_readable_within(stdout, fork_run_timeout_ms(timeout)) {
-        return Err(SyncByte::TimedOut);
+        return Err(NoSyncByte::TimedOut);
     }
     let mut byte = [0u8; 1];
     match stdout.read_exact(&mut byte) {
         Ok(()) => Ok(byte[0]),
-        Err(_) => Err(SyncByte::Closed),
+        Err(_) => Err(NoSyncByte::Closed),
     }
 }
 
@@ -13690,7 +13710,7 @@ fn read_harness_byte(
 /// read completes is boosted and runs at once.
 #[cfg(windows)]
 mod win_pipe {
-    use super::SyncByte;
+    use super::NoSyncByte;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::time::Duration;
@@ -13780,7 +13800,7 @@ mod win_pipe {
     pub(super) fn read_byte_within(
         stdout: &std::process::ChildStdout,
         timeout: Duration,
-    ) -> Option<Result<u8, SyncByte>> {
+    ) -> Option<Result<u8, NoSyncByte>> {
         let handle = stdout.as_raw_handle();
         if !is_overlapped(handle) {
             return None;
@@ -13811,7 +13831,7 @@ mod win_pipe {
                 &mut overlapped,
             );
             if started == 0 && GetLastError() != ERROR_IO_PENDING {
-                Err(SyncByte::Closed)
+                Err(NoSyncByte::Closed)
             } else {
                 if started == 0 {
                     let millis = timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
@@ -13823,12 +13843,12 @@ mod win_pipe {
                     if transferred == 1 {
                         Ok(byte)
                     } else {
-                        Err(SyncByte::Closed)
+                        Err(NoSyncByte::Closed)
                     }
                 } else if GetLastError() == ERROR_OPERATION_ABORTED {
-                    Err(SyncByte::TimedOut)
+                    Err(NoSyncByte::TimedOut)
                 } else {
-                    Err(SyncByte::Closed)
+                    Err(NoSyncByte::Closed)
                 }
             }
         };
@@ -14581,16 +14601,18 @@ impl StartedHarness {
         // No byte within the timeout means this harness does not speak the framed
         // protocol (a C/libFuzzer harness, a stale build, a test mock) -> bail so
         // the caller uses the per-spawn path.
-        let ready = match read_harness_byte(&mut stdout, handshake_timeout) {
+        let ready = match read_sync_byte(&mut stdout, handshake_timeout) {
             Ok(byte) => byte,
             Err(outcome) => {
                 kill_process_group(&mut child);
                 let _ = child.wait();
                 let _ = fs::remove_file(&events_path);
                 return Err(match outcome {
-                    SyncByte::TimedOut => no_ready_byte(handshake_timeout),
-                    _ => "fork-server: harness exited before completing the protocol handshake"
-                        .to_owned(),
+                    NoSyncByte::TimedOut => no_ready_byte(handshake_timeout),
+                    NoSyncByte::Closed => {
+                        "fork-server: harness exited before completing the protocol handshake"
+                            .to_owned()
+                    }
                 });
             }
         };
@@ -14648,10 +14670,10 @@ impl StartedHarness {
         if framed.and_then(|()| self.stdin.flush()).is_err() {
             return ForkOutcome::Died;
         }
-        match self.await_sync_within_rss_limit() {
-            SyncByte::Received => {}
-            SyncByte::Closed => return ForkOutcome::Died,
-            SyncByte::TimedOut => {
+        let ran = match self.await_sync_within_rss_limit() {
+            Ok(byte) => byte,
+            Err(NoSyncByte::Closed) => return ForkOutcome::Died,
+            Err(NoSyncByte::TimedOut) => {
                 // Either the input hung the process or it blew past the RSS
                 // ceiling. Kill the child; the second is isolated via the
                 // per-spawn path, which polls RSS and synthesizes the BHF-209
@@ -14664,7 +14686,7 @@ impl StartedHarness {
                     ForkOutcome::TimedOut
                 };
             }
-        }
+        };
         // The input may have driven RSS over the ceiling and only then sent its
         // sync byte (the harness frees nothing mid-loop); catch that too.
         if self.rss_exceeded() {
@@ -14672,7 +14694,10 @@ impl StartedHarness {
             return ForkOutcome::Died;
         }
         match self.read_event_delta() {
-            Ok(run) => ForkOutcome::Ran(Box::new(run)),
+            Ok(run) => ForkOutcome::Ran(Box::new(HarnessRun {
+                kept_memory: ran == fork_server::RAN_AND_KEPT,
+                ..run
+            })),
             Err(_) => ForkOutcome::Died,
         }
     }
@@ -14681,7 +14706,7 @@ impl StartedHarness {
     /// bounded wait; with a limit it waits in short slices, giving up
     /// (`TimedOut`) if the child's RSS breaches the ceiling or the whole-input
     /// timeout elapses, so the caller can isolate it.
-    fn await_sync_within_rss_limit(&mut self) -> SyncByte {
+    fn await_sync_within_rss_limit(&mut self) -> Result<u8, NoSyncByte> {
         let run_timeout = self.first_input_timeout.take().unwrap_or(self.run_timeout);
         if self.rss_limit_mb == 0 {
             return read_sync_byte(&mut self.stdout, run_timeout);
@@ -14690,7 +14715,7 @@ impl StartedHarness {
         let deadline = Instant::now() + run_timeout;
         loop {
             match read_sync_byte(&mut self.stdout, RSS_POLL_INTERVAL) {
-                SyncByte::TimedOut if !self.rss_exceeded() && Instant::now() < deadline => {}
+                Err(NoSyncByte::TimedOut) if !self.rss_exceeded() && Instant::now() < deadline => {}
                 outcome => return outcome,
             }
         }
@@ -14702,14 +14727,7 @@ impl StartedHarness {
             .current()
             .ok_or_else(|| "open fork-server event log: no readable file".to_owned())?;
         if size <= self.events_offset {
-            return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
-                hung: None,
-            });
+            return Ok(HarnessRun::default());
         }
         let event_delta_limit = self.event_delta_limit;
         if size.saturating_sub(self.events_offset) > event_delta_limit {
@@ -14746,10 +14764,7 @@ impl StartedHarness {
         Ok(HarnessRun {
             events,
             testcases,
-            sanitizer: None,
-            stderr: None,
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         })
     }
 }
@@ -17370,6 +17385,39 @@ mod coverage_tracker_tests {
         hit();
         let novelty = tracker.credit_run();
         (novelty.new_edges, novelty.new_buckets)
+    }
+
+    /// Two runs take the same way when they hit the same edges, however often
+    /// each. Only a harness that counts an execution's hits tells.
+    #[test]
+    fn a_runs_path_is_the_edges_it_hit() {
+        let maps = Maps::counted("cov-path");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let mut path = |edges: &[(u64, u8)]| {
+            run(&mut tracker, || maps.hit(edges));
+            tracker.path_of_run().unwrap()
+        };
+        let there = path(&[(3, 1), (700, 1)]);
+        assert_eq!(path(&[(3, 9), (700, 200)]), there);
+        let others = [
+            &[][..],
+            &[(3, 1)],
+            &[(4, 1), (700, 1)],
+            // The same places of other words, and of another block.
+            &[(11, 1), (708, 1)],
+            &[(3 + 256, 1), (700 + 256, 1)],
+            &[(3, 1), (700, 1), (60_000, 1)],
+        ];
+        let mut paths: Vec<u64> = others.map(path).to_vec();
+        paths.push(there);
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), others.len() + 1);
+
+        let uncounted = Maps::new("cov-path-uncounted", &[("BHF_COV_SHM", "cov")]);
+        let mut tracker = CoverageTracker::new(&uncounted.env).unwrap();
+        run(&mut tracker, || uncounted.hit(&[(3, 1)]));
+        assert_eq!(tracker.path_of_run(), None);
     }
 
     /// A crash is not kept in the corpus, so an edge it reached stays news for
