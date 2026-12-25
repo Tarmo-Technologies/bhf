@@ -8463,7 +8463,7 @@ struct ImportLinkRow {
 /// The flags the database at `db_path` gives `source_path`, or `None` when it
 /// has no row for it. Only a database bhf's project imports wrote
 /// (`from_import`) may add link inputs; a tree's own database cannot.
-fn compile_database_flags_in(
+pub(crate) fn compile_database_flags_in(
     db_path: &Path,
     source_path: &Path,
     from_import: bool,

@@ -315,7 +315,7 @@ impl Import {
         for source in units.into_iter().chain(headers) {
             let command = commands.take(source);
             // A header that a source includes is built as that source is.
-            if is_c_family_header(source) && search.has_reached(source) {
+            if is_c_family_header(source) && search.is_included(source) {
                 continue;
             }
             if self.is_full() {
@@ -537,6 +537,7 @@ mod testing {
 mod tests {
     use super::testing::{arguments, import_on, import_with, write};
     use super::*;
+    use crate::generate_harness::compile_database_flags_in;
     use harness_gen::build_safety::make_path;
     use serde_json::json;
 
@@ -582,15 +583,15 @@ mod tests {
                  -iquote ROOT/vendor/base -funsigned-char -c ROOT/src/b.cpp"
             )
         );
-        assert_eq!(import.entries.len(), 2);
+        // The sources, and the headers that none of them includes itself.
         assert_eq!(
             import.read(),
-            ["read 2 entries from .vscode/c_cpp_properties.json (configuration Linux)"]
+            ["read 5 entries from .vscode/c_cpp_properties.json (configuration Linux)"]
         );
     }
 
-    /// The settings hold for headers too. One that a source includes is built
-    /// with the entry of the source.
+    /// The settings hold for headers too. One that a source includes itself is
+    /// built with the entry of the source.
     #[test]
     fn a_header_no_source_includes_gets_an_entry() {
         let temp = tempfile::tempdir().unwrap();
@@ -609,11 +610,47 @@ mod tests {
         let import = import_on(Platform::Linux, root);
         let files = import.entries.iter().map(|entry| entry.file());
         let files: Vec<_> = files.filter_map(|file| file.file_name()).collect();
-        assert_eq!(files, ["a.c", "b.c", "lib.hpp"]);
+        assert_eq!(files, ["a.c", "b.c", "inner.h", "lib.hpp", "x.h"]);
         assert_eq!(
             arguments(root, &import, "only/lib.hpp").as_deref(),
             Some("clang -DD -std=c++20 -idirafter ROOT/only/inc -c ROOT/only/lib.hpp")
         );
+    }
+
+    /// A harness may be for a header that no source includes itself, and the
+    /// settings hold for that one too.
+    #[test]
+    fn every_file_finds_its_flags_in_the_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            ".vscode/settings.json",
+            r#"{"C_Cpp.default.defines": ["FROM_SETTINGS"],
+                "C_Cpp.default.forcedInclude": ["${workspaceFolder}/pre.h"]}"#,
+        );
+        write(root, "pre.h", "");
+        write(root, "a.c", "#include <api/lib.h>\n");
+        write(root, "inc/api/lib.h", "#include \"detail/inner.h\"\n");
+        write(root, "inc/api/detail/inner.h", "");
+        write(root, "unused.h", "");
+        let database = root.join("db.json");
+        let import = import_on(Platform::Linux, root);
+        write_imported_entries(&database, &import.entries).unwrap();
+        for file in [
+            "a.c",
+            "inc/api/lib.h",
+            "inc/api/detail/inner.h",
+            "unused.h",
+            "pre.h",
+        ] {
+            let flags = compile_database_flags_in(&database, &root.join(file), true).unwrap();
+            let flags = flags.unwrap_or_default();
+            assert!(
+                flags.contains(&"-DFROM_SETTINGS".to_owned()),
+                "{file}: {flags:?}"
+            );
+        }
     }
 
     /// Every entry repeats the flags of its folder, so a small file can ask for

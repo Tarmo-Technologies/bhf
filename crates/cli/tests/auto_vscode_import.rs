@@ -135,7 +135,7 @@ fn a_vscode_workspace_is_built_with_its_settings() {
     let (stderr, run, makefile) = workspace.fuzz(&[]);
     assert!(
         stderr.contains(&format!(
-            "read 2 entries from .vscode/c_cpp_properties.json (configuration {CONFIGURATION})"
+            "read 3 entries from .vscode/c_cpp_properties.json (configuration {CONFIGURATION})"
         )),
         "the import names the file and configuration it read:\n{stderr}"
     );

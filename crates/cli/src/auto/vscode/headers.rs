@@ -16,6 +16,7 @@ use std::rc::Rc;
 use super::tree::Tree;
 use super::{Host, Platform};
 use crate::auto::msbuild_import::{normalize_lexically, slash_text};
+use crate::generate_harness::is_c_or_cpp_translation_unit;
 
 /// How many files are read to follow the includes of one folder's sources.
 const MAX_FILES_READ: usize = 100_000;
@@ -56,6 +57,8 @@ struct File {
     includes: Option<Rc<[Include]>>,
     /// The last source that reached it.
     reached_from: Option<usize>,
+    /// Whether a translation unit asked about has an `#include` of it.
+    is_included: bool,
 }
 
 /// One `#include`, resolved.
@@ -120,6 +123,7 @@ impl<'a> HeaderSearch<'a> {
     /// compiled after the `forced` headers.
     pub(super) fn needed_by(&mut self, source: &Path, forced: &[PathBuf]) -> NeededDirs {
         let mut needed = NeededDirs::default();
+        let is_unit = is_c_or_cpp_translation_unit(source);
         let source = self.file_id(source.to_path_buf());
         let mut queue: VecDeque<usize> = forced
             .iter()
@@ -142,9 +146,10 @@ impl<'a> HeaderSearch<'a> {
                         dirs.push(dir.clone());
                     }
                 }
-                let file = &mut self.files[include.file];
-                if reached < MAX_REACHED && file.reached_from != Some(source) {
-                    file.reached_from = Some(source);
+                let header = &mut self.files[include.file];
+                header.is_included |= is_unit && file == source;
+                if reached < MAX_REACHED && header.reached_from != Some(source) {
+                    header.reached_from = Some(source);
                     reached += 1;
                     queue.push_back(include.file);
                 }
@@ -153,11 +158,12 @@ impl<'a> HeaderSearch<'a> {
         needed
     }
 
-    /// Whether a source asked about includes `header`, in however many steps.
-    pub(super) fn has_reached(&self, header: &Path) -> bool {
+    /// Whether a translation unit asked about has an `#include` of `header`: a
+    /// search of the database for the header then finds the entry of the unit.
+    pub(super) fn is_included(&self, header: &Path) -> bool {
         self.file_ids
             .get(header)
-            .is_some_and(|id| self.files[*id].reached_from.is_some())
+            .is_some_and(|id| self.files[*id].is_included)
     }
 
     fn file_id(&mut self, path: PathBuf) -> usize {
@@ -166,6 +172,7 @@ impl<'a> HeaderSearch<'a> {
                 path: path.clone(),
                 includes: None,
                 reached_from: None,
+                is_included: false,
             });
             self.files.len() - 1
         })
