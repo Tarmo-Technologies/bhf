@@ -597,8 +597,7 @@ const COMPARES: &str = "#include <string.h>\n\
        return 0;\n\
      }\n";
 
-/// The records of the operand ring, by the layout `CmpShmReader` in
-/// `crates/cli/src/fuzz.rs` reads.
+/// The records of the operand ring, by the layout `cmplog::ring` reads.
 #[derive(Debug, PartialEq)]
 struct Pair {
     site: u32,
@@ -703,6 +702,57 @@ fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
     harness.store("ring", 0, &[0; 8]);
     assert!(looped.run(&input));
     assert_eq!(word(&harness.read("ring"), 4), 0, "disarmed again");
+}
+
+/// A zero is everywhere in an input: a comparison with one is recorded when no
+/// small edit makes the other side of it, and two addresses never are.
+#[test]
+fn a_zero_is_recorded_beside_a_value_of_more_than_one_byte() {
+    if !have("clang") {
+        return;
+    }
+    let source = "#include <string.h>\n\
+         static volatile int sink;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           uint32_t magic, small; uint64_t here, there;\n\
+           if (size < 24) return 0;\n\
+           memcpy(&magic, data, 4); memcpy(&small, data + 4, 4);\n\
+           memcpy(&here, data + 8, 8); memcpy(&there, data + 16, 8);\n\
+           if (magic == 0x11223344u) sink++;\n\
+           if (small == 77u) sink++;\n\
+           if (here == there) sink++;\n\
+           return 0;\n\
+         }\n";
+    let harness = Harness::clang(&[COUNTERS, "-fsanitize=address"], &[], source);
+    let mut command = harness.command();
+    command.env("BHF_CMP_SHM", harness.map("ring"));
+    let mut looped = Loop::start(command);
+    let mut pairs_of = |here: u64, there: u64| {
+        let mut input = vec![0u8; 8];
+        input.extend_from_slice(&here.to_le_bytes());
+        input.extend_from_slice(&there.to_le_bytes());
+        harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(looped.run(&input));
+        ring(&harness.read("ring"))
+    };
+    let holds = |pairs: &[Pair], operand: &[u8]| {
+        pairs
+            .iter()
+            .any(|pair| pair.a == operand || pair.b == operand)
+    };
+    let pairs = pairs_of(0, 0x0102_0304_0506);
+    let magic = pairs
+        .iter()
+        .find(|pair| pair.a == 0x1122_3344u32.to_le_bytes())
+        .unwrap_or_else(|| panic!("no pair of the magic number in {pairs:?}"));
+    assert_eq!(magic.b, [0; 4]);
+    assert!(!holds(&pairs, &77u32.to_le_bytes()), "{pairs:?}");
+    assert!(holds(&pairs, &0x0102_0304_0506u64.to_le_bytes()));
+
+    let heap = 0x7f12_3456_7000u64;
+    assert!(!holds(&pairs_of(heap, heap + 0x40), &heap.to_le_bytes()));
+    // Far apart, they are two numbers that happen to be large.
+    assert!(holds(&pairs_of(heap, heap >> 3), &heap.to_le_bytes()));
 }
 
 /// The engine maps a file before the harness opens it: a harness that maps less

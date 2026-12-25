@@ -604,12 +604,12 @@ BHF_NOINSTR static void bhf_cmp_push(const unsigned char *a, unsigned la,
     m[7] = (unsigned char)(count >> 24);
 }
 /* Serialize an integer operand pair (width 1..8) little-endian and record it,
- * skipping no-information (a==b) and degenerate (either side zero) compares. */
+ * skipping what says nothing: equal sides, and a zero with a single byte. */
 BHF_NOINSTR static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width) {
     unsigned char ab[8], bb[8];
     unsigned i;
     if (!bhf_cmp_armed()) return;
-    if (a == b || a == 0 || b == 0) return;
+    if (a == b || ((a == 0 || b == 0) && (a | b) <= 0xffu)) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));
@@ -1388,12 +1388,12 @@ BHF_NOCOV static void bhf_cmp_push(const unsigned char *a, unsigned la,
     m[7] = (unsigned char)(count >> 24);
 }
 /* Serialize an integer operand pair (width 1..8) little-endian and record it,
- * skipping no-information (a==b) and degenerate (either side zero) compares. */
+ * skipping what says nothing: equal sides, and a zero with a single byte. */
 BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width) {
     unsigned char ab[8], bb[8];
     unsigned i;
     if (!bhf_cmp_armed()) return;
-    if (a == b || a == 0 || b == 0) return;
+    if (a == b || ((a == 0 || b == 0) && (a | b) <= 0xffu)) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));

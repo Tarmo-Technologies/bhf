@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! #420 regression: AFL-style hit-count coverage buckets for the DRIVER /
-//! fork-server path (C/C++ trace-pc-guard). The driver's edge bitmap is
+//! fork-server path (C/C++ SanitizerCoverage). The driver's edge bitmap is
 //! presence-only — `presence_map[idx] = 1` — so it cannot tell a loop run 3×
 //! from one run 300×. #420 adds a SEPARATE, PARALLEL per-exec hit-COUNT map
 //! (`BHF_COV_CNT_SHM`): the runtime saturating-increments each edge per exec,
@@ -148,7 +148,7 @@ fn find_named(root: &Path, name: &str) -> Option<PathBuf> {
 
 /// Run the built driver binary standalone on `input`, with a FRESH presence map
 /// and #420 count map, and return `(set-edge offsets, per-edge counts)` for that
-/// single exec. The driver's trace-pc-guard runtime opens both maps from the env
+/// single exec. The driver's coverage runtime opens both maps from the env
 /// and (presence bit + saturating count) records this one input's footprint.
 fn standalone_footprint(
     main: &Path,

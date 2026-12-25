@@ -2,12 +2,19 @@
 
 use std::{fmt, ops::Range};
 
-use crate::dictionary::{Dictionary, NESTING_OPENERS};
+use crate::dictionary::{Dictionary, DictionaryBucket, NESTING_OPENERS};
+use crate::havoc::{havoc, Sources};
 use crate::rng::MutationRng;
-use crate::typed::{decoded_arg_candidates, TypedSpan};
+use crate::typed::{decoded_arg_candidates, TypedSpan, TypedValueKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationKind {
+    /// A few small random edits of the base, one on top of the other: bits,
+    /// bytes and numbers changed, blocks of the base moved, repeated and
+    /// removed, blocks of the peer and tokens of the dictionary put in. The
+    /// next six kinds make one such edit each; [`MutatorSuite::mutate`] picks
+    /// this one in their place.
+    Havoc,
     BitFlip,
     ByteFlip,
     Arithmetic,
@@ -73,7 +80,8 @@ pub enum MutationKind {
 }
 
 impl MutationKind {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
+        Self::Havoc,
         Self::BitFlip,
         Self::ByteFlip,
         Self::Arithmetic,
@@ -108,7 +116,8 @@ impl MutationKind {
     /// no queue entry; a grammar tree mutation edits the base's tree.
     pub fn derives_from_base(self) -> bool {
         match self {
-            Self::BitFlip
+            Self::Havoc
+            | Self::BitFlip
             | Self::ByteFlip
             | Self::Arithmetic
             | Self::Interesting
@@ -137,12 +146,24 @@ impl MutationKind {
         }
     }
 
-    /// Whether an input of this kind also takes from the peer (a second
-    /// parent): only a splice does, of its bytes or of its derivation tree.
-    pub fn uses_peer(self) -> bool {
-        matches!(self, Self::Splice | Self::GrammarSplice)
+    /// Whether [`Self::Havoc`] makes this kind's edit, among its others.
+    fn is_part_of_havoc(self) -> bool {
+        matches!(
+            self,
+            Self::BitFlip
+                | Self::ByteFlip
+                | Self::Arithmetic
+                | Self::Interesting
+                | Self::Splice
+                | Self::DictionaryInsert
+        )
     }
 }
+
+/// How many times [`MutationKind::Havoc`] is entered into the per-mutation
+/// selection pool: once for each kind it stands for, so the others keep the
+/// share they had beside those.
+const HAVOC_WEIGHT: usize = 6;
 
 /// How many extra times `CmpLogSplice` is entered into the per-mutation
 /// selection pool when the base carries per-input RedQueen evidence (#400). The
@@ -161,6 +182,9 @@ const GRAMMAR_TREE_EXTRA_WEIGHT: usize = 8;
 pub struct MutationResult {
     pub bytes: Vec<u8>,
     pub kind: MutationKind,
+    /// Whether the peer gave some of `bytes`, or of its derivation tree: a
+    /// second parent.
+    pub from_peer: bool,
     /// The derivation tree of `bytes`, for a `--grammar` derivation or tree
     /// mutation: the engine keeps it with the input to mutate it later.
     pub tree: Option<crate::grammar::Derivation>,
@@ -169,6 +193,10 @@ pub struct MutationResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MutatorConfig {
     pub max_len: usize,
+    /// The share of the mutations the dictionary generators (the structured
+    /// shapes below, which do not read the base) make, in per mille. `None`:
+    /// half of them at most, less with a small dictionary.
+    pub generator_share: Option<u16>,
     pub structured_records: bool,
     pub structured_json: bool,
     pub structured_xml: bool,
@@ -188,6 +216,7 @@ impl Default for MutatorConfig {
     fn default() -> Self {
         Self {
             max_len: 4096,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -431,10 +460,6 @@ pub struct MutationInput<'a> {
     pub typed_spans: &'a [TypedSpan],
     pub operation_sequence: Option<&'a OperationSequenceLayout>,
     pub cmplog: Option<&'a cmplog::CmpLog>,
-    /// How many splice sites each operand of `cmplog` has in `bytes`, when
-    /// the caller keeps that with the input
-    /// ([`MutationInput::with_cmplog_sites`]).
-    pub cmplog_sites: Option<&'a SpliceSiteCounts>,
     pub grammar: Option<&'a crate::grammar::Grammar>,
     /// The base's `--grammar` derivation tree, when it has one.
     pub grammar_tree: Option<&'a crate::grammar::Derivation>,
@@ -451,7 +476,6 @@ impl<'a> MutationInput<'a> {
             typed_spans: &[],
             operation_sequence: None,
             cmplog: None,
-            cmplog_sites: None,
             grammar: None,
             grammar_tree: None,
             peer_grammar_tree: None,
@@ -475,17 +499,6 @@ impl<'a> MutationInput<'a> {
 
     pub fn with_cmplog(mut self, cmplog: &'a cmplog::CmpLog) -> Self {
         self.cmplog = Some(cmplog);
-        self.cmplog_sites = None;
-        self
-    }
-
-    /// The CmpLog's splice sites in these bytes, counted
-    /// ([`SpliceSiteCounts::of`] the two): a caller that mutates one input
-    /// many times counts them once and hands the counts in, and the mutator
-    /// searches the input for the one operand it picks a site of, not for
-    /// every operand of the log. Given after [`MutationInput::with_cmplog`].
-    pub fn with_cmplog_sites(mut self, sites: &'a SpliceSiteCounts) -> Self {
-        self.cmplog_sites = Some(sites);
         self
     }
 
@@ -537,13 +550,15 @@ struct KindList {
 }
 
 /// Every kind once, and each boosted kind's extra entries.
-const KIND_LIST_CAPACITY: usize =
-    MutationKind::ALL.len() + CMPLOG_SPLICE_EXTRA_WEIGHT + 2 * GRAMMAR_TREE_EXTRA_WEIGHT;
+const KIND_LIST_CAPACITY: usize = MutationKind::ALL.len()
+    + HAVOC_WEIGHT
+    + CMPLOG_SPLICE_EXTRA_WEIGHT
+    + 2 * GRAMMAR_TREE_EXTRA_WEIGHT;
 
 impl KindList {
     fn new() -> Self {
         Self {
-            kinds: [MutationKind::BitFlip; KIND_LIST_CAPACITY],
+            kinds: [MutationKind::Havoc; KIND_LIST_CAPACITY],
             len: 0,
         }
     }
@@ -652,10 +667,15 @@ impl MutatorSuite {
         let mut edits = KindList::new();
         let (mut cmplog_splice, mut grammar_subtree, mut grammar_splice) = (false, false, false);
         for kind in MutationKind::ALL {
-            if !self.kind_available(input, kind) {
+            if kind.is_part_of_havoc() || !self.kind_available(input, kind) {
                 continue;
             }
             match kind {
+                MutationKind::Havoc => {
+                    for _ in 1..HAVOC_WEIGHT {
+                        edits.push(kind);
+                    }
+                }
                 MutationKind::CmpLogSplice => cmplog_splice = true,
                 MutationKind::GrammarSubtree => grammar_subtree = true,
                 MutationKind::GrammarSplice => grammar_splice = true,
@@ -697,6 +717,8 @@ impl MutatorSuite {
         }
         let generator_share = if edits.is_empty() {
             1000
+        } else if let Some(share) = self.config.generator_share {
+            u64::from(share)
         } else {
             let natural = (generators.len as u64 * 1000) / (generators.len + edits.len) as u64;
             let richness = input.dictionary.len().min(GENERATOR_TOKENS_FOR_FULL_SHARE) as u64;
@@ -771,10 +793,25 @@ impl MutatorSuite {
             return (!bytes.is_empty()).then_some(MutationResult {
                 bytes,
                 kind,
+                from_peer: kind == MutationKind::GrammarSplice,
                 tree: Some(tree),
             });
         }
+        let mut from_peer = kind == MutationKind::Splice;
         let bytes = match kind {
+            MutationKind::Havoc => {
+                // Room for what most edits insert.
+                let mut bytes = Vec::with_capacity(input.bytes.len() + 64);
+                bytes.extend_from_slice(input.bytes);
+                let sources = Sources {
+                    max_len,
+                    dictionary: input.dictionary,
+                    donor: input.peer.unwrap_or_default(),
+                };
+                from_peer = havoc(&mut bytes, &sources, rng);
+                // Edits can undo each other.
+                (bytes != input.bytes).then_some(bytes)
+            }
             MutationKind::BitFlip => bit_flip(input.bytes, rng),
             MutationKind::ByteFlip => byte_flip(input.bytes, rng),
             MutationKind::Arithmetic => arithmetic(input.bytes, rng),
@@ -808,21 +845,22 @@ impl MutatorSuite {
             MutationKind::OpSequence => {
                 self.operation_sequence(input.bytes, input.operation_sequence?, rng)
             }
-            MutationKind::CmpLogSplice => {
-                self.cmplog_splice(input.bytes, input.cmplog?, input.cmplog_sites, rng)
-            }
+            MutationKind::CmpLogSplice => self.cmplog_splice(input.bytes, input.cmplog?, rng),
             MutationKind::RepeatToken => self.repeat_token(input.bytes, input.dictionary, rng),
         }?;
 
         Some(MutationResult {
             bytes,
             kind,
+            from_peer,
             tree: None,
         })
     }
 
     fn kind_available(&self, input: &MutationInput<'_>, kind: MutationKind) -> bool {
         match kind {
+            // An empty base is given bytes, where it may have any.
+            MutationKind::Havoc => !input.bytes.is_empty() || self.config.max_len > 0,
             MutationKind::BitFlip | MutationKind::ByteFlip | MutationKind::Arithmetic => {
                 !input.bytes.is_empty()
             }
@@ -920,7 +958,7 @@ impl MutatorSuite {
             MutationKind::TypedValue => input
                 .typed_spans
                 .iter()
-                .any(|span| self.typed_span_has_candidate(input.bytes, input.dictionary, span)),
+                .any(|span| span.valid_for(input.bytes.len())),
             MutationKind::OpSequence => input.operation_sequence.is_some_and(|layout| {
                 !self
                     .operation_sequence_actions(input.bytes, layout)
@@ -930,19 +968,9 @@ impl MutatorSuite {
                 input.bytes.len() < self.config.max_len
                     && !nesting_openers(input.bytes, input.dictionary).is_empty()
             }
-            MutationKind::CmpLogSplice => {
-                input.cmplog.is_some_and(|log| match input.cmplog_sites {
-                    Some(sites) => {
-                        debug_assert_eq!(
-                            SpliceSiteCounts::of(log, input.bytes).as_ref(),
-                            Some(sites),
-                            "the counts handed in are not this log's in these bytes"
-                        );
-                        sites.total > 0
-                    }
-                    None => cmplog_splice_sites(log, input.bytes).next().is_some(),
-                })
-            }
+            MutationKind::CmpLogSplice => input
+                .cmplog
+                .is_some_and(|log| cmplog_splice_sites(log, input.bytes).next().is_some()),
         }
     }
 
@@ -1094,26 +1122,9 @@ impl MutatorSuite {
         &self,
         bytes: &[u8],
         log: &cmplog::CmpLog,
-        kept_sites: Option<&SpliceSiteCounts>,
         rng: &mut MutationRng,
     ) -> Option<Vec<u8>> {
-        // One site is picked, and another only when the pick does not fit:
-        // with the sites counted, the first pick searches for one operand.
-        let mut sites: Vec<cmplog::SpliceSiteRef> = match kept_sites {
-            Some(kept) => {
-                let index = rng.choose_index(kept.total)?;
-                let site = kept.site(log, bytes, index)?;
-                if let Some(output) = self.splice_at(bytes, log.splice_site(site)?)? {
-                    return Some(output);
-                }
-                let mut rest: Vec<_> = cmplog_splice_sites(log, bytes).collect();
-                if index < rest.len() {
-                    rest.swap_remove(index);
-                }
-                rest
-            }
-            None => cmplog_splice_sites(log, bytes).collect(),
-        };
+        let mut sites: Vec<_> = cmplog_splice_sites(log, bytes).collect();
         while !sites.is_empty() {
             let index = rng.choose_index(sites.len())?;
             let site = sites.swap_remove(index);
@@ -1164,7 +1175,7 @@ impl MutatorSuite {
             return None;
         }
 
-        let token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let token = dictionary.choose(rng)?;
         let token_len = token.len().min(remaining);
         if token_len == 0 {
             return None;
@@ -1195,8 +1206,8 @@ impl MutatorSuite {
                 break;
             }
 
-            let tag = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let tag = dictionary.choose(rng)?;
+            let value = dictionary.choose(rng)?;
             let available = self.config.max_len.checked_sub(output.len())?;
             let payload_budget = available.checked_sub(STRUCTURED_RECORD_OVERHEAD)?;
             if payload_budget < 2 {
@@ -1249,7 +1260,7 @@ impl MutatorSuite {
         }
 
         // Magic header: a mined signature token (the parser's expected magic).
-        let magic = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let magic = dictionary.choose(rng)?;
         let magic_len = magic
             .len()
             .min(STRUCTURED_CHUNKED_MAX_MAGIC)
@@ -1267,7 +1278,7 @@ impl MutatorSuite {
             if output.len() + STRUCTURED_CHUNK_OVERHEAD + 1 > self.config.max_len {
                 break;
             }
-            let payload = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let payload = dictionary.choose(rng)?;
             let available = self
                 .config
                 .max_len
@@ -1356,7 +1367,7 @@ impl MutatorSuite {
         // room for every pending close and stripped of delimiter bytes so it
         // cannot unbalance the structure.
         if !dictionary.is_empty() {
-            if let Some(token) = dictionary.get(rng.choose_index(dictionary.len())?) {
+            if let Some(token) = dictionary.choose(rng) {
                 let room = self
                     .config
                     .max_len
@@ -1404,8 +1415,8 @@ impl MutatorSuite {
             return None;
         }
 
-        let key = dictionary.get(rng.choose_index(dictionary.len())?)?;
-        let value = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let key = dictionary.choose(rng)?;
+        let value = dictionary.choose(rng)?;
         let escaped_budget = self
             .config
             .max_len
@@ -1454,7 +1465,7 @@ impl MutatorSuite {
                 break;
             }
 
-            let token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let token = dictionary.choose(rng)?;
             let token = json_escaped_fragment(token, available - item_overhead);
             if item_count > 0 {
                 output.push(b',');
@@ -1476,8 +1487,8 @@ impl MutatorSuite {
             return None;
         }
 
-        let tag_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-        let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let tag_token = dictionary.choose(rng)?;
+        let value_token = dictionary.choose(rng)?;
         let max_tag_len = self
             .config
             .max_len
@@ -1528,8 +1539,8 @@ impl MutatorSuite {
                 break;
             }
 
-            let key_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let key_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = available.checked_sub(STRUCTURED_KEY_VALUE_OVERHEAD)?;
             let key_budget = (payload_budget / 2).max(1);
             let key = key_value_fragment(key_token, key_budget, KeyValueFragmentRole::Key)?;
@@ -1589,8 +1600,8 @@ impl MutatorSuite {
                 break;
             }
 
-            let key_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let key_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = available.checked_sub(pair_overhead)?;
             let key_budget = (payload_budget / 2).max(1);
             let key = url_encoded_fragment(key_token, key_budget)?;
@@ -1659,8 +1670,8 @@ impl MutatorSuite {
                 break;
             }
 
-            let name_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let name_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = remaining.checked_sub(part_overhead)?;
             let name_budget = 1;
             let name = multipart_name_fragment(name_token, name_budget)?;
@@ -1749,9 +1760,9 @@ impl MutatorSuite {
         }
 
         let method = HTTP_METHODS[rng.choose_index(HTTP_METHODS.len())?];
-        let path_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-        let host_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-        let body_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let path_token = dictionary.choose(rng)?;
+        let host_token = dictionary.choose(rng)?;
+        let body_token = dictionary.choose(rng)?;
         let fixed_len =
             method.len() + b" /".len() + b" HTTP/1.1\r\nHost: ".len() + b"\r\n\r\n".len();
         let payload_budget = self.config.max_len.checked_sub(fixed_len)?;
@@ -1800,9 +1811,9 @@ impl MutatorSuite {
                 break;
             }
 
-            let section_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let key_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let section_token = dictionary.choose(rng)?;
+            let key_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = available.checked_sub(STRUCTURED_INI_OVERHEAD)?;
             let section_budget = (payload_budget / 3).clamp(1, 32);
             let section = ini_name_fragment(section_token, section_budget)?;
@@ -1856,9 +1867,9 @@ impl MutatorSuite {
                 break;
             }
 
-            let table_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let key_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let table_token = dictionary.choose(rng)?;
+            let key_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = available.checked_sub(STRUCTURED_TOML_OVERHEAD)?;
             let table_budget = (payload_budget / 3).clamp(1, 32);
             let table = toml_bare_key_fragment(table_token, table_budget)?;
@@ -1912,9 +1923,9 @@ impl MutatorSuite {
                 break;
             }
 
-            let section_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let key_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
-            let value_token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+            let section_token = dictionary.choose(rng)?;
+            let key_token = dictionary.choose(rng)?;
+            let value_token = dictionary.choose(rng)?;
             let payload_budget = available.checked_sub(STRUCTURED_YAML_OVERHEAD)?;
             let section_budget = (payload_budget / 3).clamp(1, 32);
             let section = toml_bare_key_fragment(section_token, section_budget)?;
@@ -1949,6 +1960,7 @@ impl MutatorSuite {
         }
     }
 
+    /// [`MutationKind::TypedValue`]: another value for one of the typed spans.
     fn typed_value(
         &self,
         bytes: &[u8],
@@ -1956,69 +1968,61 @@ impl MutatorSuite {
         typed_spans: &[TypedSpan],
         rng: &mut MutationRng,
     ) -> Option<Vec<u8>> {
-        let span_candidates = self.typed_span_candidates(bytes, dictionary, typed_spans);
-        let (span, candidates) = span_candidates.get(rng.choose_index(span_candidates.len())?)?;
-        let candidate = candidates.get(rng.choose_index(candidates.len())?)?;
-
-        let mut output =
-            Vec::with_capacity(bytes.len() - (span.range.end - span.range.start) + candidate.len());
-        output.extend_from_slice(&bytes[..span.range.start]);
-        output.extend_from_slice(candidate);
-        output.extend_from_slice(&bytes[span.range.end..]);
-        Some(output)
-    }
-
-    fn typed_span_candidates<'a>(
-        &self,
-        bytes: &'a [u8],
-        dictionary: &Dictionary,
-        typed_spans: &'a [TypedSpan],
-    ) -> Vec<(&'a TypedSpan, Vec<Vec<u8>>)> {
-        typed_spans
+        let mut spans: Vec<&TypedSpan> = typed_spans
             .iter()
-            .filter_map(|span| {
-                if !span.valid_for(bytes.len()) {
-                    return None;
+            .filter(|span| span.valid_for(bytes.len()))
+            .collect();
+        while let Some(pick) = rng.choose_index(spans.len()) {
+            let span = spans.swap_remove(pick);
+            let current = &bytes[span.range.clone()];
+            let rest = bytes.len() - current.len();
+            let fits = |candidate: &[u8]| {
+                candidate != current && rest + candidate.len() <= self.config.max_len
+            };
+            let with = |candidate: &[u8]| {
+                let mut output = Vec::with_capacity(rest + candidate.len());
+                output.extend_from_slice(&bytes[..span.range.start]);
+                output.extend_from_slice(candidate);
+                output.extend_from_slice(&bytes[span.range.end..]);
+                output
+            };
+            if matches!(span.kind, TypedValueKind::Bytes | TypedValueKind::String) {
+                // A token can be what the span holds already, or too long.
+                for _ in 0..TYPED_TOKEN_DRAWS {
+                    let token = typed_token(span.kind, dictionary, rng).unwrap_or_default();
+                    if fits(token) {
+                        return Some(with(token));
+                    }
                 }
-
-                let current = &bytes[span.range.clone()];
-                let candidates: Vec<Vec<u8>> =
-                    decoded_arg_candidates(span.kind, current.len(), dictionary)
-                        .into_iter()
-                        .filter(|candidate| self.typed_candidate_fits(bytes, current, candidate))
-                        .collect();
-
-                if candidates.is_empty() {
-                    None
-                } else {
-                    Some((span, candidates))
+            } else {
+                let mut candidates = decoded_arg_candidates(span.kind, current.len(), dictionary);
+                candidates.retain(|candidate| fits(candidate));
+                if let Some(pick) = rng.choose_index(candidates.len()) {
+                    return Some(with(&candidates[pick]));
                 }
-            })
-            .collect()
-    }
-
-    /// Whether `candidate` may replace the span holding `current`: it
-    /// changes the span, and the input stays within `max_len`.
-    fn typed_candidate_fits(&self, bytes: &[u8], current: &[u8], candidate: &[u8]) -> bool {
-        candidate != current && bytes.len() - current.len() + candidate.len() <= self.config.max_len
-    }
-
-    /// Whether [`Self::typed_span_candidates`] keeps `span`, without building
-    /// every span's candidates: the availability gate asks on every mutation.
-    fn typed_span_has_candidate(
-        &self,
-        bytes: &[u8],
-        dictionary: &Dictionary,
-        span: &TypedSpan,
-    ) -> bool {
-        if !span.valid_for(bytes.len()) {
-            return false;
+            }
         }
-        let current = &bytes[span.range.clone()];
-        decoded_arg_candidates(span.kind, current.len(), dictionary)
-            .iter()
-            .any(|candidate| self.typed_candidate_fits(bytes, current, candidate))
+        None
     }
+}
+
+/// How many tokens are drawn for one span before another span is tried.
+const TYPED_TOKEN_DRAWS: usize = 4;
+
+/// A token for a bytes or string span: a string literal where the dictionary
+/// tells them apart. `None` when there is none.
+fn typed_token<'a>(
+    kind: TypedValueKind,
+    dictionary: &'a Dictionary,
+    rng: &mut MutationRng,
+) -> Option<&'a [u8]> {
+    if kind == TypedValueKind::String && dictionary.has_curated_entries() {
+        let strings: Vec<&[u8]> = dictionary
+            .tokens_for_bucket(&DictionaryBucket::String)
+            .collect();
+        return strings.get(rng.choose_index(strings.len())?).copied();
+    }
+    dictionary.choose(rng)
 }
 
 const MAX_STRUCTURED_RECORDS: usize = 4;
@@ -2478,71 +2482,6 @@ fn is_splice_site(log: &cmplog::CmpLog, bytes: &[u8], site: cmplog::SpliceSiteRe
     bytes[candidate.offset..end] != candidate.replacement[..]
 }
 
-/// How many splice sites each operand of a CmpLog has in an input: what
-/// [`MutationKind::CmpLogSplice`] needs to pick one of them all, each as
-/// likely as another, without finding them all. A base is mutated many
-/// times, and searching it for every operand of its log each time was most
-/// of what a mutation of a captured base cost; with the counts, a mutation
-/// searches for the one operand whose site it picked. A byte an operand,
-/// where the sites themselves ran to thousands for a text input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpliceSiteCounts {
-    /// By entry of the log: its `operand_a`'s sites, then its `operand_b`'s.
-    per_operand: Box<[u8]>,
-    total: usize,
-}
-
-impl SpliceSiteCounts {
-    /// Count `log`'s splice sites in `bytes`. `None` if an operand has more
-    /// than a byte counts; a log takes an operand some 33 times at most.
-    pub fn of(log: &cmplog::CmpLog, bytes: &[u8]) -> Option<Self> {
-        let mut per_operand = Vec::with_capacity(log.entries.len() * 2);
-        let mut total = 0usize;
-        for entry in 0..log.entries.len() {
-            for swapped in [false, true] {
-                let count = Self::operand_sites(log, bytes, entry, swapped).count();
-                per_operand.push(u8::try_from(count).ok()?);
-                total += count;
-            }
-        }
-        Some(Self {
-            per_operand: per_operand.into_boxed_slice(),
-            total,
-        })
-    }
-
-    /// The sites of one operand, in the order [`cmplog_splice_sites`] gives
-    /// them among the others'.
-    fn operand_sites<'a>(
-        log: &'a cmplog::CmpLog,
-        bytes: &'a [u8],
-        entry: usize,
-        swapped: bool,
-    ) -> impl Iterator<Item = cmplog::SpliceSiteRef> + 'a {
-        log.operand_site_refs(bytes, entry, swapped)
-            .filter(move |site| is_splice_site(log, bytes, *site))
-    }
-
-    /// The site [`cmplog_splice_sites`] gives at `index`, found by searching
-    /// for its operand alone.
-    fn site(
-        &self,
-        log: &cmplog::CmpLog,
-        bytes: &[u8],
-        mut index: usize,
-    ) -> Option<cmplog::SpliceSiteRef> {
-        for (operand, count) in self.per_operand.iter().enumerate() {
-            let count = usize::from(*count);
-            if index >= count {
-                index -= count;
-                continue;
-            }
-            return Self::operand_sites(log, bytes, operand / 2, operand % 2 == 1).nth(index);
-        }
-        None
-    }
-}
-
 fn json_escaped_fragment(token: &[u8], max_len: usize) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut escaped = String::new();
@@ -2754,7 +2693,7 @@ fn structured_csv_row(
             break;
         }
         let cell_budget = max_len - output.len() - prefix;
-        let token = dictionary.get(rng.choose_index(dictionary.len())?)?;
+        let token = dictionary.choose(rng)?;
         let cell = csv_cell_fragment(token, cell_budget)?;
         if cell.is_empty() {
             break;
@@ -3317,11 +3256,11 @@ mod tests {
 
     /// What an input was made from decides what it descends from: the
     /// generators build theirs from the dictionary or a grammar and never read
-    /// the base, every other kind edits the base, and only a splice also reads
-    /// the peer. Each kind runs twice from the same RNG state with one of the
-    /// two changed.
+    /// the base, every other kind edits the base, and a mutation says whether
+    /// it read the peer. Each kind runs twice from the same RNG state with one
+    /// of the two changed.
     #[test]
-    fn only_generators_ignore_the_base_and_only_splice_reads_the_peer() {
+    fn a_mutation_says_what_it_was_made_from() {
         let dictionary = Dictionary::from_tokens([&b"key"[..], &b"value"[..], &b"\x89PNG"[..]]);
         let grammar = crate::grammar::Grammar::from_rules(
             &[(
@@ -3331,41 +3270,107 @@ mod tests {
             None,
         )
         .unwrap();
-        let made = |kind: MutationKind, base: &[u8], peer: &[u8]| {
+        let made = |kind: MutationKind, base: &[u8], peer: &[u8], seed: u64| {
             let input = MutationInput::new(base, &dictionary)
                 .with_peer(peer)
                 .with_grammar(&grammar);
             suite()
-                .try_mutate_with_kind(&input, kind, &mut MutationRng::new(11))
-                .map(|result| result.bytes)
+                .try_mutate_with_kind(&input, kind, &mut MutationRng::new(seed))
+                .map(|result| (result.bytes, result.from_peer))
         };
         let (base, other_base) = (&b"aaaaaaaaaaaaaaaa"[..], &b"zzzzzzzzzzzzzzzz"[..]);
         let (peer, other_peer) = (&b"PPPPPPPPPPPPPPPP"[..], &b"QQQQQQQQQQQQQQQQ"[..]);
         let mut compared = 0;
+        let (mut havoc_from_base, mut havoc_from_peer) = (0, 0);
         for kind in MutationKind::ALL {
-            let first = made(kind, base, peer);
-            let Some(bytes) = first.clone() else {
-                // Needs evidence this test does not give it (typed spans, an
-                // op-sequence layout, cmplog operands).
-                assert!(kind.derives_from_base(), "{kind:?} generates");
-                continue;
+            // Which edits a havoc makes depends on the draw.
+            let seeds = if kind == MutationKind::Havoc {
+                11..111
+            } else {
+                11..12
             };
-            compared += 1;
-            let rebased = made(kind, other_base, peer);
-            if kind.derives_from_base() {
-                assert_ne!(rebased, first, "{kind:?} edits the base");
-            } else {
-                assert_eq!(rebased, first, "{kind:?} must not read the base");
-                assert!(!bytes.is_empty(), "{kind:?}");
-            }
-            let repeered = made(kind, base, other_peer);
-            if kind.uses_peer() {
-                assert_ne!(repeered, first, "{kind:?} reads the peer");
-            } else {
-                assert_eq!(repeered, first, "{kind:?} must not read the peer");
+            for seed in seeds {
+                let first = made(kind, base, peer, seed);
+                let Some((bytes, from_peer)) = first.clone() else {
+                    // Needs evidence this test does not give it (typed spans,
+                    // an op-sequence layout, cmplog operands).
+                    assert!(kind.derives_from_base(), "{kind:?} generates");
+                    continue;
+                };
+                compared += 1;
+                let rebased = made(kind, other_base, peer, seed);
+                if kind == MutationKind::Havoc {
+                    // Its edits can cover all of a short base.
+                    havoc_from_base += usize::from(rebased != first);
+                } else if kind.derives_from_base() {
+                    assert_ne!(rebased, first, "{kind:?} edits the base");
+                } else {
+                    assert_eq!(rebased, first, "{kind:?} must not read the base");
+                    assert!(!bytes.is_empty(), "{kind:?}");
+                }
+                if kind == MutationKind::Splice {
+                    assert!(from_peer);
+                }
+                if kind == MutationKind::Havoc {
+                    havoc_from_peer += usize::from(from_peer);
+                }
+                let repeered = made(kind, base, other_peer, seed);
+                if !from_peer {
+                    assert_eq!(repeered, first, "{kind:?} {seed} did read the peer");
+                } else if kind == MutationKind::Splice {
+                    assert_ne!(repeered, first, "{kind:?} did not read the peer");
+                }
             }
         }
-        assert!(compared >= 18, "most kinds ran: {compared}");
+        assert!(compared >= 118, "most kinds ran: {compared}");
+        assert!(havoc_from_base > 90, "{havoc_from_base} of 100 edits");
+        assert!(
+            (10..60).contains(&havoc_from_peer),
+            "{havoc_from_peer} of 100 took from the peer"
+        );
+    }
+
+    /// The kinds that make one edit are left to the stage that stacks them,
+    /// which has the share they had together.
+    #[test]
+    fn mutate_stacks_edits_instead_of_making_one() {
+        let dictionary = Dictionary::from_tokens([&b"token"[..]]);
+        let base: Vec<u8> = (0u8..64).collect();
+        let input = MutationInput::new(&base, &dictionary).with_peer(b"another input");
+        let suite = MutatorSuite::new(MutatorConfig::default());
+        let mut rng = MutationRng::new(21);
+        let mut stacked = 0;
+        for _ in 0..1_000 {
+            let made = suite.mutate(&input, &mut rng).expect("a mutation");
+            assert!(!made.kind.is_part_of_havoc(), "{:?}", made.kind);
+            assert_ne!(made.bytes, base);
+            stacked += usize::from(made.kind == MutationKind::Havoc);
+        }
+        assert!(stacked > 700, "{stacked} of 1000");
+    }
+
+    /// The caller can set the share of the generators, which their number and
+    /// the dictionary give otherwise.
+    #[test]
+    fn the_generators_take_the_share_they_are_given() {
+        let dictionary =
+            Dictionary::from_tokens((0..200).map(|n| format!("token{n}").into_bytes()));
+        let base: Vec<u8> = (0u8..32).collect();
+        let input = MutationInput::new(&base, &dictionary);
+        let generated = |generator_share| {
+            let suite = MutatorSuite::new(MutatorConfig {
+                generator_share,
+                ..MutatorConfig::default()
+            });
+            let mut rng = MutationRng::new(5);
+            (0..10_000)
+                .filter_map(|_| suite.mutate(&input, &mut rng))
+                .filter(|result| !result.kind.derives_from_base())
+                .count()
+        };
+        assert!(generated(None) > 3_000);
+        assert_eq!(generated(Some(0)), 0);
+        assert!((400..600).contains(&generated(Some(50))));
     }
 
     #[test]
@@ -3452,6 +3457,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: false,
             structured_json: true,
             structured_xml: true,
@@ -3503,6 +3509,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: true,
             structured_json: false,
             structured_xml: true,
@@ -3555,6 +3562,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: false,
@@ -3633,6 +3641,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -3690,6 +3699,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -3747,6 +3757,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -3804,6 +3815,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -3882,6 +3894,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -3936,6 +3949,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -4009,6 +4023,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -4059,6 +4074,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_records: true,
             structured_json: true,
             structured_xml: true,
@@ -4127,6 +4143,7 @@ mod tests {
         let input = MutationInput::new(b"seed", &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 128,
+            generator_share: None,
             structured_chunked: false,
             ..MutatorConfig::default()
         });
@@ -4463,16 +4480,50 @@ mod tests {
             TypedSpan::new(0..4, TypedValueKind::SignedInteger),
             TypedSpan::new(4..12, TypedValueKind::SignedInteger),
         ];
-        let candidates = suite().typed_span_candidates(&bytes, &dictionary, &spans);
-        let of = |index: usize| candidates[index].1.clone();
+        let input = MutationInput::new(&bytes, &dictionary).with_typed_spans(&spans);
+        let mut rng = MutationRng::new(299);
+        let made: std::collections::BTreeSet<Vec<u8>> = (0..400)
+            .filter_map(|_| {
+                suite().try_mutate_with_kind(&input, MutationKind::TypedValue, &mut rng)
+            })
+            .map(|result| result.bytes)
+            .collect();
+        let expected: std::collections::BTreeSet<Vec<u8>> = [0_i32, 1, -1, i32::MIN, i32::MAX]
+            .map(|value| [&value.to_le_bytes()[..], &[9; 8]].concat())
+            .into_iter()
+            .chain(
+                [0_i64, 1, -1, i64::MIN, i64::MAX]
+                    .map(|value| [&[9; 4][..], &value.to_le_bytes()].concat()),
+            )
+            .collect();
+        assert_eq!(made, expected);
+    }
+
+    /// A bytes or string span takes a token, of any length, and an empty value
+    /// where there is no dictionary; a token that is there already or would
+    /// make the input too long is passed over.
+    #[test]
+    fn typed_value_puts_tokens_in_bytes_and_string_spans() {
+        let spans = [TypedSpan::new(1..4, TypedValueKind::String)];
+        let long = vec![b'l'; 100];
+        let dictionary = Dictionary::from_tokens([&b"mid"[..], b"longer", &long]);
+        let made = |dictionary: &Dictionary| {
+            let input = MutationInput::new(b"<mid>", dictionary).with_typed_spans(&spans);
+            let mut rng = MutationRng::new(7);
+            (0..100)
+                .filter_map(|_| {
+                    suite().try_mutate_with_kind(&input, MutationKind::TypedValue, &mut rng)
+                })
+                .map(|result| result.bytes)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
         assert_eq!(
-            of(0),
-            [0_i32, 1, -1, i32::MIN, i32::MAX].map(|v| v.to_le_bytes().to_vec())
+            made(&dictionary).into_iter().collect::<Vec<_>>(),
+            [b"<longer>".to_vec()]
         );
-        assert!(!of(0).contains(&1_i32.to_be_bytes().to_vec()));
         assert_eq!(
-            of(1),
-            [0_i64, 1, -1, i64::MIN, i64::MAX].map(|v| v.to_le_bytes().to_vec())
+            made(&Dictionary::default()).into_iter().collect::<Vec<_>>(),
+            [b"<>".to_vec()]
         );
     }
 
@@ -4657,6 +4708,7 @@ mod tests {
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
             max_len: 64,
+            generator_share: None,
             structured_records: false,
             structured_json: false,
             structured_xml: false,
@@ -4676,23 +4728,34 @@ mod tests {
         });
         let mut rng = MutationRng::new(9);
 
-        let result = suite
-            .mutate(&input, &mut rng)
-            .expect("dictionary insert remains available for empty input");
-
-        assert_eq!(result.kind, MutationKind::DictionaryInsert);
-        assert_eq!(result.bytes, b"x");
+        // An empty input is given bytes: the token among them.
+        let mut with_token = false;
+        for _ in 0..200 {
+            let result = suite
+                .mutate(&input, &mut rng)
+                .expect("bytes can be put into an empty input");
+            assert!(
+                matches!(
+                    result.kind,
+                    MutationKind::Havoc | MutationKind::StructuredChunked
+                ),
+                "{:?}",
+                result.kind
+            );
+            assert!(!result.bytes.is_empty());
+            with_token |= result.bytes == b"x";
+        }
+        assert!(with_token);
     }
 
     #[test]
     fn general_mutation_returns_none_when_no_kind_can_apply() {
-        // Empty input + empty dictionary starves every seed/dictionary-driven
-        // kind. The recursive nester is generative (needs neither), so it must
-        // also be off for "nothing applies" to hold.
+        // Empty input that may not grow, and an empty dictionary: nothing to
+        // edit, nothing to generate.
         let dictionary = Dictionary::default();
         let input = MutationInput::new(&[], &dictionary);
         let suite = MutatorSuite::new(MutatorConfig {
-            structured_recursive: false,
+            max_len: 0,
             ..MutatorConfig::default()
         });
         let mut rng = MutationRng::new(10);

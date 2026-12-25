@@ -964,7 +964,7 @@ BHF_NOCOV static void bhf_cmpp_buf(const unsigned char *s1, const unsigned char 
 }
 
 /* RedQueen/cmplog operand ring (#400) in BHF_CMP_SHM. Layout MUST match
- * CmpShmReader in crates/cli/src/fuzz.rs:
+ * CmpShmReader in crates/cli/src/fuzz/comparisons.rs:
  *   header  [u32 armed][u32 used]
  *           used: BHF_CMP_RECORDS, and how many bytes of records follow. The
  *           older copies of this runtime in the harness templates write a
@@ -987,6 +987,8 @@ BHF_NOCOV static void bhf_cmpp_buf(const unsigned char *s1, const unsigned char 
 #define BHF_CMP_IS_INT 1u
 #define BHF_CMP_CONST_A 2u
 #define BHF_CMP_CONST_B 4u
+/* Whether a value can be a user-space address of a 64-bit process. */
+#define BHF_CMP_ADDRESS(v) ((v) >> 40 && !((v) >> 48))
 static unsigned char *bhf_cmp_map = 0;
 static uint32_t bhf_cmp_seen[BHF_CMP_SEEN];
 static unsigned char bhf_cmp_site_pairs[BHF_CMP_SEEN];
@@ -1051,8 +1053,13 @@ BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width, unsign
     unsigned char ab[8], bb[8];
     uint32_t site = (uint32_t)((uintptr_t)pc - (uintptr_t)&bhf_cmp_open);
     unsigned i;
-    /* Equal operands are solved, and a zero is found anywhere in an input. */
-    if (a == b || a == 0 || b == 0) return;
+    /* Equal operands are solved. A zero is found all over an input, so a
+     * comparison with one is recorded only for a value of more than one byte,
+     * which no small edit makes from it. */
+    if (a == b || ((a == 0 || b == 0) && (a | b) <= 0xffu)) return;
+    /* Two addresses are no input. */
+    if (width >= 8 && BHF_CMP_ADDRESS(a) && BHF_CMP_ADDRESS(b) &&
+        (a > b ? a - b : b - a) < ((uint64_t)1 << 32)) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));

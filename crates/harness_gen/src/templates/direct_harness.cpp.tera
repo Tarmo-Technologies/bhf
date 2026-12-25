@@ -503,7 +503,7 @@ BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width) {
     unsigned char ab[8], bb[8];
     unsigned i;
     if (!bhf_cmp_armed()) return;
-    if (a == b || a == 0 || b == 0) return;
+    if (a == b || ((a == 0 || b == 0) && (a | b) <= 0xffu)) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));
@@ -1392,7 +1392,7 @@ BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width) {
     unsigned char ab[8], bb[8];
     unsigned i;
     if (!bhf_cmp_armed()) return;
-    if (a == b || a == 0 || b == 0) return;
+    if (a == b || ((a == 0 || b == 0) && (a | b) <= 0xffu)) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));

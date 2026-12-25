@@ -2336,7 +2336,13 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join("finding.json")).unwrap()).unwrap();
         assert_eq!(finding["rehost"]["fault"]["kind"], "write_unmapped");
         assert_eq!(finding["rehost"]["fault"]["address"], "0x60000000");
-        assert_eq!(fs::read(dir.join("testcase.bin")).unwrap()[3], b'X');
+        // An 'X' once it was armed three times and before the session ended,
+        // wherever the mutation put it.
+        let testcase = fs::read(dir.join("testcase.bin")).unwrap();
+        let session = testcase.split(|byte| *byte == 4).next().unwrap();
+        let bug = session.iter().rposition(|byte| *byte == b'X').unwrap();
+        let armed = session[..bug].iter().filter(|byte| **byte == 1).count();
+        assert!(armed >= 3, "{testcase:02x?}");
         let replay = replay_rehost_outcome(&dir, None).unwrap();
         assert!(replay.matched, "{:?}", replay.differences);
         // A bit-extract model for the bits one flip at a time shows would

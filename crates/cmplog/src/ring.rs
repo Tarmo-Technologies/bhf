@@ -11,9 +11,6 @@
 //! in the byte order of the machine, the operands of an integer comparison
 //! little-endian.
 
-use crate::{CmpEntry, CmpKind, CmpLog};
-use std::collections::HashSet;
-
 const HEADER: usize = 8;
 const IS_INTEGER: u8 = 1;
 const CONSTANT_A: u8 = 2;
@@ -56,60 +53,30 @@ pub fn records(bytes: &[u8]) -> impl Iterator<Item = Record<'_>> {
     })
 }
 
-/// The records in `bytes` as a log to splice from. A target reads a number
-/// from its input in either byte order and in fewer bytes than it compares it
-/// with, so an integer comparison is entered as wide as it is and as narrow as
-/// both of its operands fit, in both orders.
-pub fn log(bytes: &[u8]) -> CmpLog {
-    let mut log = CmpLog::new();
-    let mut seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
-    let mut enter = |site: u32, kind: CmpKind, a: Vec<u8>, b: Vec<u8>| {
-        if a != b && seen.insert((a.clone(), b.clone())) {
-            log.record(CmpEntry {
-                site_id: u64::from(site),
-                operand_a: a,
-                operand_b: b,
-                kind,
-            });
-        }
-    };
-    for record in records(bytes) {
-        if !record.integer {
-            enter(
-                record.site,
-                CmpKind::BufferEquality,
-                record.a.to_vec(),
-                record.b.to_vec(),
-            );
-            continue;
-        }
-        let width = record.a.len().min(record.b.len());
-        let mut widths = [narrowest(record.a, record.b), width];
-        widths.sort_unstable();
-        for (index, width) in widths.into_iter().enumerate() {
-            if index == 1 && widths[0] == width {
-                break;
-            }
-            let (mut a, mut b) = (record.a[..width].to_vec(), record.b[..width].to_vec());
-            enter(record.site, CmpKind::IntegerCompare, a.clone(), b.clone());
-            a.reverse();
-            b.reverse();
-            enter(record.site, CmpKind::IntegerCompare, a, b);
-        }
-    }
-    log
-}
+/// The longest operand a fixed-size record holds.
+pub const FIXED_OPERAND: usize = 32;
+/// The size of a fixed-size record.
+pub const FIXED_RECORD: usize = 2 + 2 * FIXED_OPERAND;
 
-/// The fewest bytes (1, 2, 4 or 8) that hold both little-endian numbers.
-fn narrowest(a: &[u8], b: &[u8]) -> usize {
-    let width = a.len().min(b.len());
-    let used = |number: &[u8]| {
-        number
-            .iter()
-            .rposition(|byte| *byte != 0)
-            .map_or(1, |last| last + 1)
-    };
-    used(a).max(used(b)).next_power_of_two().min(width)
+/// The fixed-size records in `bytes`, as an older driver, the copies of it in
+/// the harness templates and the Java agent write them:
+/// `[u8 len_a][u8 len_b][a; FIXED_OPERAND][b; FIXED_OPERAND]`. They name no
+/// site and no constant, nor whether numbers or buffers were compared: two
+/// operands as wide as a number are taken for one.
+pub fn fixed_records(bytes: &[u8]) -> impl Iterator<Item = Record<'_>> {
+    bytes.as_chunks::<FIXED_RECORD>().0.iter().map(|record| {
+        let (a, b) = record[2..].split_at(FIXED_OPERAND);
+        let a = &a[..usize::from(record[0]).min(FIXED_OPERAND)];
+        let b = &b[..usize::from(record[1]).min(FIXED_OPERAND)];
+        Record {
+            site: 0,
+            integer: a.len() == b.len() && matches!(a.len(), 1 | 2 | 4 | 8),
+            constant_a: false,
+            constant_b: false,
+            a,
+            b,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -163,39 +130,36 @@ mod tests {
         assert_eq!(records(&[]).count(), 0);
     }
 
-    /// The 16-bit length of a chunk, big-endian in the file, is compared as a
-    /// 32-bit number.
     #[test]
-    fn a_number_is_found_in_the_order_and_width_the_file_has_it() {
-        let ring = record(
-            3,
-            IS_INTEGER | CONSTANT_B,
-            &0x1234u32.to_le_bytes(),
-            &0x0800u32.to_le_bytes(),
-        );
-        let log = log(&ring);
-        let spliced = |input: &[u8]| -> Vec<Vec<u8>> {
-            log.splice_candidates(input)
-                .into_iter()
-                .map(|candidate| {
-                    let mut child = input.to_vec();
-                    child.splice(
-                        candidate.offset..candidate.offset + candidate.original_len,
-                        candidate.replacement,
-                    );
-                    child
-                })
-                .collect()
+    fn fixed_size_records_are_read_by_their_own_lengths() {
+        let fixed = |a: &[u8], b: &[u8]| {
+            let mut record = vec![a.len() as u8, b.len() as u8];
+            record.extend_from_slice(a);
+            record.resize(2 + FIXED_OPERAND, 0xee);
+            record.extend_from_slice(b);
+            record.resize(FIXED_RECORD, 0xee);
+            record
         };
-        assert_eq!(spliced(&[9, 0x12, 0x34, 9]), [[9, 0x08, 0x00, 9]]);
-        assert_eq!(spliced(&[9, 0x34, 0x12, 9]), [[9, 0x00, 0x08, 9]]);
-        assert!(spliced(&[0x34, 0x12, 0, 0]).contains(&vec![0x00, 0x08, 0, 0]));
-        assert!(spliced(&[0, 0, 0x12, 0x34]).contains(&vec![0, 0, 0x08, 0x00]));
-        // No duplicates: a pair of single bytes has one form.
-        let bytes = record(4, IS_INTEGER, b"a", b"b");
+        let mut ring = fixed(&[1, 2, 3, 4], &[5, 6, 7, 8]);
+        ring.extend(fixed(b"get", b"subscribe"));
+        ring.extend(fixed(b"", b""));
+        // Cut short by the end of the file.
+        ring.extend(&fixed(b"x", b"y")[..FIXED_RECORD - 1]);
+        let read: Vec<Record<'_>> = fixed_records(&ring).collect();
+        assert_eq!(read.len(), 3);
+        assert!(read[0].integer);
         assert_eq!(
-            super::log(&[bytes.clone(), bytes].concat()).entries.len(),
-            1
+            (read[0].a, read[0].b),
+            (&[1, 2, 3, 4][..], &[5, 6, 7, 8][..])
+        );
+        assert!(!read[1].integer);
+        assert_eq!((read[1].a, read[1].b), (&b"get"[..], &b"subscribe"[..]));
+        // A length past the operand's room, from a target that wrote there.
+        let mut broken = fixed(b"a", b"b");
+        broken[0] = 0xff;
+        assert_eq!(
+            fixed_records(&broken).next().map(|r| r.a.len()),
+            Some(FIXED_OPERAND)
         );
     }
 }

@@ -2623,6 +2623,7 @@ pub(crate) fn fuzz(
 
     let mutator = MutatorSuite::new(MutatorConfig {
         max_len: config.max_len.clamp(1, MAX_PROGRAM),
+        generator_share: None,
         structured_records: false,
         structured_json: false,
         structured_xml: false,

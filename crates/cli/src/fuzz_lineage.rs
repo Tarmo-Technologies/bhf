@@ -44,16 +44,16 @@ pub(crate) enum InputParents {
 }
 
 impl InputParents {
-    /// The parents of an input mutated from `base` with `peer` as the peer,
-    /// by the kind of mutation that made it (`None`: no mutation applied, and
-    /// the loop made a random byte instead).
-    pub(crate) fn from_mutation(base: usize, peer: usize, kind: Option<MutationKind>) -> Self {
-        match kind {
-            Some(kind) if kind.derives_from_base() => Self::Mutated {
+    /// The parents of an input a mutation of this kind made from `base`, with
+    /// what it took from `donor`.
+    pub(crate) fn from_mutation(base: usize, donor: Option<usize>, kind: MutationKind) -> Self {
+        if kind.derives_from_base() {
+            Self::Mutated {
                 base,
-                donor: kind.uses_peer().then_some(peer),
-            },
-            _ => Self::Generated,
+                donor: donor.filter(|donor| *donor != base),
+            }
+        } else {
+            Self::Generated
         }
     }
 }
@@ -840,28 +840,17 @@ mod tests {
 
     #[test]
     fn the_mutation_kind_decides_the_parents() {
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::BitFlip)),
-            InputParents::Mutated {
-                base: 2,
-                donor: None
-            }
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::Splice)),
-            InputParents::Mutated {
-                base: 2,
-                donor: Some(3)
-            }
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::StructuredJson)),
-            InputParents::Generated
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, None),
-            InputParents::Generated
-        );
+        let mutated = |donor| InputParents::Mutated { base: 2, donor };
+        for (kind, donor, parents) in [
+            (MutationKind::BitFlip, None, mutated(None)),
+            (MutationKind::Splice, Some(3), mutated(Some(3))),
+            (MutationKind::Havoc, Some(3), mutated(Some(3))),
+            // The only entry there was is its own donor.
+            (MutationKind::Splice, Some(2), mutated(None)),
+            (MutationKind::StructuredJson, None, InputParents::Generated),
+        ] {
+            assert_eq!(InputParents::from_mutation(2, donor, kind), parents);
+        }
     }
 
     /// A libFuzzer-style shell harness (one input per process, like a
