@@ -65,11 +65,15 @@ To cut false positives and keep detection on, set the sanitizer's own runtime op
 
 The builtin engine's own executions also append `symbolize=0:abort_on_error=0`: the sanitizer exits non-zero after its report, and bhf re-runs each new crash symbolized in a fresh process with the replay keys below. That report becomes the finding. `BHF_IN_LOOP_SYMBOLIZE=1` symbolizes in the loop instead (see the [CLI reference](cli.md)).
 
+ASan's defaults are for a program that runs once, and cost a loop that runs thousands of inputs a second in one process much of its time and memory. The loop's process therefore starts with `quarantine_size_mb=16:malloc_context_size=0:max_uar_stack_size_log=16`: freed memory is watched until 16 MiB more were freed (not 256 MiB), an allocation's own stack is not recorded, and the frames kept for use-after-return checks take 64 KiB of each size (not 1 MiB). These keys go before your own, so a key you set in `ASAN_OPTIONS` replaces bhf's. The fresh process that checks every input the loop keeps, and the one that records a crash, run with ASan's defaults.
+
 Minimization, `bhf replay`, `bhf report --backfill` and the generated `replay.py` run C/C++ harnesses with these `ASAN_OPTIONS` and `UBSAN_OPTIONS` keys:
 
 - `abort_on_error=1:halt_on_error=1:symbolize=1`, after the inherited value, so an inherited value cannot turn a report into a clean exit, and an inherited `symbolize=0` cannot erase the frames a replay compares;
 - `detect_leaks=1` for a leak finding (bhf never sets `detect_leaks=0`);
 - for UBSan, also `print_stacktrace=1` and `report_error_type=1`, so UBSan prints the stack of each report and names the failed check (`missing-return`, `invalid-shift-exponent`, ...) on its `SUMMARY:` line.
+
+AddressSanitizer walks an allocation's stack by frame pointer, so every sanitized C, C++ and Rust build keeps one in each function and a frame for each call (`-fno-omit-frame-pointer -fno-optimize-sibling-calls`): the report of a leak or a use after free names every caller of the allocation.
 
 The inherited value is passed through unchanged, including a quoted value or a drive path with a `:` in it, and bhf's keys follow it. `replay.py` exits with the harness's exit status, or 128 plus the signal number for a harness killed by a signal.
 
@@ -80,6 +84,8 @@ ASAN_OPTIONS=verify_asan_link_order=0:detect_container_overflow=0:detect_odr_vio
 LSAN_OPTIONS=suppressions=$PWD/lsan.supp \
 bhf auto path/to/src --sanitizers asan,ubsan,lsan
 ```
+
+A UBSan suppression file (`UBSAN_OPTIONS=suppressions=$PWD/ubsan.supp`) silences only a check that can return to the program after its report. bhf stops at the first report, so it builds clang harnesses with checks that end the program (`-fno-sanitize-recover=undefined`, all but `object-size`): the way back from a check's handler costs the check an edge of its own, up to half of a parser's edges, and the time to count it. Set the variable before the harness is built, and every check of that build can return. The generated Makefile reads the variable too, and `make` rebuilds a harness when the flags change.
 
 `ASAN_OPTIONS` keys that remove common false positives in RTOS and partially instrumented builds:
 

@@ -1127,7 +1127,7 @@ bhf project import-ossfuzz oss-fuzz/projects/libfoo --src path/to/libfoo \
 | `$WORK` | `<work>/ossfuzz/work`, for intermediate files |
 | `$OUT` | `<work>/ossfuzz/out`, where the fuzzers go |
 | `$CC`, `$CXX` (`$CCC`) | clang and clang++ |
-| `$CFLAGS`, `$CXXFLAGS` | OSS-Fuzz's address build, `-O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope`, with `-fsanitize-coverage=trace-pc-guard,trace-cmp` (the coverage bhf's driver reads) in place of `-fsanitize=fuzzer-no-link`, and `-fdebug-prefix-map=$SRC/<name>=<source tree>`, so a crash stack names the tree's own files (left out for a path with whitespace or, in the copy's, a `=`) |
+| `$CFLAGS`, `$CXXFLAGS` | OSS-Fuzz's address build, `-O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope`, with `-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth` (the coverage bhf's driver reads) in place of `-fsanitize=fuzzer-no-link`, and `-fdebug-prefix-map=$SRC/<name>=<source tree>`, so a crash stack names the tree's own files (left out for a path with whitespace or, in the copy's, a `=`) |
 | `$LIB_FUZZING_ENGINE` | `<work>/ossfuzz/engine/libFuzzingEngine.a`: bhf's driver, the `main` and coverage runtime a generated harness links, with a `bhf_run_one` that calls the target's `LLVMFuzzerTestOneInput` |
 | `$SANITIZER`, `$FUZZING_ENGINE`, `$FUZZING_LANGUAGE`, `$ARCHITECTURE` | `address`, `libfuzzer`, `c++`, and the host's architecture |
 

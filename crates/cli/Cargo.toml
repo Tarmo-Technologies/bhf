@@ -80,6 +80,7 @@ instrumenter = { path = "../instrumenter" }
 jiff = { version = "1", default-features = false, features = ["std"] }
 lang_profile = { path = "../lang_profile" }
 license_policy = { path = "../license_policy" }
+memchr.workspace = true
 llm_harness_gen = { path = "../llm_harness_gen", optional = true }
 multicore_fuzz = { path = "../multicore_fuzz" }
 num_cpus = "1"

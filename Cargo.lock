@@ -198,6 +198,7 @@ dependencies = [
  "libc",
  "license_policy",
  "llm_harness_gen",
+ "memchr",
  "multicore_fuzz",
  "num_cpus",
  "perl_parser",

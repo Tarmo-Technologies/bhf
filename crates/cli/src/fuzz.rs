@@ -1496,7 +1496,7 @@ fn coverage_from_env(extra_env: &[(String, String)], harness: &Path) -> Coverage
             source: "none".to_owned(),
         };
     };
-    let edges = read_seed_file_prefix(Path::new(path), BHF_COV_BITS)
+    let edges = read_seed_file_prefix(Path::new(path), edge_map_bytes(extra_env))
         .map(|(bytes, _)| bytes)
         .map(|bytes| bytes.iter().filter(|&&b| b != 0).count())
         .unwrap_or(0);
@@ -4471,11 +4471,21 @@ fn prepare_with_runner(
     let builtin_framed = args.engine == FuzzEngine::Builtin
         && resolve_harness_protocol(&runner, &work_dir) == HarnessProtocol::BhfFramed;
 
+    // A harness with more edges than the maps' usual size gets larger maps, so
+    // that none of its edges is hidden behind another's byte.
+    if builtin_framed && !extra_env.iter().any(|(key, _)| key == COV_MAP_BYTES_ENV) {
+        let bytes = edge_map_bytes_for(&harness_path);
+        if bytes != BHF_COV_BITS {
+            extra_env.push((COV_MAP_BYTES_ENV.to_owned(), bytes.to_string()));
+        }
+    }
+    let map_bytes = edge_map_bytes(&extra_env);
+
     // Edge-coverage bitmap (#385). Armed unless a caller (e.g. `bhf auto`)
     // already provided one.
     let local_coverage_map =
         if builtin_framed && !extra_env.iter().any(|(key, _)| key == "BHF_COV_SHM") {
-            let (path, value) = arm_shared_map(&work_dir, BHF_COV_BITS)?;
+            let (path, value) = arm_shared_map(&work_dir, map_bytes)?;
             extra_env.push(("BHF_COV_SHM".to_owned(), value));
             Some(path)
         } else {
@@ -4486,7 +4496,7 @@ fn prepare_with_runner(
     // times on known edges is new coverage here as in `bhf auto` (#420).
     let local_count_map =
         if builtin_framed && !extra_env.iter().any(|(key, _)| key == "BHF_COV_CNT_SHM") {
-            let (path, value) = arm_shared_map(&work_dir, BHF_COV_BITS)?;
+            let (path, value) = arm_shared_map(&work_dir, map_bytes)?;
             extra_env.push(("BHF_COV_CNT_SHM".to_owned(), value));
             Some(path)
         } else {
@@ -4494,7 +4504,7 @@ fn prepare_with_runner(
         };
 
     // The driver says how many edges it has numbered, so the loop reads and
-    // clears only the part of the 64 KiB maps a harness with a few thousand
+    // clears only the part of the maps a harness with a few thousand
     // edges can write ([`CoverageTracker::rescan_bound`]). Not for a launcher
     // of an interpreted target: its interpreter's coverage is hashed over
     // the whole map.
@@ -4675,8 +4685,46 @@ fn prepare_with_runner(
 /// Size (bytes) of the driver's shared edge-coverage bitmap. MUST match
 /// `BHF_COV_BITS` in the passthrough harness template
 /// (`crates/harness_gen/src/templates/direct_harness.c.tera`) — the driver and
-/// this reader map the same file.
+/// this reader map the same file. A harness with more edges gets a larger one
+/// ([`edge_map_bytes_for`]).
 const BHF_COV_BITS: usize = 1 << 16;
+
+/// The largest edge map `c_runtime/bhf_driver.c` takes.
+const BHF_COV_MAX_BYTES: usize = 1 << 24;
+
+/// The variable that gives the driver the size of its edge and hit-count
+/// maps, a power of two, when it is not [`BHF_COV_BITS`].
+const COV_MAP_BYTES_ENV: &str = "BHF_COV_MAP_BYTES";
+
+/// The size of the edge and hit-count maps for a run of `harness`: a byte for
+/// each edge its instrumentation numbers. Past the end of the maps an edge
+/// shares the byte of an earlier one, and is not seen as new once that one
+/// was: in 64 KiB, SQLite's 84,000 edges lose a fifth of them that way.
+///
+/// [`BHF_COV_BITS`] for a harness that fits, or whose driver is too old to be
+/// told, or whose edges are hashed return addresses, which have no number.
+fn edge_map_bytes_for(harness: &Path) -> usize {
+    // Edge numbers start at one.
+    let needed = crate::coverage_kind::edge_count(harness)
+        .and_then(|edges| usize::try_from(edges).ok())
+        .map_or(0, |edges| edges.saturating_add(1));
+    if needed <= BHF_COV_BITS || !crate::protocol_detect::takes_edge_map_bytes(harness) {
+        return BHF_COV_BITS;
+    }
+    needed.min(BHF_COV_MAX_BYTES).next_power_of_two()
+}
+
+/// The size of the edge and hit-count maps of a harness run with `extra_env`.
+fn edge_map_bytes(extra_env: &[(String, String)]) -> usize {
+    extra_env
+        .iter()
+        .find(|(key, _)| key == COV_MAP_BYTES_ENV)
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .filter(|bytes| {
+            bytes.is_power_of_two() && (BHF_COV_BITS..=BHF_COV_MAX_BYTES).contains(bytes)
+        })
+        .unwrap_or(BHF_COV_BITS)
+}
 
 /// Size (bytes) of the driver's comparison-progress map (#421 laf-intel). One
 /// byte per hashed compare site, holding this exec's MAX leading-byte-match count
@@ -4880,7 +4928,8 @@ mod win_shm {
 
 /// Open (creating + sizing) the file at `path` and map `len` bytes of it as a
 /// shared read+write region the driver also maps, returning the base pointer or
-/// `None`. The mapping outlives the file handle on both platforms (a Unix
+/// `None`. A file that is longer keeps its length: whoever made it so has the
+/// rest of it mapped. The mapping outlives the file handle on both platforms (a Unix
 /// kernel, Linux or macOS, keeps the mmap; Windows keeps the section). This is
 /// the one place the coverage/cmplog readers touch platform shared-memory APIs.
 #[cfg(any(unix, windows))]
@@ -4892,12 +4941,14 @@ fn map_shared_file(path: &str, len: usize) -> Option<*mut u8> {
         .truncate(false)
         .open(path)
         .ok()?;
-    file.set_len(len as u64).ok()?;
+    if file.metadata().ok()?.len() < len as u64 {
+        file.set_len(len as u64).ok()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        // SAFETY: mapping `len` bytes of a file sized to `len`; the kernel keeps
-        // the mapping valid past `file`'s drop.
+        // SAFETY: mapping `len` bytes of a file at least that long; the kernel
+        // keeps the mapping valid past `file`'s drop.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -5049,29 +5100,26 @@ fn stack_depth_bucket(depth: u64) -> u32 {
 impl CoverageTracker {
     fn new(extra_env: &[(String, String)]) -> Option<Self> {
         let (_, path) = extra_env.iter().find(|(k, _)| k == "BHF_COV_SHM")?;
+        let bytes = edge_map_bytes(extra_env);
         // The edge bitmap, shared with the driver. Mapped read+write so
         // colorization (#400) can snapshot/zero/restore it around probe execs
         // without polluting the cumulative #398 feedback.
-        let map = map_shared_file(path, BHF_COV_BITS)?;
+        let map = map_shared_file(path, bytes)?;
         // #420: optionally map the driver's per-exec hit-count map (a parallel
         // channel to the presence bitmap). Absent (null) when BHF_COV_CNT_SHM
         // is unset — the Ada trace-pc path and any harness without the #420
-        // runtime — leaving the bucket channel inert. Same BHF_COV_BITS size,
+        // runtime — leaving the bucket channel inert. The edge bitmap's size,
         // one saturating byte per edge; mapped read+write so the engine can zero
         // it before each exec (the harness only ever increments it).
         let mut cnt_map: *mut u8 = std::ptr::null_mut();
         let mut cnt_len = 0usize;
         if let Some((_, cnt_path)) = extra_env.iter().find(|(k, _)| k == "BHF_COV_CNT_SHM") {
-            if let Some(m) = map_shared_file(cnt_path, BHF_COV_BITS) {
+            if let Some(m) = map_shared_file(cnt_path, bytes) {
                 cnt_map = m;
-                cnt_len = BHF_COV_BITS;
+                cnt_len = bytes;
             }
         }
-        let virgin_buckets = if cnt_map.is_null() {
-            Vec::new()
-        } else {
-            vec![0u8; BHF_COV_BITS]
-        };
+        let virgin_buckets = vec![0u8; cnt_len];
         // #421: optionally map the driver's per-exec comparison-progress map (a
         // third parallel channel). Absent (null) when BHF_CMP_PROGRESS_SHM is
         // unset — the flag is off, or a harness without the #421 runtime — leaving
@@ -5105,10 +5153,10 @@ impl CoverageTracker {
             .unwrap_or(std::ptr::null_mut());
         let mut tracker = Self {
             map,
-            len: BHF_COV_BITS,
+            len: bytes,
             last_count: 0,
             extent_map,
-            bound: BHF_COV_BITS,
+            bound: bytes,
             edges_past_bound: 0,
             since_tail_check: 0,
             bound_given_up: false,
@@ -5742,21 +5790,32 @@ impl PoolEntry {
     }
 }
 
-/// Shared-memory layout of the driver's per-exec cmplog ring. MUST match the
-/// `BHF_CMP_*` macros in the harness template
-/// (`crates/harness_gen/src/templates/direct_harness.c.tera`): header
-/// `[u32 armed][u32 count]` then `BHF_CMP_CAP` records of
-/// `[u8 len_a][u8 len_b][u8 a[OPMAX]][u8 b[OPMAX]]`.
+/// The bytes of the driver's comparison ring (`BHF_CMP_BYTES` in
+/// `c_runtime/bhf_driver.c`), which starts with `[u32 armed][u32 used]`.
+///
+/// What follows is told by `used`. With [`BHF_CMP_RECORDS`] set it is the
+/// bytes of the records behind the header ([`cmplog::ring`] reads them).
+/// Without, it is the count of the fixed-size records an older driver, the
+/// copies of it in the harness templates and the Java agent write:
+/// [`BHF_CMP_CAP`] at most of `[u8 len_a][u8 len_b][u8 a[OPMAX]][u8 b[OPMAX]]`.
 // Used by the mmap/file-mapping CmpShmReader on Unix + Windows (and its tests);
 // the reader is a no-op stub on other platforms, so gate these to match.
+#[cfg(any(unix, windows))]
+const BHF_CMP_BYTES: usize = 1 << 18;
+#[cfg(any(unix, windows))]
+const BHF_CMP_HEADER: usize = 8;
+#[cfg(any(unix, windows))]
+const BHF_CMP_RECORDS: u32 = 1 << 31;
 #[cfg(any(unix, windows))]
 const BHF_CMP_CAP: usize = 2048;
 #[cfg(any(unix, windows))]
 const BHF_CMP_OPMAX: usize = 32;
 #[cfg(any(unix, windows))]
 const BHF_CMP_REC: usize = 2 + 2 * BHF_CMP_OPMAX;
+/// What an older driver sizes the ring's file to. It cuts a longer file back,
+/// so of its records no more is read than this.
 #[cfg(any(unix, windows))]
-const BHF_CMP_BYTES: usize = 8 + BHF_CMP_CAP * BHF_CMP_REC;
+const BHF_CMP_FIXED_BYTES: usize = BHF_CMP_HEADER + BHF_CMP_CAP * BHF_CMP_REC;
 
 /// Reads (and arms) the driver's per-exec cmplog operand ring (#400). RedQueen
 /// input-to-state: the engine arms capture for the one corpus entry it is about
@@ -5768,6 +5827,7 @@ const BHF_CMP_BYTES: usize = 8 + BHF_CMP_CAP * BHF_CMP_REC;
 struct CmpShmReader {
     map: *mut u8,
     len: usize,
+    path: PathBuf,
 }
 
 #[cfg(any(unix, windows))]
@@ -5778,6 +5838,7 @@ impl CmpShmReader {
         Some(Self {
             map,
             len: BHF_CMP_BYTES,
+            path: PathBuf::from(path),
         })
     }
 
@@ -5805,42 +5866,53 @@ impl CmpShmReader {
         }
     }
 
-    /// Build a `CmpLog` from the operand pairs recorded since the last `arm`.
-    /// Deduped; `count` and operand lengths are clamped to the shared capacity so
-    /// a corrupt header (untrusted child) can never drive an out-of-bounds read.
-    fn read_log(&self) -> cmplog::CmpLog {
-        let mut log = cmplog::CmpLog::new();
-        // SAFETY: the 8-byte header is within the mapping.
-        let count = unsafe {
-            (std::ptr::read_volatile(self.map.add(4)) as usize)
-                | ((std::ptr::read_volatile(self.map.add(5)) as usize) << 8)
-                | ((std::ptr::read_volatile(self.map.add(6)) as usize) << 16)
-                | ((std::ptr::read_volatile(self.map.add(7)) as usize) << 24)
+    /// Copy `len` bytes of the ring from byte `from`: the harness can write to
+    /// it at any time, so nothing is decided on bytes read twice.
+    fn copy(&self, from: usize, len: usize) -> Vec<u8> {
+        let from = from.min(self.len);
+        let mut bytes = vec![0u8; len.min(self.len - from)];
+        // SAFETY: the mapping has `self.len` bytes, and `from + bytes.len()`
+        // is at most that.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.map.add(from), bytes.as_mut_ptr(), bytes.len());
         }
-        .min(BHF_CMP_CAP);
-        let mut seen = HashSet::<(Vec<u8>, Vec<u8>)>::new();
-        for i in 0..count {
-            let off = 8 + i * BHF_CMP_REC;
-            // SAFETY: `off + BHF_CMP_REC <= len` for every `i < BHF_CMP_CAP`,
-            // and the operand lengths are clamped to `BHF_CMP_OPMAX`.
-            let (la, lb) = unsafe {
-                (
-                    (*self.map.add(off) as usize).min(BHF_CMP_OPMAX),
-                    (*self.map.add(off + 1) as usize).min(BHF_CMP_OPMAX),
-                )
-            };
-            let a = unsafe { std::slice::from_raw_parts(self.map.add(off + 2), la) }.to_vec();
-            let b =
-                unsafe { std::slice::from_raw_parts(self.map.add(off + 2 + BHF_CMP_OPMAX), lb) }
-                    .to_vec();
+        bytes
+    }
+
+    /// Build a `CmpLog` from the operand pairs recorded since the last `arm`.
+    /// Deduped; the ring's own lengths are clamped to its size, so a corrupt
+    /// header (untrusted child) can never drive an out-of-bounds read.
+    fn read_log(&self) -> cmplog::CmpLog {
+        let header = self.copy(4, 4);
+        let used = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        if used & BHF_CMP_RECORDS != 0 {
+            // The mapping ends where the file does, and an older driver, which
+            // never sets the bit but whose target can, cut it back.
+            let on_file = fs::metadata(&self.path)
+                .map_or(0, |file| usize::try_from(file.len()).unwrap_or(usize::MAX));
+            let records = (used & !BHF_CMP_RECORDS) as usize;
+            let records = records.min(on_file.saturating_sub(BHF_CMP_HEADER));
+            return cmplog::ring::log(&self.copy(BHF_CMP_HEADER, records));
+        }
+        let count = (used as usize).min(BHF_CMP_CAP);
+        let records = self.copy(
+            BHF_CMP_HEADER,
+            (count * BHF_CMP_REC).min(BHF_CMP_FIXED_BYTES - BHF_CMP_HEADER),
+        );
+        let mut log = cmplog::CmpLog::new();
+        let mut seen = HashSet::<(&[u8], &[u8])>::new();
+        for (i, record) in records.as_chunks::<BHF_CMP_REC>().0.iter().enumerate() {
+            let (a, b) = record[2..].split_at(BHF_CMP_OPMAX);
+            let a = &a[..usize::from(record[0]).min(BHF_CMP_OPMAX)];
+            let b = &b[..usize::from(record[1]).min(BHF_CMP_OPMAX)];
             if a.is_empty() && b.is_empty() {
                 continue;
             }
-            if seen.insert((a.clone(), b.clone())) {
+            if seen.insert((a, b)) {
                 log.record(cmplog::CmpEntry {
                     site_id: i as u64,
-                    operand_a: a,
-                    operand_b: b,
+                    operand_a: a.to_vec(),
+                    operand_b: b.to_vec(),
                     kind: cmplog::CmpKind::IntegerCompare,
                 });
             }
@@ -10623,12 +10695,30 @@ fn in_loop_symbolize() -> bool {
     std::env::var("BHF_IN_LOOP_SYMBOLIZE").is_ok_and(|value| value == "1")
 }
 
+/// What AddressSanitizer keeps for its reports and never needs in the loop,
+/// where a report is only a signature: the crash is re-run, and every kept
+/// input is run once more, in a fresh process with ASan's own settings.
+///
+/// * `quarantine_size_mb`: how much freed memory waits before it is used
+///   again, 256 MiB by default. A long-lived process fills it, and from then
+///   on every allocation is memory the caches have long forgotten; 16 MiB is
+///   far more than one input frees.
+/// * `malloc_context_size=0`: no stack is recorded for each allocation and
+///   free. A report's own stack is not one of these.
+/// * `max_uar_stack_size_log`: the fake stack that finds uses after a return,
+///   1 MiB for each of 11 frame sizes by default, all of which ASan walks after
+///   every `longjmp` or C++ `throw` (63% of libpng's time). With 64 KiB each,
+///   a frame of a deeper recursion is on the real stack.
+const IN_LOOP_ASAN_DEFAULTS: &str =
+    "quarantine_size_mb=16:malloc_context_size=0:max_uar_stack_size_log=16";
+
 /// `env` for the builtin loop's own executions. Unless `symbolize`, each
 /// sanitizer's options get `symbolize=0` (a report names `module+offset`
 /// frames, which [`InLoopSymbolization`] tells crashes apart by) and
 /// `abort_on_error=0` (the sanitizer exits non-zero after its report, which
 /// classifies it, instead of aborting through the core pattern). bhf's keys
-/// go last, so these win.
+/// go last, so these win. ASan's options start with [`IN_LOOP_ASAN_DEFAULTS`],
+/// which the operator's own values replace.
 fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     if symbolize {
@@ -10640,6 +10730,9 @@ fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String
             "ASAN_OPTIONS" | "HWASAN_OPTIONS" | "UBSAN_OPTIONS" | "MSAN_OPTIONS" | "TSAN_OPTIONS"
         ) {
             *value = corpus::sanitizer_options::merge(Some(value), "symbolize=0:abort_on_error=0");
+        }
+        if key == "ASAN_OPTIONS" {
+            *value = corpus::sanitizer_options::merge(Some(IN_LOOP_ASAN_DEFAULTS), value);
         }
     }
     env
@@ -14187,6 +14280,7 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
     const SHARED_WITH_THE_FORK_SERVER: &[&str] = &[
         "BHF_COV_SHM",
         "BHF_COV_CNT_SHM",
+        COV_MAP_BYTES_ENV,
         COV_EXTENT_ENV,
         "BHF_STACK_DEPTH_SHM",
         "BHF_CMP_PROGRESS_SHM",
@@ -14632,8 +14726,15 @@ const DIFFERENTIAL_OWN_CHANNELS: &[&str] = &[
     "BHF_RUNTRACE_LOG",
 ];
 
-/// The channels only the fuzzed build of a differential run feeds.
-const DIFFERENTIAL_PRIMARY_CHANNELS: &[&str] = &["BHF_CMP_SHM", "BHF_VP_SHM", "BHF_CMP_EVIDENCE"];
+/// The channels only the fuzzed build of a differential run feeds, and the
+/// size of its edge maps ([`edge_map_bytes_for`]): the second build has edges
+/// of its own.
+const DIFFERENTIAL_PRIMARY_CHANNELS: &[&str] = &[
+    "BHF_CMP_SHM",
+    "BHF_VP_SHM",
+    "BHF_CMP_EVIDENCE",
+    COV_MAP_BYTES_ENV,
+];
 
 /// The most BHF-301 findings one differential run records: one per kind of
 /// disagreement, which the run's summary counts.
@@ -14655,8 +14756,12 @@ impl DifferentialPlan {
         let (primary_map, primary) =
             arm_shared_map(work_dir, crate::differential::in_loop::RECORD_BYTES)?;
         let primary_env = Self::with_record(extra_env, &primary);
-        let (peer_env, peer_maps) =
+        let (mut peer_env, peer_maps) =
             differential_peer_env(&primary_env, |bytes| arm_shared_map(work_dir, bytes))?;
+        let map_bytes = edge_map_bytes_for(runner.harness_path());
+        if map_bytes != BHF_COV_BITS {
+            peer_env.push((COV_MAP_BYTES_ENV.to_owned(), map_bytes.to_string()));
+        }
         let peer_record = peer_env
             .iter()
             .find(|(key, _)| key == "BHF_DIFF_SHM")
@@ -16110,6 +16215,8 @@ mod differential_peer_env_tests {
             ("BHF_DIFF_SHM".to_owned(), map("diff-a", 16)),
             ("BHF_COV_SHM".to_owned(), map("cov-a", 64)),
             ("BHF_CMP_SHM".to_owned(), map("cmp-a", 32)),
+            // The number of edges is each build's own.
+            ("BHF_COV_MAP_BYTES".to_owned(), "131072".to_owned()),
             ("BHF_VP_SHM".to_owned(), map("vp-a", 8)),
             ("BHF_RUNTRACE_LOG".to_owned(), map("runtrace-a", 5)),
             ("ASAN_OPTIONS".to_owned(), "abort_on_error=1".to_owned()),
@@ -17374,8 +17481,83 @@ mod coverage_tracker_tests {
         assert_eq!(CoverageTracker::bound_for(0, BHF_COV_BITS), BHF_COV_BITS);
     }
 
-    /// Something that writes the maps past the driver's edge count is not the
-    /// driver (a runtime that hashes its coverage over the whole map). The
+    /// SQLite's 84,000 edges do not fit in 64 KiB, and an edge that shares the
+    /// byte of an earlier one is never new. A harness with that many gets maps
+    /// with a byte for each, unless its driver was built before it could be
+    /// told their size.
+    #[test]
+    fn a_harness_with_more_edges_than_the_usual_map_gets_a_larger_one() {
+        let dir = crate::test_support::TestDir::new("cov-map-bytes");
+        // An edge is a byte of this section, so a table of them is a harness
+        // with that many edges, as far as its file says.
+        let harness = |name: &str, edges: usize, driver: &str| {
+            let source = dir.join(format!("{name}.c"));
+            std::fs::write(
+                &source,
+                format!(
+                    "__attribute__((used, section(\"__sancov_cntrs\"))) unsigned char edges[{edges}];\n\
+                     const char *driver = \"{driver}\";\n\
+                     int main(void) {{ return driver[0]; }}\n"
+                ),
+            )
+            .unwrap();
+            let binary = dir.join(name);
+            std::process::Command::new("cc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .is_ok_and(|status| status.success())
+                .then_some(binary)
+        };
+        if !cfg!(target_os = "linux") || harness("probe", 1, "").is_none() {
+            eprintln!("skip: needs cc and an ELF binary");
+            return;
+        }
+        let bytes = |name: &str, edges: usize, driver: &str| {
+            super::edge_map_bytes_for(&harness(name, edges, driver).unwrap())
+        };
+        assert_eq!(bytes("fits", 65_535, "BHF_COV_MAP_BYTES"), 65_536);
+        assert_eq!(bytes("large", 65_536, "BHF_COV_MAP_BYTES"), 131_072);
+        assert_eq!(bytes("sqlite", 84_358, "BHF_COV_MAP_BYTES"), 131_072);
+        assert_eq!(bytes("larger", 131_072, "BHF_COV_MAP_BYTES"), 262_144);
+        assert_eq!(bytes("old-driver", 84_358, "BHF_FRAMED"), 65_536);
+        assert_eq!(super::edge_map_bytes_for(&dir.join("missing")), 65_536);
+
+        // The loop maps as much as the harness was told to, and an edge past
+        // 64 KiB is one of its own.
+        let map = |name: &str| dir.join(name).display().to_string();
+        let mut env = vec![
+            ("BHF_COV_SHM".to_owned(), map("coverage.shm")),
+            ("BHF_COV_CNT_SHM".to_owned(), map("coverage_cnt.shm")),
+            (super::COV_MAP_BYTES_ENV.to_owned(), "131072".to_owned()),
+        ];
+        let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
+        for file in ["coverage.shm", "coverage_cnt.shm"] {
+            assert_eq!(std::fs::metadata(dir.join(file)).unwrap().len(), 131_072);
+        }
+        set_edge(&dir.join("coverage.shm"), 5);
+        assert_eq!(tracker.input_increased_coverage(), 1);
+        set_edge(&dir.join("coverage.shm"), 65_536 + 5);
+        set_count(&dir.join("coverage_cnt.shm"), 65_536 + 5, 1);
+        assert_eq!(tracker.input_increased_coverage(), 1);
+        assert_eq!(tracker.input_grew_buckets(), 1);
+        tracker.zero_counts();
+        assert_eq!(tracker.input_grew_buckets(), 0);
+        let summary = super::coverage_from_env(&env, &dir.join("fits"));
+        assert_eq!(summary.edges, 2);
+
+        // A reader of 64 KiB does not cut the file under the harness, and a
+        // size no driver takes is not used.
+        env[2].1 = "100000".to_owned();
+        assert_eq!(super::edge_map_bytes(&env), BHF_COV_BITS);
+        drop(CoverageTracker::new(&env[..2]).expect("the usual map"));
+        assert_eq!(
+            std::fs::metadata(dir.join("coverage.shm")).unwrap().len(),
+            131_072
+        );
+    }
+
     /// A harness whose word says it writes no hit-count map is not asked for
     /// one: the map is neither cleared nor read, and its edges count as
     /// before. It is taken at its word only while the map is clear: a count
@@ -17461,6 +17643,8 @@ mod coverage_tracker_tests {
         }
     }
 
+    /// Something that writes the maps past the driver's edge count is not the
+    /// driver (a runtime that hashes its coverage over the whole map). The
     /// part of the maps the scans leave out is looked at every few
     /// executions: the first look after such a write gives the bound up, and
     /// the edge is counted.
@@ -18548,7 +18732,10 @@ mod auto_path_tests {
         let loop_env = in_loop_env(&env, false);
         assert_eq!(
             loop_env[0].1,
-            "detect_leaks=1:symbolize=1:symbolize=0:abort_on_error=0"
+            format!(
+                "{IN_LOOP_ASAN_DEFAULTS}:detect_leaks=1:symbolize=1:symbolize=0:abort_on_error=0"
+            ),
+            "the operator's own values come after bhf's defaults, and win"
         );
         assert_eq!(
             loop_env[1].1,
@@ -23211,6 +23398,49 @@ mod redqueen_cmplog_tests {
         assert_eq!(log.entries.len(), 1);
         assert_eq!(log.entries[0].operand_a.len(), BHF_CMP_OPMAX);
         assert_eq!(log.entries[0].operand_b.len(), BHF_CMP_OPMAX);
+    }
+
+    /// bhf's current driver says, by the top bit of the count, that the ring
+    /// holds records of their own lengths, and how many bytes of them.
+    #[test]
+    fn read_log_reads_the_records_of_the_current_driver() {
+        let mut records = Vec::new();
+        for (site, flags, a, b) in [
+            (7u32, 5u8, &b"\x34\x12\0\0"[..], &b"\xef\xbe\0\0"[..]),
+            (0, 0, b"HTTP/1.0", b"HTTP/2"),
+        ] {
+            records.extend_from_slice(&site.to_ne_bytes());
+            records.extend_from_slice(&[flags, a.len() as u8, b.len() as u8, 0]);
+            records.extend_from_slice(a);
+            records.extend_from_slice(b);
+            records.resize(records.len().next_multiple_of(4), 0);
+        }
+        let image = |used: usize, file_len: usize| {
+            let mut image = vec![0u8; 8];
+            image[4..8].copy_from_slice(&(super::BHF_CMP_RECORDS | used as u32).to_ne_bytes());
+            image.extend_from_slice(&records);
+            image.resize(file_len, 0);
+            image
+        };
+        let (_dir, path) = tmp_path("records");
+        let env = vec![("BHF_CMP_SHM".to_owned(), path.display().to_string())];
+        std::fs::write(&path, image(records.len(), BHF_CMP_BYTES)).unwrap();
+        let reader = CmpShmReader::new(&env).expect("map cmp shm");
+        let log = reader.read_log();
+        let replacement = |input: &[u8]| {
+            let candidates = log.splice_candidates(input);
+            assert_eq!(candidates.len(), 1, "{candidates:?}");
+            candidates[0].replacement.clone()
+        };
+        // Compared as 32 bits, and two bytes in the file, in either order.
+        assert_eq!(replacement(b"..\x12\x34.."), b"\xbe\xef");
+        assert_eq!(replacement(b"..\x34\x12.."), b"\xef\xbe");
+        assert_eq!(replacement(b"GET / HTTP/1.0"), b"HTTP/2");
+
+        // More records than the ring has room for, and a file an older driver
+        // cut back to its own size: only what is there is read.
+        std::fs::write(&path, image(usize::MAX >> 33, super::BHF_CMP_FIXED_BYTES)).unwrap();
+        assert_eq!(reader.read_log().entries.len(), log.entries.len());
     }
 
     #[test]

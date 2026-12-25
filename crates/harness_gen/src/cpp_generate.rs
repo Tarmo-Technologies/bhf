@@ -2784,13 +2784,10 @@ mod tests {
         assert!(mk.contains("CXX = clang++"));
         assert!(mk.contains("CXX_STD ?= gnu++20"));
         assert!(mk.contains("-Wno-reserved-user-defined-literal"));
-        // #408: instrument with trace-pc-guard,trace-cmp (like the C makefile) and
-        // do NOT link libFuzzer's own main on the default recipe — mixing it in
-        // mis-drove the binary and fabricated empty-testcase findings.
-        assert!(
-            mk.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-            "C++ default recipe missing coverage instrumentation:\n{mk}"
-        );
+        // #408: instrument like the C makefile and do NOT link libFuzzer's own
+        // main on the default recipe — mixing it in mis-drove the binary and
+        // fabricated empty-testcase findings.
+        crate::compiler_family::assert_default_clang_coverage(&mk, "BHF_CXXFLAGS ?=");
         // The default recipe carries no libFuzzer; it is a separate opt-in target
         // (`make libfuzzer`) for external drivers, so `-fsanitize=fuzzer` appears
         // only in the dedicated LIBFUZZER_CXXFLAGS/main_libfuzzer target.
@@ -6358,6 +6355,66 @@ mod tests {
         fs::remove_dir_all(&out).ok();
     }
 
+    /// The C++ Makefile picks clang's coverage as the C one does: counters in
+    /// the target on Linux, a call for each edge anywhere else.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_harness_counts_its_own_edges() {
+        if !Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("cpp-clang-coverage");
+        let args = GenerateCppDirectArgs {
+            decoder_limits: Default::default(),
+            force: false,
+            harness_id: "H-CPP-CLANG-COVERAGE".to_owned(),
+            output_dir: out.clone(),
+            source_path: PathBuf::from("/tmp/x.cpp"),
+            target: cppfunction("parse_record"),
+            params: vec![CppParameter {
+                name: "size".to_owned(),
+                cpp_type: "int".to_owned(),
+            }],
+            return_type: "int".to_owned(),
+            target_includes: Vec::new(),
+            target_includes_dirs: Vec::new(),
+            target_sources: Vec::new(),
+            compile_flags: Vec::new(),
+            c_runtime_include: runtime_dir(),
+            using_namespaces: Vec::new(),
+            result_cleanup: None,
+            constructor_params: Vec::new(),
+            type_defs: Vec::new(),
+            default_constructible_classes: Vec::new(),
+            parameter_constructions: Vec::new(),
+            receiver_class_override: None,
+            factory_plan: None,
+        };
+        generate_cpp_direct_harness(args).unwrap();
+        crate::compiler_family::assert_clang_coverage_of_links(|goal, binary, vars| {
+            let mut command = Command::new("make");
+            command.arg("-C").arg(&out).args(["-n", goal]);
+            for key in ["OS", "SECTION_LDFLAGS", "CXX", "CXXFLAGS"] {
+                command.env_remove(key);
+            }
+            command.env("BHF_CXX_FAMILY", "clang");
+            command.envs(vars.iter().copied());
+            let output = command.output().expect("run make -n");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find(|line| line.contains(&format!(" -o {binary} main.cpp")))
+                .unwrap_or_else(|| panic!("no link of {binary} in {output:?}"))
+                .to_owned()
+        });
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// A stand-in compiler, written as `dir/name`, that creates the file it is
     /// asked to write (`-o <file>`) and appends a line to `$BHF_OUTPUT_LOG`:
     /// that file's name, then each driver object it was given to link, so a
@@ -6516,7 +6573,7 @@ mod tests {
 
         // New driver flags rebuild every driver object.
         for goal in goals {
-            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O2 -g"]);
+            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O3 -g"]);
         }
         assert_eq!(built("bhf_driver.o"), 3, "{}", lines());
         for (_, own) in lane_drivers {
@@ -9270,10 +9327,7 @@ mod tests {
         );
         // Makefile: coverage on, libFuzzer's main off (so the bhf main is
         // the only entrypoint).
-        assert!(
-            makefile.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-            "passthrough makefile must instrument coverage: {makefile}"
-        );
+        crate::compiler_family::assert_default_clang_coverage(&makefile, "BHF_CXXFLAGS ?=");
         // The default build drops libFuzzer's main; libFuzzer is a separate opt-in
         // target for external drivers, so `-fsanitize=fuzzer` is only in it.
         let cxxflags_line = makefile

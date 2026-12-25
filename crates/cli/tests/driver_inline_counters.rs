@@ -1,85 +1,766 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The C driver's inline 8-bit counter coverage (the SanitizerCoverage form
-//! MSVC implements, and the one the MSVC harness lane builds with): the counter
-//! array a module registers is folded into the shared edge and hit-count maps
-//! after every input. Exercised here with clang, whose
-//! `-fsanitize-coverage=inline-8bit-counters` calls the same
-//! `__sanitizer_cov_8bit_counters_init` the MSVC start-up code does.
+//! The C driver's coverage and comparison runtime, one small harness at a time.
+//!
+//! Inline 8-bit counters (`-fsanitize-coverage=inline-8bit-counters`) are what
+//! the C and C++ harnesses are built with, by clang and by MSVC: the target
+//! counts its own edges in its own memory, and the driver adds those counters
+//! to the shared edge and hit-count maps after every input, and when the
+//! process ends in the middle of one. Exercised here with clang.
 
-use std::path::PathBuf;
-use std::process::Command;
+#![cfg(any(unix, windows))]
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const COUNTERS: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
+const COUNTERS_AND_STACK: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
+/// The link options the generated Makefile adds for inline counters.
+#[cfg(target_os = "linux")]
+const WRAP_ENDS: &str = "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose";
+
+fn have(tool: &str) -> bool {
+    let found = Command::new(tool).arg("--version").output().is_ok();
+    if !found {
+        eprintln!("skipping: {tool} unavailable");
+    }
+    found
+}
+
+/// The driver under test. `BHF_TEST_DRIVER` names another one, such as the last
+/// release's, to see which of these tests it fails.
+fn driver() -> PathBuf {
+    std::env::var_os("BHF_TEST_DRIVER").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c"),
+        PathBuf::from,
+    )
+}
+
+fn run_checked(command: &mut Command) -> Output {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+/// A harness made of `source` (which defines `bhf_run_one`) and the driver.
+struct Harness {
+    dir: tempfile::TempDir,
+    binary: PathBuf,
+}
+
+impl Harness {
+    fn build(compiler: &str, flags: &[&str], link: &[&str], source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.c");
+        std::fs::write(
+            &target,
+            format!("#include <stddef.h>\n#include <stdint.h>\n{source}"),
+        )
+        .unwrap();
+        let object = dir.path().join("driver.o");
+        run_checked(
+            Command::new(compiler)
+                .args(["-O1", "-g", "-D_GNU_SOURCE", "-c", "-o"])
+                .arg(&object)
+                .arg(driver()),
+        );
+        let binary = dir
+            .path()
+            .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+        run_checked(
+            Command::new(compiler)
+                .args(["-O1", "-g", "-D_GNU_SOURCE"])
+                .args(flags)
+                .arg("-o")
+                .arg(&binary)
+                .arg(&target)
+                .arg(&object)
+                .args(link),
+        );
+        Self { dir, binary }
+    }
+
+    fn clang(flags: &[&str], link: &[&str], source: &str) -> Self {
+        Self::build("clang", flags, link, source)
+    }
+
+    fn map(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .current_dir(self.dir.path())
+            .env("BHF_COV_SHM", self.map("cov"))
+            .env("BHF_COV_CNT_SHM", self.map("cnt"))
+            .env("BHF_COV_EXTENT_SHM", self.map("extent"))
+            .env_remove("BHF_COV_MAP_BYTES");
+        command
+    }
+
+    /// One input in a process of its own.
+    fn run_file(&self, input: &[u8]) -> Output {
+        let path = self.map("input.bin");
+        std::fs::write(&path, input).unwrap();
+        self.command().arg(&path).output().unwrap()
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.map(name)).unwrap_or_default()
+    }
+
+    /// The edges both maps hold, which must agree; the maps are then cleared.
+    fn take_edges(&self) -> Vec<usize> {
+        let (edges, counts) = (self.read("cov"), self.read("cnt"));
+        assert_eq!(edges.len(), counts.len());
+        for (edge, (bit, hits)) in edges.iter().zip(&counts).enumerate() {
+            assert_eq!(
+                *bit != 0,
+                *hits != 0,
+                "edge {edge} is in both maps or neither"
+            );
+        }
+        self.clear("cov");
+        self.clear("cnt");
+        set_bytes(&edges)
+    }
+
+    /// Zero a map in place: a running harness has it mapped.
+    fn clear(&self, name: &str) {
+        let len = std::fs::metadata(self.map(name)).map_or(0, |file| file.len());
+        self.store(name, 0, &vec![0; usize::try_from(len).unwrap()]);
+    }
+
+    fn store(&self, name: &str, offset: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.map(name))
+            .unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+}
+
+fn set_bytes(map: &[u8]) -> Vec<usize> {
+    map.iter()
+        .enumerate()
+        .filter_map(|(at, byte)| (*byte != 0).then_some(at))
+        .collect()
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// A harness in the engine's loop: one length-prefixed input at a time.
+struct Loop {
+    child: std::process::Child,
+}
+
+impl Loop {
+    fn start(mut command: Command) -> Self {
+        let child = command
+            .env("BHF_FRAMED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut harness = Self { child };
+        assert!(harness.answered(), "the harness said it is ready");
+        harness
+    }
+
+    fn answered(&mut self) -> bool {
+        let mut byte = [0u8];
+        self.child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut byte)
+            .is_ok()
+    }
+
+    /// Whether the harness answered the input, rather than ended.
+    fn run(&mut self, input: &[u8]) -> bool {
+        let mut frame = u32::try_from(input.len()).unwrap().to_ne_bytes().to_vec();
+        frame.extend_from_slice(input);
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&frame)
+            .unwrap();
+        self.answered()
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 #[test]
 fn inline_counters_reach_the_edge_and_hit_count_maps() {
-    if Command::new("clang").arg("--version").output().is_err() {
-        eprintln!("skipping: clang unavailable");
+    if !have("clang") {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let target = dir.join("target.c");
-    std::fs::write(
-        &target,
-        "#include <stddef.h>\n#include <stdint.h>\n\
-         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        "int bhf_run_one(const uint8_t *data, size_t size) {\n\
            int score = 0;\n\
            for (size_t i = 0; i < size; i++) { if (data[i] == 'W') score += 2; else score++; }\n\
            return score > 3 ? 1 : 0;\n\
          }\n",
-    )
-    .unwrap();
-    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
-    let binary = dir.join("harness");
-    let output = Command::new("clang")
-        .args(["-O1", "-g", "-c", "-o"])
-        .arg(dir.join("driver.o"))
-        .arg(&driver)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
     );
-    let output = Command::new("clang")
-        .args([
-            "-O1",
-            "-g",
-            "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
-            "-o",
-        ])
-        .arg(&binary)
-        .arg(&target)
-        .arg(dir.join("driver.o"))
-        .output()
-        .unwrap();
+    assert!(harness.run_file(b"WWWWxyz").status.success());
+    let counts = harness.read("cnt");
+    assert_eq!(counts.len(), 1 << 16);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let input = dir.join("input.bin");
-    std::fs::write(&input, b"WWWWxyz").unwrap();
-    let edges = dir.join("cov.shm");
-    let counts = dir.join("cnt.shm");
-    let status = Command::new(&binary)
-        .arg(&input)
-        .env("BHF_COV_SHM", &edges)
-        .env("BHF_COV_CNT_SHM", &counts)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let edge_map = std::fs::read(&edges).unwrap();
-    let count_map = std::fs::read(&counts).unwrap();
-    assert_eq!(edge_map.len(), 1 << 16);
-    let covered = edge_map.iter().filter(|&&bit| bit != 0).count();
-    assert!(covered >= 3, "the run's edges are in the map: {covered}");
-    assert!(
-        count_map.iter().any(|&hits| hits >= 4),
+        counts.iter().any(|&hits| hits >= 4),
         "the loop body's hit count (7 iterations) is recorded: max {}",
-        count_map.iter().max().unwrap()
+        counts.iter().max().unwrap()
     );
-    for (bit, hits) in edge_map.iter().zip(&count_map) {
-        assert_eq!(*bit != 0, *hits != 0, "an edge is in both maps or neither");
+    let covered = harness.take_edges();
+    assert!(covered.len() >= 3, "the run's edges: {covered:?}");
+}
+
+/// Each input's edges are its own: what start-up reached is no input's, and
+/// nothing is left over from the input before.
+#[test]
+fn each_input_in_the_loop_gets_its_own_counts() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        "static volatile int sink;\n\
+         __attribute__((constructor)) static void start(void) {\n\
+           for (int i = 0; i < 40; i++) sink += i;\n\
+         }\n\
+         __attribute__((noinline)) static void one(void) { sink++; }\n\
+         __attribute__((noinline)) static void other(void) { sink += 2; }\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           for (size_t i = 0; i < size; i++) { if (data[i] == 'a') one(); else other(); }\n\
+           return 0;\n\
+         }\n",
+    );
+    let mut looped = Loop::start(harness.command());
+    let start_up = harness.take_edges();
+    assert!(
+        !start_up.is_empty(),
+        "the constructor's edges are in the map"
+    );
+    let edges_of = |looped: &mut Loop, input: &[u8]| {
+        assert!(looped.run(input));
+        let most = *harness.read("cnt").iter().max().unwrap();
+        (harness.take_edges(), most)
+    };
+    let (first, most) = edges_of(&mut looped, b"aaaaa");
+    assert!(
+        (4..=5).contains(&most),
+        "five iterations, not start-up's forty: {most}"
+    );
+    assert!(first.iter().all(|edge| !start_up.contains(edge)));
+    let (second, _) = edges_of(&mut looped, b"bbb");
+    assert_ne!(first, second, "one branch each");
+    assert_eq!(edges_of(&mut looped, b"aaaaa"), (first, most));
+}
+
+/// A harness whose end is chosen by the input's first byte, after a branch
+/// only that input takes.
+#[cfg(target_os = "linux")]
+const ENDS: &str = "#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n\
+     static volatile int sink;\n\
+     __attribute__((noinline)) static void only_here(int n) { for (int i = 0; i < n; i++) sink += i; }\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       if (size == 0) return 0;\n\
+       char *volatile block = malloc(4);\n\
+       only_here(size > 1 ? data[1] : 0);\n\
+       switch (data[0]) {\n\
+         case 'e': exit(3);\n\
+         case '_': _exit(4);\n\
+         case 'E': _Exit(5);\n\
+         case 'a': abort();\n\
+         case 'o': block[size > 1 ? 5 : 0] = 1; break;\n\
+         case 'f': { pid_t child = fork(); if (child == 0) { only_here(9); _exit(0); } int s; waitpid(child, &s, 0); break; }\n\
+         default: break;\n\
+       }\n\
+       free(block);\n\
+       return 0;\n\
+     }\n";
+
+/// The counters are the process's own memory: every way it can end in the
+/// middle of an input has to leave them in the maps.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
+    use std::os::unix::process::ExitStatusExt;
+    if !have("clang") {
+        return;
+    }
+    for sanitizers in [&[][..], &["-fsanitize=address,undefined"][..]] {
+        let mut flags = vec![COUNTERS];
+        flags.extend_from_slice(sanitizers);
+        let harness = Harness::clang(&flags, &[WRAP_ENDS], ENDS);
+        let run = |input: &[u8]| {
+            std::fs::write(harness.map("input.bin"), input).unwrap();
+            let status = harness
+                .command()
+                .arg(harness.map("input.bin"))
+                .env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0")
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            let loops = *harness.read("cnt").iter().max().unwrap();
+            (status, harness.take_edges(), loops)
+        };
+        let (_, clean, iterations) = run(b"-\x07");
+        assert!(clean.len() > 3 && iterations >= 6, "{clean:?}");
+        for (input, code, signal) in [
+            (b"e\x07", Some(3), None),
+            (b"_\x07", Some(4), None),
+            (b"E\x07", Some(5), None),
+            (b"a\x07", None, Some(libc::SIGABRT)),
+        ] {
+            let (status, edges, loops) = run(input);
+            let what = char::from(input[0]);
+            assert_eq!(status.code(), code, "{what} {sanitizers:?}");
+            assert_eq!(status.signal(), signal, "{what} {sanitizers:?}");
+            assert_eq!(loops, iterations, "{what} {sanitizers:?}: counted once");
+            assert!(
+                edges.iter().any(|edge| !clean.contains(edge)),
+                "{what} {sanitizers:?}: its own branch is in the map"
+            );
+        }
+        if !sanitizers.is_empty() {
+            let (status, edges, loops) = run(b"o\x07");
+            assert_eq!(status.signal(), Some(libc::SIGABRT), "ASan's report");
+            assert_eq!(loops, iterations);
+            assert!(edges.iter().any(|edge| !clean.contains(edge)));
+        }
+        let (status, _, loops) = run(b"f\x01");
+        assert!(status.success());
+        assert!(
+            loops > iterations,
+            "the forked child's nine iterations are in the map: {loops}"
+        );
+    }
+}
+
+/// Recursion as deep as the input is long reaches the stack-depth word, from
+/// clang's own instrumentation: with inline counters no callback runs whose
+/// frame could tell.
+#[cfg(target_os = "linux")]
+#[test]
+fn stack_depth_is_measured_without_a_coverage_callback() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS_AND_STACK],
+        &[],
+        "static volatile int sink;\n\
+         __attribute__((noinline)) static int down(size_t n) {\n\
+           volatile char frame[200]; frame[n % 200] = (char)n;\n\
+           return n ? down(n - 1) + frame[n % 200] : sink;\n\
+         }\n\
+         int bhf_run_one(const uint8_t *data, size_t size) { (void)data; sink = down(size); return 0; }\n",
+    );
+    let mut command = harness.command();
+    command.env("BHF_STACK_DEPTH_SHM", harness.map("depth"));
+    let mut looped = Loop::start(command);
+    let mut depth_of = |len: usize| {
+        harness.clear("depth");
+        assert!(looped.run(&vec![0; len]));
+        u64::from_ne_bytes(harness.read("depth").try_into().unwrap())
+    };
+    let (shallow, deep) = (depth_of(1), depth_of(50));
+    assert!(shallow > 0 && deep > shallow + 40 * 200, "{shallow} {deep}");
+    assert_eq!(
+        depth_of(1),
+        shallow,
+        "each input is measured from the start"
+    );
+}
+
+/// A library loaded and unloaded by every input: its counters go away with it,
+/// and come back somewhere else. Its edges are seen, numbered the same each
+/// time, and the driver never reads the memory that is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
+    if !have("clang") {
+        return;
+    }
+    for coverage in [COUNTERS, "-fsanitize-coverage=trace-pc-guard,trace-cmp"] {
+        let harness = Harness::clang(
+            &[coverage],
+            &[WRAP_ENDS, "-rdynamic", "-ldl"],
+            "#include <dlfcn.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {\n\
+               /* Something else in the way, so the library moves. */\n\
+               if (size) mmap(0, 4096 * (size_t)(1 + data[0]), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
+               void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+               if (!library) abort();\n\
+               int (*parse)(const uint8_t *, size_t) = (int (*)(const uint8_t *, size_t))dlsym(library, \"parse\");\n\
+               int result = parse(data, size);\n\
+               dlclose(library);\n\
+               return result;\n\
+             }\n",
+        );
+        let plugin = harness.map("plugin.c");
+        std::fs::write(
+            &plugin,
+            "#include <stddef.h>\n#include <stdint.h>\n\
+             int parse(const uint8_t *data, size_t size) {\n\
+               int n = 0;\n\
+               for (size_t i = 0; i < size; i++) { if (data[i] == 'x') n += 2; else n--; }\n\
+               return n & 1;\n\
+             }\n",
+        )
+        .unwrap();
+        run_checked(
+            Command::new("clang")
+                .args(["-O1", "-shared", "-fPIC", coverage, "-o"])
+                .arg(harness.map("plugin.so"))
+                .arg(&plugin),
+        );
+        let mut looped = Loop::start(harness.command());
+        harness.take_edges();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            assert!(looped.run(b"xy"), "{coverage}: the harness lives on");
+            seen.push(harness.take_edges());
+        }
+        assert!(seen[0].len() >= 4, "{coverage}: {:?}", seen[0]);
+        assert!(
+            seen.iter().all(|edges| *edges == seen[0]),
+            "{coverage}: the same input reaches the same edges: {seen:?}"
+        );
+    }
+}
+
+/// A program with more instrumented libraries than the driver once had room
+/// for: the edges of every one of them are recorded.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_counters_of_every_library_are_read() {
+    if !have("clang") {
+        return;
+    }
+    const LIBRARIES: usize = 24;
+    let calls: String = (0..LIBRARIES)
+        .map(|n| format!("n += part{n}(size);"))
+        .collect();
+    let declarations: String = (0..LIBRARIES)
+        .map(|n| format!("int part{n}(size_t);"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut link = vec![format!("-Wl,-rpath,{}", dir.path().display())];
+    for n in 0..LIBRARIES {
+        let source = dir.path().join(format!("part{n}.c"));
+        std::fs::write(
+            &source,
+            format!(
+                "#include <stddef.h>\nint part{n}(size_t size) {{ return (int)size + {n}; }}\n"
+            ),
+        )
+        .unwrap();
+        let library = dir.path().join(format!("libpart{n}.so"));
+        run_checked(
+            Command::new("clang")
+                .args(["-O1", "-shared", "-fPIC", COUNTERS, "-o"])
+                .arg(&library)
+                .arg(&source),
+        );
+        link.push(library.display().to_string());
+    }
+    let link: Vec<&str> = link.iter().map(String::as_str).collect();
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &link,
+        &format!(
+            "{declarations}\nint bhf_run_one(const uint8_t *data, size_t size) \
+             {{ int n = 0; (void)data; {calls} return n; }}\n"
+        ),
+    );
+    assert!(harness.run_file(b"abc").status.success());
+    assert!(harness.take_edges().len() > LIBRARIES);
+}
+
+/// The same input reaches the same edges in every process. GCC's `trace-pc`
+/// gives an edge by its address, and a position-independent program is loaded
+/// somewhere else each time.
+#[cfg(target_os = "linux")]
+#[test]
+fn gcc_edges_have_the_same_numbers_in_every_process() {
+    if !have("gcc") {
+        return;
+    }
+    let harness = Harness::build(
+        "gcc",
+        &["-fPIE", "-fsanitize-coverage=trace-pc,trace-cmp"],
+        &["-pie"],
+        "static volatile int sink;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           for (size_t i = 0; i < size; i++) { if (data[i] == 'a') sink++; else sink += 2; }\n\
+           return 0;\n\
+         }\n",
+    );
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            assert!(harness.run_file(b"abab").status.success());
+            harness.take_edges()
+        })
+        .collect();
+    assert!(runs[0].len() >= 3, "{:?}", runs[0]);
+    assert!(runs.iter().all(|edges| *edges == runs[0]), "{runs:?}");
+}
+
+/// A target with more edges than a 64 KiB map holds: in a map of the size the
+/// engine asks for, each has a byte of its own.
+#[test]
+fn the_edge_maps_are_as_large_as_the_engine_asks() {
+    if !have("clang") {
+        return;
+    }
+    // Every line is a branch of its own; the input takes one side of each.
+    const FUNCTIONS: usize = 400;
+    const BRANCHES: usize = 100;
+    let mut source = String::from("static volatile unsigned sink;\n");
+    let mut calls = String::new();
+    for f in 0..FUNCTIONS {
+        source.push_str(&format!("static void part{f}(unsigned c) {{\n"));
+        for n in 0..BRANCHES {
+            source.push_str(&format!("if (sink + c == {n}u) sink = {n}u;\n"));
+        }
+        source.push_str("}\n");
+        calls.push_str(&format!("part{f}(c);\n"));
+    }
+    source.push_str(&format!(
+        "int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+         unsigned c = size ? data[0] : 0;\n{calls}return 0; }}\n"
+    ));
+    let harness = Harness::clang(&["-O0", COUNTERS], &[], &source);
+    let run = |bytes: &str| {
+        for map in ["cov", "cnt", "extent"] {
+            let _ = std::fs::remove_file(harness.map(map));
+        }
+        std::fs::write(harness.map("input.bin"), b"\xff").unwrap();
+        let mut command = harness.command();
+        command.arg(harness.map("input.bin"));
+        if !bytes.is_empty() {
+            command.env("BHF_COV_MAP_BYTES", bytes);
+        }
+        assert!(command.status().unwrap().success());
+        let edges = word(&harness.read("extent"), 0);
+        (harness.read("cov").len(), edges, harness.take_edges().len())
+    };
+    let (len, edges, small) = run("");
+    assert_eq!(len, 1 << 16);
+    assert!(edges > 1 << 16, "{edges} edges are more than the map holds");
+    let (len, _, whole) = run("131072");
+    assert_eq!(len, 1 << 17);
+    assert!(
+        whole > small && whole >= FUNCTIONS * BRANCHES,
+        "{small} bytes for {whole} edges"
+    );
+    for unusable in ["100000", "1024", "999999999999", "x"] {
+        assert_eq!(run(unusable).0, 1 << 16, "{unusable}");
+    }
+}
+
+const COMPARES: &str = "#include <string.h>\n\
+     static volatile int sink;\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       uint32_t word; uint16_t half;\n\
+       if (size < 40) return 0;\n\
+       memcpy(&word, data, 4); memcpy(&half, data + 4, 2);\n\
+       if (word == 0x11223344u) sink++;\n\
+       if (half == 0x5566u) sink++;\n\
+       for (size_t i = 8; i < size; i++) if (data[i] == (uint8_t)(i * 7)) sink++;\n\
+       if (memcmp(data + 8, \"magicword\", 9) == 0) sink++;\n\
+       return 0;\n\
+     }\n";
+
+/// The records of the operand ring, by the layout `CmpShmReader` in
+/// `crates/cli/src/fuzz.rs` reads.
+#[derive(Debug, PartialEq)]
+struct Pair {
+    site: u32,
+    flags: u8,
+    a: Vec<u8>,
+    b: Vec<u8>,
+}
+
+fn ring(map: &[u8]) -> Vec<Pair> {
+    let used = word(map, 4);
+    assert_ne!(used & 0x8000_0000, 0, "records of this layout");
+    let mut at = 8;
+    let end = 8 + (used & 0x7fff_ffff) as usize;
+    let mut pairs = Vec::new();
+    while at < end {
+        let (la, lb) = (usize::from(map[at + 5]), usize::from(map[at + 6]));
+        pairs.push(Pair {
+            site: word(map, at),
+            flags: map[at + 4],
+            a: map[at + 8..at + 8 + la].to_vec(),
+            b: map[at + 8 + la..at + 8 + la + lb].to_vec(),
+        });
+        at += (8 + la + lb + 3) & !3;
+    }
+    assert_eq!(at, end);
+    pairs
+}
+
+/// Comparisons are recorded for the inputs the engine arms the ring for, each
+/// site's first few pairs only, with the constant side marked; the tokens they
+/// teach are the constants, in both byte orders.
+#[test]
+fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(&[COUNTERS, "-fsanitize=address"], &[], COMPARES);
+    let mut command = harness.command();
+    command
+        .env("BHF_CMP_SHM", harness.map("ring"))
+        .env("BHF_VP_SHM", harness.map("tokens"));
+    let mut looped = Loop::start(command);
+    let mut input = vec![b'.'; 2000];
+    input[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    assert!(looped.run(&input));
+    assert_eq!(word(&harness.read("ring"), 4), 0, "not armed, not recorded");
+    assert_eq!(word(&harness.read("tokens"), 0), 0, "nor any token");
+
+    harness.store("ring", 0, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(looped.run(&input));
+    let pairs = ring(&harness.read("ring"));
+    let with = |operand: &[u8]| {
+        pairs
+            .iter()
+            .find(|pair| pair.a == operand || pair.b == operand)
+            .unwrap_or_else(|| panic!("{operand:02x?} is not in {pairs:?}"))
+    };
+    let four = with(&0x1122_3344u32.to_le_bytes());
+    assert_eq!(
+        (&four.a[..], &four.b[..]),
+        (&[0x44, 0x33, 0x22, 0x11][..], &[1, 2, 3, 4][..])
+    );
+    assert_eq!(four.flags, 1 | 2, "an integer pair whose first is constant");
+    let two = with(&0x5566u16.to_le_bytes());
+    assert_ne!(two.site, four.site, "each comparison has its own site");
+    let text = with(b"magicword");
+    assert_eq!((text.site, text.flags), (0, 0));
+    assert_eq!(text.a, vec![b'.'; 9]);
+    let looping = pairs
+        .iter()
+        .filter(|pair| pair.a.len() == 1 && pair.b.len() == 1)
+        .count();
+    assert!(
+        (1..=8 * 2).contains(&looping),
+        "a loop over 2,000 bytes leaves room for the rest: {looping} pairs"
+    );
+
+    let tokens = harness.read("tokens");
+    let mut at = 4;
+    let mut learnt = Vec::new();
+    while at < 4 + word(&tokens, 0) as usize {
+        let len = usize::from(tokens[at]);
+        learnt.push(tokens[at + 1..at + 1 + len].to_vec());
+        at += 1 + len;
+    }
+    for token in [
+        &[0x44, 0x33, 0x22, 0x11][..],
+        &[0x11, 0x22, 0x33, 0x44][..],
+        &[0x66, 0x55][..],
+        &[0x55, 0x66][..],
+    ] {
+        assert!(
+            learnt.iter().any(|t| t == token),
+            "{token:02x?} {learnt:02x?}"
+        );
+    }
+    assert!(
+        !learnt.iter().any(|t| t == &[1, 2, 3, 4]),
+        "what the input held is no token: {learnt:02x?}"
+    );
+
+    harness.store("ring", 0, &[0; 8]);
+    assert!(looped.run(&input));
+    assert_eq!(word(&harness.read("ring"), 4), 0, "disarmed again");
+}
+
+/// The engine maps a file before the harness opens it: a harness that maps less
+/// of it must not cut it short under the engine.
+#[test]
+fn a_map_larger_than_the_harness_uses_keeps_its_size() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        "int bhf_run_one(const uint8_t *data, size_t size) { return size && data[0] == 'a'; }\n",
+    );
+    for map in ["cov", "cnt"] {
+        std::fs::write(harness.map(map), vec![0u8; 1 << 18]).unwrap();
+    }
+    assert!(harness.run_file(b"abc").status.success());
+    assert_eq!(harness.read("cov").len(), 1 << 18);
+    assert!(!harness.take_edges().is_empty());
+}
+
+/// Every C compiler a harness can be built with takes the driver, without a
+/// warning.
+#[test]
+fn the_driver_compiles_without_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    for (compiler, flags) in [
+        ("clang", &["-O2"][..]),
+        ("clang", &["-O2", "-fsanitize=address,undefined", COUNTERS]),
+        ("gcc", &["-O2", "-std=gnu99"]),
+        (
+            "gcc",
+            &[
+                "-O1",
+                "-fsanitize=address",
+                "-fsanitize-coverage=trace-pc,trace-cmp",
+            ],
+        ),
+        ("x86_64-w64-mingw32-gcc", &["-O1"]),
+        ("aarch64-linux-gnu-gcc", &["-O1"]),
+        ("arm-linux-gnueabihf-gcc", &["-O1"]),
+    ] {
+        if !have(compiler) {
+            continue;
+        }
+        let output = run_checked(
+            Command::new(compiler)
+                .args(["-Wall", "-Wextra", "-D_GNU_SOURCE"])
+                .args(flags)
+                .args(["-c", "-o"])
+                .arg(dir.path().join("driver.o"))
+                .arg(Path::new(&driver())),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "",
+            "{compiler} {flags:?}"
+        );
     }
 }

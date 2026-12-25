@@ -1415,7 +1415,7 @@ fn a_clang_cross_table_builds_for_the_lane_target() {
     assert!(
         passes
             .iter()
-            .any(|pass| pass["coverage_instrumentation"] == "sancov-trace-pc-guard"),
+            .any(|pass| pass["coverage_instrumentation"] == "sancov-inline-8bit-counters"),
         "{passes:?}"
     );
 }

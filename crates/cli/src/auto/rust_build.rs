@@ -219,10 +219,25 @@ fn persist_build_stderr(auto_dir: &Path, stderr: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// RUSTFLAGS arming SanitizerCoverage (trace-pc-guard + trace-compares) and ASan
-/// on the harness + target crates, matching the symbols the C driver provides.
-/// VERIFIED to emit `__sanitizer_cov_trace_pc_guard{,_init}` and the `trace_cmp*`
-/// references the driver defines.
+/// RUSTFLAGS arming SanitizerCoverage (edges + trace-compares) and ASan on the
+/// harness + target crates, matching the symbols the C driver provides. As in a
+/// clang harness, the crates count their own edges on Linux and note the
+/// deepest frame; elsewhere they call the driver for every edge.
+pub(crate) fn sancov_rustflags() -> String {
+    sancov_rustflags_for(if cfg!(target_os = "linux") {
+        &["inline-8bit-counters", "stack-depth"]
+    } else {
+        &["trace-pc-guard"]
+    })
+}
+
+/// [`sancov_rustflags`] for AFL++'s runtime, which numbers `trace-pc-guard`'s
+/// guards.
+fn afl_rustflags() -> String {
+    sancov_rustflags_for(&["trace-pc-guard"])
+}
+
+/// The RUSTFLAGS with the SanitizerCoverage features `edges`.
 ///
 /// `-Clto=off` (#409): at opt-level 1 rustc runs ThinLTO across a crate's
 /// codegen units, and with trace-pc-guard and ASan both on it made a generic
@@ -230,16 +245,27 @@ fn persist_build_stderr(auto_dir: &Path, stderr: &str) -> Option<PathBuf> {
 /// unit while another still called it, so the staticlib linked with
 /// undefined references. Either flag alone, opt-level 0, one codegen unit or
 /// no ThinLTO links; `-Zshare-generics=n` does not.
-pub(crate) fn sancov_rustflags() -> String {
-    [
-        "-Cpasses=sancov-module",
-        "-Cllvm-args=-sanitizer-coverage-level=4",
-        "-Cllvm-args=-sanitizer-coverage-trace-pc-guard",
-        "-Cllvm-args=-sanitizer-coverage-trace-compares",
-        "-Zsanitizer=address",
-        "-Clto=off",
-    ]
-    .join(" ")
+fn sancov_rustflags_for(edges: &[&str]) -> String {
+    let mut flags = vec![
+        "-Cpasses=sancov-module".to_owned(),
+        "-Cllvm-args=-sanitizer-coverage-level=4".to_owned(),
+    ];
+    flags.extend(
+        edges
+            .iter()
+            .map(|feature| format!("-Cllvm-args=-sanitizer-coverage-{feature}")),
+    );
+    flags.extend(
+        [
+            "-Cllvm-args=-sanitizer-coverage-trace-compares",
+            "-Zsanitizer=address",
+            // ASan walks the stack of an allocation by frame pointer.
+            "-Cforce-frame-pointers=yes",
+            "-Clto=off",
+        ]
+        .map(str::to_owned),
+    );
+    flags.join(" ")
 }
 
 /// The RUSTFLAGS a harness build runs with: [`sancov_rustflags`], and on
@@ -319,13 +345,17 @@ fn link_rust_harness(
     main_bin: &Path,
     native_libs: &[String],
 ) -> std::io::Result<std::process::Output> {
+    use harness_gen::compiler_family::{CompilerFamily, COUNTER_WRAP_LDFLAGS};
     let mut link = Command::new("clang");
     link.args([
-        "-O1",
+        "-O2",
         "-g",
         "-fsanitize=address",
-        "-fsanitize-coverage=trace-pc-guard,trace-cmp",
+        CompilerFamily::Clang.coverage_flag(),
     ]);
+    if cfg!(target_os = "linux") {
+        link.arg(COUNTER_WRAP_LDFLAGS);
+    }
     if cfg!(windows) {
         let options = main_c.with_file_name("bhf_asan_options.c");
         std::fs::write(&options, WINDOWS_ASAN_OPTIONS_C)?;
@@ -4079,10 +4109,10 @@ pub fn build_rust_harness(
 }
 
 /// cargo-fuzz-style instrumentation for a libFuzzer build of the Rust staticlib:
-/// inline-8bit-counters and pc-table (what modern libFuzzer consumes — bhf's own
-/// trace-pc-guard scheme is rejected by libFuzzer since LLVM 14), trace-compares,
-/// and ASan. Used only by the generated `build-libfuzzer.sh`; the default harness
-/// staticlib keeps bhf's trace-pc-guard scheme ([`sancov_rustflags`]).
+/// inline-8bit-counters and pc-table (what modern libFuzzer consumes, which
+/// rejects trace-pc-guard since LLVM 14), trace-compares, and ASan. Used only by
+/// the generated `build-libfuzzer.sh`; the default harness staticlib has no
+/// pc-table ([`sancov_rustflags`]).
 fn libfuzzer_rustflags() -> String {
     [
         "-Cpasses=sancov-module",
@@ -4098,8 +4128,8 @@ fn libfuzzer_rustflags() -> String {
 /// The generated `build-libfuzzer.sh` for a Rust harness: a fresh,
 /// libFuzzer-instrumented build of the kept harness crate at `manifest_subdir`
 /// (relative to the harness dir), linked with the `bhf_libfuzzer.c` shim into
-/// `main_libfuzzer`. A separate build is required because libFuzzer cannot
-/// consume bhf's default trace-pc-guard staticlib.
+/// `main_libfuzzer`. A separate build is required because libFuzzer needs a
+/// pc-table, which bhf's default staticlib does not have.
 fn rust_build_libfuzzer_script(
     toolchain: &RustToolchain,
     c_runtime_dir: &Path,
@@ -4109,8 +4139,8 @@ fn rust_build_libfuzzer_script(
     format!(
         "#!/bin/sh\n\
          # Build a libFuzzer binary from this Rust harness (bhf). libFuzzer needs\n\
-         # inline-8bit-counters + pc-table instrumentation, incompatible with bhf's\n\
-         # default trace-pc-guard staticlib, so this is a fresh instrumented build\n\
+         # inline-8bit-counters + pc-table instrumentation, which bhf's default\n\
+         # staticlib does not have, so this is a fresh instrumented build\n\
          # of the kept harness crate, linked with the bhf_libfuzzer.c shim. Override\n\
          # the toolchain with the CARGO env var if needed.\n\
          set -e\n\
@@ -4192,7 +4222,7 @@ fn rust_build_afl_script(
     format!(
         "#!/bin/sh\n\
          # Build an AFL++ binary from this Rust harness (bhf): the kept harness\n\
-         # crate with bhf's trace-pc-guard instrumentation, linked with the\n\
+         # crate with trace-pc-guard instrumentation, linked with the\n\
          # {main} persistent driver by afl-clang-fast. Override the\n\
          # toolchain with the CARGO env var if needed.\n\
          set -e\n\
@@ -4212,7 +4242,7 @@ fn rust_build_afl_script(
         main = AFL_MAIN_FILE,
         cargo = toolchain.cargo.display(),
         host = toolchain.host_triple,
-        flags = sancov_rustflags(),
+        flags = afl_rustflags(),
         channel = toolchain.channel_arg,
         sub = manifest_subdir,
         glob = staticlib_glob,
@@ -4248,8 +4278,8 @@ pub(crate) fn build_rust_afl(harness_dir: &Path) -> std::process::Output {
 /// Mayhem base-executable / AFL file mode). This adds the Mayhemfile,
 /// PORTABILITY.md, the `bhf_libfuzzer.c` shim, and an on-demand
 /// `build-libfuzzer.sh` that produces a libFuzzer binary — a *separate*
-/// instrumented build, since libFuzzer cannot consume bhf's trace-pc-guard
-/// staticlib. `manifest_subdir`/`staticlib_glob` locate the kept harness crate
+/// instrumented build, since libFuzzer needs a pc-table bhf's own staticlib
+/// does not have. `manifest_subdir`/`staticlib_glob` locate the kept harness crate
 /// (external: `rust_harness`/`libbhf_rust_harness*.a`; in-crate:
 /// `incrate`/`lib<crate>*.a`).
 fn emit_rust_portability(
@@ -5794,6 +5824,94 @@ mod tests {
         assert!(with.contains(": \"${CARGO:=/opt/cargo}\""), "{with}");
         let without = rust_build_afl_script(&toolchain, "rust_harness", "libx*.a", &[]);
         assert!(!without.contains("--features"), "{without}");
+    }
+
+    /// Built and linked with the lane's own flags, a harness reports the edges
+    /// of the Rust crate: two inputs that take different branches reach
+    /// different ones, and one input the same ones in every process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_rust_harness_reports_the_edges_of_its_crate() {
+        let Some(toolchain) = probe_toolchain() else {
+            eprintln!("skipping Rust edge e2e: no nightly toolchain");
+            return;
+        };
+        let Some(c_runtime) = locate_c_runtime_dir() else {
+            eprintln!("skipping Rust edge e2e: c_runtime not found");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("crate");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"bhf_rust_harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
+             [lib]\ncrate-type = [\"staticlib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[inline(never)]\nfn digits(s: &[u8]) -> i32 {\n\
+             \x20   s.iter().filter(|b| b.is_ascii_digit()).count() as i32\n}\n\
+             #[inline(never)]\nfn words(s: &[u8]) -> i32 {\n\
+             \x20   s.split(|b| *b == b' ').map(|w| w.len() as i32).sum()\n}\n\
+             #[no_mangle]\npub extern \"C\" fn bhf_run_one(data: *const u8, len: usize) -> i32 {\n\
+             \x20   let s = unsafe { std::slice::from_raw_parts(data, len) };\n\
+             \x20   let seen = if s.first() == Some(&b'#') { digits(s) } else { words(s) };\n\
+             \x20   std::hint::black_box(seen);\n\
+             \x20   0\n}\n",
+        )
+        .unwrap();
+        let target_dir = tmp.path().join("target");
+        let build = Command::new(&toolchain.cargo)
+            .arg(&toolchain.channel_arg)
+            .args(["build", "--offline", "--target", &toolchain.host_triple])
+            .arg("--manifest-path")
+            .arg(crate_dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env("RUSTFLAGS", build_rustflags())
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        let staticlib = find_staticlib(&target_dir, &toolchain.host_triple).unwrap();
+        let main_c = tmp.path().join("main.c");
+        std::fs::copy(c_runtime.join("bhf_driver.c"), &main_c).unwrap();
+        let main = tmp.path().join("main");
+        let link = link_rust_harness(
+            &main_c,
+            &staticlib,
+            &c_runtime,
+            &main,
+            &rust_native_libs(""),
+        )
+        .unwrap();
+        assert!(link.status.success(), "{link:?}");
+        assert_eq!(
+            crate::coverage_kind::of_binary(&main).map(|kind| kind.label()),
+            Some("sancov-inline-8bit-counters")
+        );
+        let edges = |input: &str, run: usize| -> Vec<usize> {
+            let file = tmp.path().join(format!("input-{run}"));
+            std::fs::write(&file, input).unwrap();
+            let map = tmp.path().join(format!("map-{run}"));
+            std::fs::write(&map, vec![0u8; 1 << 16]).unwrap();
+            let output = Command::new(&main)
+                .arg(&file)
+                .env("BHF_COV_SHM", &map)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let map = std::fs::read(&map).unwrap();
+            (0..map.len()).filter(|edge| map[*edge] != 0).collect()
+        };
+        let digits = edges("#1 2 3", 0);
+        let words = edges("one two", 1);
+        assert!(!digits.is_empty() && !words.is_empty());
+        assert!(digits.iter().any(|edge| !words.contains(edge)));
+        assert!(words.iter().any(|edge| !digits.contains(edge)));
+        assert_eq!(edges("#1 2 3", 2), digits);
     }
 
     #[cfg(unix)]

@@ -1799,7 +1799,7 @@ pub(crate) fn recorded_sanitizers(harness_dir: &Path) -> RecordedSanitizers {
 /// armed, as the harness Makefile spells them: gcc has no `function` UBSan
 /// check and links its sanitizer runtimes statically, as clang does; it drops
 /// its `object-size` check next to ASan only to replay another family's
-/// build.
+/// build. An ASan build keeps the frames its allocation stacks are walked by.
 pub(crate) fn family_sanitizer_flags(
     family: CompilerFamily,
     sanitizers: RecordedSanitizers,
@@ -1833,6 +1833,9 @@ pub(crate) fn family_sanitizer_flags(
         if ubsan {
             flags.push("-static-libubsan".to_owned());
         }
+    }
+    if asan {
+        flags.extend(crate::build::sanitized_frame_flags(family));
     }
     flags
 }
@@ -3455,7 +3458,7 @@ impl CFamilyLane {
                 commands
             };
         let mut clang_sanitize = self.sanitize_flags(CompilerFamily::Clang, model.sanitizers);
-        clang_sanitize.push(CompilerFamily::Clang.coverage_flag().to_owned());
+        clang_sanitize.push(CompilerFamily::Clang.coverage_flag_on(false).to_owned());
         let msvc_sanitize = vec![
             "-fsanitize=address".to_owned(),
             CompilerFamily::Msvc.coverage_flag().to_owned(),
@@ -6195,11 +6198,13 @@ mod tests {
         };
         assert_eq!(
             selected(&gcc),
-            "gcc|-fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan"
+            "gcc|-fsanitize=address,undefined -fno-sanitize=alignment -static-libasan \
+             -static-libubsan -fno-omit-frame-pointer -fno-optimize-sibling-calls"
         );
         assert_eq!(
             selected(&clang),
-            "clang|-fsanitize=address,undefined -fno-sanitize=function,vptr,alignment"
+            "clang|-fsanitize=address,undefined -fno-sanitize=function,vptr,alignment \
+             -fno-omit-frame-pointer -fno-optimize-sibling-calls"
         );
         // The C++ lane's clang-only switch stays out of a gcc build.
         let cpp_gcc = CPP_LANE.sanitize_flags(CompilerFamily::Gcc, RecordedSanitizers::default());
@@ -6224,8 +6229,16 @@ mod tests {
             }
             recorded_sanitizers(&dir)
         };
+        // An ASan build ends with the flags that keep its stacks whole.
+        const FRAMES: &str = " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         let flags = |recorded: RecordedSanitizers, family: CompilerFamily| {
-            family_sanitizer_flags(family, recorded).join(" ")
+            let flags = family_sanitizer_flags(family, recorded).join(" ");
+            assert_eq!(
+                flags.ends_with(FRAMES),
+                flags.contains("-fsanitize=address"),
+                "{flags}"
+            );
+            flags.trim_end_matches(FRAMES).to_owned()
         };
         let ubsan = stamped(
             "ubsan",

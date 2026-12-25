@@ -16,12 +16,14 @@
 //! compiler says nothing about itself in its name.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The flag dialect a compiler speaks, as far as bhf's instrumentation cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompilerFamily {
-    /// Clang (and clang-based drivers): `trace-pc-guard` coverage, the
-    /// `function`/`vptr` UBSan checks, libFuzzer.
+    /// Clang (and clang-based drivers): inline 8-bit counters on Linux and
+    /// `trace-pc-guard` elsewhere, the `function`/`vptr` UBSan checks,
+    /// libFuzzer.
     Clang,
     /// GCC (native or cross): `trace-pc` coverage and no `function` check.
     Gcc,
@@ -31,6 +33,51 @@ pub enum CompilerFamily {
     /// through bhf's `bhf-cl` front end, which spells the generated Makefile's
     /// GCC-style command lines the way `cl` reads them.
     Msvc,
+}
+
+/// Clang's coverage for a harness that runs on Linux: the target counts each of
+/// its edges in a byte of its own memory, which bhf's driver adds to the shared
+/// maps after every input, and keeps the deepest stack frame it reached. A call
+/// into the driver for every edge ([`CLANG_GUARD_COVERAGE`]) cost a target up
+/// to three times its own work.
+pub const CLANG_COUNTER_COVERAGE: &str =
+    "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
+/// Clang's coverage for a harness that runs anywhere else.
+pub const CLANG_GUARD_COVERAGE: &str = "-fsanitize-coverage=trace-pc-guard,trace-cmp";
+/// The link option of a harness built with [`CLANG_COUNTER_COVERAGE`]: what a
+/// run reached is in the process's memory until the driver reads it, so the
+/// driver sees the ends that run no destructor, and a library being unloaded.
+pub const COUNTER_WRAP_LDFLAGS: &str = "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose";
+
+/// What a GCC or clang build with AddressSanitizer keeps for its reports: a
+/// frame pointer in every function, and a frame for every call. ASan walks the
+/// stack of an allocation by frame pointer, and without them it loses the
+/// middle callers, so different leaks through one wrapper look the same.
+pub const SANITIZED_FRAME_FLAGS: &[&str] =
+    &["-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"];
+
+/// Clang's flags for UBSan checks that end the program. bhf stops a run at the
+/// first report, so nothing uses the way back from a check's handler, which
+/// costs every check of the target an edge of its own (half the edges of a
+/// parser) and the code to count it. `object-size` keeps the way back: bhf
+/// runs an input that failed it once more with the check suppressed, and a
+/// suppression only silences a check that can return.
+pub const UBSAN_STOP_FLAGS: &[&str] = &[
+    "-fno-sanitize-recover=undefined",
+    "-fsanitize-recover=object-size",
+];
+
+static GUARD_COVERAGE_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// This process builds with a clang that has no `stack-depth` coverage (before
+/// clang 6): from here on clang's flag is [`CLANG_GUARD_COVERAGE`] on Linux too.
+pub fn use_guard_coverage() {
+    GUARD_COVERAGE_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`use_guard_coverage`] was called.
+pub fn guard_coverage_only() -> bool {
+    GUARD_COVERAGE_ONLY.load(Ordering::Relaxed)
 }
 
 impl CompilerFamily {
@@ -53,13 +100,19 @@ impl CompilerFamily {
         }
     }
 
-    /// The SanitizerCoverage flag this family's compilers accept, with the
-    /// comparison hooks bhf's driver consumes. GCC has no `trace-pc-guard`;
-    /// MSVC implements the inline 8-bit counters, which the driver folds into
-    /// the same edge map after every input.
+    /// The SanitizerCoverage flag for a harness this family's compilers build
+    /// here to run here, with the comparison hooks bhf's driver consumes.
     pub fn coverage_flag(self) -> &'static str {
+        self.coverage_flag_on(cfg!(target_os = "linux"))
+    }
+
+    /// [`Self::coverage_flag`] for a harness that runs on Linux, or not. GCC
+    /// has only `trace-pc`, a call without a guard; MSVC implements the inline
+    /// 8-bit counters.
+    pub fn coverage_flag_on(self, linux: bool) -> &'static str {
         match self {
-            Self::Clang => "-fsanitize-coverage=trace-pc-guard,trace-cmp",
+            Self::Clang if linux && !guard_coverage_only() => CLANG_COUNTER_COVERAGE,
+            Self::Clang => CLANG_GUARD_COVERAGE,
             Self::Gcc => "-fsanitize-coverage=trace-pc,trace-cmp",
             Self::Msvc => "-fsanitize-coverage=inline-8bit-counters,edge,trace-cmp,trace-div",
         }
@@ -90,6 +143,17 @@ impl CompilerFamily {
         match self {
             Self::Gcc => "-fno-sanitize=alignment,object-size",
             Self::Clang | Self::Msvc => self.ubsan_subtraction(),
+        }
+    }
+
+    /// [`UBSAN_STOP_FLAGS`] for clang, unless `ubsan_options`, the operator's
+    /// `UBSAN_OPTIONS`, name a suppression file, which silences only checks
+    /// that can return. GCC counts an edge on both sides of a check either way.
+    pub fn ubsan_stop_flags(self, ubsan_options: Option<&str>) -> &'static [&'static str] {
+        let suppresses = ubsan_options.is_some_and(|options| options.contains("suppressions"));
+        match self {
+            Self::Clang if !suppresses => UBSAN_STOP_FLAGS,
+            Self::Clang | Self::Gcc | Self::Msvc => &[],
         }
     }
 
@@ -263,6 +327,67 @@ pub fn family_from_predefined_macros(macros: &str) -> Option<CompilerFamily> {
     }
 }
 
+/// The Makefile's own flags for a clang build (`variable`, up to the `?=`)
+/// take their coverage from `BHF_CLANG_COVERAGE`, which is one of the two bhf
+/// uses for the archives it links.
+#[cfg(test)]
+pub(crate) fn assert_default_clang_coverage(makefile: &str, variable: &str) {
+    for coverage in [CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE] {
+        let line = format!("BHF_CLANG_COVERAGE := {coverage}");
+        assert!(makefile.lines().any(|l| l == line), "{line}: {makefile}");
+    }
+    assert!(
+        makefile
+            .lines()
+            .any(|line| line.starts_with(variable) && line.ends_with(" $(BHF_CLANG_COVERAGE)")),
+        "{variable}: {makefile}"
+    );
+}
+
+/// The link lines `make -n <goal>` prints for `<binary>` with some variables
+/// set have the coverage of the platform they are for, and the link options
+/// that go with it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assert_clang_coverage_of_links(link: impl Fn(&str, &str, &[(&str, &str)]) -> String) {
+    let words = |line: &str, prefix: &str| -> Vec<String> {
+        line.split_whitespace()
+            .filter(|word| word.starts_with(prefix))
+            .map(str::to_owned)
+            .collect()
+    };
+    let wraps: Vec<String> = COUNTER_WRAP_LDFLAGS
+        .trim_start_matches("-Wl,")
+        .split(',')
+        .map(|wrap| format!("-Wl,{wrap}"))
+        .collect();
+    let coverage_and_wraps = |vars: &[(&str, &str)], binary: &str| {
+        let line = link("main", binary, vars);
+        (
+            words(&line, "-fsanitize-coverage="),
+            words(&line, "-Wl,--wrap"),
+        )
+    };
+    let counters = (vec![CLANG_COUNTER_COVERAGE.to_owned()], wraps);
+    let guards = (vec![CLANG_GUARD_COVERAGE.to_owned()], Vec::new());
+    let target = |triple: &str| format!("--sysroot=/opt/sdk --target={triple}");
+    assert_eq!(coverage_and_wraps(&[], "main"), counters);
+    let (linux, other) = (
+        target("aarch64-linux-gnu"),
+        target("x86_64-unknown-freebsd"),
+    );
+    let flags = "BHF_TOOLCHAIN_TARGET_FLAGS";
+    assert_eq!(coverage_and_wraps(&[(flags, &linux)], "main"), counters);
+    assert_eq!(coverage_and_wraps(&[(flags, &other)], "main"), guards);
+    assert_eq!(
+        coverage_and_wraps(&[("OS", "Windows_NT")], "main.exe"),
+        guards
+    );
+    assert_eq!(
+        coverage_and_wraps(&[("BHF_CLANG_COVERAGE", CLANG_GUARD_COVERAGE)], "main"),
+        guards
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +407,24 @@ mod tests {
             CompilerFamily::Clang.ubsan_subtraction()
         );
         assert_eq!(CompilerFamily::Msvc.asan_ubsan_subtraction(), "");
+    }
+
+    /// clang's checks end the program, `object-size` aside, unless the operator
+    /// silences some with a suppression file.
+    #[test]
+    fn ubsan_checks_return_only_for_a_suppression_file() {
+        let clang = CompilerFamily::Clang;
+        assert_eq!(clang.ubsan_stop_flags(None), UBSAN_STOP_FLAGS);
+        assert_eq!(
+            clang.ubsan_stop_flags(Some("halt_on_error=1")),
+            UBSAN_STOP_FLAGS
+        );
+        assert!(clang
+            .ubsan_stop_flags(Some("print_stacktrace=1:suppressions=/etc/u.supp"))
+            .is_empty());
+        for family in [CompilerFamily::Gcc, CompilerFamily::Msvc] {
+            assert!(family.ubsan_stop_flags(None).is_empty(), "{family:?}");
+        }
     }
 
     #[test]
@@ -379,9 +522,18 @@ mod tests {
         assert!(CompilerFamily::Gcc
             .coverage_flag()
             .contains("trace-pc,trace-cmp"));
-        assert!(CompilerFamily::Clang
-            .coverage_flag()
-            .contains("trace-pc-guard,trace-cmp"));
+        assert_eq!(
+            CompilerFamily::Clang.coverage_flag_on(true),
+            CLANG_COUNTER_COVERAGE
+        );
+        assert_eq!(
+            CompilerFamily::Clang.coverage_flag_on(false),
+            CLANG_GUARD_COVERAGE
+        );
+        assert_eq!(
+            CompilerFamily::Gcc.coverage_flag_on(true),
+            CompilerFamily::Gcc.coverage_flag_on(false)
+        );
         assert!(!CompilerFamily::Gcc.ubsan_subtraction().contains("function"));
         assert_eq!(
             CompilerFamily::from_make_value(CompilerFamily::Gcc.make_value()),

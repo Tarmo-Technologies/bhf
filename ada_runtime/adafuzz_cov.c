@@ -20,7 +20,9 @@
  * map (crates/cli/src/fuzz.rs:CoverageTracker and direct_harness.c.tera) so the
  * engine reader is unchanged: one byte per (hashed) edge, BHF_COV_BITS bytes
  * total. trace-pc has no guard pointer, so the return-address PC is hashed into
- * the bitmap instead.
+ * the bitmap instead, as an offset from the image's start: GNAT links a
+ * position-independent program, which every process loads somewhere else, and
+ * the bare address gave each run edges no earlier run had reached.
  *
  * With BHF_COV_PCS=<file> (the coverage replay's, #310), each edge's PC is also
  * appended to that file the first time this process reaches it, as a hex offset
@@ -108,23 +110,22 @@ ADAFUZZ_NOCOV __attribute__((constructor)) static void adafuzz_cov_open(void) {
     close(fd);
 }
 
-/* trace-pc edge callback. GCC emits a parameterless call here at each edge; the
- * return address identifies the edge. Fold it into the bitmap with the same
- * scramble libFuzzer/AFL use for PC-table-less coverage so adjacent edges spread
- * across buckets. No-op until the bitmap is mapped. */
+/* `pc` as an offset from where the program is loaded. */
+ADAFUZZ_NOCOV static uintptr_t adafuzz_image_offset(uintptr_t pc) {
+#if defined(__ELF__)
+    if (&__executable_start) return pc - (uintptr_t)&__executable_start;
+#endif
+    return pc - (uintptr_t)&adafuzz_cov_open;
+}
+
 /* Append `pc`'s offset to the BHF_COV_PCS file once per process: an open-
  * addressed set of the PCs written; a full set writes the rest every time,
  * which the host's reader dedups. */
-ADAFUZZ_NOCOV static void adafuzz_pcs_record(uintptr_t pc) {
+ADAFUZZ_NOCOV static void adafuzz_pcs_record(uintptr_t pc, uintptr_t offset) {
     static const char hex[] = "0123456789abcdef";
-    uintptr_t base = 0;
-    uintptr_t offset;
     unsigned slot, probe;
     char line[2 * sizeof(uintptr_t) + 1];
     int len = 0, shift;
-#if defined(__ELF__)
-    if (&__executable_start) base = (uintptr_t)&__executable_start;
-#endif
     slot = (unsigned)((pc ^ (pc >> 7)) & (ADAFUZZ_PCS_SLOTS - 1));
     for (probe = 0; probe < 64; probe++) {
         unsigned at = (slot + probe) & (ADAFUZZ_PCS_SLOTS - 1);
@@ -134,7 +135,6 @@ ADAFUZZ_NOCOV static void adafuzz_pcs_record(uintptr_t pc) {
             break;
         }
     }
-    offset = pc - base;
     for (shift = (int)(sizeof(uintptr_t) * 8) - 4; shift >= 0; shift -= 4) {
         unsigned digit = (unsigned)((offset >> shift) & 15u);
         if (len == 0 && digit == 0 && shift > 0) continue;
@@ -144,15 +144,20 @@ ADAFUZZ_NOCOV static void adafuzz_pcs_record(uintptr_t pc) {
     (void)!write(adafuzz_pcs_fd, line, (size_t)len);
 }
 
+/* trace-pc edge callback. GCC emits a parameterless call here at each edge; the
+ * return address identifies the edge. Fold it into the bitmap with the same
+ * scramble libFuzzer/AFL use for PC-table-less coverage so adjacent edges spread
+ * across buckets. No-op until the bitmap is mapped. */
 ADAFUZZ_NOCOV void __sanitizer_cov_trace_pc(void) {
-    uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+    uintptr_t absolute = (uintptr_t)__builtin_return_address(0);
+    uintptr_t pc = adafuzz_image_offset(absolute);
     if (__sanitizer_cov_trace_pc_guard) {
         __sanitizer_cov_trace_pc_guard(
             &adafuzz_afl_guards[(pc ^ adafuzz_afl_prev_pc) % ADAFUZZ_AFL_GUARDS]);
         adafuzz_afl_prev_pc = pc >> 1;
     }
     if (adafuzz_pcs_fd >= 0) {
-        adafuzz_pcs_record(pc);
+        adafuzz_pcs_record(absolute, pc);
     }
     if (!adafuzz_cov_map) {
         return;

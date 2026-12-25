@@ -5,12 +5,16 @@
 //!
 //! Every lane that feeds bhf's shared edge map (`BHF_COV_SHM`) fills the same
 //! bitmap, but not with the same instrumentation: clang's
-//! `-fsanitize-coverage=trace-pc-guard` numbers each edge through a guard
-//! array, GCC's `trace-pc` has no guards and calls the driver's guard-less
+//! `-fsanitize-coverage=inline-8bit-counters` counts each edge in a byte of the
+//! target's own memory, which the driver folds into the map after every input,
+//! and its `trace-pc-guard` numbers each edge through a guard array; GCC's
+//! `trace-pc` has no guards and calls the driver's guard-less
 //! `__sanitizer_cov_trace_pc` hook, and the Go lane folds its `-cover` counters
 //! into the map. The kind is told from what the linked binary was compiled
 //! with, so a label never names an instrumentation the build did not use:
 //!
+//! * a `__sancov_cntrs` section (ELF, Mach-O) holds clang's counters:
+//!   `inline-8bit-counters`;
 //! * a `__sancov_guards` section (ELF, Mach-O) or a `.SCOVP` section (COFF)
 //!   holds clang's guards: `trace-pc-guard`;
 //! * a Go binary (`.gopclntab` / `.go.buildinfo`) uses Go's counters;
@@ -22,6 +26,9 @@
 //!
 //! Anything else (a launcher script, a stripped binary, compressed debug
 //! sections, a build without coverage) is not identified.
+//!
+//! The first two sections also say how many edges the binary has
+//! ([`edge_count`]), which the edge map must have room for.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -30,6 +37,8 @@ use std::path::Path;
 /// The instrumentation that fills a harness's edge map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoverageInstrumentation {
+    /// clang's `-fsanitize-coverage=inline-8bit-counters`.
+    Inline8BitCounters,
     /// clang's `-fsanitize-coverage=trace-pc-guard`.
     TracePcGuard,
     /// GCC's (or clang's) guard-less `-fsanitize-coverage=trace-pc`.
@@ -42,6 +51,7 @@ impl CoverageInstrumentation {
     /// The label `run.json`, `finding.json` and the reports use.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Inline8BitCounters => "sancov-inline-8bit-counters",
             Self::TracePcGuard => "sancov-trace-pc-guard",
             Self::TracePc => "sancov-trace-pc",
             Self::GoCover => "go-cover",
@@ -70,9 +80,61 @@ pub(crate) fn of_binary(path: &Path) -> Option<CoverageInstrumentation> {
     match &magic {
         b"\x7fELF" => elf(&mut file),
         [b'M', b'Z', _, _] => pe(&mut file),
-        [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] => macho(&mut file, false),
-        [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] => macho(&mut file, true),
-        _ => None,
+        _ => macho_edges(&mut file, magic)?.kind(),
+    }
+}
+
+/// How many edges the instrumentation of the binary at `path` numbers: one for
+/// each guard and each inline counter it holds. `None` for a file that is not
+/// an ELF or Mach-O binary. The libraries it loads have edges of their own,
+/// which are not in the count.
+pub(crate) fn edge_count(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    let edges = match &magic {
+        b"\x7fELF" => EdgeTables::of_elf(&elf_sections(&mut file)?),
+        _ => macho_edges(&mut file, magic)?,
+    };
+    Some(edges.guards.saturating_add(edges.counters))
+}
+
+/// The edges a binary's own tables hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EdgeTables {
+    /// `__sancov_guards`: `trace-pc-guard`'s four bytes for an edge.
+    guards: u64,
+    /// `__sancov_cntrs`: an inline counter's byte for an edge.
+    counters: u64,
+}
+
+impl EdgeTables {
+    fn add(&mut self, section: &[u8], size: u64) {
+        match section {
+            b"__sancov_guards" => self.guards = self.guards.saturating_add(size / 4),
+            b"__sancov_cntrs" => self.counters = self.counters.saturating_add(size),
+            _ => {}
+        }
+    }
+
+    fn of_elf(sections: &[ElfSection]) -> Self {
+        let mut edges = Self::default();
+        for section in sections {
+            edges.add(&section.name, section.size);
+        }
+        edges
+    }
+
+    /// The instrumentation of most of the edges: a harness can be linked with
+    /// a project's archive that was built with the other.
+    fn kind(self) -> Option<CoverageInstrumentation> {
+        match (self.guards, self.counters) {
+            (0, 0) => None,
+            (guards, counters) if counters >= guards => {
+                Some(CoverageInstrumentation::Inline8BitCounters)
+            }
+            _ => Some(CoverageInstrumentation::TracePcGuard),
+        }
     }
 }
 
@@ -122,9 +184,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Whether `section` (a debug-information section's bytes) holds a recorded
@@ -160,7 +220,16 @@ fn records_trace_pc(section: &[u8]) -> bool {
     false
 }
 
-fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
+/// A section of an ELF file.
+struct ElfSection {
+    name: Vec<u8>,
+    /// Whether the file holds its bytes as they are.
+    readable: bool,
+    offset: u64,
+    size: u64,
+}
+
+fn elf_sections(file: &mut File) -> Option<Vec<ElfSection>> {
     let header = read_at(file, 0, 64)?;
     let wide = match header[4] {
         1 => false,
@@ -196,7 +265,7 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
     }
     let table = read_at(file, shoff, count.checked_mul(entry)?)?;
     // (name offset, type, flags, file offset, size) of each section.
-    let sections: Vec<(u32, u32, u64, u64, u64)> = (0..count)
+    let headers: Vec<(u32, u32, u64, u64, u64)> = (0..count)
         .filter_map(|index| {
             let at = index * entry;
             let name = endian.u32(&table, at)?;
@@ -217,7 +286,7 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
             Some((name, kind, flags, offset, size))
         })
         .collect();
-    let (_, _, _, names_offset, names_size) = *sections.get(usize::from(shstrndx))?;
+    let (_, _, _, names_offset, names_size) = *headers.get(usize::from(shstrndx))?;
     let names = read_at(
         file,
         names_offset,
@@ -228,15 +297,31 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
         let rest = names.get(start..).unwrap_or_default();
         &rest[..rest.iter().position(|b| *b == 0).unwrap_or(rest.len())]
     };
+    Some(
+        headers
+            .iter()
+            .map(|(name, kind, flags, offset, size)| ElfSection {
+                name: name_of(*name).to_vec(),
+                readable: *kind != SHT_NOBITS && flags & SHF_COMPRESSED == 0,
+                offset: *offset,
+                size: *size,
+            })
+            .collect(),
+    )
+}
+
+fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
+    let sections = elf_sections(file)?;
+    if let Some(kind) = EdgeTables::of_elf(&sections).kind() {
+        return Some(kind);
+    }
     let mut go = false;
     let (mut strings, mut info) = (Vec::new(), Vec::new());
-    for (name, kind, flags, offset, size) in &sections {
-        let readable = *kind != SHT_NOBITS && flags & SHF_COMPRESSED == 0;
-        match name_of(*name) {
-            b"__sancov_guards" => return Some(CoverageInstrumentation::TracePcGuard),
+    for section in &sections {
+        match section.name.as_slice() {
             b".gopclntab" | b".go.buildinfo" => go = true,
-            b".debug_str" if readable => strings.push((*offset, *size)),
-            b".debug_info" if readable => info.push((*offset, *size)),
+            b".debug_str" if section.readable => strings.push((section.offset, section.size)),
+            b".debug_info" if section.readable => info.push((section.offset, section.size)),
             _ => {}
         }
     }
@@ -315,7 +400,14 @@ fn pe(file: &mut File) -> Option<CoverageInstrumentation> {
     traced_debug_sections(file, &debug)
 }
 
-fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
+/// The edge tables of the Mach-O file that starts with `magic`; `None` for any
+/// other file.
+fn macho_edges(file: &mut File, magic: [u8; 4]) -> Option<EdgeTables> {
+    let big = match magic {
+        [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] => false,
+        [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] => true,
+        _ => return None,
+    };
     let endian = Endian { big };
     let header = read_at(file, 0, 32)?;
     let wide = matches!(endian.u32(&header, 0)?, 0xfeed_facf | 0xcffa_edfe);
@@ -323,6 +415,7 @@ fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
     let commands_size = endian.u32(&header, 20)? as usize;
     let start = if wide { 32 } else { 28 };
     let bytes = read_at(file, start, commands_size.min(16 * 1024 * 1024))?;
+    let mut edges = EdgeTables::default();
     let mut at = 0usize;
     for _ in 0..commands.min(4096) {
         let command = endian.u32(&bytes, at)?;
@@ -344,13 +437,17 @@ fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
             let section = at + first + index * section_size;
             let name = bytes.get(section..section + 16)?;
             let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(16)];
-            if name == b"__sancov_guards" {
-                return Some(CoverageInstrumentation::TracePcGuard);
-            }
+            // The names of the section and its segment, its address, its size.
+            let size = if section_size == 80 {
+                endian.u64(&bytes, section + 40)?
+            } else {
+                u64::from(endian.u32(&bytes, section + 36)?)
+            };
+            edges.add(name, size);
         }
         at += size;
     }
-    None
+    Some(edges)
 }
 
 #[cfg(test)]
@@ -423,6 +520,78 @@ mod tests {
         } else {
             eprintln!("skip: clang unavailable");
         }
+    }
+
+    const COUNTER_PROGRAM: &str = "#include <stdint.h>\n\
+         void __sanitizer_cov_8bit_counters_init(uint8_t *a, uint8_t *b) { (void)a; (void)b; }\n\
+         void __sanitizer_cov_trace_pc_guard_init(uint32_t *a, uint32_t *b) { (void)a; (void)b; }\n\
+         void __sanitizer_cov_trace_pc_guard(uint32_t *g) { (void)g; }\n\
+         int parse_record(int v) { return v > 3 ? v * 2 : v; }\n\
+         int main(int argc, char **argv) { (void)argv; return parse_record(argc); }\n";
+
+    /// A harness whose target counts its own edges is told from one that calls
+    /// the driver for each, and either says how many edges it has: both number
+    /// the same edges of one program.
+    #[test]
+    fn an_inline_counter_binary_is_recognised_and_its_edges_are_counted() {
+        if cfg!(windows) || !have("clang") {
+            eprintln!("skip: needs clang and an ELF or Mach-O binary");
+            return;
+        }
+        let count = |coverage: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = build(
+                dir.path(),
+                "clang",
+                &["-O1", &format!("-fsanitize-coverage={coverage}")],
+                COUNTER_PROGRAM,
+            );
+            (of_binary(&binary), edge_count(&binary))
+        };
+        let (kind, counters) = count("inline-8bit-counters,trace-cmp");
+        assert_eq!(kind, Some(CoverageInstrumentation::Inline8BitCounters));
+        assert_eq!(kind.unwrap().label(), "sancov-inline-8bit-counters");
+        let (kind, guards) = count("trace-pc-guard");
+        assert_eq!(kind, Some(CoverageInstrumentation::TracePcGuard));
+        assert_eq!(counters, guards);
+        assert!(counters >= Some(2), "one for each function: {counters:?}");
+        // A project's archive with guards beside a harness with counters.
+        let (_, both) = count("trace-pc-guard,inline-8bit-counters");
+        assert_eq!(both, counters.map(|edges| edges * 2));
+        let (_, none) = count("trace-cmp");
+        assert_eq!(none, Some(0));
+        let script = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(script.path(), "#!/bin/sh\n").unwrap();
+        assert_eq!(edge_count(script.path()), None);
+    }
+
+    /// The Mach-O sections are read by their place in the load commands.
+    #[test]
+    fn a_macho_binary_gives_its_edge_tables() {
+        let mut image = Vec::new();
+        for word in [0xfeed_facfu32, 0x0100_000c, 0, 2, 1, 72 + 160, 0, 0] {
+            image.extend_from_slice(&word.to_le_bytes());
+        }
+        image.extend_from_slice(&0x19u32.to_le_bytes());
+        image.extend_from_slice(&(72u32 + 160).to_le_bytes());
+        image.extend_from_slice(&[0u8; 56]);
+        image.extend_from_slice(&2u32.to_le_bytes());
+        image.extend_from_slice(&[0u8; 4]);
+        for (name, size) in [("__sancov_guards", 40u64), ("__sancov_cntrs", 300)] {
+            let mut section = [0u8; 80];
+            section[..name.len()].copy_from_slice(name.as_bytes());
+            section[16..22].copy_from_slice(b"__DATA");
+            section[32..40].copy_from_slice(&0x1000u64.to_le_bytes());
+            section[40..48].copy_from_slice(&size.to_le_bytes());
+            image.extend_from_slice(&section);
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &image).unwrap();
+        assert_eq!(edge_count(file.path()), Some(310));
+        assert_eq!(
+            of_binary(file.path()),
+            Some(CoverageInstrumentation::Inline8BitCounters)
+        );
     }
 
     /// Foreign binaries are read too: a 64-bit and a 32-bit cross build.

@@ -6,6 +6,8 @@
 //! tokens the builtin engine derives from them. There is no feature to turn
 //! on: the recording lives in the drivers and the shim, not in this crate.
 
+pub mod ring;
+
 /// Set in a [`CmpEntry::site_id`] whose record named no site (a log line
 /// without `"s"`): the low bits are then only the record's position.
 pub const UNKNOWN_SITE: u64 = 1 << 63;

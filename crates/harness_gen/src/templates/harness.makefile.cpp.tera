@@ -49,6 +49,40 @@ endif
 # default rejects — without regenerating the harness. `?=` lets a command-line/env
 # CXX_STD win over this default.
 CXX_STD ?= {{ cxx_standard }}
+# Clang's edge coverage, BHF_CLANG_COVERAGE. A target built for Linux counts its
+# edges itself, in inline 8-bit counters that bhf's driver adds to the edge map
+# after every input, and keeps the deepest stack frame it reached
+# (`stack-depth`). Any other calls the driver for every edge
+# (`trace-pc-guard`), which costs a target up to three times its own work.
+# `stack-depth` needs clang 6: with an older one, bhf sets BHF_CLANG_COVERAGE to
+# the second form.
+ifneq ($(OS),Windows_NT)
+BHF_HOST_OS := $(shell uname -s)
+endif
+ifndef BHF_CLANG_COVERAGE
+BHF_OTHER_TARGET := $(strip $(foreach flag,$(filter --target=%,$(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CXXFLAGS) $(CXXFLAGS)),$(if $(findstring linux,$(flag)),,$(flag))))
+ifeq ($(BHF_HOST_OS):$(BHF_OTHER_TARGET),Linux:)
+BHF_CLANG_COVERAGE := -fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth
+else
+BHF_CLANG_COVERAGE := -fsanitize-coverage=trace-pc-guard,trace-cmp
+endif
+endif
+# What a run reached is in the process's memory until the driver reads the
+# counters. A program with them is linked so that the driver sees the ends that
+# run no destructor, and a library being unloaded.
+BHF_COUNTER_WRAPS = -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=dlclose
+BHF_COUNTER_LDFLAGS = $(if $(filter Linux:clang,$(BHF_HOST_OS):$(BHF_CXX_FAMILY)),$(if $(findstring inline-8bit-counters,$(1)),$(BHF_COUNTER_WRAPS)))
+# AddressSanitizer walks the stack of an allocation by frame pointer: without one
+# in every function, and a frame for every call, a report loses the middle
+# callers, and different leaks through one wrapper look the same.
+BHF_FRAME_FLAGS = -fno-omit-frame-pointer -fno-optimize-sibling-calls
+# bhf stops a run at the first UBSan report, so clang builds the checks without
+# the way back from their handlers, which costs each check an edge of its own
+# and the code to count it. A suppression file (UBSAN_OPTIONS=suppressions=...)
+# silences only a check that can return: with one, all of them can, and
+# `object-size` always can, since bhf looks again at an input that failed it
+# with the check suppressed.
+BHF_UBSAN_STOP_FLAGS = $(if $(findstring suppressions,$(UBSAN_OPTIONS)),,-fno-sanitize-recover=undefined -fsanitize-recover=object-size)
 # Clang 18 treats the pre-C++11 `"%" PRId64` macro-adjacency idiom as a hard
 # reserved-user-defined-literal error in every C++11+ mode. It is valid legacy
 # source, and the generated harness itself needs C++11 headers, so falling back
@@ -66,13 +100,13 @@ CXX_STD ?= {{ cxx_standard }}
 # runtrace LD_PRELOAD shim it aborts at startup before the target is ever
 # reached. Link them statically, as clang does.
 ifeq ($(BHF_CXX_FAMILY),gcc)
-BHF_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan -fsanitize-coverage=trace-pc,trace-cmp
+BHF_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan $(BHF_FRAME_FLAGS) -fsanitize-coverage=trace-pc,trace-cmp
 else ifeq ($(BHF_CXX_FAMILY),msvc)
 # MSVC: AddressSanitizer plus cl's SanitizerCoverage subset (inline 8-bit edge
 # counters, comparison and division hooks); cl has no UBSan.
 BHF_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -fsanitize=address -fsanitize-coverage=inline-8bit-counters,edge,trace-cmp,trace-div
 else
-BHF_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment -fsanitize-coverage=trace-pc-guard,trace-cmp
+BHF_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment $(BHF_UBSAN_STOP_FLAGS) $(BHF_FRAME_FLAGS) $(BHF_CLANG_COVERAGE)
 endif
 CXXFLAGS ?=
 # A C translation unit of the compile database is compiled with $(CC), so its
@@ -90,8 +124,8 @@ else
 BHF_CC_FAMILY = $(eval BHF_CC_FAMILY := $(shell bhf_macros=$$(echo | $(CC) -dM -E -x c - 2>/dev/null); case "$$bhf_macros" in (*__clang__*) echo clang;; (*__GNUC__*) echo gcc;; (*) echo {{ cxx_compiler_family }};; esac))$(BHF_CC_FAMILY)
 endif
 endif
-BHF_CONTEXT_C_FLAGS_GCC = -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan -fsanitize-coverage=trace-pc,trace-cmp
-BHF_CONTEXT_C_FLAGS_CLANG = -O1 -g -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment -fsanitize-coverage=trace-pc-guard,trace-cmp
+BHF_CONTEXT_C_FLAGS_GCC = -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan $(BHF_FRAME_FLAGS) -fsanitize-coverage=trace-pc,trace-cmp
+BHF_CONTEXT_C_FLAGS_CLANG = -O1 -g -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment $(BHF_UBSAN_STOP_FLAGS) $(BHF_FRAME_FLAGS) $(BHF_CLANG_COVERAGE)
 BHF_CONTEXT_C_FLAGS_MSVC = -O1 -g -fsanitize=address -fsanitize-coverage=inline-8bit-counters,edge,trace-cmp,trace-div
 BHF_CONTEXT_C_FLAGS = $(if $(filter $(BHF_CXX_FAMILY),$(BHF_CC_FAMILY)),$(filter-out -std=%,$(BHF_CXXFLAGS)),$(if $(filter environment command,$(firstword $(origin BHF_CFLAGS))),$(BHF_CFLAGS),$(if $(filter gcc,$(BHF_CC_FAMILY)),$(BHF_CONTEXT_C_FLAGS_GCC),$(if $(filter msvc,$(BHF_CC_FAMILY)),$(BHF_CONTEXT_C_FLAGS_MSVC),$(BHF_CONTEXT_C_FLAGS_CLANG))))) $(CFLAGS)
 # Toolchain additions from a `[toolchain]` config table or the --cxxflags /
@@ -160,7 +194,7 @@ BHF_GC_LDFLAGS_DARWIN = -Wl,-dead_strip
 ifeq ($(OS),Windows_NT)
 BHF_LINKS_MSVC = $(or $(filter bhf-cl bhf-cl.exe,$(notdir $(subst ",,$(1)))),$(filter %-windows-msvc,$(shell $(1) -dumpmachine)))
 BHF_DEFAULT_SECTION_LDFLAGS = $(if $(call BHF_LINKS_MSVC,$(1)),$(BHF_GC_LDFLAGS_MSVC),$(BHF_GC_LDFLAGS_GNU))
-else ifeq ($(shell uname -s),Darwin)
+else ifeq ($(BHF_HOST_OS),Darwin)
 BHF_DEFAULT_SECTION_LDFLAGS = $(BHF_GC_LDFLAGS_DARWIN)
 else
 BHF_DEFAULT_SECTION_LDFLAGS = $(BHF_GC_LDFLAGS_GNU)
@@ -178,14 +212,14 @@ endif
 # AFL's compiler driver reserves the AFL_ env-var namespace, so the AFL
 # build knobs use the AFLPP_ prefix to avoid colliding with it.
 AFLPP_CXX ?= afl-clang-fast++
-AFLPP_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment -DBHF_AFL
+AFLPP_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal -fsanitize=address,undefined -fno-sanitize=function,vptr,alignment $(BHF_UBSAN_STOP_FLAGS) $(BHF_FRAME_FLAGS) -DBHF_AFL
 # libFuzzer build: a portable, coverage-guided binary for external drivers
 # (libFuzzer, Mayhem coverage-guided, honggfuzz's hfuzz-cc). Reuses the harness's
 # stable `bhf_run_one` via the generated `bhf_libfuzzer.c` shim and links WITHOUT
 # bhf's fork-server driver so `-fsanitize=fuzzer` supplies `main` + coverage.
 # clang++ only — gcc has no libFuzzer. The shim is C, so it is compiled `-x c`.
 LIBFUZZER_CXX ?= clang++
-LIBFUZZER_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize=function,vptr,alignment
+LIBFUZZER_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal $(BHF_FRAME_FLAGS) -fsanitize=fuzzer,address,undefined -fno-sanitize=function,vptr,alignment $(BHF_UBSAN_STOP_FLAGS)
 # Microsoft's STL tags each object with its AddressSanitizer container
 # annotations (`/failifmismatch:annotate_string`), and clang's libFuzzer runtime
 # is built without them, so the libFuzzer build turns them off on Windows.
@@ -255,7 +289,7 @@ WINAFL_CXXFLAGS ?= -O1 -g -std=$(CXX_STD) -Wno-reserved-user-defined-literal
 endif
 WINAFL_CFLAGS ?= -O1 -g
 BHF_DRIVER_SOURCE ?= {{ bhf_driver_source }}
-BHF_DRIVER_CFLAGS ?= -O1 -g
+BHF_DRIVER_CFLAGS ?= -O2 -g
 # bhf's driver is C compiled by $(CXX), and takes the toolchain's C flags and
 # the driver-safe part of its C++ flags too, so a flag that selects the ABI
 # (-m32, -mabi=..., -mbig-endian) applies to every object of the link, and the
@@ -403,7 +437,7 @@ bhf_driver_winafl.o:{% if bhf_driver_prereq %} $(BHF_DRIVER_SOURCE){% endif %} b
 	$(CXX) -x c $(BHF_DRIVER_CFLAGS) $(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_DRIVER_TOOLCHAIN_CFLAGS) $(BHF_TOOLCHAIN_CPPFLAGS) $(FEATURE_TEST_FLAGS) -DBHF_WINAFL -c -o $@ $(BHF_DRIVER_SOURCE)
 
 main$(EXEEXT): main.cpp bhf_driver.o bhf_toolchain.stamp $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS)
-	$(CXX) $(BHF_CXXFLAGS) $(CXXFLAGS) $(SECTION_FLAGS) $(CXX_COMPAT_FLAGS) $(FEATURE_TEST_FLAGS) $(BHF_FUZZING_BUILD_MODE_FLAGS) $(COMPILE_DB_FLAGS) $(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CXXFLAGS) $(INCLUDES) $(AUTO_EXTRA_INCLUDES) $(BHF_TOOLCHAIN_CPPFLAGS) $(BHF_TOOLCHAIN_CXX_CPPFLAGS) $(call BHF_SANITIZED_NO_FORTIFY,$(BHF_CXXFLAGS) $(CXXFLAGS)) -DBHF_EXTERNAL_DRIVER -o $@ main.cpp{% for src in target_sources %} {{ src }}{% endfor %} $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS) $(AUTO_EXTRA_SOURCES) bhf_driver.o $(BUILD_CONTEXT_LDFLAGS) $(call BHF_SECTION_LDFLAGS,$(CXX)) $(AUTO_EXTRA_LDFLAGS) $(BHF_TOOLCHAIN_LDFLAGS) $(BHF_TOOLCHAIN_LIBS)
+	$(CXX) $(BHF_CXXFLAGS) $(CXXFLAGS) $(SECTION_FLAGS) $(CXX_COMPAT_FLAGS) $(FEATURE_TEST_FLAGS) $(BHF_FUZZING_BUILD_MODE_FLAGS) $(COMPILE_DB_FLAGS) $(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CXXFLAGS) $(INCLUDES) $(AUTO_EXTRA_INCLUDES) $(BHF_TOOLCHAIN_CPPFLAGS) $(BHF_TOOLCHAIN_CXX_CPPFLAGS) $(call BHF_SANITIZED_NO_FORTIFY,$(BHF_CXXFLAGS) $(CXXFLAGS)) -DBHF_EXTERNAL_DRIVER -o $@ main.cpp{% for src in target_sources %} {{ src }}{% endfor %} $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS) $(AUTO_EXTRA_SOURCES) bhf_driver.o $(BUILD_CONTEXT_LDFLAGS) $(call BHF_SECTION_LDFLAGS,$(CXX)) $(call BHF_COUNTER_LDFLAGS,$(BHF_CXXFLAGS)) $(AUTO_EXTRA_LDFLAGS) $(BHF_TOOLCHAIN_LDFLAGS) $(BHF_TOOLCHAIN_LIBS)
 
 # Semantic check only: the same translation units under the same flags as
 # `main`, minus code generation and the link. The repair loop reads compiler

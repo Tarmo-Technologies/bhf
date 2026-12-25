@@ -6799,7 +6799,7 @@ mod tests {
         ] {
             assert!(link.contains(word), "{word} missing: {link}");
         }
-        for word in ["-fsanitize", "trace-pc-guard", "bhf_driver.o"] {
+        for word in ["-fsanitize", "-Wl,--wrap", "bhf_driver.o"] {
             assert!(!link.contains(word), "{word} in the SymCC link: {link}");
         }
     }
@@ -6922,7 +6922,7 @@ mod tests {
 
         // New driver flags rebuild every driver object.
         for goal in goals {
-            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O2 -g"]);
+            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O3 -g"]);
         }
         assert_eq!(built("bhf_driver.o"), 3, "{}", lines());
         for (_, own) in lane_drivers {
@@ -7083,6 +7083,34 @@ mod tests {
             let link = dry_run_link(&out, goal, binary, &none);
             assert!(!link.contains(gnu) && !link.contains(ms), "{link}");
         }
+        fs::remove_dir_all(&out).ok();
+    }
+
+    /// A clang harness built for Linux counts its own edges, and is linked so
+    /// that the driver sees every way a run can end before it read them. One
+    /// for another platform, or built by a clang without `stack-depth`, calls
+    /// the driver for each edge.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_harness_counts_its_own_edges() {
+        if !std::process::Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("c_clang_coverage");
+        let mut args = direct_args("parse_record", out.clone());
+        args.c_runtime_include = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../c_runtime")
+            .canonicalize()
+            .expect("c_runtime dir");
+        generate_c_direct_harness(args).unwrap();
+        crate::compiler_family::assert_clang_coverage_of_links(|goal, binary, vars| {
+            dry_run_link(&out, goal, binary, vars)
+        });
         fs::remove_dir_all(&out).ok();
     }
 
@@ -10776,9 +10804,9 @@ mod tests {
         let mk = fs::read_to_string(&result.makefile).unwrap();
         assert!(mk.contains("ifeq ($(origin CC), default)"));
         assert!(mk.contains("CC = clang"));
-        // #399: the harness ships its own driver main; the default build uses
-        // trace-pc-guard coverage and does NOT link libFuzzer's own main.
-        assert!(mk.contains("-fsanitize-coverage=trace-pc-guard"));
+        // #399: the harness ships its own driver main; the default build has the
+        // coverage it reads and does NOT link libFuzzer's own main.
+        crate::compiler_family::assert_default_clang_coverage(&mk, "BHF_CFLAGS ?=");
         crate::fuzzing_build_mode::assert_every_target_compile_defines_it(&mk, "/tmp/source.c");
         // The DEFAULT build's compile flags carry no libFuzzer; libFuzzer is a
         // separate opt-in target (`make libfuzzer`) for external drivers
@@ -11079,10 +11107,7 @@ mod tests {
                 && makefile.contains("-fsanitize=fuzzer,address,undefined"),
             "a dedicated opt-in libFuzzer target must exist: {makefile}"
         );
-        assert!(
-            makefile.contains("-fsanitize-coverage=trace-pc-guard"),
-            "passthrough build must instrument coverage: {makefile}"
-        );
+        crate::compiler_family::assert_default_clang_coverage(&makefile, "BHF_CFLAGS ?=");
         assert!(
             makefile.contains("main.c /tmp/fuzz.c"),
             "project fuzz source should still be linked: {makefile}"

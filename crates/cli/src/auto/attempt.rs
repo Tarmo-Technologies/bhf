@@ -8053,7 +8053,7 @@ fn apply_platform_stub(
 }
 
 /// Cross compiler + replacement flags for a foreign build. The native harness
-/// Makefile bakes clang's `-fsanitize-coverage=trace-pc-guard,trace-cmp` and
+/// Makefile bakes the native compiler's coverage and
 /// `-fsanitize=address,undefined` into `BHF_CFLAGS`/`BHF_CXXFLAGS`, which a cross build
 /// replaces: ASan does not survive qemu-user and mingw has no runtime for it,
 /// so the build is `-O1 -g` plus the coverage the cross compiler accepts. The
@@ -8078,7 +8078,7 @@ fn cross_compiler_override(target: &CrossTarget) -> crate::build::CFamilyCompile
 ///
 /// An emulated Linux build (qemu-user, or an operator's runner) arms coverage
 /// too when the cross compiler accepts it: GCC's `trace-pc` + `trace-cmp`
-/// (clang's `trace-pc-guard` for a clang cross build), whose callbacks the
+/// (clang's own coverage for a clang cross build), whose callbacks the
 /// driver implements, so the emulated harness is fuzzed coverage-guided with
 /// input-to-state comparison hooks instead of blind. With no sanitizer runtime
 /// to intercept `strcmp`/`memcmp`, the harness is also linked with the driver's
@@ -8117,7 +8117,10 @@ fn cross_compiler_override_with(
         cflags.push("-static".to_owned());
         cxxflags.push("-static".to_owned());
     } else {
-        let coverage = family.unwrap_or(CompilerFamily::Gcc).coverage_flag();
+        let linux = cfg!(target_os = "linux") && target.triple.contains("linux");
+        let coverage = family
+            .unwrap_or(CompilerFamily::Gcc)
+            .coverage_flag_on(linux);
         if accepts(&target.cc, coverage) {
             cflags.push(coverage.to_owned());
             cxxflags.push(coverage.to_owned());
@@ -8733,7 +8736,9 @@ fn native_override_for(
             // objects ASan does not track (a pool allocator's chunks).
             if has_ubsan && family.supports_ubsan() {
                 flags.push(family.ubsan_subtraction().to_owned());
+                flags.extend(crate::build::ubsan_stop_flags(family));
             }
+            flags.extend(crate::build::sanitized_frame_flags(family));
         }
         flags.push(family.coverage_flag().to_owned());
         flags
@@ -12340,6 +12345,11 @@ mod sanitizer_override_tests {
         compilers("clang", "clang++", false)
     }
 
+    /// The coverage of a harness clang builds for this host.
+    fn clang_coverage() -> &'static str {
+        CompilerFamily::Clang.coverage_flag()
+    }
+
     #[test]
     fn coverage_only_has_coverage_and_no_fsanitize() {
         // `--sanitizers none` (#434): native crash-only + coverage. The build must
@@ -12352,7 +12362,7 @@ mod sanitizer_override_tests {
         assert_eq!(note, None);
         for flags in [&ov.cflags, &ov.cxxflags] {
             assert!(
-                has_flag(flags, "-fsanitize-coverage=trace-pc-guard,trace-cmp"),
+                has_flag(flags, clang_coverage()),
                 "coverage instrumentation must stay: {flags:?}"
             );
             assert!(
@@ -12392,10 +12402,7 @@ mod sanitizer_override_tests {
         );
         for flags in [&ov.cflags, &ov.cxxflags] {
             assert!(has_flag(flags, "-fsanitize=address,undefined"), "{flags:?}");
-            assert!(
-                has_flag(flags, "-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-                "{flags:?}"
-            );
+            assert!(has_flag(flags, clang_coverage()), "{flags:?}");
             assert!(
                 has_flag(flags, "-fno-sanitize=function,vptr,alignment"),
                 "UBSan noisy checks subtracted: {flags:?}"
@@ -12548,7 +12555,7 @@ mod sanitizer_override_tests {
             note.contains("CC=gcc") && note.contains("-fsanitize=memory") && note.contains("clang"),
             "{note}"
         );
-        assert!(has_flag(&ov.cflags, "trace-pc-guard"), "{:?}", ov.cflags);
+        assert!(has_flag(&ov.cflags, clang_coverage()), "{:?}", ov.cflags);
     }
 
     /// A runtime that links but cannot start here (GCC's ThreadSanitizer
@@ -12590,7 +12597,7 @@ mod sanitizer_override_tests {
             )]
         );
         assert!(has_flag(&ov.cflags, "-fsanitize=thread"), "{:?}", ov.cflags);
-        assert!(has_flag(&ov.cflags, "trace-pc-guard"), "{:?}", ov.cflags);
+        assert!(has_flag(&ov.cflags, clang_coverage()), "{:?}", ov.cflags);
         assert!(!has_flag(&ov.cflags, "-static-libtsan"), "{:?}", ov.cflags);
         // The environment's flags were written for gcc/g++.
         assert!(!ov.ambient_cflags && !ov.ambient_cxxflags, "{ov:?}");
@@ -12636,7 +12643,7 @@ mod sanitizer_override_tests {
             "bhf's own clang is not probed, and g++ is probed as C++"
         );
         assert!(
-            has_flag(&ov.cxxflags, "trace-pc-guard"),
+            has_flag(&ov.cxxflags, clang_coverage()),
             "{:?}",
             ov.cxxflags
         );
@@ -12668,7 +12675,7 @@ mod sanitizer_override_tests {
         assert!(note.is_some_and(|note| note.contains("CXX=g++")));
         assert!(has_flag(&ov.cflags, "-static-libtsan"), "{:?}", ov.cflags);
         assert!(
-            has_flag(&ov.cxxflags, "trace-pc-guard"),
+            has_flag(&ov.cxxflags, clang_coverage()),
             "{:?}",
             ov.cxxflags
         );
@@ -15342,7 +15349,7 @@ mod platform_stub_tests {
             Some(vec!["--target=aarch64-linux-gnu".to_owned()])
         );
         for flag in [
-            "-fsanitize-coverage=trace-pc-guard,trace-cmp",
+            harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag(),
             "-fno-sanitize-link-runtime",
         ] {
             assert!(

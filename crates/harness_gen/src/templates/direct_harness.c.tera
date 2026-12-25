@@ -716,7 +716,8 @@ BHF_NOINSTR void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { bhf_vp
 BHF_NOCOV void __sanitizer_cov_trace_pc(void) {
     if (!bhf_cov_map) return;
     if (bhf_stack_map) BHF_STACK_NOTE();
-    uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+    /* Relative to this program: Windows loads it somewhere else after a reboot. */
+    uintptr_t pc = (uintptr_t)__builtin_return_address(0) - (uintptr_t)&bhf_cov_open;
     uint32_t h = ((uint32_t)(pc * 2654435761u) >> 4) & (BHF_COV_BITS - 1);
     bhf_cov_map[h] = 1;
     if (bhf_cov_cnt_map && bhf_cov_cnt_map[h] != 255)
@@ -1447,7 +1448,8 @@ BHF_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
 BHF_NOCOV void __sanitizer_cov_trace_pc(void) {
     if (!bhf_cov_map) return;
     if (bhf_stack_map) BHF_STACK_NOTE();
-    uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+    /* Relative to this program: Windows loads it somewhere else after a reboot. */
+    uintptr_t pc = (uintptr_t)__builtin_return_address(0) - (uintptr_t)&bhf_cov_open;
     uint32_t h = ((uint32_t)(pc * 2654435761u) >> 4) & (BHF_COV_BITS - 1);
     bhf_cov_map[h] = 1;
     if (bhf_cov_cnt_map && bhf_cov_cnt_map[h] != 255)

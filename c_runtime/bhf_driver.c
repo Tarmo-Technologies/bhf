@@ -8,11 +8,12 @@
  * `harness_gen/src/templates/direct_harness.c.tera` (the default, non-AFL block):
  * it provides `main` (the persistent framed fork-server loop the builtin engine
  * drives via BHF_FRAMED, plus an argv[1]-file per-spawn isolation path), the
- * SanitizerCoverage trace-pc-guard edge bitmap (BHF_COV_SHM), AFL-style
- * hit-count buckets (BHF_COV_CNT_SHM), the laf-intel comparison-progress map
- * (BHF_CMP_PROGRESS_SHM), the RedQueen/cmplog operand ring (BHF_CMP_SHM),
- * and the value-profile dictionary log (BHF_VP_SHM). It declares — but does
- * NOT define — `bhf_run_one`, which the linked Rust staticlib provides.
+ * SanitizerCoverage edge bitmap (BHF_COV_SHM; inline 8-bit counters,
+ * trace-pc-guard or trace-pc), AFL-style hit-count buckets (BHF_COV_CNT_SHM),
+ * the laf-intel comparison-progress map (BHF_CMP_PROGRESS_SHM), the
+ * RedQueen/cmplog operand ring (BHF_CMP_SHM), and the value-profile
+ * dictionary log (BHF_VP_SHM). It declares — but does NOT define —
+ * `bhf_run_one`, which the linked Rust staticlib provides.
  *
  * The marker string `BHF_FRAMED` below is what the engine greps for in the
  * sibling source to decide a harness speaks the persistent fork-server protocol;
@@ -21,7 +22,8 @@
  * cmplog, value-profile — all the native machinery, no third-party fuzzer).
  *
  * Keep the SHM layouts (sizes, per-edge/site/record bytes) in lock-step with
- * direct_harness.c.tera and the readers in crates/cli/src/fuzz.rs.
+ * the readers in crates/cli/src/fuzz.rs, which also read what the older copy
+ * of this runtime in direct_harness.c.tera and direct_harness.cpp.tera writes.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -49,7 +51,12 @@
 #else
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#if defined(__linux__)
+#include <link.h>
+#endif
 #define BHF_DEVNULL "/dev/null"
 #define bhf_read read
 #define bhf_write write
@@ -74,11 +81,15 @@
 #define BHF_FA _AddressOfReturnAddress()
 #define BHF_MEMCPY memcpy
 #define BHF_EXPORT __declspec(dllexport)
+#define BHF_RARE(condition) (condition)
+#define BHF_COLD __declspec(noinline)
 #else
 #define BHF_RA __builtin_return_address(0)
 #define BHF_FA __builtin_frame_address(0)
 #define BHF_MEMCPY __builtin_memcpy
 #define BHF_EXPORT
+#define BHF_RARE(condition) __builtin_expect(!!(condition), 0)
+#define BHF_COLD __attribute__((noinline, cold))
 #endif
 
 /* The Rust staticlib defines this; the driver only calls it. */
@@ -173,11 +184,19 @@ void __asan_on_error(void) {
 #ifndef BHF_NOCOV
 #define BHF_NOCOV
 #endif
+/* For the functions that read a module's counters as one array: a build that
+ * compiles this file with the target's own flags must not check them. */
+#if defined(__clang__)
+#define BHF_UNCHECKED \
+    __attribute__((no_sanitize("coverage", "address", "undefined", "memory", "thread")))
+#else
+#define BHF_UNCHECKED BHF_NOCOV
+#endif
 
 /* Map a shared, file-backed region of `size` bytes at `path`, or 0 on failure.
  * Both platforms back the map with a real file so the engine (a separate
  * process on the host; under wine the host sees the same file) reads the same
- * bytes. POSIX: open+ftruncate+mmap(MAP_SHARED). Windows: CreateFileMapping +
+ * bytes. POSIX: open+ftruncate (to grow it)+mmap(MAP_SHARED). Windows: CreateFileMapping +
  * MapViewOfFile, which writes through to the backing file. */
 BHF_NOCOV static void *bhf_map_shared(const char *path, size_t size) {
 #ifdef _WIN32
@@ -197,7 +216,10 @@ BHF_NOCOV static void *bhf_map_shared(const char *path, size_t size) {
     int fd = bhf_open(path, O_RDWR | O_CREAT, 0600);
     if (fd < 0) return NULL;
     void *p = NULL;
-    if (ftruncate(fd, (off_t)size) == 0) {
+    struct stat file;
+    /* Only ever grown: the engine may have mapped more of it. */
+    if (fstat(fd, &file) == 0
+        && (file.st_size >= (off_t)size || ftruncate(fd, (off_t)size) == 0)) {
         void *m = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m != MAP_FAILED) p = m;
     }
@@ -244,23 +266,103 @@ BHF_NOCOV static void bhf_win_install_crash_handler(void) {
  * MAP_SHARED region named by BHF_COV_SHM, so coverage accumulates across
  * per-spawn children and within the persistent process. No-op when unset. */
 #define BHF_COV_BITS (1u << 16)
+#define BHF_COV_BITS_MAX (1u << 24)
 static unsigned char *bhf_cov_map = 0;
 static uint32_t bhf_cov_next = 0;
+/* The edge and hit-count maps have a byte per edge: BHF_COV_BITS of them, or as
+ * many as the engine names in BHF_COV_MAP_BYTES, a power of two, for a harness
+ * with more edges than that. (It looks for that name in the binary first: a
+ * driver without this code has 64 KiB maps.) An edge numbered past the maps
+ * shares the byte of an earlier one, and is not seen as new once that one was.
+ * This is one less than the size, which an edge's number is masked with. */
+static uint32_t bhf_cov_mask = BHF_COV_BITS - 1u;
+BHF_NOCOV static size_t bhf_cov_bytes(void) {
+    static int known = 0;
+    if (!known) {
+        const char *p = getenv("BHF_COV_MAP_BYTES");
+        uint32_t bytes = 0;
+        known = 1;
+        while (p && *p >= '0' && *p <= '9' && bytes <= BHF_COV_BITS_MAX)
+            bytes = bytes * 10u + (uint32_t)(*p++ - '0');
+        if (bytes >= BHF_COV_BITS && bytes <= BHF_COV_BITS_MAX && (bytes & (bytes - 1u)) == 0)
+            bhf_cov_mask = bytes - 1u;
+    }
+    return (size_t)bhf_cov_mask + 1u;
+}
 BHF_NOCOV static void bhf_cov_open(void) {
     if (bhf_cov_map) return;
     const char *p = getenv("BHF_COV_SHM");
     if (!p || !*p) return;
-    void *m = bhf_map_shared(p, BHF_COV_BITS);
+    void *m = bhf_map_shared(p, bhf_cov_bytes());
     if (m) bhf_cov_map = (unsigned char *)m;
 }
+
+/* The loaded object (the program, a library) an address lies in, and what
+ * stays the same about the address wherever the object is loaded: the next
+ * process has it elsewhere (address space layout randomization), and so may
+ * this one after a dlclose() and a dlopen(). */
+struct bhf_object {
+    uintptr_t at;    /* the address */
+    uintptr_t load;  /* where its object is loaded */
+    uintptr_t end;   /* the end of the segment the address is in */
+    uint64_t name;   /* a hash of the object's path; 0 when no object has the address */
+    int program;     /* the object is the program, which is never unloaded */
+    int seen;
+};
+#if defined(__linux__)
+BHF_NOCOV static int bhf_object_has(struct dl_phdr_info *info, size_t size, void *data) {
+    struct bhf_object *object = (struct bhf_object *)data;
+    const char *name;
+    int i;
+    (void)size;
+    object->seen++;
+    for (i = 0; i < (int)info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t low = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        if (ph->p_type != PT_LOAD || object->at < low || object->at - low >= ph->p_memsz) continue;
+        object->load = (uintptr_t)info->dlpi_addr;
+        object->end = low + (uintptr_t)ph->p_memsz;
+        /* The program is the first object reported. Some C libraries name it
+         * by the path it was started with, which is no part of what it is. */
+        object->program = object->seen == 1;
+        object->name = 1469598103934665603ull;
+        for (name = object->program ? 0 : info->dlpi_name; name && *name; name++)
+            object->name = (object->name ^ (unsigned char)*name) * 1099511628211ull;
+        return 1;
+    }
+    return 0;
+}
+#endif
+BHF_NOCOV static void bhf_object_of(const void *address, struct bhf_object *object) {
+    memset(object, 0, sizeof *object);
+    object->at = (uintptr_t)address;
+#if defined(__linux__)
+    dl_iterate_phdr(bhf_object_has, object);
+#endif
+}
+
+/* What the comparison hooks record now, one bit for each recorder that is on.
+ * Instrumented code calls a hook for every comparison it makes, and nothing is
+ * recorded for nearly all of a campaign's inputs: a hook then reads this word
+ * and returns. bhf_cmp_refresh() sets it before every input, since the engine
+ * arms the operand ring for one input at a time. */
+#define BHF_CMP_ON_EVIDENCE 1u
+#define BHF_CMP_ON_RING 2u
+#define BHF_CMP_ON_PROGRESS 4u
+#define BHF_CMP_ON_TOKENS 8u
+#define BHF_CMP_ON_LOG 16u
+static unsigned bhf_cmp_on = 0;
+/* The process takes inputs from the engine's loop (BHF_FRAMED), one after
+ * another, rather than one input from a file. */
+static int bhf_framed = 0;
 
 /* Comparison evidence (BHF_CMP_EVIDENCE): when the variable names a file, every
  * comparison the instrumented code makes is appended to a MAP_SHARED record
  * array in it -- satisfied ones and zero operands included, unlike the cmplog
  * ring below, which keeps only what the mutator can use. `bhf` sets it for the
  * single replays that record which input bytes reach which comparison of one
- * finding's input; a fuzz campaign never sets it, so every callback pays one
- * NULL test. Layout MUST match crates/cli/src/gate_evidence.rs:
+ * finding's input; a fuzz campaign never sets it.
+ * Layout MUST match crates/cli/src/gate_evidence.rs:
  *   header  [u32 magic "BHFE"][u32 version][u32 count][u32 flags]
  *           flags bit0: the target was entered; bit1: records were dropped
  *           (the target's, or the harness's when it never marked entry)
@@ -343,6 +445,7 @@ BHF_NOCOV static void bhf_ev_open(void) {
     m = bhf_map_shared(p, BHF_EV_BYTES);
     if (!m) return;
     bhf_ev_map = (unsigned char *)m;
+    bhf_cmp_on |= BHF_CMP_ON_EVIDENCE;
     bhf_ev_put32(bhf_ev_map, BHF_EV_MAGIC);
     bhf_ev_put32(bhf_ev_map + 4, BHF_EV_VERSION);
 #if defined(BHF_EV_BACKTRACE)
@@ -485,8 +588,9 @@ BHF_NOCOV static void bhf_ev_buf(unsigned kind, const void *pc, const void *s1, 
  * the pc is the sanitizer's interceptor): the reader keeps an operand that
  * met more distinct values at one site than any value it met there. Each
  * distinct operand pair is written once per process, and at most
- * BHF_CMPLOG_MAX_BYTES in all; once that is reached a comparison costs no
- * more than the length check. */
+ * BHF_CMPLOG_MAX_BYTES in all. In the engine's loop only the inputs it arms
+ * the operand ring for write to it (bhf_cmp_refresh): those are the inputs
+ * that reached something new. */
 #define BHF_CMPLOG_OPMAX 32u
 #define BHF_CMPLOG_MAX_BYTES (1u << 20)
 static int bhf_cmplog_fd = -2;
@@ -644,21 +748,21 @@ BHF_NOCOV void bhf_target_enter(void) {
     if (bhf_target_map) bhf_target_map[0] = 1;
 }
 /* AFL-style per-exec hit-count buckets (#420): a SECOND map, BHF_COV_CNT_SHM,
- * same size, one byte per edge; trace-pc-guard saturating-increments it so the
- * engine can bucket loop/recursion depth. No-op when unset. */
+ * same size, one byte per edge, saturating, so the engine can bucket
+ * loop/recursion depth. No-op when unset. */
 static unsigned char *bhf_cov_cnt_map = 0;
 BHF_NOCOV static void bhf_cov_cnt_open(void) {
     if (bhf_cov_cnt_map) return;
     const char *p = getenv("BHF_COV_CNT_SHM");
     if (!p || !*p) return;
-    void *m = bhf_map_shared(p, BHF_COV_BITS);
+    void *m = bhf_map_shared(p, bhf_cov_bytes());
     if (m) bhf_cov_cnt_map = (unsigned char *)m;
 }
 /* How much of the maps this harness writes, for the engine: a word named by
  * BHF_COV_EXTENT_SHM that holds the number of edges numbered so far. Edge n is
  * byte n of the edge and hit-count maps, and a target has a few thousand
- * edges, so the engine reads and clears that much of each 64 KiB map after an
- * input instead of all of it. Written again whenever a module registers its
+ * edges, so the engine reads and clears that much of each map after an input
+ * instead of all of it. Written again whenever a module registers its
  * guards or counters (a library loaded later has more). A build whose edges
  * are hashed return addresses (`trace-pc`) can write any byte: it says so with
  * the largest count. No-op when unset. */
@@ -677,17 +781,28 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
 }
 /* Stack depth (#220): a FOURTH MAP_SHARED word named by BHF_STACK_DEPTH_SHM,
  * 8 bytes: the deepest this exec's stack reached, in bytes below the frame the
- * framed loop ran the input from. The coverage callbacks note their own frame
- * address, just below the instrumented function's, so the lowest one an exec
- * sees bounds its recursion depth, the measure libFuzzer takes with
- * -fsanitize-coverage=stack-depth, without that instrumentation. A frame more than 64 MiB away is another
+ * framed loop ran the input from. With clang's
+ * -fsanitize-coverage=stack-depth every function keeps the lowest frame its
+ * thread has reached in __sancov_lowest_stack, the measure libFuzzer takes.
+ * Without it the coverage callbacks note their own frame address, just below
+ * the instrumented function's. A frame more than 64 MiB away is another
  * thread's and is ignored. The engine zeroes it before every exec and rewards a
  * new deepest bucket. A no-op when unset. The layout MUST stay in sync with the
- * other driver copies (direct_harness.c.tera, direct_harness.cpp.tera,
- * c_runtime/bhf_driver.c) and the CoverageTracker reader in crates/cli/src/fuzz.rs. */
+ * CoverageTracker reader in crates/cli/src/fuzz.rs. */
 static uint64_t *bhf_stack_map = 0;
 static uintptr_t bhf_stack_base = 0, bhf_stack_low = 0;
-static void bhf_stack_open(void) {
+#if defined(__linux__)
+/* The sanitizer runtimes have a weak definition; a build without one has only
+ * this. */
+__attribute__((tls_model("initial-exec"))) __thread uintptr_t __sancov_lowest_stack = 0;
+#define BHF_STACK_RESET() (__sancov_lowest_stack = bhf_stack_base)
+#define BHF_STACK_LOWEST() \
+    (__sancov_lowest_stack < bhf_stack_low ? __sancov_lowest_stack : bhf_stack_low)
+#else
+#define BHF_STACK_RESET() ((void)0)
+#define BHF_STACK_LOWEST() (bhf_stack_low)
+#endif
+BHF_NOCOV static void bhf_stack_open(void) {
     if (bhf_stack_map) return;
     const char *p = getenv("BHF_STACK_DEPTH_SHM");
     if (!p || !*p) return;
@@ -700,12 +815,16 @@ static void bhf_stack_open(void) {
         bhf_stack_low = bhf_fp_; \
 } while (0)
 #define BHF_STACK_BEGIN() do { \
-    if (bhf_stack_map) bhf_stack_base = bhf_stack_low = (uintptr_t)BHF_FA; \
+    if (bhf_stack_map) { \
+        bhf_stack_base = bhf_stack_low = (uintptr_t)BHF_FA; \
+        BHF_STACK_RESET(); \
+    } \
 } while (0)
 #define BHF_STACK_END() do { \
     if (bhf_stack_map) { \
-        uint64_t bhf_depth_ = (uint64_t)(bhf_stack_base - bhf_stack_low); \
-        if (bhf_depth_ > *bhf_stack_map) *bhf_stack_map = bhf_depth_; \
+        uint64_t bhf_depth_ = (uint64_t)(bhf_stack_base - BHF_STACK_LOWEST()); \
+        if (bhf_depth_ > *bhf_stack_map && bhf_depth_ < ((uint64_t)64 << 20)) \
+            *bhf_stack_map = bhf_depth_; \
     } \
 } while (0)
 /* Differential observation (#345): a 16-byte MAP_SHARED record named by
@@ -846,13 +965,31 @@ BHF_NOCOV static void bhf_cmpp_buf(const unsigned char *s1, const unsigned char 
 
 /* RedQueen/cmplog operand ring (#400) in BHF_CMP_SHM. Layout MUST match
  * CmpShmReader in crates/cli/src/fuzz.rs:
- *   [u32 armed][u32 count] then BHF_CMP_CAP records of
- *   [u8 len_a][u8 len_b][u8 a[OPMAX]][u8 b[OPMAX]]. */
-#define BHF_CMP_CAP 2048u
+ *   header  [u32 armed][u32 used]
+ *           used: BHF_CMP_RECORDS, and how many bytes of records follow. The
+ *           older copies of this runtime in the harness templates write a
+ *           count of fixed-size records there, without that bit.
+ *   record  [u32 site][u8 flags][u8 len_a][u8 len_b][u8 0][a][b], padded to a
+ *           multiple of four bytes
+ *           flags bit0: an integer comparison, its operands little-endian;
+ *           bit1: a is a compile-time constant; bit2: b is
+ * `site` tells comparisons apart within one program (0 for a buffer or string
+ * comparison, which reaches its hook through the sanitizer's interceptor).
+ * An operand pair is recorded once per input, and a site's first
+ * BHF_CMP_PER_SITE pairs only: a loop's thousands of comparisons would take
+ * the room of everything compared after it. */
+#define BHF_CMP_BYTES (1u << 18)
+#define BHF_CMP_HDR 8u
+#define BHF_CMP_RECORDS 0x80000000u
 #define BHF_CMP_OPMAX 32u
-#define BHF_CMP_REC (2u + 2u * BHF_CMP_OPMAX)
-#define BHF_CMP_BYTES (8u + BHF_CMP_CAP * BHF_CMP_REC)
+#define BHF_CMP_PER_SITE 8u
+#define BHF_CMP_SEEN 4096u
+#define BHF_CMP_IS_INT 1u
+#define BHF_CMP_CONST_A 2u
+#define BHF_CMP_CONST_B 4u
 static unsigned char *bhf_cmp_map = 0;
+static uint32_t bhf_cmp_seen[BHF_CMP_SEEN];
+static unsigned char bhf_cmp_site_pairs[BHF_CMP_SEEN];
 BHF_NOCOV static void bhf_cmp_open(void) {
     const char *p;
     if (bhf_cmp_map) return;
@@ -861,69 +998,77 @@ BHF_NOCOV static void bhf_cmp_open(void) {
     void *m = bhf_map_shared(p, BHF_CMP_BYTES);
     if (m) bhf_cmp_map = (unsigned char *)m;
 }
-/* Whether the engine armed the ring for this input. It does for the one
- * capture run of a corpus entry, so for nearly every comparison of a campaign
- * the answer is no: the check is one load, made in the comparison hook itself,
- * which then skips the call that would record the operands. */
-BHF_NOCOV static inline int bhf_cmp_armed(void) {
-    unsigned char *m = bhf_cmp_map;
-    uint32_t armed;
-    if (!m) return 0;
-    BHF_MEMCPY(&armed, m, 4);
+/* Whether the engine armed the ring for the next input. It does for the one
+ * capture run of a corpus entry. */
+BHF_NOCOV static int bhf_cmp_armed(void) {
+    uint32_t armed = 0;
+    if (bhf_cmp_map) BHF_MEMCPY(&armed, bhf_cmp_map, 4);
     return armed != 0;
 }
-BHF_NOCOV static void bhf_cmp_push(const unsigned char *a, unsigned la,
-                                           const unsigned char *b, unsigned lb) {
-    unsigned char *m = bhf_cmp_map;
-    unsigned count, off, i;
+BHF_NOCOV static void bhf_cmp_begin(void) {
+    uint32_t used = BHF_CMP_RECORDS;
+    memset(bhf_cmp_seen, 0, sizeof bhf_cmp_seen);
+    memset(bhf_cmp_site_pairs, 0, sizeof bhf_cmp_site_pairs);
+    BHF_MEMCPY(bhf_cmp_map + 4, &used, 4);
+}
+BHF_NOCOV static void bhf_cmp_push(uint32_t site, unsigned flags, const unsigned char *a,
+                                   unsigned la, const unsigned char *b, unsigned lb) {
+    unsigned char *m = bhf_cmp_map, *r;
+    uint32_t used, need, i, h = 2166136261u;
     if (!m) return;
     if (la > BHF_CMP_OPMAX) la = BHF_CMP_OPMAX;
     if (lb > BHF_CMP_OPMAX) lb = BHF_CMP_OPMAX;
-    count = (unsigned)m[4] | ((unsigned)m[5] << 8) | ((unsigned)m[6] << 16) | ((unsigned)m[7] << 24);
-    if (count >= BHF_CMP_CAP) return;
-    off = 8u + count * BHF_CMP_REC;
-    m[off] = (unsigned char)la;
-    m[off + 1] = (unsigned char)lb;
-    for (i = 0; i < la; i++) m[off + 2u + i] = a[i];
-    for (i = 0; i < lb; i++) m[off + 2u + BHF_CMP_OPMAX + i] = b[i];
-    count++;
-    m[4] = (unsigned char)count;
-    m[5] = (unsigned char)(count >> 8);
-    m[6] = (unsigned char)(count >> 16);
-    m[7] = (unsigned char)(count >> 24);
+    h = (h ^ site) * 16777619u;
+    for (i = 0; i < la; i++) h = (h ^ a[i]) * 16777619u;
+    h = (h ^ (0x100u + la)) * 16777619u;
+    for (i = 0; i < lb; i++) h = (h ^ b[i]) * 16777619u;
+    h ^= h >> 15;
+    if (h == 0) h = 1;
+    if (bhf_cmp_seen[h % BHF_CMP_SEEN] == h) return;
+    if (site) {
+        unsigned char *pairs = &bhf_cmp_site_pairs[(site * 2654435761u >> 12) % BHF_CMP_SEEN];
+        if (*pairs >= BHF_CMP_PER_SITE) return;
+        ++*pairs;
+    }
+    bhf_cmp_seen[h % BHF_CMP_SEEN] = h;
+    need = (8u + la + lb + 3u) & ~3u;
+    BHF_MEMCPY(&used, m + 4, 4);
+    used &= ~BHF_CMP_RECORDS;
+    if (used > BHF_CMP_BYTES - BHF_CMP_HDR || need > BHF_CMP_BYTES - BHF_CMP_HDR - used) return;
+    r = m + BHF_CMP_HDR + used;
+    BHF_MEMCPY(r, &site, 4);
+    r[4] = (unsigned char)flags;
+    r[5] = (unsigned char)la;
+    r[6] = (unsigned char)lb;
+    r[7] = 0;
+    for (i = 0; i < la; i++) r[8 + i] = a[i];
+    for (i = 0; i < lb; i++) r[8 + la + i] = b[i];
+    used = (used + need) | BHF_CMP_RECORDS;
+    BHF_MEMCPY(m + 4, &used, 4);
 }
-BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width) {
+BHF_NOCOV static void bhf_cmp_int(uint64_t a, uint64_t b, unsigned width, unsigned flags,
+                                  const void *pc) {
     unsigned char ab[8], bb[8];
+    uint32_t site = (uint32_t)((uintptr_t)pc - (uintptr_t)&bhf_cmp_open);
     unsigned i;
-    if (!bhf_cmp_armed()) return;
+    /* Equal operands are solved, and a zero is found anywhere in an input. */
     if (a == b || a == 0 || b == 0) return;
     if (width > 8) width = 8;
     for (i = 0; i < width; i++) {
         ab[i] = (unsigned char)(a >> (8 * i));
         bb[i] = (unsigned char)(b >> (8 * i));
     }
-    bhf_cmp_push(ab, width, bb, width);
+    bhf_cmp_push(site ? site : 1u, BHF_CMP_IS_INT | flags, ab, width, bb, width);
 }
-BHF_NOCOV static unsigned bhf_cmp_copy(unsigned char *dst, const unsigned char *src,
-                                               unsigned maxlen, int stop_at_nul) {
-    unsigned i;
-    for (i = 0; i < maxlen; i++) {
-        unsigned char c = src[i];
-        if (stop_at_nul && c == 0) break;
-        dst[i] = c;
-    }
-    return i;
-}
-BHF_NOCOV static void bhf_cmp_buf(const unsigned char *s1, const unsigned char *s2,
-                                          unsigned n, int stop_at_nul, int result) {
-    unsigned char a[BHF_CMP_OPMAX], b[BHF_CMP_OPMAX];
+BHF_NOCOV static void bhf_cmp_buf(const unsigned char *s1, const unsigned char *s2, size_t size,
+                                  int stop_at_nul, int result) {
+    unsigned n = size > BHF_CMP_OPMAX ? BHF_CMP_OPMAX : (unsigned)size;
     unsigned la, lb;
-    if (!bhf_cmp_armed() || result == 0) return;
-    if (n > BHF_CMP_OPMAX) n = BHF_CMP_OPMAX;
-    la = bhf_cmp_copy(a, s1, n, stop_at_nul);
-    lb = bhf_cmp_copy(b, s2, n, stop_at_nul);
+    if (result == 0 || !s1 || !s2 || BHF_IN_SHIM()) return;
+    la = bhf_ev_len(s1, n, stop_at_nul);
+    lb = bhf_ev_len(s2, n, stop_at_nul);
     if (la == 0 && lb == 0) return;
-    bhf_cmp_push(a, la, b, lb);
+    bhf_cmp_push(0, 0, s1, la, s2, lb);
 }
 
 /* Value-profile token log (#398) in BHF_VP_SHM:
@@ -940,14 +1085,16 @@ BHF_NOCOV static void bhf_vp_open(void) {
     void *m = bhf_map_shared(p, BHF_VP_BYTES);
     if (m) bhf_vp_map = (unsigned char *)m;
 }
+/* Whether the log has no room for a token of any length: it only grows. */
+BHF_NOCOV static int bhf_vp_full(void) {
+    uint32_t cursor;
+    BHF_MEMCPY(&cursor, bhf_vp_map, 4);
+    return (size_t)cursor + 1u + 8u + 4u > BHF_VP_BYTES;
+}
 BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
-    if (!bhf_vp_map || len == 0 || len > 8) return;
+    if (!bhf_vp_map || len == 0 || len > 8 || bhf_vp_full()) return;
     uint32_t *cursor = (uint32_t *)bhf_vp_map;
     uint32_t c = *cursor;
-    /* The log only grows, so a token it has no room for now never fits: it
-     * is not looked up either. Once the log is full, which pointer and
-     * counter comparisons soon make it, this is all a comparison costs. */
-    if ((size_t)c + 1u + len + 4u > BHF_VP_BYTES) return;
     /* Skip all-zero operands (ubiquitous, useless) and dedup. */
     uint64_t v = 0;
     for (unsigned i = 0; i < len; i++) v |= (uint64_t)data[i] << (8 * i);
@@ -956,9 +1103,7 @@ BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
         if (bhf_vp_seen1[data[0]]) return;
         bhf_vp_seen1[data[0]] = 1;
     } else {
-        /* The last token seen in the slot its value and length hash to: one
-         * multiplication for a comparison, where a hash of every byte cost
-         * more than the rest of the hook. */
+        /* The last token seen in the slot its value and length hash to. */
         uint64_t slot = ((v ^ ((uint64_t)len << 60)) * 0x9e3779b97f4a7c15ull) >> 52;
         if (bhf_vp_seenN[slot] == v && bhf_vp_seenL[slot] == len) return;
         bhf_vp_seenN[slot] = v;
@@ -969,28 +1114,132 @@ BHF_NOCOV static void bhf_vp_add(const unsigned char *data, unsigned len) {
     for (unsigned i = 0; i < len; i++) w[1 + i] = data[i];
     *cursor = c + 1 + len;
 }
+/* A constant the target compares with, as the tokens a file could hold it in:
+ * its bytes in both orders, without the zeros a wide comparison pads it with.
+ * The other side of the comparison is no token: it is a pointer, a counter or
+ * a length far more often than it is input. Nor is a constant of at most 0xff
+ * in a wider comparison, or one just below zero: loop bounds, flags and error
+ * codes. */
+BHF_NOCOV static void bhf_vp_constant(uint64_t value, unsigned width) {
+    unsigned char little[8], big[8];
+    uint64_t ones;
+    unsigned i, len = 0;
+    if (width > 8) width = 8;
+    ones = width >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (8 * width)) - 1);
+    value &= ones;
+    if (width > 1 && (value <= 0xffu || value > ones - 0x100u)) return;
+    while (len < width && (value >> (8 * len))) {
+        little[len] = (unsigned char)(value >> (8 * len));
+        len++;
+    }
+    bhf_vp_add(little, len);
+    if (len < 2) return;
+    for (i = 0; i < len; i++) big[i] = little[len - 1 - i];
+    bhf_vp_add(big, len);
+}
 
-/* Inline 8-bit counters (`-fsanitize-coverage=inline-8bit-counters`, the form
- * MSVC implements): the instrumented code increments one byte per edge itself,
- * and the counters are folded into the same edge and hit-count maps after each
- * input, then cleared. Each instrumented module registers its counter array
- * once, at start-up. */
-#define BHF_C8_MAX_MODULES 16
-static unsigned char *bhf_c8_start[BHF_C8_MAX_MODULES];
-static unsigned char *bhf_c8_stop[BHF_C8_MAX_MODULES];
-static uint32_t bhf_c8_base[BHF_C8_MAX_MODULES];
-static unsigned bhf_c8_modules = 0;
-BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *start, unsigned char *stop) {
+/* Set what the hooks record for the next input. The token log and the
+ * JSONL log learn what the target compares with, and an input that reaches no
+ * new code meets no new comparison: in the engine's loop they are written for
+ * the inputs the engine arms the ring for, one run of each entry it keeps. */
+BHF_NOCOV static void bhf_cmp_refresh(void) {
+    int armed = bhf_cmp_armed();
+    int learning = armed || !bhf_framed || !bhf_cmp_map;
+    unsigned on = 0;
+    if (bhf_ev_map) on |= BHF_CMP_ON_EVIDENCE;
+    if (armed) {
+        on |= BHF_CMP_ON_RING;
+        bhf_cmp_begin();
+    }
+    if (bhf_cmpp_map) on |= BHF_CMP_ON_PROGRESS;
+    if (learning && bhf_vp_map && !bhf_vp_full()) on |= BHF_CMP_ON_TOKENS;
+    if (learning && bhf_cmplog_fd >= 0) on |= BHF_CMP_ON_LOG;
+    bhf_cmp_on = on;
+}
+
+/* The instrumented modules (the program and its libraries). Each registers its
+ * guards or its counters when it is loaded, and its edges get the next numbers.
+ * A library that is loaded again gets the numbers it had: a target that loads a
+ * plug-in for every input would otherwise reach edges never seen before with
+ * each of them. */
+#define BHF_MODULES 1024u
+struct bhf_module {
+    uint64_t key;            /* the object's path and the array's place in it; 0 if not known */
+    unsigned char *counters; /* its inline counters; NULL for guards, or once it is unloaded */
+    uint32_t base;           /* its edges are numbered base + 1 ... base + edges */
+    uint32_t edges;
+    int library;             /* it can be unloaded */
+};
+static struct bhf_module bhf_modules[BHF_MODULES];
+static unsigned bhf_module_count = 0;
+static unsigned bhf_counter_modules = 0;
+static unsigned bhf_counter_libraries = 0;
+BHF_NOCOV static uint64_t bhf_module_key(const void *array, int *library) {
+    struct bhf_object object;
+    uint64_t key;
+    bhf_object_of(array, &object);
+    if (library) *library = object.name != 0 && !object.program;
+    if (!object.name) return 0;
+    key = (object.name ^ (uint64_t)(object.at - object.load)) * 0x9e3779b97f4a7c15ull;
+    return key ? key : 1;
+}
+#if defined(__linux__)
+BHF_NOCOV static int bhf_unloads_read(struct dl_phdr_info *info, size_t size, void *data) {
+    if (size >= offsetof(struct dl_phdr_info, dlpi_subs) + sizeof info->dlpi_subs)
+        *(unsigned long long *)data = (unsigned long long)info->dlpi_subs;
+    return 1;
+}
+#endif
+/* Forget the counters of the libraries that were unloaded: their memory is
+ * gone, or something else's. */
+BHF_NOCOV static void bhf_modules_check(void) {
+#if defined(__linux__)
+    static unsigned long long known = 0;
+    unsigned long long unloads = 0;
     unsigned i;
-    if (start == stop) return;
-    for (i = 0; i < bhf_c8_modules; i++)
-        if (bhf_c8_start[i] == start) return;
-    if (bhf_c8_modules == BHF_C8_MAX_MODULES) return;
-    bhf_c8_start[bhf_c8_modules] = start;
-    bhf_c8_stop[bhf_c8_modules] = stop;
-    bhf_c8_base[bhf_c8_modules] = bhf_cov_next;
-    bhf_cov_next += (uint32_t)(stop - start);
-    bhf_c8_modules++;
+    if (!bhf_counter_libraries) return;
+    dl_iterate_phdr(bhf_unloads_read, &unloads);
+    if (unloads == known) return;
+    known = unloads;
+    for (i = 0; i < bhf_module_count; i++) {
+        struct bhf_module *module = &bhf_modules[i];
+        if (module->library && module->counters
+            && bhf_module_key(module->counters, 0) != module->key)
+            module->counters = 0;
+    }
+#endif
+}
+/* The module whose guards or counters `array` holds, numbered now unless it was
+ * before. NULL past BHF_MODULES of them. */
+BHF_NOCOV static struct bhf_module *bhf_module_of(const void *array, size_t edges, int counters) {
+    struct bhf_module *module;
+    int library = 0;
+    uint64_t key = bhf_module_key(array, &library);
+    unsigned i;
+    if (counters) bhf_modules_check();
+    for (i = 0; i < bhf_module_count; i++) {
+        module = &bhf_modules[i];
+        if (counters && module->counters == (const unsigned char *)array) return module;
+        if (!key || module->key != key || module->edges != edges) continue;
+        /* Loaded twice at the same time (dlmopen): two modules. */
+        if (counters && module->counters) continue;
+        return module;
+    }
+    if (bhf_module_count == BHF_MODULES) return 0;
+    module = &bhf_modules[bhf_module_count];
+    module->key = key;
+    module->base = bhf_cov_next;
+    module->edges = (uint32_t)edges;
+    module->library = library;
+    bhf_cov_next += (uint32_t)edges;
+    bhf_module_count++;
+    if (counters) {
+        bhf_counter_modules++;
+        if (library) bhf_counter_libraries++;
+    }
+    return module;
+}
+BHF_NOCOV static void bhf_maps_open(void) {
     bhf_cov_open();
     bhf_cov_cnt_open();
     bhf_cov_extent_publish();
@@ -999,37 +1248,141 @@ BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *star
     bhf_cmpp_open();
     bhf_ev_open();
 }
-BHF_NOCOV static void bhf_c8_flush(void) {
-    unsigned module;
-    for (module = 0; module < bhf_c8_modules; module++) {
-        unsigned char *p = bhf_c8_start[module];
-        uint32_t edge = bhf_c8_base[module];
-        for (; p < bhf_c8_stop[module]; p++) {
-            unsigned char hits = *p;
-            uint32_t slot;
-            edge++;
-            if (!hits) continue;
-            *p = 0;
-            slot = edge & (BHF_COV_BITS - 1);
-            if (bhf_cov_map) bhf_cov_map[slot] = 1;
-            if (bhf_cov_cnt_map) {
-                unsigned total = (unsigned)bhf_cov_cnt_map[slot] + hits;
-                bhf_cov_cnt_map[slot] = (unsigned char)(total > 255 ? 255 : total);
+
+/* Inline 8-bit counters (`-fsanitize-coverage=inline-8bit-counters`): the
+ * instrumented code increments one byte per edge itself, which costs a target a
+ * fraction of what a call per edge does. The counters are the module's own
+ * memory: they are added to the edge and hit-count maps, and cleared, after
+ * each input, and once more when the process ends in the middle of one
+ * (bhf_at_end). */
+BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *start, unsigned char *stop) {
+    struct bhf_module *module;
+    if (start == stop) return;
+    module = bhf_module_of(start, (size_t)(stop - start), 1);
+    if (!module || module->counters == start) return;
+    module->counters = start;
+    bhf_maps_open();
+}
+/* Add a module's counters to the maps, and clear them unless the process is
+ * ending. Most of a target's edges are not reached by any one input, so the
+ * counters are read 64 at a time. */
+BHF_UNCHECKED static void bhf_c8_fold(const struct bhf_module *module, int clear) {
+    unsigned char *cov = bhf_cov_map, *counts = bhf_cov_cnt_map;
+    unsigned char *p = module->counters, *stop = p + module->edges;
+    const uint32_t mask = bhf_cov_mask;
+    uint32_t edge = module->base + 1u;
+    while (p < stop) {
+        size_t left = (size_t)(stop - p);
+        unsigned step = left < 8 ? (unsigned)left : 8u, i;
+        if (left >= 64) {
+            uint64_t w[8];
+            BHF_MEMCPY(w, p, 64);
+            if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0) {
+                p += 64;
+                edge += 64;
+                continue;
             }
         }
+        if (step == 8) {
+            uint64_t word;
+            BHF_MEMCPY(&word, p, 8);
+            if (word == 0) {
+                p += 8;
+                edge += 8;
+                continue;
+            }
+        }
+        for (i = 0; i < step; i++) {
+            unsigned hits = p[i];
+            uint32_t slot;
+            if (!hits) continue;
+            if (clear) p[i] = 0;
+            slot = (edge + i) & mask;
+            if (cov && !cov[slot]) cov[slot] = 1;
+            if (counts) {
+                hits += counts[slot];
+                counts[slot] = (unsigned char)(hits > 255 ? 255 : hits);
+            }
+        }
+        p += step;
+        edge += step;
     }
 }
+BHF_NOCOV static void bhf_c8_flush(void) {
+    unsigned i;
+    if (!bhf_counter_modules) return;
+    bhf_modules_check();
+    for (i = 0; i < bhf_module_count; i++)
+        if (bhf_modules[i].counters) bhf_c8_fold(&bhf_modules[i], 1);
+}
+/* An input is running, or the target's own start-up is. */
+static volatile int bhf_input_running = 1;
+#if defined(__linux__)
+/* Whether every page of a library's counters is still mapped. */
+BHF_NOCOV static int bhf_c8_mapped(const struct bhf_module *module) {
+    uintptr_t at = (uintptr_t)module->counters & ~(uintptr_t)4095;
+    uintptr_t end = (uintptr_t)module->counters + module->edges;
+    unsigned char resident;
+    for (; at < end; at += 4096)
+        if (mincore((void *)at, 1, &resident) != 0) return 0;
+    return 1;
+}
+/* The process is ending: if that is in the middle of an input, what it reached
+ * so far is still only in the counters. Runs in a signal handler and under a
+ * sanitizer's report, so it takes no lock (bhf_modules_check does) and leaves
+ * the counters as they are. */
+BHF_NOCOV static void bhf_at_end(void) {
+    /* By process: a vfork() child that ends writes to its parent's memory. */
+    static volatile pid_t ended = 0;
+    unsigned i;
+    if (!bhf_counter_modules || (bhf_framed && !bhf_input_running) || ended == getpid()) return;
+    ended = getpid();
+    for (i = 0; i < bhf_module_count; i++) {
+        const struct bhf_module *module = &bhf_modules[i];
+        if (module->counters && (!module->library || bhf_c8_mapped(module)))
+            bhf_c8_fold(module, 0);
+    }
+}
+#define BHF_AT_END() bhf_at_end()
+__attribute__((destructor)) BHF_NOCOV static void bhf_at_exit(void) { bhf_at_end(); }
+/* An abort() no sanitizer reports. The signal still ends the process: raised
+ * again here, it is delivered with its default action as the handler returns. */
+BHF_NOCOV static void bhf_on_abort(int sig) {
+    bhf_at_end();
+    raise(sig);
+}
+extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__((weak));
+/* See the ends a run of the target can come to that return nothing: a
+ * sanitizer's report, abort(), exit() (the destructor above) and _exit()
+ * (__wrap__exit below). */
+BHF_NOCOV static void bhf_ends_install(void) {
+    struct sigaction action, previous;
+    if (!bhf_counter_modules) return;
+    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(bhf_at_end);
+    if (sigaction(SIGABRT, NULL, &previous) != 0 || (previous.sa_flags & SA_SIGINFO)
+        || previous.sa_handler != SIG_DFL)
+        return;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = bhf_on_abort;
+    action.sa_flags = SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGABRT, &action, NULL);
+}
+#define BHF_ENDS_INSTALL() bhf_ends_install()
+#else
+#define BHF_AT_END() ((void)0)
+#define BHF_ENDS_INSTALL() ((void)0)
+#endif
 
 BHF_NOCOV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {
+    struct bhf_module *module;
+    uint32_t edge, *x;
     if (start == stop || *start) return;
-    for (uint32_t *x = start; x < stop; x++) *x = ++bhf_cov_next;
-    bhf_cov_open();
-    bhf_cov_cnt_open();
-    bhf_cov_extent_publish();
-    bhf_stack_open();
-    bhf_cmp_open();
-    bhf_cmpp_open();
-    bhf_ev_open();
+    module = bhf_module_of(start, (size_t)(stop - start), 0);
+    if (!module) return;
+    edge = module->base;
+    for (x = start; x < stop; x++) *x = ++edge;
+    bhf_maps_open();
 }
 BHF_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
     /* Read once: a store to a map could be to the guard, for all the
@@ -1038,104 +1391,159 @@ BHF_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
     unsigned char *counts;
     if (!edge || !bhf_cov_map) return;
     if (bhf_stack_map) BHF_STACK_NOTE();
-    edge &= BHF_COV_BITS - 1;
+    edge &= bhf_cov_mask;
     bhf_cov_map[edge] = 1;
     counts = bhf_cov_cnt_map;
-    if (counts && counts[edge] != 255) counts[edge]++;
+    if (counts) {
+        unsigned hits = counts[edge] + 1u;
+        counts[edge] = (unsigned char)(hits - (hits >> 8));
+    }
 }
 /* GCC has no `trace-pc-guard`; GCC-family builds instrument with
  * `-fsanitize-coverage=trace-pc`, which calls this guard-less hook at each edge.
  * Hash the return address into the SAME bitmap the guard path fills so the
- * engine's coverage reader stays platform-agnostic. */
+ * engine's coverage reader stays platform-agnostic. The address is taken from
+ * where its object is loaded: a position-independent program is loaded
+ * somewhere else in every process, and the raw address gave each restart of the
+ * harness a set of edges the campaign had never seen. */
+#define BHF_PC_OBJECTS 64u
+static struct bhf_object bhf_pc_objects[BHF_PC_OBJECTS];
+static unsigned bhf_pc_object_count = 0;
+BHF_COLD BHF_NOCOV static uintptr_t bhf_pc_place_new(uintptr_t pc) {
+    struct bhf_object object;
+    bhf_object_of((const void *)pc, &object);
+    if (!object.name) return pc - (uintptr_t)&bhf_cov_open;
+    if (bhf_pc_object_count < BHF_PC_OBJECTS) {
+        bhf_pc_objects[bhf_pc_object_count] = object;
+        bhf_pc_object_count++;
+    }
+    return (pc - object.load) ^ (uintptr_t)object.name;
+}
+BHF_NOCOV static uintptr_t bhf_pc_place(uintptr_t pc) {
+    unsigned i;
+    for (i = 0; i < bhf_pc_object_count; i++) {
+        const struct bhf_object *object = &bhf_pc_objects[i];
+        if (pc >= object->load && pc < object->end)
+            return (pc - object->load) ^ (uintptr_t)object->name;
+    }
+    return bhf_pc_place_new(pc);
+}
 BHF_NOCOV void __sanitizer_cov_trace_pc(void) {
+    uint32_t h;
     if (!bhf_cov_map) return;
     if (!bhf_cov_hashed) {
         bhf_cov_hashed = 1;
         bhf_cov_extent_publish();
     }
     if (bhf_stack_map) BHF_STACK_NOTE();
-    uintptr_t pc = (uintptr_t)BHF_RA;
-    uint32_t h = ((uint32_t)(pc * 2654435761u) >> 4) & (BHF_COV_BITS - 1);
+    h = (uint32_t)bhf_pc_place((uintptr_t)BHF_RA) * 2654435761u;
+    h = (h ^ (h >> 15)) & bhf_cov_mask;
     bhf_cov_map[h] = 1;
     if (bhf_cov_cnt_map && bhf_cov_cnt_map[h] != 255)
         bhf_cov_cnt_map[h]++;
 }
-BHF_NOCOV void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); }
+
+/* The comparison hooks. `flags` says which operand is a compile-time constant
+ * (BHF_EV_CONST_A or BHF_EV_CONST_B, the same bits as the ring's). */
+BHF_COLD BHF_NOCOV static void bhf_cmp_record(unsigned kind, uint64_t a, uint64_t b,
+                                              unsigned width, unsigned flags, const void *pc) {
+    unsigned on = bhf_cmp_on;
+    if (on & BHF_CMP_ON_EVIDENCE) bhf_ev_int(kind, a, b, width, flags, pc);
+    if (on & BHF_CMP_ON_RING) bhf_cmp_int(a, b, width, flags, pc);
+    if (on & BHF_CMP_ON_PROGRESS) bhf_cmpp_int(a, b, width, pc);
+    if (flags & BHF_EV_CONST_A) {
+        if (on & BHF_CMP_ON_TOKENS) bhf_vp_constant(a, width);
+        if ((on & BHF_CMP_ON_LOG) && width > 1) bhf_cmplog_int(pc, a, width);
+    }
+}
+#define BHF_CMP_HOOK(kind, a, b, width, flags) do { \
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record((kind), (a), (b), (width), (flags), BHF_RA); \
+} while (0)
+BHF_NOCOV void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 1, 0); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 2, 0); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 4, 0); }
+BHF_NOCOV void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 8, 0); }
 /* Float/double comparison hooks (Fortran numeric code + float-heavy C/C++ emit
  * these under trace-cmp; missing them fails the link). Feed the bit patterns to
  * the same cmplog so a magic float/double constant stays learnable. */
-BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) { uint32_t ua, ub; BHF_MEMCPY(&ua, &a, 4); BHF_MEMCPY(&ub, &b, 4); bhf_ev_int(BHF_EV_FLOAT, ua, ub, 4, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(ua, ub, 4); bhf_cmpp_int(ua, ub, 4, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_cmpd(double a, double b) { uint64_t ua, ub; BHF_MEMCPY(&ua, &a, 8); BHF_MEMCPY(&ub, &b, 8); bhf_ev_int(BHF_EV_DOUBLE, ua, ub, 8, 0, BHF_RA); if (bhf_cmp_armed()) bhf_cmp_int(ua, ub, 8); bhf_cmpp_int(ua, ub, 8, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) {
+    uint32_t ua, ub;
+    if (!BHF_RARE(bhf_cmp_on)) return;
+    BHF_MEMCPY(&ua, &a, 4);
+    BHF_MEMCPY(&ub, &b, 4);
+    bhf_cmp_record(BHF_EV_FLOAT, ua, ub, 4, 0, BHF_RA);
+}
+BHF_NOCOV void __sanitizer_cov_trace_cmpd(double a, double b) {
+    uint64_t ua, ub;
+    if (!BHF_RARE(bhf_cmp_on)) return;
+    BHF_MEMCPY(&ua, &a, 8);
+    BHF_MEMCPY(&ub, &b, 8);
+    bhf_cmp_record(BHF_EV_DOUBLE, ua, ub, 8, 0, BHF_RA);
+}
 /* In a const_cmp callback the FIRST argument is the compile-time constant. */
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { bhf_ev_int(BHF_EV_INT, a, b, 1, BHF_EV_CONST_A, BHF_RA); bhf_vp_add(&a, 1); bhf_vp_add(&b, 1); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 1); bhf_cmpp_int(a, b, 1, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { bhf_ev_int(BHF_EV_INT, a, b, 2, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 2); bhf_vp_add((unsigned char *)&b, 2); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 2); bhf_cmpp_int(a, b, 2, BHF_RA); bhf_cmplog_int(BHF_RA, a, 2); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { bhf_ev_int(BHF_EV_INT, a, b, 4, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 4); bhf_vp_add((unsigned char *)&b, 4); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 4); bhf_cmpp_int(a, b, 4, BHF_RA); bhf_cmplog_int(BHF_RA, a, 4); }
-BHF_NOCOV void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { bhf_ev_int(BHF_EV_INT, a, b, 8, BHF_EV_CONST_A, BHF_RA); bhf_vp_add((unsigned char *)&a, 8); bhf_vp_add((unsigned char *)&b, 8); if (bhf_cmp_armed()) bhf_cmp_int(a, b, 8); bhf_cmpp_int(a, b, 8, BHF_RA); bhf_cmplog_int(BHF_RA, a, 8); }
-BHF_NOCOV void __sanitizer_cov_trace_switch(uint64_t val, uint64_t *cases) {
-    uint64_t n = cases[0], bits = cases[1];
-    unsigned len = (unsigned)(bits / 8);
-    uint64_t i;
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 1, BHF_EV_CONST_A); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 2, BHF_EV_CONST_A); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 4, BHF_EV_CONST_A); }
+BHF_NOCOV void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { BHF_CMP_HOOK(BHF_EV_INT, a, b, 8, BHF_EV_CONST_A); }
+BHF_COLD BHF_NOCOV static void bhf_cmp_record_switch(uint64_t val, const uint64_t *cases,
+                                                     const void *pc) {
+    uint64_t n = cases[0], i;
+    unsigned len = (unsigned)(cases[1] / 8), on = bhf_cmp_on;
     if (len < 1) len = 1;
     if (len > 8) len = 8;
-    for (i = 0; i < n; i++) {
-        uint64_t cv = cases[2 + i];
-        bhf_vp_add((unsigned char *)&cv, len);
+    if (on & BHF_CMP_ON_TOKENS)
+        for (i = 0; i < n; i++) bhf_vp_constant(cases[2 + i], len);
+    for (i = 0; i < n && i < 64; i++) {
+        uint64_t label = cases[2 + i];
+        if (on & BHF_CMP_ON_EVIDENCE)
+            bhf_ev_int(BHF_EV_SWITCH, val, label, len, BHF_EV_CONST_B, pc);
+        /* Each label is a comparison of its own. */
+        if (on & BHF_CMP_ON_RING)
+            bhf_cmp_int(val, label, len, BHF_EV_CONST_B, (const char *)pc + ((i + 1) << 20));
     }
-    if (bhf_ev_map) {
-        for (i = 0; i < n && i < 64; i++)
-            bhf_ev_int(BHF_EV_SWITCH, val, cases[2 + i], len, BHF_EV_CONST_B, BHF_RA);
-    }
-    if (bhf_cmp_armed()) {
-        for (i = 0; i < n && i < 64; i++) bhf_cmp_int(val, cases[2 + i], len);
-    }
+}
+BHF_NOCOV void __sanitizer_cov_trace_switch(uint64_t val, void *cases) {
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_switch(val, (const uint64_t *)cases, BHF_RA);
 }
 /* Division hooks (`trace-div`): a divisor the input controls is compared with
  * zero, which is what makes a division-by-zero reachable. */
-BHF_NOCOV void __sanitizer_cov_trace_div4(uint32_t val) { bhf_ev_int(BHF_EV_INT, val, 0, 4, BHF_EV_CONST_B, BHF_RA); bhf_cmpp_int(val, 0, 4, BHF_RA); }
-BHF_NOCOV void __sanitizer_cov_trace_div8(uint64_t val) { bhf_ev_int(BHF_EV_INT, val, 0, 8, BHF_EV_CONST_B, BHF_RA); bhf_cmpp_int(val, 0, 8, BHF_RA); }
+BHF_NOCOV void __sanitizer_cov_trace_div4(uint32_t val) { BHF_CMP_HOOK(BHF_EV_INT, val, 0, 4, BHF_EV_CONST_B); }
+BHF_NOCOV void __sanitizer_cov_trace_div8(uint64_t val) { BHF_CMP_HOOK(BHF_EV_INT, val, 0, 8, BHF_EV_CONST_B); }
 /* ASan's str/mem-cmp interceptors call these weak hooks (even without libFuzzer
  * linked), feeding multi-byte string/buffer gates into the RedQueen ring, the
  * runtime cmplog and comparison evidence. memcmp's hook also covers bcmp, which
  * clang emits for `memcmp(...) == 0`: ASan routes both through it. A call made
  * while the evidence recorder unwinds the stack is the unwinder's, not the
  * program's, and is ignored. */
-BHF_NOCOV void __sanitizer_weak_hook_memcmp(void *pc, const void *s1, const void *s2, size_t n, int result) {
+BHF_COLD BHF_NOCOV static void bhf_cmp_record_buf(unsigned kind, const char *name, const void *pc,
+                                                  const void *s1, const void *s2, size_t n,
+                                                  int stop_at_nul, int result) {
+    const unsigned char *a = (const unsigned char *)s1, *b = (const unsigned char *)s2;
+    unsigned on = bhf_cmp_on;
     if (BHF_EV_UNWINDING()) return;
-    bhf_ev_buf(BHF_EV_MEMCMP, pc, s1, s2, n, 0, result);
-    bhf_cmplog_buf("memcmp", pc, s1, s2, n, 0);
-    bhf_cmp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, 0, result);
-    bhf_cmpp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, result, pc);
+    if (on & BHF_CMP_ON_EVIDENCE) bhf_ev_buf(kind, pc, s1, s2, n, stop_at_nul, result);
+    if (on & BHF_CMP_ON_LOG) bhf_cmplog_buf(name, pc, s1, s2, n, stop_at_nul);
+    if (on & BHF_CMP_ON_RING) bhf_cmp_buf(a, b, n, stop_at_nul, result);
+    if (on & BHF_CMP_ON_PROGRESS)
+        bhf_cmpp_buf(a, b, n > 8 ? 8u : (unsigned)n, result, pc);
+}
+/* strcmp and strcasecmp compare up to a NUL: each recorder keeps at most this
+ * many bytes of an operand. */
+#define BHF_CMP_STRING 32u
+BHF_NOCOV void __sanitizer_weak_hook_memcmp(void *pc, const void *s1, const void *s2, size_t n, int result) {
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_MEMCMP, "memcmp", pc, s1, s2, n, 0, result);
 }
 BHF_NOCOV void __sanitizer_weak_hook_strncmp(void *pc, const char *s1, const char *s2, size_t n, int result) {
-    if (BHF_EV_UNWINDING()) return;
-    bhf_ev_buf(BHF_EV_STRNCMP, pc, s1, s2, n, 1, result);
-    bhf_cmplog_buf("strncmp", pc, s1, s2, n, 1);
-    bhf_cmp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, 1, result);
-    bhf_cmpp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, result, pc);
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_STRNCMP, "strncmp", pc, s1, s2, n, 1, result);
 }
 BHF_NOCOV void __sanitizer_weak_hook_strcmp(void *pc, const char *s1, const char *s2, int result) {
-    if (BHF_EV_UNWINDING()) return;
-    bhf_ev_buf(BHF_EV_STRCMP, pc, s1, s2, BHF_EV_OPMAX, 1, result);
-    bhf_cmplog_buf("strcmp", pc, s1, s2, BHF_CMPLOG_OPMAX, 1);
-    bhf_cmp_buf((const unsigned char *)s1, (const unsigned char *)s2, BHF_CMP_OPMAX, 1, result);
-    bhf_cmpp_buf((const unsigned char *)s1, (const unsigned char *)s2, BHF_CMP_OPMAX, result, pc);
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_STRCMP, "strcmp", pc, s1, s2, BHF_CMP_STRING, 1, result);
 }
 BHF_NOCOV void __sanitizer_weak_hook_strncasecmp(void *pc, const char *s1, const char *s2, size_t n, int result) {
-    if (BHF_EV_UNWINDING()) return;
-    bhf_ev_buf(BHF_EV_STRNCASECMP, pc, s1, s2, n, 1, result);
-    bhf_cmplog_buf("strncasecmp", pc, s1, s2, n, 1);
-    bhf_cmp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, 1, result);
-    bhf_cmpp_buf((const unsigned char *)s1, (const unsigned char *)s2, (unsigned)n, result, pc);
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_STRNCASECMP, "strncasecmp", pc, s1, s2, n, 1, result);
 }
 BHF_NOCOV void __sanitizer_weak_hook_strcasecmp(void *pc, const char *s1, const char *s2, int result) {
-    if (BHF_EV_UNWINDING()) return;
-    bhf_ev_buf(BHF_EV_STRCASECMP, pc, s1, s2, BHF_EV_OPMAX, 1, result);
-    bhf_cmplog_buf("strcasecmp", pc, s1, s2, BHF_CMPLOG_OPMAX, 1);
-    bhf_cmp_buf((const unsigned char *)s1, (const unsigned char *)s2, BHF_CMP_OPMAX, 1, result);
-    bhf_cmpp_buf((const unsigned char *)s1, (const unsigned char *)s2, BHF_CMP_OPMAX, result, pc);
+    if (BHF_RARE(bhf_cmp_on)) bhf_cmp_record_buf(BHF_EV_STRCASECMP, "strcasecmp", pc, s1, s2, BHF_CMP_STRING, 1, result);
 }
 
 /* The same hooks for a build without a sanitizer runtime, such as a cross
@@ -1182,6 +1590,25 @@ BHF_NOCOV int __wrap_strncasecmp(const char *s1, const char *s2, size_t n) {
     __sanitizer_weak_hook_strncasecmp(__builtin_return_address(0), s1, s2, n, result);
     return result;
 }
+/* A build with inline counters is linked with `-Wl,--wrap=` for these: _exit()
+ * runs no destructor, and a target that parses in a forked child ends the child
+ * with it; dlclose() takes a library's counters away with the library. Each
+ * reaches whichever definition the program would have called. */
+extern void __real__exit(int) __attribute__((weak, noreturn));
+extern void __real__Exit(int) __attribute__((weak, noreturn));
+extern int __real_dlclose(void *) __attribute__((weak));
+__attribute__((noreturn)) BHF_NOCOV void __wrap__exit(int status) {
+    BHF_AT_END();
+    __real__exit(status);
+}
+__attribute__((noreturn)) BHF_NOCOV void __wrap__Exit(int status) {
+    BHF_AT_END();
+    __real__Exit(status);
+}
+BHF_NOCOV int __wrap_dlclose(void *handle) {
+    bhf_c8_flush();
+    return __real_dlclose(handle);
+}
 #endif
 
 /* Fatal-signal report for a build without a sanitizer runtime (a cross build
@@ -1207,9 +1634,7 @@ BHF_NOCOV int __wrap_strncasecmp(const char *s1, const char *s2, size_t n) {
 #endif
 #endif
 #if defined(__linux__) && !defined(_WIN32) && !defined(BHF_FATAL_SIGNAL_SANITIZED)
-#include <signal.h>
 #include <ucontext.h>
-#include <link.h>
 /* Present in every sanitizer runtime (ASan, UBSan, MSan, TSan, LSan). */
 extern void __sanitizer_print_stack_trace(void) __attribute__((weak));
 static uintptr_t bhf_fs_bias, bhf_fs_lo, bhf_fs_hi;
@@ -1306,6 +1731,7 @@ BHF_NOCOV static void bhf_fs_handler(int sig, siginfo_t *info, void *context) {
     if (write(2, line, n) < 0) {
         /* Nothing more can be reported. */
     }
+    bhf_at_end();
     /* SA_RESETHAND restored the default action: the raised signal kills the
      * process as soon as the handler returns (a fault would re-fault too). */
     raise(sig);
@@ -1345,13 +1771,16 @@ BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
     int rc;
     BHF_PUBLISH_INPUT(data, size);
     bhf_diff_begin();
+    bhf_cmp_refresh();
+    bhf_input_running = 1;
     rc = bhf_run_one(data, size);
+    bhf_input_running = 0;
+    bhf_cmp_on &= BHF_CMP_ON_EVIDENCE;
     bhf_diff_end(rc);
     bhf_c8_flush();
 }
 #ifndef _WIN32
 #include <errno.h>
-#include <signal.h>
 #include <sys/wait.h>
 /* #312: under the runtrace shim's desocket mode (BHF_DESOCKET=1) a server's
  * loop ends its process at the accept after its one connection. Each framed
@@ -1500,16 +1929,11 @@ int main(int argc, char **argv) {
      * main(). Without this, a GCC-built harness leaves the maps NULL and every
      * `__sanitizer_cov_trace_pc` edge callback early-returns — the whole run
      * silently degrades to black-box (zero-coverage) fuzzing. */
-    bhf_cov_open();
-    bhf_cov_cnt_open();
-    bhf_cov_extent_publish();
-    bhf_stack_open();
-    bhf_cmpp_open();
-    bhf_cmp_open();
+    bhf_maps_open();
     bhf_vp_open();
-    bhf_ev_open();
     bhf_cmplog_open();
     bhf_diff_open();
+    BHF_ENDS_INSTALL();
     /* Persistent fork-server framed protocol (BHF_FRAMED=1): write a ready
      * byte, then loop reading {u32 LE length, bytes} and replying one sync byte
      * per input. #427: redirect the target's stdout to /dev/null and write sync
@@ -1530,6 +1954,10 @@ int main(int argc, char **argv) {
             bhf_dup2(bhf_devnull, 1);
             if (bhf_devnull != 1) bhf_close(bhf_devnull);
         }
+        /* What start-up reached is no input's. */
+        bhf_framed = 1;
+        bhf_c8_flush();
+        bhf_input_running = 0;
         if (bhf_write(bhf_ctrl_fd, &ready, 1) != 1) return 1;
         size_t cap = 1u << 20;
         for (;;) {

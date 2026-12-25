@@ -21274,16 +21274,199 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         );
         let text = output_text(&output);
         assert!(
-            text.contains("trace-pc,trace-cmp") && !text.contains("trace-pc-guard"),
+            text.contains("trace-pc,trace-cmp") && !has_clang_coverage(&text),
             "g++ gets GCC-spelled coverage:\n{text}"
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// Whether `text` has either of the edge coverages bhf gives a clang.
+    fn has_clang_coverage(text: &str) -> bool {
+        use harness_gen::compiler_family::{CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE};
+        text.contains(CLANG_COUNTER_COVERAGE) || text.contains(CLANG_GUARD_COVERAGE)
     }
 
     /// `make -n main` in `dir` with exactly `vars` as compiler settings: the
     /// recipes make would run, one per line.
     fn make_dry_run(dir: &Path, vars: &[(&str, &str)]) -> String {
         make_dry_run_goal(dir, "main", vars)
+    }
+
+    /// `main`'s output for `input` in `dir`, with `options` as its sanitizer
+    /// options.
+    #[cfg(unix)]
+    fn run_main(dir: &Path, input: &[u8], options: &[(&str, &str)]) -> std::process::Output {
+        let case = dir.join("case.bin");
+        fs::write(&case, input).unwrap();
+        std::process::Command::new(dir.join("main"))
+            .arg(&case)
+            .env("ASAN_OPTIONS", "abort_on_error=0:symbolize=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .envs(options.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    /// An AddressSanitizer report names every caller of the allocation, so
+    /// two leaks (or two freed blocks) that come through one wrapper are told
+    /// apart. Without a frame pointer in each function the stack read
+    /// `malloc <- keep_block <- __libc_start_call_main`.
+    #[cfg(unix)]
+    #[test]
+    fn an_allocation_stack_names_every_caller() {
+        let root = temp_dir("make-frames");
+        for (compiler, cxx, lang) in [
+            ("clang", "clang++", "c"),
+            ("clang", "clang++", "cpp"),
+            ("gcc", "g++", "c"),
+        ] {
+            let usable = match compiler {
+                "gcc" => gcc_links_sanitizers("gcc"),
+                _ => have_tool(cxx),
+            };
+            if !usable || !have_tool("make") {
+                eprintln!("skip: {compiler} with sanitizers or make unavailable");
+                continue;
+            }
+            let tree = root.join(format!("{compiler}-{lang}"));
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                r#"#include <stdlib.h>
+#include <stddef.h>
+static __attribute__((noinline)) char *keep_block(size_t n) { return (char *)malloc(n); }
+static __attribute__((noinline)) char *read_item(const unsigned char *d, size_t n) {
+    char *block = keep_block(n + d[0]);
+    return block;
+}
+static __attribute__((noinline)) char *read_list(const unsigned char *d, size_t n) {
+    char *item = read_item(d + 1, n - 1);
+    return item;
+}
+int parse_record(const unsigned char *data, size_t size) {
+    if (size < 4) return 0;
+    char *list = read_list(data, size);
+    list[0] = 1;
+    free(list);
+    return data[1] == 'U' ? list[0] : 0;
+}
+"#,
+            )
+            .unwrap();
+            let id = format!("H-FRAMES-{compiler}-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let built = make_main(&dir, &[("CC", compiler), ("CXX", cxx)]);
+            assert!(built.status.success(), "{}", output_text(&built));
+            let run = run_main(&dir, b"xUUUUUUU", &[]);
+            let report = output_text(&run);
+            assert!(!run.status.success(), "{report}");
+            let allocated = report
+                .split("previously allocated by")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no allocation stack:\n{report}"));
+            for caller in ["keep_block", "read_item", "read_list", "parse_record"] {
+                assert!(
+                    allocated.contains(caller),
+                    "{compiler} {lang}: no {caller} in\n{allocated}"
+                );
+            }
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// For a clang without `stack-depth`, bhf hands make the guards. The
+    /// counters' link options go with the counters.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_harness_built_with_guards_takes_no_counter_link_options() {
+        use harness_gen::compiler_family::{CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE};
+        if !have_tool("make") || !have_tool("clang") || !have_tool("clang++") {
+            eprintln!("skip: make/clang/clang++ unavailable");
+            return;
+        }
+        let root = temp_dir("make-guards");
+        for lang in ["c", "cpp"] {
+            let tree = root.join(lang);
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+                 { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+            )
+            .unwrap();
+            let id = format!("H-GUARDS-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let own = make_dry_run(&dir, &[]);
+            let own = recipe_for(&own, MAIN_LINK);
+            assert!(
+                own.contains(CLANG_COUNTER_COVERAGE) && own.contains("--wrap=_exit"),
+                "{own}"
+            );
+            let guards = make_dry_run(&dir, &[("BHF_CLANG_COVERAGE", CLANG_GUARD_COVERAGE)]);
+            let guards = recipe_for(&guards, MAIN_LINK);
+            assert!(
+                guards.contains(CLANG_GUARD_COVERAGE)
+                    && !guards.contains("inline-8bit-counters")
+                    && !guards.contains("--wrap=_exit"),
+                "{guards}"
+            );
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// clang builds UBSan's checks without a way back from their handlers. An
+    /// operator's suppression file only silences a check that has one, so a
+    /// build with the file in `UBSAN_OPTIONS` keeps it, and the same input
+    /// that ends one harness passes the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_suppression_file_silences_a_ubsan_check() {
+        if !have_tool("clang") || !have_tool("make") {
+            eprintln!("skip: clang/make unavailable");
+            return;
+        }
+        let root = temp_dir("make-ubsan-suppressions");
+        let source = root.join("widget.c");
+        fs::write(
+            &source,
+            "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) {\n    \
+             if (size < 4) return 0;\n    int scale = 0x7fffff00;\n    \
+             return scale + data[0] * 4;\n}\n",
+        )
+        .unwrap();
+        let suppressions = root.join("ubsan.supp");
+        fs::write(&suppressions, "signed-integer-overflow:parse_record\n").unwrap();
+        let options = format!("halt_on_error=1:suppressions={}", suppressions.display());
+        let dir = generate_for_make_test(&source, "parse_record", "H-SUPP", &root);
+
+        let built = make_main(&dir, &[]);
+        assert!(built.status.success(), "{}", output_text(&built));
+        let text = output_text(&built);
+        assert!(
+            text.contains("-fno-sanitize-recover=undefined -fsanitize-recover=object-size"),
+            "{text}"
+        );
+        let run = run_main(&dir, b"\xff\xff\xff\xff", &[]);
+        let report = output_text(&run);
+        assert!(
+            !run.status.success() && report.contains("signed integer overflow"),
+            "{report}"
+        );
+
+        // The flags changed, so the same make builds the harness again.
+        let built = make_main(&dir, &[("UBSAN_OPTIONS", &options)]);
+        assert!(built.status.success(), "{}", output_text(&built));
+        let text = output_text(&built);
+        assert!(!text.contains("-fno-sanitize-recover"), "{text}");
+        let run = run_main(
+            &dir,
+            b"\xff\xff\xff\xff",
+            &[("UBSAN_OPTIONS", options.as_str())],
+        );
+        assert!(run.status.success(), "{}", output_text(&run));
+        fs::remove_dir_all(&root).ok();
     }
 
     /// How a dry run spells the `main` link's output: `-o main.exe` on Windows.
@@ -21688,7 +21871,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         );
         assert!(main.contains("-fsanitize=address "), "{main}");
         assert!(!main.contains("undefined"), "cl has no UBSan: {main}");
-        assert!(!main.contains("trace-pc-guard"), "{main}");
+        assert!(!has_clang_coverage(main), "{main}");
 
         let cpp_root = root.join("cpp");
         fs::create_dir_all(&cpp_root).unwrap();
@@ -21898,8 +22081,8 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
 
     /// A C unit of a C++ harness is compiled with $(CC), so it takes flags for
     /// $(CC)'s family even when $(CXX) is another family (CC=gcc beside
-    /// clang++ used to get clang's `-fno-sanitize=function` and
-    /// `trace-pc-guard`, which gcc rejects).
+    /// clang++ used to get clang's `-fno-sanitize=function` and edge
+    /// coverage, which gcc rejects).
     #[test]
     fn a_c_unit_of_a_cpp_harness_gets_the_flags_of_its_own_compiler() {
         if !have_tool("make") || !have_tool("gcc") || !have_tool("clang++") {
@@ -21929,7 +22112,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         assert!(c_unit.starts_with("gcc "), "{c_unit}");
         assert!(c_unit.contains("trace-pc,trace-cmp"), "{c_unit}");
         assert!(
-            !c_unit.contains("trace-pc-guard") && !c_unit.contains("function,vptr"),
+            !has_clang_coverage(c_unit) && !c_unit.contains("function,vptr"),
             "{c_unit}"
         );
         // bhf's own C flags from an override (BHF_CFLAGS) are what a C unit
@@ -21969,7 +22152,8 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 .unwrap_or_else(|| panic!("{word}: {c_unit}"))
         };
         assert!(
-            at("trace-pc-guard,trace-cmp") < at("-DWIDGET_AMBIENT=1"),
+            at(harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag())
+                < at("-DWIDGET_AMBIENT=1"),
             "{c_unit}"
         );
         fs::remove_dir_all(&root).ok();
@@ -22044,11 +22228,11 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
         assert!(makefile.contains(&format!("CC = {cross}")), "{makefile}");
         // A hand-run make uses the database's cross gcc and must pair it with
-        // GCC flags, not clang's `-fno-sanitize=function` / `trace-pc-guard`.
+        // GCC flags, not clang's `-fno-sanitize=function` and edge coverage.
         let output = make_main(&dir, &[]);
         let text = output_text(&output);
         assert!(output.status.success(), "{text}");
-        assert!(!text.contains("trace-pc-guard"), "{text}");
+        assert!(!has_clang_coverage(&text), "{text}");
         let elf = fs::read(dir.join("main")).unwrap();
         // e_machine 183 (0xB7) = AArch64.
         assert_eq!(&elf[18..20], &[0xB7, 0x00], "main must be an AArch64 ELF");
@@ -24278,11 +24462,11 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         assert!(main.contains("BHF_FRAMED"));
         assert!(main.contains("int main("));
         let makefile = fs::read_to_string(temp.join("out/H-C001/Makefile")).unwrap();
-        // Driver flags: trace-pc-guard coverage. The DEFAULT build does not link
+        // Driver flags: clang's edge coverage. The DEFAULT build does not link
         // libFuzzer's main; libFuzzer is a separate opt-in target (`make
         // libfuzzer`) for external drivers, so `-fsanitize=fuzzer` appears only
         // there, never in the default CFLAGS.
-        assert!(makefile.contains("-fsanitize-coverage=trace-pc-guard"));
+        assert!(has_clang_coverage(&makefile));
         let cflags_line = makefile
             .lines()
             .find(|l| l.trim_start().starts_with("BHF_CFLAGS ?="))

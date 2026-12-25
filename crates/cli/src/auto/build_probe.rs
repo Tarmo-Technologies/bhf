@@ -256,7 +256,9 @@ impl ProbeInstrumentation {
                 flags.push(flag.clone());
                 if has_ubsan {
                     flags.push(family.ubsan_subtraction().to_owned());
+                    flags.extend(crate::build::ubsan_stop_flags(family));
                 }
+                flags.extend(crate::build::sanitized_frame_flags(family));
                 // GCC defines _FORTIFY_SOURCE whenever it optimizes (Ubuntu),
                 // and a fortified call's own abort would pre-empt the
                 // sanitizer, as in the harness Makefile's sanitized lanes.
@@ -294,8 +296,9 @@ impl ProbeInstrumentation {
     }
 
     /// bhf's default probe instrumentation: clang with its sanitizer and
-    /// `trace-pc-guard` coverage spellings.
+    /// coverage spellings.
     fn clang_for_selection(selection: &multicore_fuzz::SanitizerSelection) -> Self {
+        use harness_gen::compiler_family::CompilerFamily;
         use multicore_fuzz::{Sanitizer, SanitizerSelection};
 
         let sanitizer_name = |sanitizer: Sanitizer| match sanitizer {
@@ -338,11 +341,13 @@ impl ProbeInstrumentation {
                         .join(",")
                 ));
                 if has_ubsan {
-                    common.push("-fno-sanitize=function,vptr,alignment".to_owned());
+                    common.push(CompilerFamily::Clang.ubsan_subtraction().to_owned());
+                    common.extend(crate::build::ubsan_stop_flags(CompilerFamily::Clang));
                 }
+                common.extend(crate::build::sanitized_frame_flags(CompilerFamily::Clang));
             }
         }
-        common.push("-fsanitize-coverage=trace-pc-guard,trace-cmp".to_owned());
+        common.push(CompilerFamily::Clang.coverage_flag().to_owned());
         let mut cxx_flags = common.clone();
         cxx_flags.push("-Wno-reserved-user-defined-literal".to_owned());
         cxx_flags.extend(crate::build::detect_cpp_stdlib_include_flags_for(
@@ -4372,7 +4377,7 @@ mod tests {
         assert!(lin.iter().any(|a| {
             a.contains("CMAKE_C_FLAGS=")
                 && a.contains("-fsanitize=address,undefined")
-                && a.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp")
+                && a.contains(harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag())
         }));
         assert!(
             !lin.iter().any(|a| a == "-G"),
@@ -5113,7 +5118,8 @@ mod tests {
         );
         let compile_db = fs::read_to_string(db).unwrap();
         assert!(
-            compile_db.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"),
+            compile_db
+                .contains(harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag()),
             "project TU must carry engine coverage instrumentation: {compile_db}"
         );
 

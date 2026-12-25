@@ -57,7 +57,7 @@ pub(crate) fn activate_compatible_clang() -> bool {
         if std::env::var_os("CC").is_some() || std::env::var_os("CXX").is_some() {
             return false;
         }
-        if clang_supports_bhf_coverage("clang", None) {
+        if activate_coverage_of("clang".as_ref(), None) {
             return false;
         }
 
@@ -69,7 +69,7 @@ pub(crate) fn activate_compatible_clang() -> bool {
             let root = Path::new(root);
             let clang = root.join("bin/clang");
             let lib64 = root.join("lib64");
-            if !clang.is_file() || !clang_supports_bhf_coverage(&clang, Some(&lib64)) {
+            if !clang.is_file() || !activate_coverage_of(clang.as_os_str(), Some(&lib64)) {
                 continue;
             }
 
@@ -85,21 +85,66 @@ pub(crate) fn activate_compatible_clang() -> bool {
     false
 }
 
+/// The flags of `family` for UBSan checks that end the program, which a build
+/// of a target takes after its `-fsanitize=`: none while the `UBSAN_OPTIONS` of
+/// this process, which the harness runs with, name a suppression file.
+pub(crate) fn ubsan_stop_flags(
+    family: harness_gen::compiler_family::CompilerFamily,
+) -> impl Iterator<Item = String> {
+    let options = std::env::var_os("UBSAN_OPTIONS");
+    let options = options.as_ref().map(|options| options.to_string_lossy());
+    family
+        .ubsan_stop_flags(options.as_deref())
+        .iter()
+        .map(|flag| (*flag).to_owned())
+}
+
+/// The flags that keep every caller in the allocation stacks of a sanitized
+/// build of `family`. MSVC's x64 code is unwound from its tables.
+pub(crate) fn sanitized_frame_flags(
+    family: harness_gen::compiler_family::CompilerFamily,
+) -> impl Iterator<Item = String> {
+    use harness_gen::compiler_family::{CompilerFamily, SANITIZED_FRAME_FLAGS};
+    let flags = match family {
+        CompilerFamily::Clang | CompilerFamily::Gcc => SANITIZED_FRAME_FLAGS,
+        CompilerFamily::Msvc => &[],
+    };
+    flags.iter().map(|flag| (*flag).to_owned())
+}
+
+/// Whether `compiler` takes a coverage bhf builds clang harnesses with
+/// ([`clang_coverage_of`]). Everything this process builds uses that one.
 #[cfg(unix)]
-fn clang_supports_bhf_coverage(
-    compiler: impl AsRef<std::ffi::OsStr>,
+fn activate_coverage_of(compiler: &std::ffi::OsStr, runtime_lib: Option<&Path>) -> bool {
+    use harness_gen::compiler_family::{use_guard_coverage, CompilerFamily};
+    match clang_coverage_of(compiler, runtime_lib) {
+        Some(coverage) if coverage == CompilerFamily::Clang.coverage_flag() => true,
+        Some(_) => {
+            use_guard_coverage();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The coverage `compiler` builds a harness for this host with: bhf's own, or
+/// the guards for a clang before 6, which has no `stack-depth`. `None` when it
+/// takes neither.
+#[cfg(unix)]
+fn clang_coverage_of(
+    compiler: &std::ffi::OsStr,
     runtime_lib: Option<&Path>,
-) -> bool {
+) -> Option<&'static str> {
+    use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+    [CompilerFamily::Clang.coverage_flag(), CLANG_GUARD_COVERAGE]
+        .into_iter()
+        .find(|coverage| clang_supports(compiler, runtime_lib, coverage))
+}
+
+#[cfg(unix)]
+fn clang_supports(compiler: &std::ffi::OsStr, runtime_lib: Option<&Path>, coverage: &str) -> bool {
     let mut command = std::process::Command::new(compiler);
-    command.args([
-        "-x",
-        "c",
-        "-c",
-        "/dev/null",
-        "-o",
-        "/dev/null",
-        "-fsanitize-coverage=trace-pc-guard,trace-cmp",
-    ]);
+    command.args(["-x", "c", "-c", "/dev/null", "-o", "/dev/null", coverage]);
     if let Some(runtime_lib) = runtime_lib {
         let mut paths = vec![runtime_lib.to_path_buf()];
         if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
@@ -3257,6 +3302,12 @@ pub(crate) fn apply_c_family_make_env(
             cmd.env(variable, family.make_value());
         }
     }
+    if harness_gen::compiler_family::guard_coverage_only() {
+        cmd.env(
+            "BHF_CLANG_COVERAGE",
+            harness_gen::compiler_family::CLANG_GUARD_COVERAGE,
+        );
+    }
 
     let inherited_includes = std::env::var("AUTO_EXTRA_INCLUDES").ok();
     let inherited_ldflags = std::env::var("AUTO_EXTRA_LDFLAGS").ok();
@@ -4012,6 +4063,36 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clang before 6 has no `stack-depth`: it builds harnesses with the
+    /// guards bhf used before. A compiler without edge coverage builds none.
+    #[cfg(unix)]
+    #[test]
+    fn a_clang_without_stack_depth_builds_with_the_guards() {
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let refusing = |name: &str, word: &str| {
+            let path = temp.path().join(name);
+            let script = format!("#!/bin/sh\ncase \"$*\" in *{word}*) exit 1 ;; esac\n");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let coverage = |compiler: &Path| clang_coverage_of(compiler.as_os_str(), None);
+        assert_eq!(
+            coverage(&refusing("clang-18", "no-such-flag")),
+            Some(CompilerFamily::Clang.coverage_flag())
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                coverage(&refusing("clang-5", "stack-depth")),
+                Some(CLANG_GUARD_COVERAGE)
+            );
+        }
+        assert_eq!(coverage(&refusing("clang-3", "sanitize-coverage")), None);
+        assert_eq!(coverage(&temp.path().join("missing")), None);
+    }
 
     /// A runner applies to an Ada harness built for another target (the Ada
     /// target, else the tool prefix), and is refused for one this host runs,

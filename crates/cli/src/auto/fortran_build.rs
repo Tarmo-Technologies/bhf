@@ -425,9 +425,9 @@ fn abi_symbol(name: &str, module: Option<&str>) -> String {
 }
 
 /// The glue: `LLVMFuzzerTestOneInput` drives every dummy argument, plus a
-/// self-contained `__sanitizer_cov_trace_pc` hook feeding the shared edge map
-/// (gfortran emits trace-pc, which the bhf Linux driver — trace-pc-guard —
-/// does not otherwise provide).
+/// weak `__sanitizer_cov_trace_pc` hook (gfortran emits trace-pc) that feeds
+/// the shared edge map when the glue is linked without bhf's driver, whose own
+/// hook counts hits too.
 pub(crate) fn glue_source(
     entry: &str,
     args: &[FortranArg],
@@ -669,11 +669,11 @@ fn glue_file(
          \x20   TerminateProcess(GetCurrentProcess(), 0x39);\n\
          }}\n\
          #else\n\
-         /* gfortran instruments with -fsanitize-coverage=trace-pc (no guard); the\n\
-         \x20* bhf Linux driver only provides trace-pc-guard, so define the\n\
-         \x20* trace-pc hook here, writing into the same shared edge map the engine\n\
-         \x20* reads (BHF_COV_SHM). ASan reports memory bugs directly, so no\n\
-         \x20* exit() interposition is needed (unlike the COBOL lane). */\n\
+         /* gfortran instruments with -fsanitize-coverage=trace-pc (no guard). This\n\
+         \x20* hook writes into the shared edge map the engine reads (BHF_COV_SHM) when\n\
+         \x20* the glue is linked without bhf's driver, which has its own. ASan reports\n\
+         \x20* memory bugs directly, so no exit() interposition is needed (unlike the\n\
+         \x20* COBOL lane). */\n\
          #define BHF_COV_BITS (1u << 16)\n\
          static unsigned char *bhf_cov = 0;\n\
          static int bhf_cov_init = 0;\n\
@@ -692,7 +692,8 @@ fn glue_file(
          __attribute__((weak)) __attribute__((no_sanitize(\"coverage\"))) void __sanitizer_cov_trace_pc(void) {{\n\
          \x20   if (!bhf_cov_init) bhf_cov_open();\n\
          \x20   if (!bhf_cov) return;\n\
-         \x20   uintptr_t pc = (uintptr_t)__builtin_return_address(0);\n\
+         \x20   /* Relative to this program, which every process loads somewhere else. */\n\
+         \x20   uintptr_t pc = (uintptr_t)__builtin_return_address(0) - (uintptr_t)&bhf_cov_open;\n\
          \x20   unsigned h = ((unsigned)(pc * 2654435761u) >> 4) & (BHF_COV_BITS - 1);\n\
          \x20   bhf_cov[h] = 1;\n\
          }}\n\

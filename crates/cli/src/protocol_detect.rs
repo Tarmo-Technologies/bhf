@@ -269,6 +269,13 @@ pub(crate) fn speaks_framed(harness: &Path, detection: &Detection) -> bool {
         || embedded_markers(harness).framed
 }
 
+/// Whether the driver in `harness` takes the size of its edge maps from the
+/// engine (`BHF_COV_MAP_BYTES`). An older one has 64 KiB maps whatever it is
+/// told.
+pub(crate) fn takes_edge_map_bytes(harness: &Path) -> bool {
+    embedded_markers(harness).map_bytes
+}
+
 /// Directories that can hold the harness's `main.c` / `main.cpp`: its own
 /// directory, then `<work>/<root>/<id>/` for every harness root of every work
 /// dir (the given ones first, then the one the harness path names).
@@ -338,6 +345,8 @@ pub(crate) struct EmbeddedMarkers {
     gnat: bool,
     /// A message only the libFuzzer runtime prints.
     libfuzzer: bool,
+    /// `BHF_COV_MAP_BYTES`: the driver takes the size of its edge maps.
+    map_bytes: bool,
     /// Not a string: the binary sits at `<id>/obj/main`, where Ada harnesses
     /// are built.
     ada_layout: bool,
@@ -357,6 +366,7 @@ const FRAMED_MARKER: &[u8] = b"BHF_FRAMED";
 const EVENTS_MARKER: &[u8] = b"BHF_EVENTS_PATH";
 const GNAT_MARKER: &[u8] = b"GNAT Version: ";
 const LIBFUZZER_MARKER: &[u8] = b"libFuzzer ignores flags";
+const MAP_BYTES_MARKER: &[u8] = b"BHF_COV_MAP_BYTES";
 
 type MarkerCache = Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, EmbeddedMarkers)>>;
 
@@ -388,11 +398,17 @@ fn embedded_markers(path: &Path) -> EmbeddedMarkers {
 
 fn scan_markers(path: &Path) -> std::io::Result<EmbeddedMarkers> {
     const CHUNK: usize = 1024 * 1024;
-    let overlap = [FRAMED_MARKER, EVENTS_MARKER, GNAT_MARKER, LIBFUZZER_MARKER]
-        .iter()
-        .map(|marker| marker.len())
-        .max()
-        .unwrap_or(1)
+    let overlap = [
+        FRAMED_MARKER,
+        EVENTS_MARKER,
+        GNAT_MARKER,
+        LIBFUZZER_MARKER,
+        MAP_BYTES_MARKER,
+    ]
+    .iter()
+    .map(|marker| marker.len())
+    .max()
+    .unwrap_or(1)
         - 1;
     let mut file = std::fs::File::open(path)?;
     let mut markers = EmbeddedMarkers::default();
@@ -408,9 +424,7 @@ fn scan_markers(path: &Path) -> std::io::Result<EmbeddedMarkers> {
         markers.events_path |= contains(&buffer, EVENTS_MARKER);
         markers.gnat |= contains(&buffer, GNAT_MARKER);
         markers.libfuzzer |= contains(&buffer, LIBFUZZER_MARKER);
-        if markers.framed && markers.events_path && markers.gnat && markers.libfuzzer {
-            break;
-        }
+        markers.map_bytes |= contains(&buffer, MAP_BYTES_MARKER);
         let keep = buffer.len().min(overlap);
         buffer.drain(..buffer.len() - keep);
     }
@@ -418,18 +432,7 @@ fn scan_markers(path: &Path) -> std::io::Result<EmbeddedMarkers> {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    let mut offset = 0;
-    while let Some(pos) = haystack[offset..].iter().position(|&b| b == first) {
-        let start = offset + pos + 1;
-        if haystack.len() >= start + rest.len() && &haystack[start..start + rest.len()] == rest {
-            return true;
-        }
-        offset = start;
-    }
-    false
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 #[cfg(test)]

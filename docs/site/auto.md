@@ -384,7 +384,7 @@ The generated native harnesses (C, C++, Rust, Ada, COBOL and Fortran) are self-c
 | Rust | `./main <file>` (built by default) | `./build-libfuzzer.sh` → `./main_libfuzzer` | `./build-afl.sh` → `./main_afl`, `./main_afl_cmplog` (for `-c`) |
 | Ada | `./main < input` (stdin) | none | `bhf auto --engine afl++` links `build/<id>/main_afl` (fork server, input on stdin, `BHF_CRASH_ON_FINDING=1`) |
 
-The libFuzzer binaries use a generated `bhf_libfuzzer.c` shim that forwards libFuzzer's `LLVMFuzzerTestOneInput` to bhf's `bhf_run_one`. A harness that wraps the project's own `LLVMFuzzerTestOneInput` has no shim: `make libfuzzer` links the project's sources directly. Rust's libFuzzer binary is a separate instrumented build (`build-libfuzzer.sh`), because current libFuzzer cannot link bhf's default `trace-pc-guard` staticlib.
+The libFuzzer binaries use a generated `bhf_libfuzzer.c` shim that forwards libFuzzer's `LLVMFuzzerTestOneInput` to bhf's `bhf_run_one`. A harness that wraps the project's own `LLVMFuzzerTestOneInput` has no shim: `make libfuzzer` links the project's sources directly. Rust's libFuzzer binary is a separate instrumented build (`build-libfuzzer.sh`), because libFuzzer needs a PC table that bhf's default staticlib does not have.
 
 **Ada exceptions.** A caught top-level Ada exception is a finding, but the process does not crash, so an engine that keys on crashes misses it. Set `BHF_CRASH_ON_FINDING=1` (the generated Ada `Mayhemfile` does) to abort the process with `SIGABRT` when a finding is reported.
 
@@ -590,7 +590,7 @@ The machine-readable report. Each `built_and_fuzzed` target carries throughput a
 
 - `executions_per_sec`: the target's throughput, total executions over total elapsed time across its passes (not a mean of the per-pass rates).
 - `per_pass_budget_secs` and `total_wall_budget_secs`: the per-pass and total fuzz time budgets.
-- `passes[]`: one entry per pass, each with `executions`, `coverage_edges`, `coverage_instrumentation`, `elapsed_secs` (measured, not budgeted), `executions_per_sec` and `findings`. `coverage_instrumentation` is read from the harness binary and names what fed the edge map: `sancov-trace-pc-guard` for clang's guard section, `sancov-trace-pc` when GCC's debug information records a translation unit compiled with `-fsanitize-coverage=trace-pc`, `go-cover`, or `edge-bitmap` when the binary shows neither (a build without coverage, for example).
+- `passes[]`: one entry per pass, each with `executions`, `coverage_edges`, `coverage_instrumentation`, `elapsed_secs` (measured, not budgeted), `executions_per_sec` and `findings`. `coverage_instrumentation` is read from the harness binary and names what fed the edge map: `sancov-inline-8bit-counters` for clang's counter section, `sancov-trace-pc-guard` for its guard section, `sancov-trace-pc` when GCC's debug information records a translation unit compiled with `-fsanitize-coverage=trace-pc`, `go-cover`, or `edge-bitmap` when the binary shows neither (a build without coverage, for example).
 
 The top-level `summary` carries `fuzz_confirmed`, the number of static findings a fuzz or oracle finding confirmed at the same source site (omitted when zero; see [Fuzz-confirmation](#fuzz-confirmation)).
 
