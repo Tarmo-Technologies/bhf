@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const COUNTERS: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
+#[cfg(target_os = "linux")]
 const COUNTERS_AND_STACK: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
 /// The link options the generated Makefile adds for inline counters.
 #[cfg(target_os = "linux")]
