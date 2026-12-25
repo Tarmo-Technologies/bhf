@@ -1641,11 +1641,11 @@ fn first_gpr(tree: &Path) -> Option<PathBuf> {
 /// Configure a CMake project with `run`: with the `configuration` its
 /// developers use and, when that gives no compile database here, without.
 fn configure_cmake<T>(
-    configuration: Configuration,
+    configuration: &Configuration,
     probe_dir: &Path,
     mut run: impl FnMut(&Configuration) -> T,
 ) -> T {
-    let result = run(&configuration);
+    let result = run(configuration);
     if configuration.count() == 0 || probe_dir.join("compile_commands.json").is_file() {
         return result;
     }
@@ -1693,7 +1693,7 @@ fn probe_cmake(
     // to the parent streams afterwards so build progress/errors stay visible.
     let mut log = String::new();
     let configuration = configuration_of(tree).unwrap_or_default();
-    let ran = configure_cmake(configuration, probe_dir, |configuration| {
+    let ran = configure_cmake(&configuration, probe_dir, |configuration| {
         let args = cmake_probe_args(
             &cmake_source,
             probe_dir,
@@ -1726,15 +1726,8 @@ fn probe_cmake(
         // disk can close a stateful harness in one link instead of a 16-round
         // source-addition cascade.
         let static_targets = cmake_static_library_targets(probe_dir);
-        let mut build_args = vec![
-            "cmake".to_owned(),
-            "--build".to_owned(),
-            probe_dir.display().to_string(),
-            "--parallel".to_owned(),
-        ];
+        let build_args = cmake_build_args(&configuration, probe_dir, &static_targets);
         if !static_targets.is_empty() {
-            build_args.push("--target".to_owned());
-            build_args.extend(static_targets.iter().cloned());
             bhfeprintln!(
                 "bhf auto: --probe-build: building {} static library target(s), skipping project tests/tools",
                 static_targets.len()
@@ -2046,7 +2039,7 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
         request_cmake_file_api(&coverage_probe);
         let cmake_source = cmake_source_with_local_dependencies(&tree, &coverage_probe);
         let sandbox = resolve_sandbox_program();
-        let configured = configure_cmake(configuration.clone(), &coverage_probe, |configuration| {
+        let configured = configure_cmake(&configuration, &coverage_probe, |configuration| {
             let configure = cmake_probe_args(
                 &cmake_source,
                 &coverage_probe,
@@ -2077,14 +2070,8 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
 
     let coverage_archive = coverage_probe.join(artifact_relative);
     if !coverage_archive.is_file() {
-        let build = vec![
-            "cmake".to_owned(),
-            "--build".to_owned(),
-            coverage_probe.display().to_string(),
-            "--parallel".to_owned(),
-            "--target".to_owned(),
-            target.clone(),
-        ];
+        let targets = std::slice::from_ref(&target);
+        let build = cmake_build_args(&configuration, &coverage_probe, targets);
         bhfeprintln!(
             "bhf auto: coverage replay: building CMake target `{target}` with source coverage"
         );
@@ -3301,6 +3288,40 @@ fn local_abseil_source(tree: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The start of a `cmake` command line that runs with the environment of the
+/// `configuration`. CMake sets it, inside the sandbox: it is the tree's word,
+/// and not for the program that makes the sandbox.
+fn cmake_command(configuration: &Configuration) -> Vec<String> {
+    let mut command = vec!["cmake".to_owned()];
+    if !configuration.environment.is_empty() {
+        let variables = configuration.environment.iter();
+        command.extend(["-E".to_owned(), "env".to_owned()]);
+        command.extend(variables.map(|(name, value)| format!("{name}={value}")));
+        command.push("cmake".to_owned());
+    }
+    command
+}
+
+/// The command line that builds `targets`, or everything when there are none,
+/// of the project configured in `probe_dir`.
+fn cmake_build_args(
+    configuration: &Configuration,
+    probe_dir: &Path,
+    targets: &[String],
+) -> Vec<String> {
+    let mut args = cmake_command(configuration);
+    args.extend([
+        "--build".to_owned(),
+        probe_dir.display().to_string(),
+        "--parallel".to_owned(),
+    ]);
+    if !targets.is_empty() {
+        args.push("--target".to_owned());
+        args.extend_from_slice(targets);
+    }
+    args
+}
+
 /// CMake configure args for the compile-database probe. On Windows the default
 /// generator is the Visual Studio generator, which ignores
 /// `CMAKE_EXPORT_COMPILE_COMMANDS` (it never writes compile_commands.json); Ninja
@@ -3323,13 +3344,7 @@ fn cmake_probe_args(
         let flags: Vec<String> = developers.chain(own.iter().cloned()).collect();
         flags.join(" ")
     };
-    let mut args = vec!["cmake".to_owned()];
-    if !configuration.environment.is_empty() {
-        let variables = configuration.environment.iter();
-        args.extend(["-E".to_owned(), "env".to_owned()]);
-        args.extend(variables.map(|(name, value)| format!("{name}={value}")));
-        args.push("cmake".to_owned());
-    }
+    let mut args = cmake_command(configuration);
     args.extend([
         "-S".to_owned(),
         tree.display().to_string(),
@@ -4600,6 +4615,19 @@ mod tests {
                 None => arg.clone(),
             });
         assert_eq!(args[11..], flags.skip(5).collect::<Vec<_>>());
+
+        let build = |configuration, targets: &[&str]| {
+            let targets: Vec<String> = targets.iter().map(|name| (*name).to_owned()).collect();
+            cmake_build_args(configuration, probe, &targets).join(" ")
+        };
+        assert_eq!(
+            build(&configuration, &["a", "b"]),
+            "cmake -E env SDK=/opt/my sdk cmake --build /probe --parallel --target a b"
+        );
+        assert_eq!(
+            build(&Configuration::default(), &[]),
+            "cmake --build /probe --parallel"
+        );
     }
 
     /// Variables that make the configure fail here are given up, with what the
@@ -4614,7 +4642,7 @@ mod tests {
         };
         let run = |configuration: &Configuration, works: bool| {
             let mut seen = Vec::new();
-            configure_cmake(configuration.clone(), &probe, |configuration| {
+            configure_cmake(configuration, &probe, |configuration| {
                 seen.push((configuration.count(), probe.join("CMakeCache.txt").exists()));
                 fs::create_dir_all(probe.join("CMakeFiles/x")).unwrap();
                 fs::write(probe.join("CMakeCache.txt"), "").unwrap();

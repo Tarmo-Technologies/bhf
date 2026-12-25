@@ -7,7 +7,8 @@
 //! bhf's own configure of the project (`--probe-build`) takes the variables
 //! they give, and so does its static reading of a `CMakeLists.txt`. What only
 //! the developers' own build can use is left out: their compiler and other
-//! tools, and a toolchain file that is not here or is for another system.
+//! tools, the directories they build into, and a toolchain file that is not
+//! here or is for another system.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,9 @@ const ARGUMENTS: &str = "cmake.configureArgs";
 const ENVIRONMENTS: [&str; 2] = ["cmake.environment", "cmake.configureEnvironment"];
 /// The cache variable that makes a build one for another system.
 const SYSTEM_NAME: &str = "CMAKE_SYSTEM_NAME";
+const BUILD_TYPE: &str = "CMAKE_BUILD_TYPE";
+/// How the variables start that hold the compiler flags of one build type.
+const TYPED_FLAGS: [&str; 2] = ["CMAKE_C_FLAGS_", "CMAKE_CXX_FLAGS_"];
 const TOOLCHAIN_FILE: &str = "CMAKE_TOOLCHAIN_FILE";
 
 /// How a CMake project is configured.
@@ -348,7 +352,9 @@ fn definitions(arguments: &[String]) -> Vec<(String, Option<String>, String)> {
 }
 
 impl Configuration {
-    /// The arguments that give a `cmake` command line the cache variables.
+    /// The arguments that give a `cmake` command line the cache variables. The
+    /// project sees its build type, and no flags come with it: those of a
+    /// release turn the assertions off, and bhf chooses the optimization.
     pub(crate) fn definitions(&self) -> Vec<String> {
         let variables = self.variables.iter();
         let definition = |(name, variable): (&String, &CacheVariable)| {
@@ -356,7 +362,12 @@ impl Configuration {
             let kind: String = kind.collect();
             format!("-D{name}{kind}={}", variable.value)
         };
-        variables.map(definition).collect()
+        let build_type = self.variables.get(BUILD_TYPE).into_iter();
+        let without_flags = build_type.flat_map(|build_type| {
+            let build_type = build_type.value.to_ascii_uppercase();
+            TYPED_FLAGS.map(|flags| format!("-D{flags}{build_type}="))
+        });
+        variables.map(definition).chain(without_flags).collect()
     }
 
     /// How many variables it sets.
@@ -439,10 +450,10 @@ impl Configuration {
 }
 
 /// Whether bhf's own build does without the cache variable called `name`: it
-/// uses its own tools, and makes instrumented static libraries of objects that
-/// each come from one source.
+/// uses its own tools and optimization, and makes instrumented static libraries
+/// of objects that each come from one source, in a directory of its own.
 fn is_left_out(name: &str) -> bool {
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 14] = [
         "BUILD_SHARED_LIBS",
         "BUILD_TESTING",
         "CMAKE_AR",
@@ -456,7 +467,11 @@ fn is_left_out(name: &str) -> bool {
         SYSTEM_NAME,
         "CMAKE_SYSTEM_PROCESSOR",
         "CMAKE_UNITY_BUILD",
+        "FETCHCONTENT_BASE_DIR",
     ];
+    // `CMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG`, `EXECUTABLE_OUTPUT_PATH`, and
+    // what projects call theirs.
+    const OUTPUTS: [&str; 2] = ["OUTPUT_DIR", "OUTPUT_PATH"];
     const ENDINGS: [&str; 7] = [
         "_CLANG_TIDY",
         "_COMPILER",
@@ -466,8 +481,11 @@ fn is_left_out(name: &str) -> bool {
         "_LAUNCHER",
         "_LINKER_FLAGS",
     ];
-    let ends = ENDINGS.iter().any(|ending| name.ends_with(ending));
-    NAMES.contains(&name) || name.starts_with("CMAKE_") && ends
+    let is_tool = ENDINGS.iter().any(|ending| name.ends_with(ending));
+    NAMES.contains(&name)
+        || OUTPUTS.iter().any(|output| name.contains(output))
+        || TYPED_FLAGS.iter().any(|flags| name.starts_with(flags))
+        || name.starts_with("CMAKE_") && is_tool
 }
 
 #[cfg(test)]
@@ -729,6 +747,39 @@ mod tests {
         assert_eq!(
             lines(root, &read),
             ["ROOT/a | X:-=p", "ROOT/b/lib | X:-=p", "ROOT/c | X:-=p"]
+        );
+    }
+
+    /// A library the developers built is not replaced with one of bhf's, and an
+    /// assertion that fails is a finding.
+    #[test]
+    fn a_preset_moves_no_output_and_turns_no_assertion_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "CMakeLists.txt", PROJECT);
+        let all = json!([{"name": "p", "cacheVariables": {
+            "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/lib",
+            "CMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE": "${sourceDir}/lib",
+            "CMAKE_PDB_OUTPUT_DIRECTORY": "${sourceDir}/lib",
+            "LIBRARY_OUTPUT_PATH": "lib", "EXECUTABLE_OUTPUT_PATH": "bin",
+            "COVERAGE_OUTPUT_DIR": "cov", "FETCHCONTENT_BASE_DIR": "${sourceDir}/deps",
+            "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-Wall",
+            "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -DNDEBUG -flto",
+            "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG"
+        }}]);
+        write(root, "CMakePresets.json", &presets(all));
+        let read = read_on(Platform::Linux, root);
+        assert_eq!(
+            lines(root, &read),
+            ["ROOT | CMAKE_BUILD_TYPE:-=RelWithDebInfo [-Wall]"]
+        );
+        assert_eq!(
+            read.configurations[0].definitions(),
+            [
+                "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+                "-DCMAKE_C_FLAGS_RELWITHDEBINFO=",
+                "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="
+            ]
         );
     }
 

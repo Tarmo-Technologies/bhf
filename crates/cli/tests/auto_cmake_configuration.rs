@@ -92,8 +92,13 @@ impl Run {
 
     /// The compile database of the build bhf ran in the directory `name`.
     fn database(&self, name: &str) -> String {
+        self.built(name, "compile_commands.json")
+    }
+
+    /// A file of the build bhf ran in the directory `name`.
+    fn built(&self, name: &str, file: &str) -> String {
         let probe: PathBuf = support::probe_dir_in(&self.temp.path().join("work"));
-        let file = probe.with_file_name(name).join("compile_commands.json");
+        let file = probe.with_file_name(name).join(file);
         std::fs::read_to_string(&file)
             .unwrap_or_else(|error| panic!("{}: {error}\n{}", file.display(), self.log))
     }
@@ -166,6 +171,40 @@ fn a_cmake_build_is_run_with_the_variables_of_the_editor() {
             "{build}: {database}\n{}",
             run.log
         );
+    }
+}
+
+/// A step of the build reads the environment of the preset, which is one for a
+/// release. An assertion that fails is a finding all the same, so the build
+/// type must not take it out of what is fuzzed.
+#[test]
+fn a_cmake_build_has_the_environment_of_its_preset_and_its_assertions() {
+    if !have(&["clang", "make", "cmake"]) {
+        return;
+    }
+    let fill = |tree: &Path| {
+        write_project(tree, "8");
+        let project = std::fs::read_to_string(tree.join("CMakeLists.txt")).unwrap();
+        let step = "add_custom_command(OUTPUT unit.h\n\
+                    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_SOURCE_DIR}/unit.cmake)\n\
+                    target_sources(codec PRIVATE ${CMAKE_BINARY_DIR}/unit.h)\n";
+        write(&tree.join("CMakeLists.txt"), &(project + step));
+        let script =
+            "if(NOT DEFINED ENV{UNIT_SIZE})\n  message(FATAL_ERROR \"no size\")\nendif()\n\
+                      file(WRITE unit.h \"unit of $ENV{UNIT_SIZE}\")\n";
+        write(&tree.join("unit.cmake"), script);
+        let presets = r#"{"version": 3, "configurePresets": [{"name": "release",
+            "environment": {"UNIT_SIZE": "32"},
+            "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}}]}"#;
+        write(&tree.join("CMakePresets.json"), presets);
+    };
+    let run = Run::new(fill, &["--probe-build"]);
+    assert_eq!(run.fuzzed, 1, "{}", run.log);
+    assert!(!run.makefile.contains("NDEBUG"), "{}", run.makefile);
+    for build in [".bhf-build", ".bhf-build-cov"] {
+        assert_eq!(run.built(build, "unit.h"), "unit of 32");
+        let database = run.database(build);
+        assert!(!database.contains("NDEBUG"), "{build}: {database}");
     }
 }
 
