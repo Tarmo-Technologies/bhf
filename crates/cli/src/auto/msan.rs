@@ -35,13 +35,15 @@ pub(crate) const MSAN_START_ATTEMPTS: usize = 8;
 
 /// Whether `stderr` is an MSan runtime that stopped before the program ran:
 /// its address-space layout clashed with the shadow (a kernel with 32 bits of
-/// mmap randomization), and the re-exec with randomization off was refused
-/// (a container's seccomp profile refuses `personality(2)`). The layout is
-/// random, so another run usually starts.
+/// mmap randomization), and it did not run itself again with randomization
+/// off. A container's seccomp profile refuses `personality(2)` to turn it
+/// off; firejail's also refuses to say whether it is on, and MSan then takes
+/// it for off. The layout is random, so another run usually starts.
 pub(crate) fn msan_could_not_start(stderr: &[u8]) -> bool {
     let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("MemorySanitizer: CHECK failed: msan_linux.cpp")
-        && stderr.contains("ADDR_NO_RANDOMIZE")
+    let could_not_turn_off = stderr.contains("MemorySanitizer: CHECK failed: msan_linux.cpp")
+        && stderr.contains("ADDR_NO_RANDOMIZE");
+    could_not_turn_off || stderr.contains("MemorySanitizer can not mmap the shadow memory")
 }
 
 /// Whether C++ harnesses have an MSan build here: `BHF_MSAN_LIBCXX` names
@@ -369,6 +371,18 @@ mod tests {
             b"==7==WARNING: MemorySanitizer: use-of-uninitialized-value\n    #0 0x5 in main m.c:1\n"
         ));
         assert!(!msan_could_not_start(b""));
+    }
+
+    /// What it prints where a seccomp profile, such as firejail's own, does
+    /// not even let it ask whether randomization is on.
+    #[test]
+    fn an_msan_runtime_that_may_not_ask_about_aslr_could_not_start() {
+        assert!(msan_could_not_start(
+            b"FATAL: MemorySanitizer can not mmap the shadow memory.\n\
+              FATAL: Make sure to compile with -fPIE and to link with -pie.\n\
+              FATAL: Disabling ASLR is known to cause this error.\n\
+              ==6==Process memory map follows:\n\t0x56e725095000-0x56e7250c7000\t/w/main_msan\n"
+        ));
     }
 
     #[test]
