@@ -322,8 +322,7 @@ impl<'a> HeaderSearch<'a> {
 /// Where a compiler of the host looks without being told.
 pub(super) fn system_dirs(host: &Host) -> Vec<PathBuf> {
     if host.platform == Platform::Windows {
-        let dirs = (host.env)("INCLUDE").unwrap_or_default();
-        dirs.split(';').map(PathBuf::from).collect()
+        host.windows_dirs("INCLUDE")
     } else {
         vec!["/usr/include".into(), "/usr/local/include".into()]
     }
@@ -568,6 +567,66 @@ mod tests {
         );
         let needed = search.needed_by(&root.join("b.c"), &[]);
         assert_eq!(shown(&tree, &needed.quoted), ["libc"]);
+    }
+
+    /// `INCLUDE` may be unset, or have a separator too many. A name that is
+    /// empty would stand for the directory bhf runs in, here that of the crate.
+    #[test]
+    fn an_empty_name_is_no_system_directory() {
+        assert!(Path::new("Cargo.toml").is_file());
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        write(&root, "a.c", "#include <Cargo.toml>\n");
+        write(&root, "inc/Cargo.toml", "");
+        for include in [None, Some(""), Some(";"), Some("/none; ;\"\";")] {
+            let env = |_: &str| include.map(str::to_owned);
+            let host = Host {
+                platform: Platform::Windows,
+                env: &env,
+            };
+            let tree = Tree::new(&root, Path::new("/nowhere"));
+            let recursive = [root.clone()];
+            let mut search = HeaderSearch::new(&host, &tree, &[], &recursive);
+            let needed = search.needed_by(&root.join("a.c"), &[]);
+            assert_eq!(shown(&tree, &needed.angled), ["inc"], "{include:?}");
+        }
+    }
+
+    /// A toolchain that a tree brings along has headers for its own compiler.
+    #[test]
+    fn the_headers_of_a_compiler_in_the_tree_are_left_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        write(
+            &root,
+            "a.c",
+            "#include <stddef.h>\n#include \"arm_acle.h\"\n#include <chip.h>\n",
+        );
+        for dir in [
+            "tools/lib/gcc/arm-none-eabi/13.2.1/include",
+            "tools/lib/clang/18/include",
+            "tools/arm-none-eabi/include/c++/13.2.1",
+            "tools/VC/Tools/MSVC/14.38.33130/include",
+            "tools/Windows Kits/10/Include/ucrt",
+        ] {
+            for header in ["stddef.h", "arm_acle.h"] {
+                write(&root, &format!("{dir}/{header}"), "");
+            }
+        }
+        write(&root, "tools/arm-none-eabi/include/chip.h", "");
+        let host = Host {
+            platform: Platform::Windows,
+            env: &|_| None,
+        };
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        let recursive = [root.clone()];
+        let mut search = HeaderSearch::new(&host, &tree, &[], &recursive);
+        let needed = search.needed_by(&root.join("a.c"), &[]);
+        assert_eq!(shown(&tree, &needed.quoted), [""; 0]);
+        assert_eq!(
+            shown(&tree, &needed.angled),
+            ["tools/arm-none-eabi/include"]
+        );
     }
 
     /// An include that leaves the tree is not followed: the file is not the

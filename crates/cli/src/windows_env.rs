@@ -183,9 +183,9 @@ pub(crate) fn environment_changes(
         .collect()
 }
 
-/// A Windows `PATH` value's directories (`;`-separated, quotes dropped), on
-/// every host.
-fn windows_path_list(value: &str) -> Vec<PathBuf> {
+/// The directories of a Windows list such as `PATH` or `INCLUDE`
+/// (`;`-separated, quotes dropped), on every host.
+pub(crate) fn windows_path_list(value: &str) -> Vec<PathBuf> {
     value
         .split(';')
         .map(|dir| dir.trim().trim_matches('"'))

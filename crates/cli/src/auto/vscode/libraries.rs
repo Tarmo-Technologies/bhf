@@ -25,10 +25,9 @@ pub(super) struct Libraries {
 
 impl Libraries {
     pub(super) fn new(host: &Host) -> Self {
-        let list = || (host.env)("LIB").unwrap_or_default();
         let is_windows = host.platform == Platform::Windows;
         Self {
-            windows_dirs: is_windows.then(|| list().split(';').map(PathBuf::from).collect()),
+            windows_dirs: is_windows.then(|| host.windows_dirs("LIB")),
             linked: HashMap::new(),
             skipped: BTreeMap::new(),
         }
@@ -101,6 +100,22 @@ mod tests {
         let mut notes = Vec::new();
         libraries.report(&mut notes);
         (first, notes)
+    }
+
+    /// An empty name in `LIB` would stand for the directory bhf runs in.
+    #[test]
+    fn an_empty_name_is_no_library_directory() {
+        for (lib, expected) in [
+            (None, vec![]),
+            (Some("C:/a; ;\"C:/b c\";"), vec!["C:/a", "C:/b c"]),
+        ] {
+            let host = Host {
+                platform: Platform::Windows,
+                env: &|_| lib.map(str::to_owned),
+            };
+            let expected = expected.into_iter().map(PathBuf::from).collect();
+            assert_eq!(Libraries::new(&host).windows_dirs, Some(expected));
+        }
     }
 
     #[test]

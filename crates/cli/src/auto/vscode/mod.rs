@@ -32,7 +32,7 @@ mod workspace;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use serde_json::Value;
@@ -42,6 +42,7 @@ use self::tree::Tree;
 use self::workspace::Workspace;
 use crate::auto::build_probe::write_imported_entries;
 use crate::terminal_text::terminal_safe;
+use crate::windows_env::windows_path_list;
 
 /// How many notes, and how many places entries come from, a report shows.
 const SHOWN_LINES: usize = 8;
@@ -131,6 +132,11 @@ impl Host<'_> {
 
     fn home(&self) -> Option<String> {
         (self.env)("HOME").or_else(|| (self.env)("USERPROFILE"))
+    }
+
+    /// The directories that `variable`, `INCLUDE` or `LIB`, names on Windows.
+    fn windows_dirs(&self, variable: &str) -> Vec<PathBuf> {
+        windows_path_list(&(self.env)(variable).unwrap_or_default())
     }
 }
 
