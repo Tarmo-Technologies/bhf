@@ -40,6 +40,7 @@ pub mod hooks;
 #[cfg(target_os = "linux")]
 pub mod jsonl;
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 mod msan;
 #[cfg(target_os = "linux")]
 pub mod own_lock;
@@ -54,6 +55,8 @@ pub mod sdk;
 pub mod search;
 #[cfg(target_os = "linux")]
 pub mod seen;
+#[cfg(target_os = "linux")]
+mod shape;
 #[cfg(target_os = "linux")]
 pub mod symbolizer;
 #[cfg(target_os = "linux")]

@@ -13,6 +13,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
@@ -38,7 +39,9 @@ unsafe fn emit_lib_load(api: &[u8], filename: *const libc::c_char) {
     let mut b = Builder::new(b"lib_load");
     b.field_api(api);
     b.field_str(b"l", name);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(name));
+    b.field_taint(SinkClass::LibraryLoad, || {
+        crate::fakes::fuzz_input::input_derived_run(name)
+    });
     b.emit();
 }
 

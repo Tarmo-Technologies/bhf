@@ -13,6 +13,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
@@ -64,7 +65,9 @@ unsafe fn bytes_from_ptr(p: *const libc::c_char) -> &'static [u8] {
 /// filesystem-path hooks' taint flag so the CLI can confirm a fuzz-controlled
 /// command reaching `system`/`popen` (BHF-431) with a source→sink path.
 fn append_command_taint(b: &mut Builder, command: &[u8]) {
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(command));
+    b.field_taint(SinkClass::ProcessExec, || {
+        crate::fakes::fuzz_input::input_derived_run(command)
+    });
 }
 
 fn log_command(event: &[u8], command: &[u8]) {

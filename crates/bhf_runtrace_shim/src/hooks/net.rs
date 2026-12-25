@@ -19,6 +19,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::policy::should_audit_endpoint;
 use crate::reentrancy::HookGuard;
@@ -49,7 +50,9 @@ fn emit_egress(api: &[u8], dest: &[u8]) {
     let mut b = Builder::new(b"net_egress");
     b.field_api(api);
     b.field_str(b"d", dest);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(dest));
+    b.field_taint(SinkClass::NetworkEgress, || {
+        crate::fakes::fuzz_input::input_derived_run(dest)
+    });
     b.emit();
 }
 

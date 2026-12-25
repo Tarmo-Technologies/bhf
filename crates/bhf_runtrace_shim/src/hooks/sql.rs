@@ -20,6 +20,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
@@ -79,7 +80,9 @@ unsafe fn emit_sql_bytes(api: &[u8], sql: *const libc::c_char, count: Option<usi
         let mut b = Builder::new(b"sql");
         b.field_api(api);
         b.field_str(b"q", text);
-        b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(text));
+        b.field_taint(SinkClass::SqlQuery, || {
+            crate::fakes::fuzz_input::input_derived_run(text)
+        });
         b.emit();
     }
     restore_errno(saved_errno);

@@ -14,7 +14,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::event_key::EventKey;
+use crate::event_key::{EventKey, SinkClass};
 use crate::execution_log::{self, Wanted};
 use crate::seen;
 
@@ -391,16 +391,17 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Add where in the input the event's subject, written before, came from:
-    /// `"u":1` and the offset `"o"`. `find` looks for it and returns offset and
-    /// length; an event of a subject that is not in the input has neither.
-    pub fn field_taint(&mut self, find: impl FnOnce() -> Option<(usize, usize)>) {
+    /// Add where in the input the event's subject, written before, came from
+    /// that reached a `sink`: `"u":1` and the offset `"o"`. `find` looks for it
+    /// and returns offset and length; an event of a subject that is not in the
+    /// input has neither.
+    pub fn field_taint(&mut self, sink: SinkClass, find: impl FnOnce() -> Option<(usize, usize)>) {
         if !self.on {
             return;
         }
         let span = find();
         let tainted = match &mut self.key {
-            Some(key) => key.settle_taint(span.is_some()),
+            Some(key) => key.settle_taint(sink, span.is_some()),
             None => span.is_some(),
         };
         if let (true, Some((offset, _len))) = (tainted, span) {
@@ -579,10 +580,13 @@ mod tests {
 
     #[test]
     fn builder_renders_where_a_tainted_value_came_from() {
-        let tainted = line(b"dlopen", |b| b.field_taint(|| Some((7, 4))));
-        assert_eq!(tainted, "{\"e\":\"dlopen\",\"u\":1,\"o\":7}\n");
-        let untainted = line(b"dlopen", |b| b.field_taint(|| None));
-        assert_eq!(untainted, "{\"e\":\"dlopen\"}\n");
+        let with = |span| {
+            line(b"lib_load", |b| {
+                b.field_taint(SinkClass::LibraryLoad, || span)
+            })
+        };
+        assert_eq!(with(Some((7, 4))), "{\"e\":\"lib_load\",\"u\":1,\"o\":7}\n");
+        assert_eq!(with(None), "{\"e\":\"lib_load\"}\n");
     }
 
     #[test]

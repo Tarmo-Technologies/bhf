@@ -71,6 +71,30 @@ static void taint(void) {
     touch("/bhf-probe/from-the-input");
 }
 
+/* A name from the input in a fixed directory: opened, then deleted. */
+static void delete(long n) {
+    char name[32], path[64];
+    for (long i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "name-%ld", i);
+        snprintf(path, sizeof path, "/bhf-probe/uploads/%s", name);
+        input(name);
+        touch(path);
+        unlink(path);
+    }
+}
+
+/* A name from every input is one more variable that is read. */
+static void variables(long n) {
+    char name[32];
+    for (long i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "OPTION_%ld", i);
+        input(name);
+        found += getenv(name) != NULL;
+    }
+    input("an input");
+    found += getenv("DB_PASSWORD") != NULL;
+}
+
 int main(int argc, char **argv) {
     const char *how = argv[1], *file = argv[2], *sink = argc > 4 ? argv[4] : NULL;
     long n = atol(argv[3]);
@@ -98,6 +122,8 @@ int main(int argc, char **argv) {
         }
     }
     if (!strcmp(how, "taint")) taint();
+    if (!strcmp(how, "delete")) delete(n);
+    if (!strcmp(how, "variables")) variables(n);
     return 0;
 }
 "#;
@@ -334,4 +360,34 @@ fn comparisons_stop_when_an_execution_fills_their_share_of_the_log() {
     };
     assert!(compared_with("large"), "before the large execution");
     assert!(!compared_with("taint"), "behind it");
+}
+
+/// A target opens a file and then deletes it, by a path that only ends with
+/// bytes of the input. The open asks whether the input holds the whole path,
+/// and the deletion whether it holds a part.
+#[test]
+fn a_path_is_tainted_where_it_is_deleted_though_not_where_it_is_opened() {
+    let Some(run) = LongRun::new() else { return };
+    run.fill();
+    run.run("delete", 10, None);
+    let events = run.events();
+    let tainted = |of_kind: &str| -> Vec<bool> {
+        let events = events.iter().filter(|event| kind(event) == of_kind);
+        events.map(|event| event["u"] == 1).collect()
+    };
+    assert_eq!(tainted("fs_destroy"), [true; 10]);
+}
+
+/// Of the many variables a target reads only some are in the log, and a name
+/// that tells of a secret is not one of the many.
+#[test]
+fn a_secret_read_late_is_logged() {
+    let Some(run) = LongRun::new() else { return };
+    run.fill();
+    run.run("variables", 300, None);
+    let events = run.events();
+    let read = |name: &str| events.iter().any(|event| event["n"] == name);
+    assert!(read("OPTION_0"), "the first one");
+    assert!(!read("OPTION_299"), "one of too many");
+    assert!(read("DB_PASSWORD"), "a secret");
 }

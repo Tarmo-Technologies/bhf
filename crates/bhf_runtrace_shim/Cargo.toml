@@ -44,5 +44,6 @@ runtrace_manifest = { path = "../runtrace_manifest" }
 cc.workspace = true
 
 [dev-dependencies]
+finding_rules = { path = "../finding_rules" }
 serde_json.workspace = true
 tempfile.workspace = true

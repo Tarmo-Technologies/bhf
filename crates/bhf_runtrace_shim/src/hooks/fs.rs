@@ -14,6 +14,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::fd_set::FdSet;
 use crate::jsonl::Builder;
 use crate::policy::should_audit_path;
@@ -199,7 +200,7 @@ unsafe fn path_bytes_from_ptr(p: *const libc::c_char) -> &'static [u8] {
 /// format-string hook's `u` flag so the CLI can confirm a
 /// path-controlled-open candidate (BHF-405) with a source→sink path.
 fn append_path_taint(b: &mut Builder, path: &[u8]) {
-    b.field_taint(|| {
+    b.field_taint(SinkClass::OpenPath, || {
         crate::fakes::input_file::refresh_from_disk();
         crate::fakes::fuzz_input::taint_span(path)
     });
@@ -277,7 +278,9 @@ fn emit_fs_destroy(api: &[u8], path: &[u8]) {
     let mut b = Builder::new(b"fs_destroy");
     b.field_api(api);
     b.field_str(b"p", path);
-    b.field_taint(|| crate::fakes::fuzz_input::input_derived_run(path));
+    b.field_taint(SinkClass::DestructivePath, || {
+        crate::fakes::fuzz_input::input_derived_run(path)
+    });
     b.emit();
 }
 
