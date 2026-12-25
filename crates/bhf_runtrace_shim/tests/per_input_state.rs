@@ -143,6 +143,28 @@ static void schedules(void) {
     }
 }
 
+static void *count(void *runs) {
+    __atomic_add_fetch((int *)runs, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* How often each thread runs of those that nobody waits for: one for each
+   input, and the last input has none. */
+static void leftovers(void) {
+    static int runs[8];
+    pthread_t thread;
+    for (int i = 0; i < 8; i++) {
+        input('A' + i);
+        pthread_create(&thread, NULL, count, &runs[i]);
+        pthread_detach(thread);
+    }
+    input('I');
+    bhf_sched_yield();
+    sleep(1);
+    for (int i = 0; i < 8; i++) printf("%d ", __atomic_load_n(&runs[i], __ATOMIC_SEQ_CST));
+    putchar('\n');
+}
+
 /* For the first and the last input, reads a setting before it opens a path. */
 static void settings(void) {
     const char *paths[] = {"/bhf-probe/one", "/bhf-probe/one", "/bhf-probe/two"};
@@ -309,6 +331,7 @@ int main(int argc, char **argv) {
         {"messages", messages}, {"queues", queues},     {"removal", removal}, {"ids", ids},
         {"contents", contents}, {"growth", growth},     {"crowd", crowd},
         {"clocks", clocks},     {"numbers", numbers},   {"schedules", schedules},
+        {"leftovers", leftovers},
         {"settings", settings}, {"files", files},       {"connections", connections},
     };
     if (argc != 3) return 2;
@@ -413,6 +436,13 @@ fn an_input_runs_its_threads_in_the_same_order_again() {
             assert_eq!(*order, printed[i % 2], "{way}, input {i}");
         }
     }
+}
+
+/// A thread that has not had its turn when the input after its own begins gets
+/// no other one, and does not wait for one either.
+#[test]
+fn a_thread_that_outlives_its_input_runs_once() {
+    assert_prints("leftovers", &["1 1 1 1 1 1 1 1 "]);
 }
 
 /// In a log that takes only executions with something new, one of those is
