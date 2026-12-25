@@ -123,6 +123,17 @@ impl<'a> Variables<'a> {
         }
     }
 
+    /// Add what the CMake Tools extension calls the project in `source_dir`.
+    pub(super) fn open_project(&mut self, source_dir: &Path) {
+        let folder = self.known["workspaceFolderBasename"].clone();
+        let source_dir = slash_text(source_dir);
+        let values = [
+            ("sourceDirectory", source_dir),
+            ("workspaceRootFolderName", folder),
+        ];
+        self.known.extend(values);
+    }
+
     /// Take `file` for the one that is open in the editor.
     pub(super) fn open_file(&mut self, file: &Path) {
         let name = |path: &Path| {

@@ -38,6 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::vscode::cmake::{configuration_of, named_project, Configuration};
+
 /// Directory under the scanned tree where the probe writes its compile database
 /// and (for the Make tier) the compiler wrapper + invocation log. Mirrored by
 /// `compile_database_candidates` in `generate_harness`, so the produced DB is
@@ -405,6 +407,9 @@ struct ProbeArtifactManifest {
     instrumentation: ProbeInstrumentation,
     build_attempted: bool,
     build_succeeded: bool,
+    /// How the developers of a CMake project configure it.
+    #[serde(default)]
+    configuration: Configuration,
 }
 
 fn write_probe_artifact_manifest(
@@ -420,11 +425,23 @@ fn write_artifact_manifest_at(
     instrumentation: &ProbeInstrumentation,
     build_succeeded: bool,
 ) {
+    let configuration = Configuration::default();
+    write_configured_manifest_at(probe_dir, instrumentation, configuration, build_succeeded);
+}
+
+/// [`write_artifact_manifest_at`] for a CMake project with a `configuration`.
+fn write_configured_manifest_at(
+    probe_dir: &Path,
+    instrumentation: &ProbeInstrumentation,
+    configuration: Configuration,
+    build_succeeded: bool,
+) {
     let manifest = ProbeArtifactManifest {
         schema_version: 1,
         instrumentation: instrumentation.clone(),
         build_attempted: true,
         build_succeeded,
+        configuration,
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
         let _ = crate::auto::report::atomic_write(&probe_dir.join(PROBE_ARTIFACTS_FILE), &bytes);
@@ -1247,12 +1264,12 @@ pub fn probe_build(
 ) -> Option<PathBuf> {
     let root_build_system = detect_build_system(tree);
     let nested_root = (root_build_system == BuildSystem::None)
-        .then(|| unique_nested_build_root(tree))
+        .then(|| named_project().or_else(|| unique_nested_build_root(tree)))
         .flatten();
     let build_root = nested_root.as_deref().unwrap_or(tree);
     if build_root != tree {
         bhfeprintln!(
-            "bhf auto: --probe-build: using the sole nested project root {}",
+            "bhf auto: --probe-build: using the nested project root {}",
             build_root.display()
         );
     }
@@ -1584,6 +1601,27 @@ fn first_gpr(tree: &Path) -> Option<PathBuf> {
     gprs.into_iter().next()
 }
 
+/// Configure a CMake project with `run`: with the `configuration` its
+/// developers use and, when that gives no compile database here, without.
+fn configure_cmake<T>(
+    configuration: Configuration,
+    probe_dir: &Path,
+    mut run: impl FnMut(&Configuration) -> T,
+) -> T {
+    let result = run(&configuration);
+    if configuration.count() == 0 || probe_dir.join("compile_commands.json").is_file() {
+        return result;
+    }
+    bhfeprintln!(
+        "bhf auto: --probe-build: the project does not configure here with the variables of {}; \
+         configuring it without them",
+        configuration.origin
+    );
+    let _ = std::fs::remove_file(probe_dir.join("CMakeCache.txt"));
+    let _ = std::fs::remove_dir_all(probe_dir.join("CMakeFiles"));
+    run(&Configuration::default())
+}
+
 fn probe_cmake(
     tree: &Path,
     probe_dir: &Path,
@@ -1613,30 +1651,36 @@ fn probe_cmake(
     configured
         .linker_flags
         .extend(probe_coverage_hooks_flag(probe_dir, instrumentation));
-    let args = cmake_probe_args(
-        &cmake_source,
-        probe_dir,
-        cfg!(windows),
-        find_on_path("ninja"),
-        &configured,
-    );
     // Capture (rather than inherit) cmake's output so a missing-dependency
     // configure abort can be reported ACTIONABLY (§26.2). The output is replayed
     // to the parent streams afterwards so build progress/errors stay visible.
-    let mut command = build_command(tree, &args, &[], sandbox_program);
-    let output = match crate::command_output::output_with_timeout(
-        &mut command,
-        std::time::Duration::from_secs(600),
-    ) {
-        Ok(output) => output,
-        Err(error) => {
-            bhfeprintln!("bhf auto: --probe-build: failed to run cmake: {error}");
-            return None;
+    let mut log = String::new();
+    let configuration = configuration_of(tree).unwrap_or_default();
+    let ran = configure_cmake(configuration, probe_dir, |configuration| {
+        let args = cmake_probe_args(
+            &cmake_source,
+            probe_dir,
+            cfg!(windows),
+            find_on_path("ninja"),
+            &configured,
+            configuration,
+        );
+        let mut command = build_command(tree, &args, &[], sandbox_program);
+        let limit = std::time::Duration::from_secs(600);
+        let output = crate::command_output::output_with_timeout(&mut command, limit)?;
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(&output.stdout);
+        let _ = std::io::stderr().write_all(&output.stderr);
+        for text in [&output.stdout, &output.stderr] {
+            log.push_str(&String::from_utf8_lossy(text));
+            log.push('\n');
         }
-    };
-    use std::io::Write;
-    let _ = std::io::stdout().write_all(&output.stdout);
-    let _ = std::io::stderr().write_all(&output.stderr);
+        std::io::Result::Ok(())
+    });
+    if let Err(error) = ran {
+        bhfeprintln!("bhf auto: --probe-build: failed to run cmake: {error}");
+        return None;
+    }
     if db.is_file() {
         // Configure alone recovers flags but produces no library to reuse. Build
         // the project now, under the same opt-in sandbox and with clang's exact
@@ -1669,12 +1713,7 @@ fn probe_cmake(
     // configure before any compile_commands.json is written, so EVERY target
     // would otherwise fail to build with a generic "no compile_commands.json".
     // Name the missing package instead (§26.2).
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    match cmake_missing_dependency(&combined) {
+    match cmake_missing_dependency(&log) {
         Some(pkg) => {
             record_probe_requirement(
                 tree,
@@ -1911,6 +1950,16 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
     }
     let coverage_probe = coverage_probe_dir(&tree);
     let instrumentation = ProbeInstrumentation::for_source_coverage();
+    let configuration = configuration_of(&tree).unwrap_or_default();
+    let record = |build_succeeded| {
+        let configuration = configuration.clone();
+        write_configured_manifest_at(
+            &coverage_probe,
+            &instrumentation,
+            configuration,
+            build_succeeded,
+        );
+    };
     let compatible_configuration = std::fs::read(coverage_probe.join(PROBE_ARTIFACTS_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ProbeArtifactManifest>(&bytes).ok())
@@ -1919,6 +1968,7 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
                 && manifest.build_attempted
                 && manifest.build_succeeded
                 && manifest.instrumentation == instrumentation
+                && manifest.configuration == configuration
         });
 
     // A target with a large static dependency closure can build every archive
@@ -1958,15 +2008,18 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
         std::fs::create_dir_all(&coverage_probe).ok()?;
         request_cmake_file_api(&coverage_probe);
         let cmake_source = cmake_source_with_local_dependencies(&tree, &coverage_probe);
-        let configure = cmake_probe_args(
-            &cmake_source,
-            &coverage_probe,
-            cfg!(windows),
-            find_on_path("ninja"),
-            &instrumentation,
-        );
         let sandbox = resolve_sandbox_program();
-        let configured = run_build(&tree, &configure, &[], sandbox.as_deref());
+        let configured = configure_cmake(configuration.clone(), &coverage_probe, |configuration| {
+            let configure = cmake_probe_args(
+                &cmake_source,
+                &coverage_probe,
+                cfg!(windows),
+                find_on_path("ninja"),
+                &instrumentation,
+                configuration,
+            );
+            run_build(&tree, &configure, &[], sandbox.as_deref())
+        });
         // Some dependency superprojects generate a complete, usable build graph
         // and compile database, then return failure solely because an install()
         // export cannot include vendored targets (RE2 + in-tree Abseil).  This is
@@ -1977,12 +2030,12 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
             && (coverage_probe.join("Makefile").is_file()
                 || coverage_probe.join("build.ninja").is_file());
         if !configured && !usable_partial_configuration {
-            write_artifact_manifest_at(&coverage_probe, &instrumentation, false);
+            record(false);
             return None;
         }
         // The configuration itself is now reusable. The target build below
         // overwrites this with `false` if it fails.
-        write_artifact_manifest_at(&coverage_probe, &instrumentation, true);
+        record(true);
     }
 
     let coverage_archive = coverage_probe.join(artifact_relative);
@@ -2000,7 +2053,7 @@ pub fn coverage_variant_for_probe_archive(archive: &Path) -> Option<PathBuf> {
         );
         let sandbox = resolve_sandbox_program();
         let succeeded = run_build(&tree, &build, &[], sandbox.as_deref());
-        write_artifact_manifest_at(&coverage_probe, &instrumentation, succeeded);
+        record(succeeded);
         if !succeeded || !coverage_archive.is_file() {
             return None;
         }
@@ -3225,22 +3278,44 @@ fn cmake_probe_args(
     windows: bool,
     ninja: bool,
     instrumentation: &ProbeInstrumentation,
+    configuration: &Configuration,
 ) -> Vec<String> {
-    let mut args = vec![
-        "cmake".to_owned(),
+    let flags = |developers: &[String], own: &[String]| {
+        let developers = developers.iter();
+        let developers = developers.map(|flag| harness_gen::build_safety::recipe_token(flag));
+        let flags: Vec<String> = developers.chain(own.iter().cloned()).collect();
+        flags.join(" ")
+    };
+    let mut args = vec!["cmake".to_owned()];
+    if !configuration.environment.is_empty() {
+        let variables = configuration.environment.iter();
+        args.extend(["-E".to_owned(), "env".to_owned()]);
+        args.extend(variables.map(|(name, value)| format!("{name}={value}")));
+        args.push("cmake".to_owned());
+    }
+    args.extend([
         "-S".to_owned(),
         tree.display().to_string(),
         "-B".to_owned(),
         probe_dir.display().to_string(),
+    ]);
+    args.extend(configuration.definitions());
+    args.extend([
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".to_owned(),
         "-DBUILD_SHARED_LIBS=OFF".to_owned(),
         "-DBUILD_TESTING=OFF".to_owned(),
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON".to_owned(),
         format!("-DCMAKE_C_COMPILER={}", instrumentation.cc),
         format!("-DCMAKE_CXX_COMPILER={}", instrumentation.cxx),
-        format!("-DCMAKE_C_FLAGS={}", instrumentation.c_flags.join(" ")),
-        format!("-DCMAKE_CXX_FLAGS={}", instrumentation.cxx_flags.join(" ")),
-    ];
+        format!(
+            "-DCMAKE_C_FLAGS={}",
+            flags(&configuration.c_flags, &instrumentation.c_flags)
+        ),
+        format!(
+            "-DCMAKE_CXX_FLAGS={}",
+            flags(&configuration.cxx_flags, &instrumentation.cxx_flags)
+        ),
+    ]);
     if !instrumentation.linker_flags.is_empty() {
         let flags = instrumentation.linker_flags.join(" ");
         args.extend([
@@ -4413,8 +4488,9 @@ mod tests {
         let probe = Path::new("/probe");
         let instrumentation =
             ProbeInstrumentation::for_selection(&multicore_fuzz::SanitizerSelection::Default);
+        let none = Configuration::default();
         // Unix keeps the default (Makefiles) generator — it already emits the DB.
-        let lin = cmake_probe_args(tree, probe, false, true, &instrumentation);
+        let lin = cmake_probe_args(tree, probe, false, true, &instrumentation, &none);
         assert!(lin
             .iter()
             .any(|a| a == "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"));
@@ -4430,13 +4506,81 @@ mod tests {
         );
         // Windows with ninja: force Ninja + clang so the DB is actually written
         // (the VS generator ignores the export flag) with gcc-style flags.
-        let win = cmake_probe_args(tree, probe, true, true, &instrumentation).join(" ");
+        let win = cmake_probe_args(tree, probe, true, true, &instrumentation, &none).join(" ");
         assert!(win.contains("-G Ninja"), "windows must pin Ninja: {win}");
         assert!(win.contains("CMAKE_C_COMPILER=clang"), "{win}");
         assert!(win.contains("CMAKE_CXX_COMPILER=clang++"), "{win}");
         // Windows without ninja: fall back to the default generator (best effort).
-        let win_no_ninja = cmake_probe_args(tree, probe, true, false, &instrumentation);
+        let win_no_ninja = cmake_probe_args(tree, probe, true, false, &instrumentation, &none);
         assert!(!win_no_ninja.iter().any(|a| a == "-G"));
+    }
+
+    /// bhf's own settings come last, where they win.
+    #[test]
+    fn cmake_is_given_the_variables_the_project_is_configured_with() {
+        use crate::auto::vscode::cmake::CacheVariable;
+        let instrumentation =
+            ProbeInstrumentation::for_selection(&multicore_fuzz::SanitizerSelection::Default);
+        let variable = |kind: Option<&str>, value: &str| CacheVariable {
+            kind: kind.map(str::to_owned),
+            value: value.to_owned(),
+        };
+        let configuration = Configuration {
+            variables: BTreeMap::from([
+                ("LIMIT".to_owned(), variable(Some("STRING"), "64")),
+                ("LIST".to_owned(), variable(None, "a b;c")),
+            ]),
+            c_flags: vec!["-DNAME=a b".to_owned(), "-Wall".to_owned()],
+            environment: BTreeMap::from([("SDK".to_owned(), "/opt/my sdk".to_owned())]),
+            ..Configuration::default()
+        };
+        let (tree, probe) = (Path::new("/src"), Path::new("/probe"));
+        let args = |configuration: &Configuration| {
+            cmake_probe_args(tree, probe, false, false, &instrumentation, configuration)
+        };
+        let own = args(&Configuration::default());
+        let args = args(&configuration);
+        assert_eq!(
+            args[..5],
+            ["cmake", "-E", "env", "SDK=/opt/my sdk", "cmake"]
+        );
+        assert_eq!(args[5..9], own[1..5]);
+        assert_eq!(args[9..11], ["-DLIMIT:STRING=64", "-DLIST=a b;c"]);
+        let quoted = harness_gen::build_safety::recipe_token("-DNAME=a b");
+        let flags = own
+            .iter()
+            .map(|arg| match arg.strip_prefix("-DCMAKE_C_FLAGS=") {
+                Some(flags) => format!("-DCMAKE_C_FLAGS={quoted} -Wall {flags}"),
+                None => arg.clone(),
+            });
+        assert_eq!(args[11..], flags.skip(5).collect::<Vec<_>>());
+    }
+
+    /// Variables that make the configure fail here are given up, with what the
+    /// failed run left in the cache.
+    #[test]
+    fn a_project_that_its_variables_do_not_configure_is_configured_without() {
+        let probe = tmpdir();
+        let db = probe.join("compile_commands.json");
+        let configuration = Configuration {
+            environment: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+            ..Configuration::default()
+        };
+        let run = |configuration: &Configuration, works: bool| {
+            let mut seen = Vec::new();
+            configure_cmake(configuration.clone(), &probe, |configuration| {
+                seen.push((configuration.count(), probe.join("CMakeCache.txt").exists()));
+                fs::create_dir_all(probe.join("CMakeFiles/x")).unwrap();
+                fs::write(probe.join("CMakeCache.txt"), "").unwrap();
+                if works {
+                    fs::write(&db, "[]").unwrap();
+                }
+            });
+            seen
+        };
+        assert_eq!(run(&configuration, false), [(1, false), (0, false)]);
+        assert_eq!(run(&Configuration::default(), false), [(0, true)]);
+        assert_eq!(run(&configuration, true), [(1, true)]);
     }
 
     #[test]

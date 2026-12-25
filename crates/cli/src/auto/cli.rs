@@ -10,6 +10,7 @@ use crate::auto::candidate::Lang;
 use crate::auto::decl_index::DeclarationIndex;
 use crate::auto::discovery::DirFilter;
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
+use crate::auto::vscode::cmake::CONFIGURATIONS_ENV;
 use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -1767,6 +1768,13 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
          LD_PRELOAD hooks. Build-time stubbing remains active."
     );
 
+    // How the developers of a CMake project configure it, for the probe of its
+    // build and for the reading of its `CMakeLists.txt`.
+    let cmake_configurations = work.join("auto/vscode/cmake.json");
+    if crate::auto::vscode::import_cmake(&path, &work, &cmake_configurations, None)? {
+        std::env::set_var(CONFIGURATIONS_ENV, &cmake_configurations);
+    }
+
     // `--run-untrusted` is the umbrella consent gate: it implies `--probe-build`
     // (CMake/Make) and additionally runs an Ada build probe (alr/gprbuild).
     // `--build-command` is its own trigger: an explicit command to intercept.
@@ -2621,7 +2629,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     }
     // The settings of an editor change for many reasons, so their effect on
     // the compile commands counts and not the files.
-    let imported = imported_databases_digest();
+    let imported = imported_settings_digest();
     if !imported.is_empty() {
         build_knobs.push_str(&format!("|imported={imported}"));
     }
@@ -3977,16 +3985,20 @@ fn discovery_cache_fingerprint(
     fingerprint
 }
 
-/// A digest of the compile databases this run's project imports wrote; empty
-/// without one.
-fn imported_databases_digest() -> String {
+/// A digest of what this run's project imports wrote: compile databases, and
+/// how CMake projects are configured. Empty without any.
+fn imported_settings_digest() -> String {
     use crate::generate_harness::{EDITOR_COMPILE_DB_ENV, PROJECT_COMPILE_DB_ENV};
-    [PROJECT_COMPILE_DB_ENV, EDITOR_COMPILE_DB_ENV]
-        .iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|db| crate::replay::sha256_file(Path::new(&db)))
-        .collect::<Vec<_>>()
-        .join("-")
+    [
+        PROJECT_COMPILE_DB_ENV,
+        EDITOR_COMPILE_DB_ENV,
+        CONFIGURATIONS_ENV,
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|file| crate::replay::sha256_file(Path::new(&file)))
+    .collect::<Vec<_>>()
+    .join("-")
 }
 
 fn discover_or_reuse(
@@ -4021,7 +4033,7 @@ fn discover_or_reuse(
         &tree_digest,
         preprocess,
         incrate_private,
-        &imported_databases_digest(),
+        &imported_settings_digest(),
     );
     crate::auto::discovery::bhfprof("auto:fingerprint", _tf);
     // Persist the source identity SEPARATELY from the ranked-list cache, and do it

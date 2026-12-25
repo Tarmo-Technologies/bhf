@@ -343,7 +343,7 @@ impl<'a> TaskFile<'a> {
         notes: &mut Vec<String>,
     ) -> Option<Self> {
         let file = folder.file("tasks.json");
-        let document = workspace::read(tree, &file, "cppbuild", notes)?;
+        let document = workspace::read(tree, &file, &["cppbuild"], notes)?;
         let mut variables = Variables::new(host, &folder.root, names, &folder.settings);
         variables.define_inputs(&document["inputs"]);
         // A file of an old version is a task itself.

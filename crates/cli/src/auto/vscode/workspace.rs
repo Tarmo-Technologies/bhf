@@ -6,11 +6,12 @@
 //! `*.code-workspace` file lists. The settings of the workspace file apply to
 //! all of its folders; a folder's own `.vscode/settings.json` overrides them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::presets::is_presets_file;
 use super::tree::Tree;
 use crate::auto::jsonc;
 use crate::auto::msbuild_import::{normalize_lexically, resolve_path};
@@ -29,6 +30,18 @@ pub(super) struct Workspace {
     pub sources: Vec<PathBuf>,
     /// How many more there are than one import lists.
     pub left_out: usize,
+    /// The directories with presets for a CMake project.
+    pub preset_dirs: BTreeSet<PathBuf>,
+}
+
+impl Workspace {
+    /// The name and the directory of each folder.
+    pub(super) fn names(&self) -> Vec<(String, PathBuf)> {
+        let folders = self.folders.iter();
+        folders
+            .map(|folder| (folder.name.clone(), folder.root.clone()))
+            .collect()
+    }
 }
 
 /// One folder of the workspace.
@@ -48,12 +61,15 @@ pub(super) fn open(tree: &Tree, notes: &mut Vec<String>) -> Workspace {
     let mut workspace_files = Vec::new();
     let mut sources = Vec::new();
     let mut left_out = 0;
+    let mut preset_dirs = BTreeSet::new();
     tree.walk(tree.root(), &mut |path, is_dir| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if is_dir && name == ".vscode" {
             opened.extend(path.parent().map(Path::to_path_buf));
         } else if !is_dir && name.ends_with(".code-workspace") {
             workspace_files.push(path.to_path_buf());
+        } else if !is_dir && is_presets_file(&name) {
+            preset_dirs.extend(path.parent().map(Path::to_path_buf));
         } else if !is_dir && (is_c_or_cpp_translation_unit(path) || is_c_family_header(path)) {
             if sources.len() < MAX_SOURCES {
                 sources.push(normalize_lexically(path));
@@ -86,6 +102,7 @@ pub(super) fn open(tree: &Tree, notes: &mut Vec<String>) -> Workspace {
         folders,
         sources,
         left_out,
+        preset_dirs,
     }
 }
 
@@ -97,7 +114,7 @@ fn add_workspace_file(
     folders: &mut BTreeMap<PathBuf, Folder>,
     notes: &mut Vec<String>,
 ) {
-    let Some(workspace) = read(tree, file, "folders", notes) else {
+    let Some(workspace) = read(tree, file, &["folders"], notes) else {
         return;
     };
     let base = file.parent().unwrap_or(tree.root());
@@ -150,8 +167,15 @@ impl Folder {
 
     fn with_own_settings(mut self, tree: &Tree, notes: &mut Vec<String>) -> Self {
         let file = self.file("settings.json");
-        if let Some(Value::Object(own)) = read(tree, &file, "C_Cpp.", notes) {
-            self.settings.extend(own);
+        if let Some(Value::Object(own)) = read(tree, &file, &["C_Cpp.", "cmake."], notes) {
+            for (key, value) in own {
+                match (self.settings.get_mut(&key), value) {
+                    (Some(Value::Object(all)), Value::Object(own)) => all.extend(own),
+                    (_, value) => {
+                        self.settings.insert(key, value);
+                    }
+                }
+            }
             self.settings_files.push(file);
         }
         self
@@ -159,12 +183,12 @@ impl Folder {
 }
 
 /// The document in `file`, if it is there. A file that cannot be read earns a
-/// note when it mentions `subject`: the settings of a tree in another language
-/// are not this import's business.
+/// note when it mentions one of `subjects`: the settings of a tree in another
+/// language are not this import's business.
 pub(super) fn read(
     tree: &Tree,
     file: &Path,
-    subject: &str,
+    subjects: &[&str],
     notes: &mut Vec<String>,
 ) -> Option<Value> {
     if !file.is_file() {
@@ -181,7 +205,8 @@ pub(super) fn read(
         Ok(value) => Some(value),
         Err(error) => {
             let text = std::fs::read(file).unwrap_or_default();
-            if String::from_utf8_lossy(&text).contains(subject) {
+            let text = String::from_utf8_lossy(&text);
+            if subjects.iter().any(|subject| text.contains(subject)) {
                 notes.push(format!("{}: not read: {error}", tree.display(file)));
             }
             None
@@ -274,6 +299,7 @@ mod tests {
         write(&root, "a/.vscode/settings.json", "{\"C_Cpp.x\": oops}");
         write(&root, "b/.vscode/settings.json", "{\"python.x\": oops}");
         write(&root, "c/.vscode/keep", "");
+        write(&root, "d/.vscode/settings.json", "{\"cmake.x\": oops}");
         write(temp.path(), "settings.json", "{\"C_Cpp.x\": 1}");
         #[cfg(unix)]
         std::os::unix::fs::symlink(
@@ -284,9 +310,35 @@ mod tests {
         let tree = Tree::new(&root, Path::new("/nowhere"));
         let mut notes = Vec::new();
         let folders = open(&tree, &mut notes).folders;
-        assert_eq!(folders.len(), 3);
+        assert_eq!(folders.len(), 4);
         assert!(folders.iter().all(|folder| folder.settings.is_empty()));
         assert!(notes[0].contains("line 1 column"), "{notes:?}");
-        assert_eq!(notes.len(), if cfg!(unix) { 2 } else { 1 }, "{notes:?}");
+        assert!(notes.last().unwrap().starts_with("d/"), "{notes:?}");
+        assert_eq!(notes.len(), if cfg!(unix) { 3 } else { 2 }, "{notes:?}");
+    }
+
+    /// The editor merges a setting that is an object, and replaces others.
+    #[test]
+    fn a_folder_adds_to_the_objects_of_the_workspace_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let settings =
+            |text: &str| format!(r#"{{"cmake.configureSettings": {text}, "list": [{text}]}}"#);
+        let file = format!(
+            r#"{{"folders": [{{"path": "app"}}], "settings": {}}}"#,
+            settings(r#"{"A": "all", "B": "all"}"#)
+        );
+        write(root, "all.code-workspace", &file);
+        write(
+            root,
+            "app/.vscode/settings.json",
+            &settings(r#"{"B": "own"}"#),
+        );
+        let tree = Tree::new(root, Path::new("/nowhere"));
+        let mut folders = open(&tree, &mut Vec::new()).folders;
+        let expected = serde_json::json!({
+            "cmake.configureSettings": {"A": "all", "B": "own"}, "list": [{"B": "own"}]
+        });
+        assert_eq!(Value::Object(folders.remove(0).settings), expected);
     }
 }

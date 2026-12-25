@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 mod compile_db;
 
+use crate::auto::vscode::cmake::{configuration_of, Configuration};
 use compile_db::CompileDatabase;
+use harness_gen::build_safety::{is_build_path_usable, is_compile_flag_usable};
 
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";
 const BUILD_CONTEXT_DROPPED_PREFIX: &str = "@bhf-build-context-dropped=";
@@ -14011,19 +14013,28 @@ fn find_upward_build_file(source_path: &Path, names: &[&str]) -> Option<PathBuf>
 }
 
 fn infer_cmake_build_context(source_path: &Path, cmake_path: &Path) -> CppBuildContext {
-    infer_cmake_build_context_with_policy(source_path, cmake_path, true)
+    let configured = cmake_configuration(cmake_path);
+    infer_cmake_build_context_with_policy(source_path, cmake_path, &configured, true)
 }
 
 /// C has no eager CMake source-set link path, so an unresolved target owner must
 /// not union every target's mutually exclusive compile definitions. Global flags
 /// remain valid; target-scoped flags are included when ownership is explicit.
 fn infer_cmake_c_build_context(source_path: &Path, cmake_path: &Path) -> CppBuildContext {
-    infer_cmake_build_context_with_policy(source_path, cmake_path, false)
+    let configured = cmake_configuration(cmake_path);
+    infer_cmake_build_context_with_policy(source_path, cmake_path, &configured, false)
+}
+
+/// How the developers of the project that `cmake_path` belongs to configure it.
+fn cmake_configuration(cmake_path: &Path) -> Configuration {
+    let configuration = cmake_path.parent().and_then(configuration_of);
+    configuration.unwrap_or_default()
 }
 
 fn infer_cmake_build_context_with_policy(
     source_path: &Path,
     cmake_path: &Path,
+    configured: &Configuration,
     union_unowned_targets: bool,
 ) -> CppBuildContext {
     let base_dir = cmake_path
@@ -14056,6 +14067,11 @@ fn infer_cmake_build_context_with_policy(
     let commands = cmake_commands(&text);
     let owning_targets = cmake_targets_for_source(&commands, source_path, &base_dir);
     let mut vars: HashMap<String, String> = HashMap::new();
+    for (name, variable) in &configured.variables {
+        let definition = [name.clone(), variable.value.clone()];
+        record_cmake_var(&definition, &mut vars);
+        infer_cmake_set(&definition, &mut context);
+    }
     let mut branches: Vec<CmakeBranch> = Vec::new();
     for command in commands {
         match command.name.as_str() {
@@ -14109,6 +14125,9 @@ fn infer_cmake_build_context_with_policy(
         if !branches.last().is_none_or(|b| b.active) {
             continue;
         }
+        if cmake_sets_default(&command) && configured.variables.contains_key(&command.args[0]) {
+            continue;
+        }
         match command.name.as_str() {
             "set" => {
                 record_cmake_var(&command.args, &mut vars);
@@ -14125,14 +14144,13 @@ fn infer_cmake_build_context_with_policy(
                 {
                     continue;
                 }
-                for value in cmake_values_without_scopes(
+                let dirs = cmake_values_without_scopes(
                     &command.args,
                     usize::from(command.name.starts_with("target_")),
-                ) {
-                    if cmake_token_is_dynamic(value) {
-                        continue;
-                    }
-                    push_include_flag(&mut context.compile_flags, &base_dir, value);
+                )
+                .flat_map(|value| expand_cmake_list(value, &vars));
+                for dir in dirs.filter(|dir| is_build_path_usable(dir)) {
+                    push_include_flag(&mut context.compile_flags, &base_dir, &dir);
                 }
             }
             "add_definitions" | "add_compile_definitions" | "target_compile_definitions" => {
@@ -14145,17 +14163,16 @@ fn infer_cmake_build_context_with_policy(
                 {
                     continue;
                 }
-                for value in cmake_values_without_scopes(
+                // An unexpanded `${VAR}` / `$<...>` / `$(...)` define
+                // (FlatBuffers' `-DFLATBUFFERS_MAX_PARSING_DEPTH=${...}`) is
+                // not a real value, and carrying it forward trips the
+                // build-safety metacharacter check and blocks every harness.
+                let values = cmake_values_without_scopes(
                     &command.args,
                     usize::from(command.name.starts_with("target_")),
-                ) {
-                    // An unexpanded `${VAR}` / `$<...>` / `$(...)` define
-                    // (FlatBuffers' `-DFLATBUFFERS_MAX_PARSING_DEPTH=${...}`) is
-                    // not a real value, and carrying it forward trips the
-                    // build-safety metacharacter check and blocks every harness.
-                    let Some(value) = expand_known_cmake_token(value, &vars) else {
-                        continue;
-                    };
+                )
+                .flat_map(|value| expand_cmake_list(value, &vars));
+                for value in values.filter(|value| is_compile_flag_usable(value)) {
                     // A `*_USE_STD_MODULE` define switches a header-only library to
                     // `import std;` (C++23 standard-library modules) instead of
                     // classic `#include`s. The harness compiles with a plain
@@ -14225,7 +14242,25 @@ fn infer_cmake_build_context_with_policy(
             _ => {}
         }
     }
+    let flags = match union_unowned_targets {
+        true => &configured.cxx_flags,
+        false => &configured.c_flags,
+    };
+    for flag in flags {
+        push_build_compile_flag(&mut context.compile_flags, &base_dir, flag);
+    }
     context
+}
+
+/// Whether `command` gives a cache variable the value it has in a project that
+/// is configured without one for it.
+fn cmake_sets_default(command: &BuildCommand) -> bool {
+    let has = |word: &str| command.args.iter().any(|arg| arg == word);
+    match command.name.as_str() {
+        "set" => has("CACHE") && !has("FORCE"),
+        "option" => !command.args.is_empty(),
+        _ => false,
+    }
 }
 
 /// CMake target(s) whose explicit source list contains `source_path`. When this
@@ -14362,18 +14397,46 @@ fn record_cmake_option(args: &[String], vars: &mut HashMap<String, String>) {
 /// unsupported and return `None`; this remains conservative while preserving
 /// host selectors such as LevelDB's `${LEVELDB_PLATFORM_NAME}=1`.
 fn expand_known_cmake_token(token: &str, vars: &HashMap<String, String>) -> Option<String> {
-    if token.contains("$<") || token.contains("$(") {
+    if cmake_token_is_computed(token) {
         return None;
     }
-    let mut expanded = token.to_owned();
-    while let Some(start) = expanded.find("${") {
-        let rest = &expanded[start + 2..];
-        let end = rest.find('}')?;
-        let name = &rest[..end];
-        let value = vars.get(name)?;
-        expanded.replace_range(start..start + 3 + end, value);
+    let mut expanded = String::new();
+    let mut rest = token;
+    while let Some((text, reference)) = rest.split_once("${") {
+        let (name, after) = reference.split_once('}')?;
+        expanded.push_str(text);
+        expanded.push_str(vars.get(name)?);
+        if expanded.len() > MAX_CMAKE_ARGUMENT {
+            return None;
+        }
+        rest = after;
     }
+    expanded.push_str(rest);
     Some(expanded)
+}
+
+/// The longest argument of a CMake command that is followed.
+const MAX_CMAKE_ARGUMENT: usize = 64 * 1024;
+
+/// The items of the list that `token` is once its references are replaced: a
+/// `;` ends one, and `\;` is a `;` in one. None when a value is not known.
+fn expand_cmake_list(token: &str, vars: &HashMap<String, String>) -> Vec<String> {
+    let value = expand_known_cmake_token(token, vars).unwrap_or_default();
+    let mut items = vec![String::new()];
+    for part in value.split_inclusive(';') {
+        let item = items.last_mut().expect("starts with one");
+        if let Some(part) = part.strip_suffix("\\;") {
+            item.push_str(part);
+            item.push(';');
+        } else if let Some(part) = part.strip_suffix(';') {
+            item.push_str(part);
+            items.push(String::new());
+        } else {
+            item.push_str(part);
+        }
+    }
+    items.retain(|item| !item.is_empty());
+    items
 }
 
 /// Tri-state evaluation of a CMake `if`/`elseif` condition for branch pruning.
@@ -14543,6 +14606,13 @@ fn cmake_commands(text: &str) -> Vec<BuildCommand> {
         i = k;
     }
     commands
+}
+
+/// Whether the CMake script `text` has a `set` of the variable `name`.
+pub(crate) fn cmake_sets_variable(text: &str, name: &str) -> bool {
+    cmake_commands(text)
+        .iter()
+        .any(|command| command.name == "set" && command.args.first().is_some_and(|arg| arg == name))
 }
 
 fn strip_cmake_line_comments(text: &str) -> String {
@@ -14855,7 +14925,13 @@ fn resolve_build_context_path(base_dir: &Path, value: &str) -> String {
 }
 
 fn cmake_token_is_dynamic(token: &str) -> bool {
-    token.contains("${") || token.contains("$<") || token.contains("$(")
+    token.contains("${") || cmake_token_is_computed(token)
+}
+
+/// Whether `token` has a part that only CMake or the build tool works out.
+fn cmake_token_is_computed(token: &str) -> bool {
+    let starts = ["$<", "$(", "$ENV{", "$CACHE{"];
+    starts.iter().any(|start| token.contains(start))
 }
 
 fn push_unique_string(values: &mut Vec<String>, value: String) {
@@ -14971,12 +15047,12 @@ mod tests {
         detect_top_level_namespaces_in_text, exact_public_c_sequence_cluster,
         extract_compile_database_flags, find_project_header_declaring_target,
         find_tree_c_callable_signature, generate_for_path, infer_cmake_build_context,
-        infer_cmake_c_build_context, is_c_lifecycle_end, is_c_lifecycle_handle_type,
-        is_c_lifecycle_init, is_c_scalar_type, is_harness_incompatible_flag,
-        is_msvc_crt_model_define, is_non_library_dir, link_flag_from_build_token, locate_c_runtime,
-        merge_dependency_packages_and_subprograms, merge_tree_c_lifecycle,
-        numeric_token_byte_encodings, pick_c_target, pick_cpp_target, preflight_header_includes,
-        push_build_compile_flag, recover_library_translation_units,
+        infer_cmake_build_context_with_policy, infer_cmake_c_build_context, is_c_lifecycle_end,
+        is_c_lifecycle_handle_type, is_c_lifecycle_init, is_c_scalar_type,
+        is_harness_incompatible_flag, is_msvc_crt_model_define, is_non_library_dir,
+        link_flag_from_build_token, locate_c_runtime, merge_dependency_packages_and_subprograms,
+        merge_tree_c_lifecycle, numeric_token_byte_encodings, pick_c_target, pick_cpp_target,
+        preflight_header_includes, push_build_compile_flag, recover_library_translation_units,
         resolve_cpp_member_access_from_headers, resolve_cpp_namespace_qualified_free_functions,
         run, select_subprogram, self_prefixed_include_roots, source_defines_main,
         source_header_visibility_flags, source_path_is_foreign_platform, CompileCommandEntry,
@@ -14985,6 +15061,7 @@ mod tests {
     };
     use super::{c_mmio_windows, with_mmio_windows, MMIO_WINDOWS_RECORD};
     use super::{compile_database_flags_in, BUILD_CONTEXT_LDFLAG_PREFIX};
+    use super::{expand_known_cmake_token, Configuration};
     use super::{
         finding_format_note, recorded_harness_format_version, stale_harness_format_note,
         write_generation_metadata,
@@ -14996,11 +15073,13 @@ mod tests {
     use super::{
         BUILD_CONTEXT_PROVENANCE_PREFIX, STATICALLY_RECOVERED_CMAKE, STATICALLY_RECOVERED_MAKEFILE,
     };
+    use crate::auto::vscode::cmake::CacheVariable;
     use ada_parser::ast::{Package, PackageId, StructuralAst as StructuralAstForMerge};
     use ada_parser::ast::{
         Span, Subprogram, SubprogramId, SubprogramKind, SubprogramOwner, Visibility,
     };
     use clap::Parser;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -24241,6 +24320,85 @@ int parse_record(const unsigned char *data, size_t size) {
             "known CMake variable was not expanded: {:?}",
             ctx.compile_flags
         );
+    }
+
+    /// What the developers configure a project with goes before the defaults
+    /// of its cache variables, and not before the variables it sets.
+    #[test]
+    fn a_cmake_project_is_read_with_the_variables_it_is_configured_with() {
+        let root = temp_dir("cmake-configured");
+        let source = root.join("parse.cpp");
+        fs::write(&source, "int parse() { return 0; }\n").unwrap();
+        let cmake = root.join("CMakeLists.txt");
+        fs::write(
+            &cmake,
+            "set(LIMIT 16 CACHE STRING \"\")\n\
+             set(FORCED 1 CACHE STRING \"\" FORCE)\n\
+             set(NORMAL 1)\n\
+             option(WIDE \"\" OFF)\n\
+             option(OTHER \"\" OFF)\n\
+             set(CMAKE_CXX_STANDARD 14 CACHE STRING \"\")\n\
+             add_compile_definitions(LIMIT=${LIMIT} FORCED=${FORCED} NORMAL=${NORMAL} ${EXTRA})\n\
+             add_compile_definitions(BAD=${BAD} \"TEXT=${TEXT}\" KEPT=${KEPT} HOME=$ENV{HOME})\n\
+             include_directories(${SDK}/include ${DIRS}/x ${UNKNOWN}/x $ENV{SDK}/x)\n\
+             if(WIDE)\nadd_compile_definitions(WIDE)\nendif()\n\
+             if(OTHER)\nadd_compile_definitions(OTHER)\nendif()\n\
+             add_library(parse parse.cpp)\n",
+        )
+        .unwrap();
+        let variables = [
+            ("LIMIT", "64"),
+            ("FORCED", "2"),
+            ("NORMAL", "2"),
+            ("WIDE", "TRUE"),
+            ("CMAKE_CXX_STANDARD", "20"),
+            ("EXTRA", "A;B=2"),
+            ("BAD", "1\n2"),
+            ("TEXT", "a;b"),
+            ("KEPT", "a\\;b"),
+            ("SDK", "sdk"),
+            ("DIRS", "inc;a`b;lib"),
+        ];
+        let variable = |value: &str| CacheVariable {
+            kind: None,
+            value: value.to_owned(),
+        };
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect();
+        let configured = Configuration {
+            variables: variables
+                .map(|(name, value)| (name.to_owned(), variable(value)))
+                .into(),
+            c_flags: words("-DFROM_C -Wall"),
+            cxx_flags: words("-DFROM_CXX -Wall -fno-exceptions"),
+            ..Configuration::default()
+        };
+        let read = |is_cpp| {
+            let context =
+                infer_cmake_build_context_with_policy(&source, &cmake, &configured, is_cpp);
+            let flags = context.compile_flags.join(" ");
+            flags.replace(&harness_gen::build_safety::make_path(&root), "ROOT")
+        };
+        let project = "-std=c++20 -DLIMIT=64 -DFORCED=1 -DNORMAL=1 -DA -DB=2 -DTEXT=a -Db \
+                       -DKEPT=a;b -I ROOT/sdk/include -I ROOT/inc -I ROOT/lib/x -DWIDE";
+        assert_eq!(read(true), format!("{project} -DFROM_CXX -fno-exceptions"));
+        assert_eq!(read(false), format!("{project} -DFROM_C"));
+    }
+
+    /// References to values that hold `$`, or that make each other longer, end.
+    #[test]
+    fn cmake_references_are_replaced_once() {
+        let long = "x".repeat(1000);
+        let vars = [("X", "$$"), ("Y", "{X}{Y}"), ("LONG", &long)];
+        let vars = vars.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let vars = HashMap::from(vars);
+        let expand = |token: &str| expand_known_cmake_token(token, &vars);
+        assert_eq!(expand("$${Y}|${X}").as_deref(), Some("${X}{Y}|$$"));
+        assert_eq!(expand("a${X}${NONE}"), None);
+        assert_eq!(expand("a${X"), None);
+        for computed in ["$<A:B>", "$(A)", "$ENV{X}", "$CACHE{X}"] {
+            assert_eq!(expand(computed), None, "{computed}");
+        }
+        assert_eq!(expand(&"${LONG}".repeat(1000)), None);
     }
 
     #[test]

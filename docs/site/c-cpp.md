@@ -133,7 +133,7 @@ An exact spelling wins over a suffix: a suffix is tried only when no definition 
 
 A compile database (a checked-in `compile_commands.json`, or the one `--probe-build` records by running the project's build) gives each file its exact flags. Without one, bhf reads the nearest `CMakeLists.txt`, else `Makefile`, without running it, and gives a C harness the `-D` and `-U` defines it finds:
 
-- **CMake:** `add_definitions`, `add_compile_definitions`, and the `target_compile_definitions` of the target that owns the file. Another target's defines are never combined with them.
+- **CMake:** `add_definitions`, `add_compile_definitions`, and the `target_compile_definitions` of the target that owns the file. Another target's defines are never combined with them. The cache variables the project is [configured with](#cmake-presets-and-settings) replace the defaults of `set(... CACHE ...)` and `option()`.
 - **Makefile:** `CPPFLAGS`, `CFLAGS`, `DEFS` and `DEFINES` assignments.
 
 A define whose value only the build could compute (`-DVERSION=$(VERSION)`, a generator expression) is left out. The harness Makefile records `BUILD_CONTEXT_PROVENANCE = cmake_statically_recovered` (or `makefile_statically_recovered`). Code behind `#ifdef ENABLE_TLV`, when the build turns `ENABLE_TLV` on, is then compiled and fuzzed. When a harness still needed made-up headers or macro values, the "Fabricated build context" section of `run.md` names `--probe-build`.
@@ -178,6 +178,15 @@ A tree with no compile database, no Visual Studio solution and no `CMakeLists.tx
 
 The compile commands are written to `<work>/auto/vscode/compile_commands.json`, never into the tree.
 
+### CMake presets and settings
+
+A CMake project often builds only with the cache variables its developers configure it with. bhf takes them from the project and runs nothing for it:
+
+- **Presets:** the first configure preset of `CMakeUserPresets.json` and `CMakePresets.json` that is for this system, with what it inherits and the files it includes. Hidden presets, those whose `condition` does not hold here and those for a generator of another system are no choice. A preset for another target (`CMAKE_SYSTEM_NAME`, set by itself or by its toolchain file), or whose toolchain file is not here, is taken only when there is no other.
+- **Settings of VS Code's CMake Tools extension**, in `.vscode/settings.json` or a `*.code-workspace` file: `cmake.configureSettings`, the `-D` options of `cmake.configureArgs`, `cmake.environment` and `cmake.configureEnvironment`. They count for the project `cmake.sourceDirectory` names, else for the one in the folder itself, and only where no preset does or `cmake.useCMakePresets` is `never`.
+
+The static reading of `CMakeLists.txt` uses the cache variables, and `--probe-build` configures the project with them and the environment. bhf's own choices stay: the compilers, the sanitizers, static libraries, and a build for this host, so variables that name other tools, linker flags or a toolchain for another system are left out. A preset can ask for what this host does not have. When the project does not configure with the variables, the probe says so and configures it without them. The run names what it read (`read 4 CMake variables from CMakePresets.json (preset linux)`).
+
 ### Fabricated build context
 
 When the build context still leaves a header, a macro value or a type undefined, the repair loop writes a placeholder (an empty header, `#define NAME 0`, `typedef void *T`) so the target compiles. Code compiled against a placeholder can take paths the real build never takes, so a finding from it may be false or may need an input the real build rejects. The same holds for a header found by its file name outside the scanned tree: a run on a subdirectory of a checkout reads headers from the whole checkout, so in a monorepo the header can be another project's, with that project's definitions. A header from the scanned tree wins over such a header, and a directory named with `--extra-include` is never counted.
@@ -206,7 +215,7 @@ Extra build input comes from the environment: `AUTO_EXTRA_SOURCES` (sources), `A
 
 ### Recovering a compile database
 
-When no database exists, `--probe-build` runs the project's own build offline and captures the real compile flags. It detects and drives CMake (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`), Meson (`meson setup`), MSBuild (the Visual Studio import above, evaluated by MSBuild when it is installed), Make and autotools (a compiler-interposing `CC`/`CXX` wrapper), standalone Ninja (`ninja -t compdb`), and, under compiler interception, Bazel (`bazel build //...`) and SCons (`scons`).
+When no database exists, `--probe-build` runs the project's own build offline and captures the real compile flags. It detects and drives CMake (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, with the project's [presets or settings](#cmake-presets-and-settings)), Meson (`meson setup`), MSBuild (the Visual Studio import above, evaluated by MSBuild when it is installed), Make and autotools (a compiler-interposing `CC`/`CXX` wrapper), standalone Ninja (`ninja -t compdb`), and, under compiler interception, Bazel (`bazel build //...`) and SCons (`scons`).
 
 For any other build (a custom `build.sh`, Waf, a vendor RTOS build), `--build-command "<cmd>"` runs that exact command under two interceptors that record every compile into one `compile_commands.json`:
 

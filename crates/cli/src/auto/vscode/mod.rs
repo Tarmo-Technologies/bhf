@@ -15,9 +15,11 @@
 //! they give the compiler passes the filter of any compile database.
 
 mod arguments;
+pub(crate) mod cmake;
 mod flags;
 mod headers;
 mod libraries;
+mod presets;
 mod properties;
 mod shell;
 mod tasks;
@@ -161,6 +163,38 @@ pub(crate) fn import_workspace(
     Ok(true)
 }
 
+/// Read how the CMake projects in `tree` are configured into `file`, for the
+/// probe of their builds and the reading of each `CMakeLists.txt`, and report
+/// what was read. `preset` names the configure preset to take. Returns whether
+/// there was anything.
+pub(crate) fn import_cmake(
+    tree: &Path,
+    work: &Path,
+    file: &Path,
+    preset: Option<&str>,
+) -> anyhow::Result<bool> {
+    let host = Host {
+        platform: Platform::host(),
+        env: &|name| std::env::var(name).ok(),
+    };
+    let tree = Tree::new(tree, work);
+    let workspace = workspace::open(&tree, &mut Vec::new());
+    let mut notes = Vec::new();
+    let configurations = cmake::read(&host, &tree, &workspace, preset, &mut notes)?;
+    print_some(&notes);
+    if configurations.is_empty() {
+        return Ok(false);
+    }
+    cmake::save(file, &configurations)?;
+    let read = configurations.iter().filter(|read| read.count() > 0);
+    let read = read.map(|read| {
+        let (count, plural) = (read.count(), if read.count() == 1 { "" } else { "s" });
+        format!("read {count} CMake variable{plural} from {}", read.origin)
+    });
+    print_some(&read.collect::<Vec<_>>());
+    Ok(true)
+}
+
 /// Print the first of `lines` on the settings, and how many more there are.
 fn print_some(lines: &[String]) {
     for line in lines.iter().take(SHOWN_LINES) {
@@ -177,11 +211,7 @@ fn print_some(lines: &[String]) {
 fn read(host: &Host, tree: &Tree, requested: Option<&str>) -> anyhow::Result<Import> {
     let mut import = Import::default();
     let workspace = workspace::open(tree, &mut import.notes);
-    let names: Vec<(String, PathBuf)> = workspace
-        .folders
-        .iter()
-        .map(|folder| (folder.name.clone(), folder.root.clone()))
-        .collect();
+    let names = workspace.names();
     let mut described = Vec::new();
     for folder in &workspace.folders {
         let properties = Properties::read(host, tree, folder, &names, requested, &mut import.notes);

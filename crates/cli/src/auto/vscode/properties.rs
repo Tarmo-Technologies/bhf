@@ -74,7 +74,7 @@ impl Properties {
         notes: &mut Vec<String>,
     ) -> Option<Self> {
         let file = folder.file("c_cpp_properties.json");
-        let document = workspace::read(tree, &file, "", notes).unwrap_or_default();
+        let document = workspace::read(tree, &file, &[""], notes).unwrap_or_default();
         let configurations = document["configurations"].as_array();
         let configurations = configurations.map(Vec::as_slice).unwrap_or_default();
         let chosen = choose(configurations, requested, host.platform);
