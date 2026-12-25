@@ -93,6 +93,8 @@ impl Probe {
             .args(["-O1", "-fno-builtin", "-pthread", "-o"])
             .arg(&program)
             .arg(&file)
+            // Where glibc older than 2.34 has the message queues.
+            .arg("-lrt")
             .status()
             .unwrap();
         assert!(built.success(), "the probe must compile");

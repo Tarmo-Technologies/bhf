@@ -155,22 +155,17 @@ pub unsafe fn create_fake_shm_fd(resource_name: &[u8]) -> i32 {
     fd
 }
 
-/// Fill an already-mapped region (e.g. a System V segment's private backing) with
+/// Fill an already-mapped region (a fixed-address device window) with
 /// mode-driven bytes for `resource_name`, up to `len`. A no-op in Empty mode
-/// (region stays zero). Used so a target reading a virtualized SysV segment is
-/// driven by the fuzz input.
+/// (region stays zero).
 ///
 /// # Safety
 ///
 /// `ptr` must be valid for writes of `len` bytes (it is the base of the caller's
-/// just-`mmap`ed segment of that size).
+/// just-`mmap`ed window of that size).
 pub unsafe fn fill_region(resource_name: &[u8], ptr: *mut u8, len: usize) {
-    let cap = len.min(FAKE_SHM_FILL);
-    let mut buf = [0u8; FAKE_SHM_FILL];
-    let n = fill_bytes(resource_name, &mut buf[..cap]);
-    if n > 0 {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, n.min(len));
-    }
+    let region = std::slice::from_raw_parts_mut(ptr, len.min(FAKE_SHM_FILL));
+    fill_bytes(resource_name, region);
 }
 
 /// Bytes of mode-driven content pre-filled at the base of a fake MMIO window so

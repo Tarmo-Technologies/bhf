@@ -25,11 +25,11 @@
 //! ([`next_execution`]). Its end cannot be seen: nothing calls the shim then,
 //! and bhf has read the log by the time the next input comes.
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::event_key::EventKey;
 use crate::jsonl;
+use crate::own_lock::OwnLock;
 use crate::seen;
 
 const MIB: u64 = 1024 * 1024;
@@ -134,7 +134,7 @@ pub fn next_execution() {
     // the lock this thread has.
     let _guard = crate::reentrancy::HookGuard::acquire();
     if MODE.load(Ordering::Acquire) == Mode::Held as u8 {
-        with_held(|held| held.len = 0);
+        HELD.with(|held| held.len = 0);
     }
     set_mode(Mode::Undecided);
 }
@@ -184,7 +184,7 @@ fn is_new(key: Option<&EventKey>) -> bool {
 }
 
 fn hold(line: &[u8], new: bool) {
-    with_held(|held| {
+    HELD.with(|held| {
         match mode() {
             Mode::Held => {}
             // Another thread's event was new, and what was held is written.
@@ -289,61 +289,18 @@ impl<const N: usize> Held<N> {
     }
 }
 
-struct Shared(UnsafeCell<Held>);
-// SAFETY: only `with_held` reaches the content, one thread at a time.
-unsafe impl Sync for Shared {}
-
-static HELD: Shared = Shared(UnsafeCell::new(Held {
+static HELD: OwnLock<Held> = OwnLock::new(Held {
     bytes: [0; HELD_BYTES],
     len: 0,
-}));
-static LOCKED: AtomicBool = AtomicBool::new(false);
-
-/// Run `f` on what is held, one thread at a time.
-///
-/// Not a `Mutex`: a child forked while another thread had the lock must be
-/// able to free it. A holder needs microseconds. One that has not let go after
-/// about a second is taken for a thread that no longer exists.
-fn with_held<R>(f: impl FnOnce(&mut Held) -> R) -> R {
-    const YIELDS: u32 = 64;
-    const NAPS: u32 = 1000;
-    let mut waits = 0;
-    while LOCKED.swap(true, Ordering::Acquire) && waits < YIELDS + NAPS {
-        wait(waits >= YIELDS);
-        waits += 1;
-    }
-    // SAFETY: the lock makes this the only reference.
-    let result = f(unsafe { &mut *HELD.0.get() });
-    LOCKED.store(false, Ordering::Release);
-    result
-}
-
-/// Let another thread run, for a millisecond when `nap`. Raw system calls: the
-/// scheduler hooks are not to take the shim's own waiting for the target's.
-fn wait(nap: bool) {
-    let millisecond = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
-    };
-    // SAFETY: plain system calls; the time is read before the call returns.
-    unsafe {
-        if nap {
-            let rest = std::ptr::null_mut::<libc::timespec>();
-            libc::syscall(libc::SYS_nanosleep, &millisecond, rest);
-        } else {
-            libc::syscall(libc::SYS_sched_yield);
-        }
-    }
-}
+});
 
 /// A forked child has its own copy of what the parent holds. The parent may
 /// still write it, so the child does not; and the threads of the parent are
 /// not there to let go of the lock. A server's children each start from the
 /// parent's idea of the log's size, so they look for themselves.
 extern "C" fn start_child() {
-    // SAFETY: the child has one thread.
-    unsafe { (*HELD.0.get()).len = 0 };
-    LOCKED.store(false, Ordering::Release);
+    HELD.free_in_child();
+    HELD.with(|held| held.len = 0);
     SIZE.store(UNKNOWN, Ordering::Relaxed);
 }
 

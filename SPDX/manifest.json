@@ -1127,6 +1127,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/fakes/input_pages.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/fakes/memfd.rs",
       "license": "Apache-2.0"
     },
@@ -1231,11 +1235,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/hooks/sysv_shm.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/jsonl.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/bhf_runtrace_shim/src/lib.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/own_lock.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1300,6 +1312,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/no_recursion.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/per_input_state.rs",
       "license": "Apache-2.0"
     },
     {

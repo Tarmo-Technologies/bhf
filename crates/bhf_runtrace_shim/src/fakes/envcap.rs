@@ -123,10 +123,7 @@ pub fn replay_fill(resource_name: &[u8], out: &mut [u8]) -> Option<usize> {
     if recorded.is_empty() {
         return Some(0);
     }
-    let len = recorded.len();
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = recorded[i % len];
-    }
+    crate::fakes::data::repeat_into(out, recorded, 0);
     Some(out.len())
 }
 

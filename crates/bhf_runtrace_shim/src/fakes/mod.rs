@@ -9,6 +9,7 @@ pub mod data;
 pub mod dl_handle;
 pub mod envcap;
 pub mod fuzz_input;
+pub mod input_pages;
 pub mod memfd;
 pub mod mode;
 pub mod peer;

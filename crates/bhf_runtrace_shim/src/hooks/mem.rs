@@ -18,8 +18,9 @@
 //! success (there is no real named object to remove). In audit mode the calls
 //! pass through to the real implementation unchanged.
 //!
-//! This module also virtualizes System V shared memory (shmget/shmat/...) and the
-//! anonymous `mmap(MAP_SHARED)` path (#443) — see those sections below. shm_open-
+//! System V shared memory (shmget/shmat/...) is virtualized in
+//! [`crate::hooks::sysv_shm`], and the anonymous `mmap(MAP_SHARED)` path (#443)
+//! below. shm_open-
 //! and shmget-backed mappings are already private regardless of the MAP_SHARED
 //! flag (no other process holds the fd / segment); the mmap interposer handles
 //! the remaining case of memory shared directly via `mmap(MAP_SHARED|MAP_ANONYMOUS)`.
@@ -34,20 +35,15 @@ use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
-use std::sync::Mutex;
 
 static REAL_SHM_OPEN: ResolvedFn = ResolvedFn::new(b"shm_open\0");
 static REAL_SHM_UNLINK: ResolvedFn = ResolvedFn::new(b"shm_unlink\0");
-static REAL_SHMGET: ResolvedFn = ResolvedFn::new(b"shmget\0");
-static REAL_SHMAT: ResolvedFn = ResolvedFn::new(b"shmat\0");
-static REAL_SHMDT: ResolvedFn = ResolvedFn::new(b"shmdt\0");
-static REAL_SHMCTL: ResolvedFn = ResolvedFn::new(b"shmctl\0");
 
-fn save_errno() -> i32 {
+pub(crate) fn save_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-fn restore_errno(saved: i32) {
+pub(crate) fn restore_errno(saved: i32) {
     unsafe {
         *libc::__errno_location() = saved;
     }
@@ -62,7 +58,7 @@ unsafe fn cstr_bytes<'a>(ptr: *const libc::c_char) -> &'a [u8] {
     CStr::from_ptr(ptr).to_bytes()
 }
 
-fn log_shm(event: &[u8], name: &[u8], fd: i64, virtualized: bool) {
+pub(crate) fn log_shm(event: &[u8], name: &[u8], fd: i64, virtualized: bool) {
     if let Some(_g) = HookGuard::acquire() {
         let mut b = Builder::new(event);
         b.field_str(b"n", name);
@@ -127,202 +123,6 @@ pub unsafe extern "C" fn shm_unlink(name: *const libc::c_char) -> libc::c_int {
     log_shm(b"shm_unlink", name_bytes, result as i64, false);
     restore_errno(saved);
     result
-}
-
-// ---------------------------------------------------------------------------
-// System V shared memory (shmget / shmat / shmdt / shmctl) virtualization (#438)
-// ---------------------------------------------------------------------------
-//
-// Same goal as the POSIX path: during a fuzz pass, back each segment with
-// harness-PRIVATE anonymous memory so there is no foreign writer. shmget hands
-// out a synthetic id mapped to a private `mmap`; shmat returns that private
-// pointer; shmdt is a no-op; shmctl(IPC_RMID) frees it. A bounded table keyed by
-// the System V key reuses the segment across persistent-mode iterations so a
-// harness that re-`shmget`s the same key each input does not leak.
-
-struct SysvSeg {
-    key: libc::key_t,
-    id: libc::c_int,
-    ptr: usize,
-    size: usize,
-}
-
-/// Synthetic shmid base — high enough not to collide with real kernel ids (which
-/// are small), and `shmat`/`shmdt`/`shmctl` use it to route our ids vs real ones.
-const SYSV_SYNTH_BASE: libc::c_int = 0x4756_0000;
-/// Cap the table so a pathological harness can't exhaust memory; once full,
-/// further shmget calls fall through to the real implementation.
-const SYSV_CAP: usize = 256;
-
-/// Table of synthesized SysV shared-memory segments. Every access uses
-/// `try_lock`, never `lock`: the `shm*` hooks can be reentered from a signal
-/// handler that interrupted another `shm*` hook mid-critical-section, and a
-/// blocking lock would self-deadlock the target. On contention each hook falls
-/// through to the real implementation (the same path taken when the table is
-/// full or the lock is poisoned).
-static SYSV: Mutex<Vec<SysvSeg>> = Mutex::new(Vec::new());
-
-fn is_synth_shmid(id: libc::c_int) -> bool {
-    id >= SYSV_SYNTH_BASE
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn shmget(
-    key: libc::key_t,
-    size: libc::size_t,
-    shmflg: libc::c_int,
-) -> libc::c_int {
-    if crate::fakes::mode::current().is_faking() {
-        if let Ok(mut table) = SYSV.try_lock() {
-            // Reuse an existing keyed segment (bounds persistent-mode growth).
-            if key != libc::IPC_PRIVATE {
-                if let Some(seg) = table.iter().find(|s| s.key == key) {
-                    let id = seg.id;
-                    drop(table);
-                    log_shm(b"shmget", b"sysv", id as i64, true);
-                    return id;
-                }
-            }
-            if table.len() < SYSV_CAP {
-                let len = size.max(1);
-                let ptr = libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                );
-                if ptr != libc::MAP_FAILED {
-                    // Drive the segment's content from the fuzz input (mode-driven)
-                    // so a reader of the virtualized segment explores
-                    // content-dependent paths — like the POSIX shm / file / MMIO
-                    // fakes. Still private (no foreign writer) and, written by us,
-                    // "initialized" to MSan.
-                    crate::fakes::memfd::fill_region(b"sysv", ptr as *mut u8, len);
-                    let id = SYSV_SYNTH_BASE + table.len() as libc::c_int;
-                    table.push(SysvSeg {
-                        key,
-                        id,
-                        ptr: ptr as usize,
-                        size: len,
-                    });
-                    drop(table);
-                    log_shm(b"shmget", b"sysv", id as i64, true);
-                    return id;
-                }
-            }
-        }
-        // lock poisoned / table full / mmap failed -> fall through to real.
-    }
-    let real = REAL_SHMGET.ptr() as *const ();
-    if real.is_null() {
-        restore_errno(libc::ENOSYS);
-        return -1;
-    }
-    let real: unsafe extern "C" fn(libc::key_t, libc::size_t, libc::c_int) -> libc::c_int =
-        std::mem::transmute(real);
-    let result = real(key, size, shmflg);
-    let saved = save_errno();
-    log_shm(b"shmget", b"sysv", result as i64, false);
-    restore_errno(saved);
-    result
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn shmat(
-    shmid: libc::c_int,
-    shmaddr: *const libc::c_void,
-    shmflg: libc::c_int,
-) -> *mut libc::c_void {
-    if is_synth_shmid(shmid) {
-        if let Ok(table) = SYSV.try_lock() {
-            if let Some(seg) = table.iter().find(|s| s.id == shmid) {
-                let ptr = seg.ptr as *mut libc::c_void;
-                drop(table);
-                log_shm(b"shmat", b"sysv", shmid as i64, true);
-                return ptr;
-            }
-        }
-        // Unknown synthetic id: report an invalid attach rather than passing a
-        // fabricated id to the real shmat.
-        restore_errno(libc::EINVAL);
-        return usize::MAX as *mut libc::c_void; // (void*)-1
-    }
-    let real = REAL_SHMAT.ptr() as *const ();
-    if real.is_null() {
-        restore_errno(libc::ENOSYS);
-        return usize::MAX as *mut libc::c_void;
-    }
-    let real: unsafe extern "C" fn(
-        libc::c_int,
-        *const libc::c_void,
-        libc::c_int,
-    ) -> *mut libc::c_void = std::mem::transmute(real);
-    real(shmid, shmaddr, shmflg)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn shmdt(shmaddr: *const libc::c_void) -> libc::c_int {
-    let addr = shmaddr as usize;
-    if let Ok(table) = SYSV.try_lock() {
-        if table.iter().any(|s| s.ptr == addr) {
-            drop(table);
-            // Keep the private mapping for the process lifetime (freed on
-            // IPC_RMID); detach is a no-op success.
-            log_shm(b"shmdt", b"sysv", 0, true);
-            return 0;
-        }
-    }
-    let real = REAL_SHMDT.ptr() as *const ();
-    if real.is_null() {
-        restore_errno(libc::ENOSYS);
-        return -1;
-    }
-    let real: unsafe extern "C" fn(*const libc::c_void) -> libc::c_int = std::mem::transmute(real);
-    real(shmaddr)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn shmctl(
-    shmid: libc::c_int,
-    cmd: libc::c_int,
-    buf: *mut libc::shmid_ds,
-) -> libc::c_int {
-    if is_synth_shmid(shmid) {
-        if let Ok(mut table) = SYSV.try_lock() {
-            if let Some(pos) = table.iter().position(|s| s.id == shmid) {
-                if cmd == libc::IPC_RMID {
-                    let seg = table.remove(pos);
-                    libc::munmap(seg.ptr as *mut libc::c_void, seg.size);
-                    drop(table);
-                    log_shm(b"shmctl", b"sysv", shmid as i64, true);
-                    return 0;
-                }
-                if cmd == libc::IPC_STAT && !buf.is_null() {
-                    let size = table[pos].size;
-                    drop(table);
-                    std::ptr::write_bytes(buf, 0, 1);
-                    (*buf).shm_segsz = size as _;
-                    log_shm(b"shmctl", b"sysv", shmid as i64, true);
-                    return 0;
-                }
-                drop(table);
-                log_shm(b"shmctl", b"sysv", shmid as i64, true);
-                return 0;
-            }
-        }
-        restore_errno(libc::EINVAL);
-        return -1;
-    }
-    let real = REAL_SHMCTL.ptr() as *const ();
-    if real.is_null() {
-        restore_errno(libc::ENOSYS);
-        return -1;
-    }
-    let real: unsafe extern "C" fn(libc::c_int, libc::c_int, *mut libc::shmid_ds) -> libc::c_int =
-        std::mem::transmute(real);
-    real(shmid, cmd, buf)
 }
 
 // ---------------------------------------------------------------------------

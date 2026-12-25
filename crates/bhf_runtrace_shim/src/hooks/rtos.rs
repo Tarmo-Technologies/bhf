@@ -46,8 +46,8 @@ use crate::reentrancy::HookGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Max fuzz-driven messages delivered per receive channel before it reports
-/// "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
+/// Max fuzz-driven messages delivered per receive channel for one input before
+/// it reports "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
 /// protocols, bounded so a receive loop cannot spin forever on the wrapping
 /// fuzz-input cursor.
 const DELIVERY_CAP: usize = 256;
@@ -61,6 +61,13 @@ const MSG_FILL_CAP: usize = 64 * 1024;
 static MSGQ_DELIVERED: AtomicUsize = AtomicUsize::new(0);
 static XQUEUE_DELIVERED: AtomicUsize = AtomicUsize::new(0);
 static CFE_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+/// The harness published another input: its messages are all still to come.
+pub fn reset_for_input() {
+    for delivered in [&MSGQ_DELIVERED, &XQUEUE_DELIVERED, &CFE_DELIVERED] {
+        delivered.store(0, Ordering::Relaxed);
+    }
+}
 
 // VxWorks return conventions.
 const VX_OK: libc::c_int = 0;
@@ -100,9 +107,10 @@ fn opaque_handle() -> *mut libc::c_void {
 }
 
 /// Deliver a fuzz-controlled message body into `buf`, honouring the current pass
-/// mode and the per-channel delivery cap. Returns the number of bytes written, or
-/// `None` when the channel is empty / exhausted (the caller maps that to its own
-/// error convention).
+/// mode and the per-channel delivery cap, and log the first one of an input: the
+/// others are the same. Returns the number of bytes written, or `None` when the
+/// channel is empty / exhausted (the caller maps that to its own error
+/// convention).
 unsafe fn deliver_body(
     channel: &[u8],
     buf_ptr: *mut u8,
@@ -114,7 +122,8 @@ unsafe fn deliver_body(
         return None;
     }
     // Bound the number of delivered messages so a receive loop terminates.
-    if counter.fetch_add(1, Ordering::Relaxed) >= DELIVERY_CAP {
+    let delivered = counter.fetch_add(1, Ordering::Relaxed);
+    if delivered >= DELIVERY_CAP {
         return None;
     }
     if buf_ptr.is_null() || max_len == 0 {
@@ -122,7 +131,11 @@ unsafe fn deliver_body(
     }
     let len = max_len.min(MSG_FILL_CAP);
     let out = std::slice::from_raw_parts_mut(buf_ptr, len);
-    Some(crate::fakes::data::fill_bytes(channel, out))
+    let written = crate::fakes::data::fill_bytes(channel, out);
+    if delivered == 0 {
+        log_rtos(channel, written as i64);
+    }
+    Some(written)
 }
 
 // ---------------------------------------------------------------------------
@@ -167,10 +180,7 @@ pub unsafe extern "C" fn msgQReceive(
             max_nbytes as usize,
             &MSGQ_DELIVERED,
         ) {
-            Some(n) => {
-                log_rtos(b"msgQReceive", n as i64);
-                return n as libc::c_int;
-            }
+            Some(n) => return n as libc::c_int,
             None => {
                 // S_objLib_OBJ_TIMEOUT is the VxWorks convention; the caller only
                 // ever tests the ERROR return, so a plain errno is enough.
@@ -355,20 +365,35 @@ static XQUEUES: Mutex<Vec<QueueMeta>> = Mutex::new(Vec::new());
 
 unsafe fn xqueue_create(item_size: usize) -> *mut libc::c_void {
     if crate::fakes::mode::current().is_faking() {
-        if let Ok(mut table) = XQUEUES.try_lock() {
-            if table.len() < XQUEUE_CAP {
-                let handle = XQUEUE_HANDLE_BASE + table.len();
-                table.push(QueueMeta { handle, item_size });
-                drop(table);
-                log_rtos(b"xQueueCreate", item_size as i64);
-                return handle as *mut libc::c_void;
-            }
+        let handle = XQUEUES
+            .try_lock()
+            .ok()
+            .and_then(|mut table| xqueue_handle(&mut table, item_size));
+        if let Some(handle) = handle {
+            log_rtos(b"xQueueCreate", item_size as i64);
+            return handle as *mut libc::c_void;
         }
-        // Table full / contended: a non-null handle with no tracked size still
+        // No handle / contended: a non-null one with no tracked size still
         // lets the caller's NULL check pass; its receives deliver no data.
-        return opaque_handle();
     }
     opaque_handle()
+}
+
+/// A handle whose receives deliver `item_size` bytes. The target may keep one
+/// for the whole run, so none is ever taken back. In a full table a new queue
+/// shares the handle of one with the same item size, each time the next.
+fn xqueue_handle(table: &mut Vec<QueueMeta>, item_size: usize) -> Option<usize> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if table.len() < XQUEUE_CAP {
+        let handle = XQUEUE_HANDLE_BASE + table.len();
+        table.push(QueueMeta { handle, item_size });
+        return Some(handle);
+    }
+    let from = NEXT.load(Ordering::Relaxed);
+    let mut places = (from..from + table.len()).map(|place| place % table.len());
+    let place = places.find(|place| table[*place].item_size == item_size)?;
+    NEXT.store(place + 1, Ordering::Relaxed);
+    Some(table[place].handle)
 }
 
 fn xqueue_item_size(handle: *mut libc::c_void) -> Option<usize> {
@@ -412,10 +437,7 @@ unsafe fn xqueue_receive(x_queue: *mut libc::c_void, pv_buffer: *mut libc::c_voi
             item_size,
             &XQUEUE_DELIVERED,
         ) {
-            Some(n) => {
-                log_rtos(b"xQueueReceive", n as i64);
-                PD_TRUE
-            }
+            Some(_) => PD_TRUE,
             None => PD_FALSE,
         }
     } else {
@@ -495,7 +517,6 @@ unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {
         match deliver_body(b"CFE_SB_RcvMsg", buf, CFE_MSG_BUF_LEN, &CFE_DELIVERED) {
             Some(_) => {
                 *buf_ptr = buf as *mut libc::c_void;
-                log_rtos(b"CFE_SB_RcvMsg", CFE_MSG_BUF_LEN as i64);
                 CFE_SUCCESS
             }
             None => CFE_SB_NO_MESSAGE,

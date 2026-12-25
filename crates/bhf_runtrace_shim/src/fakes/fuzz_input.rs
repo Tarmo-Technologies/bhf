@@ -24,21 +24,27 @@
 //! length so even a buffer larger than the source gets fully
 //! populated.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use crate::fakes::data::repeat_into;
 
 struct Shared {
     ptr: *const u8,
     len: usize,
 }
 
-// The pointer is only ever dereferenced inside an unsafe block via
-// `std::ptr::copy_nonoverlapping`, and the mmap'd region is read-only
-// and lives for the full process lifetime. Concurrent reads from
-// multiple threads are fine — each gets a unique cursor base via
-// `fetch_add`.
+// The mmap'd region is read-only and lives for the full process lifetime, so
+// any thread may read it.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: as above, and `len` is the mapping's length, not 0.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
 
 static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
 static CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -207,41 +213,38 @@ fn load() -> Option<&'static Shared> {
 #[no_mangle]
 pub unsafe extern "C" fn bhf_shim_set_fuzz_input(data: *const u8, size: libc::size_t) {
     if size == 0 {
-        crate::execution_log::next_execution();
-        // Empty corpus entries are real libFuzzer iterations too. Without this
-        // reset, an empty reproducer inherits the RNG stream left by the previous
-        // testcase in a persistent process but starts from the seed in standalone
-        // replay, violating the determinism contract.
-        crate::hooks::determinism::reset_for_input(&[]);
-        crate::hooks::net::reset_for_input();
-        // HDF-8: a fresh input begins a fresh schedule — clear the cooperative
-        // scheduler's per-input registry/decision counter so a persistent-harness
-        // iteration explores (and replays) the schedule of THIS input, not one left
-        // by the previous testcase. No-op unless BHF_SCHED is active.
-        crate::hooks::sched::reset_for_input();
-        if let Ok(mut guard) = LIVE_INPUT.lock() {
-            guard.store(&[]);
-        }
-        CURSOR.store(0, Ordering::Relaxed);
-        return;
+        // An empty input is one too: without what follows a replay of it in a
+        // new process differs from its run in this one.
+        begin_input(&[]);
+    } else if !data.is_null() {
+        begin_input(std::slice::from_raw_parts(data, size));
     }
-    if data.is_null() {
-        return;
-    }
-    let slice = std::slice::from_raw_parts(data, size);
+}
+
+/// How many inputs the harness has published.
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+pub fn inputs_published() -> u64 {
+    PUBLISHED.load(Ordering::Relaxed)
+}
+
+/// Make `input` the current one, and start over what belongs to one input, so
+/// that a target in a persistent process finds what it would find in a new
+/// one: the random stream, the virtual clock, the desocketed connection, the
+/// schedule, the messages of its queues, its shared memory.
+fn begin_input(input: &[u8]) {
+    PUBLISHED.fetch_add(1, Ordering::Relaxed);
     crate::execution_log::next_execution();
-    // The harness runs many testcases in one persistent process. Reset fake RNG
-    // state from THIS input before target execution so a saved testcase replays
-    // independently of the corpus prefix that happened to precede it.
-    crate::hooks::determinism::reset_for_input(slice);
+    crate::hooks::determinism::reset_for_input(input);
     crate::hooks::net::reset_for_input();
     crate::hooks::sched::reset_for_input();
-    let mut guard = match LIVE_INPUT.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    guard.store(slice);
+    crate::hooks::mqueue::reset_for_input();
+    crate::hooks::rtos::reset_for_input();
+    if let Ok(mut guard) = LIVE_INPUT.lock() {
+        guard.store(input);
+    }
     CURSOR.store(0, Ordering::Relaxed);
+    crate::hooks::sysv_shm::reset_for_input();
 }
 
 /// The file an interpreter driver writes each input to before it runs it
@@ -361,11 +364,7 @@ pub fn with_current<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
             return Some(f(live));
         }
     }
-    let shared = load()?;
-    // SAFETY: the shared mapping is read-only and lives for the process.
-    Some(f(unsafe {
-        std::slice::from_raw_parts(shared.ptr, shared.len)
-    }))
+    Some(f(load()?.bytes()))
 }
 
 pub fn read_into(out: &mut [u8]) -> usize {
@@ -384,10 +383,7 @@ pub fn read_into(out: &mut [u8]) -> usize {
                 return 0;
             }
             let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed);
-            let len = live.len();
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = live[(cursor + i) % len];
-            }
+            repeat_into(out, live, cursor % live.len());
             return out.len();
         }
     }
@@ -395,17 +391,8 @@ pub fn read_into(out: &mut [u8]) -> usize {
     let Some(shared) = load() else {
         return 0;
     };
-    let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed) % shared.len;
-    let mut written = 0;
-    while written < out.len() {
-        let remaining = shared.len - ((cursor + written) % shared.len);
-        let chunk = (out.len() - written).min(remaining);
-        unsafe {
-            let src = shared.ptr.add((cursor + written) % shared.len);
-            std::ptr::copy_nonoverlapping(src, out[written..].as_mut_ptr(), chunk);
-        }
-        written += chunk;
-    }
+    let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed);
+    repeat_into(out, shared.bytes(), cursor % shared.len);
     out.len()
 }
 
@@ -431,25 +418,14 @@ pub fn read_keyed(key: u64, out: &mut [u8]) -> usize {
             if live.is_empty() {
                 return 0;
             }
-            let len = live.len();
-            let base = (key as usize) % len;
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = live[(base + i) % len];
-            }
+            repeat_into(out, live, (key as usize) % live.len());
             return out.len();
         }
     }
     let Some(shared) = load() else {
         return 0;
     };
-    let base = (key as usize) % shared.len;
-    for (i, slot) in out.iter_mut().enumerate() {
-        // SAFETY: base+i is taken modulo shared.len, so the index is in-bounds of
-        // the read-only mmap that lives for the whole process.
-        unsafe {
-            *slot = *shared.ptr.add((base + i) % shared.len);
-        }
-    }
+    repeat_into(out, shared.bytes(), (key as usize) % shared.len);
     out.len()
 }
 
@@ -638,9 +614,7 @@ pub fn input_derived_run(haystack: &[u8], min_len: usize) -> Option<(usize, usiz
     // that never calls `bhf_shim_set_fuzz_input` — e.g. one driven by
     // `bhf binary fuzz` — still gets byte-origin taint from the parent-published
     // input, exactly as `read_into` already serves it to faked resources.
-    let shared = load()?;
-    let input = unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) };
-    input_run_in(haystack, input, min_len)
+    input_run_in(haystack, load()?.bytes(), min_len)
 }
 
 /// Find the first `>= min_len` contiguous run of `haystack` that also appears in
