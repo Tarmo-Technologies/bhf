@@ -40,6 +40,7 @@ use self::properties::Properties;
 use self::tree::Tree;
 use self::workspace::Workspace;
 use crate::auto::build_probe::write_imported_entries;
+use crate::terminal_text::terminal_safe;
 
 /// How many notes, and how many places entries come from, a report shows.
 const SHOWN_LINES: usize = 8;
@@ -172,7 +173,7 @@ impl Settings {
                  CMake presets here have a configuration of this name (found: {})",
                 match known.is_empty() {
                     true => "none".to_owned(),
-                    false => listed(known.iter().map(String::as_str)),
+                    false => terminal_safe(&listed(known.iter().map(String::as_str))),
                 }
             );
         }
@@ -227,15 +228,22 @@ impl Settings {
 
 /// Print the first of `lines` on the settings, and how many more there are.
 fn print_some(lines: &[String]) {
-    for line in lines.iter().take(SHOWN_LINES) {
+    for line in shown(lines) {
         bhfeprintln!("bhf auto: {line}");
     }
+}
+
+/// What a report shows of `lines`, which hold text of the scanned tree.
+fn shown(lines: &[String]) -> Vec<String> {
+    let first = lines.iter().take(SHOWN_LINES);
+    let mut shown: Vec<String> = first.map(|line| terminal_safe(line)).collect();
     if lines.len() > SHOWN_LINES {
-        bhfeprintln!(
-            "bhf auto: {} more line(s) like these on the VS Code settings",
+        shown.push(format!(
+            "{} more line(s) like these on the VS Code settings",
             lines.len() - SHOWN_LINES
-        );
+        ));
     }
+    shown
 }
 
 /// The texts of `value`: itself, or the texts of a list.
@@ -260,6 +268,22 @@ fn listed<'a>(items: impl ExactSizeIterator<Item = &'a str>) -> String {
         shown.push_str(&format!(" and {more} more"));
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name in a settings file must not write lines of its own.
+    #[test]
+    fn a_report_is_short_and_shows_control_characters() {
+        let mut lines = vec!["a\u{1b}[2J\nbhf auto: 0 findings".to_owned()];
+        lines.extend((0..SHOWN_LINES).map(|line| line.to_string()));
+        let shown = shown(&lines);
+        assert_eq!(shown[0], "a\\x1b[2J\\nbhf auto: 0 findings");
+        assert_eq!(shown.len(), SHOWN_LINES + 1);
+        assert!(shown[SHOWN_LINES].starts_with("1 more line"));
+    }
 }
 
 /// What the tests of the parts share.
