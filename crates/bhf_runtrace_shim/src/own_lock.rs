@@ -6,6 +6,7 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::reentrancy::this_thread;
+use crate::tsan::unseen;
 
 /// A value for one thread at a time.
 ///
@@ -33,9 +34,20 @@ impl<T> OwnLock<T> {
         }
     }
 
-    /// Run `f` on the value once no other thread has it. `None`, without a
-    /// call, when the calling thread has it already.
+    /// Run `f`, which uses memory of the shim alone, on the value once no other
+    /// thread has it. `None`, without a call, when the calling thread has it
+    /// already.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.hold(|value| unseen(|| f(value)))
+    }
+
+    /// As [`with`](Self::with), for an `f` that copies the value, or compares
+    /// it with what the target has: ThreadSanitizer is to see that.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.hold(|value| f(value))
+    }
+
+    fn hold<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         if !self.take(this_thread()) {
             return None;
         }

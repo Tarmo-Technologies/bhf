@@ -187,13 +187,15 @@ fn lock_state() -> MutexGuard<'static, SchedState> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let input = fuzz_input::input_number();
     if state.input != input {
-        *state = SchedState {
-            input,
-            seq: state.seq,
-            seq_len: state.seq_len,
-            seq_loaded: state.seq_loaded,
-            ..SchedState::new()
-        };
+        crate::tsan::unseen(|| {
+            *state = SchedState {
+                input,
+                seq: state.seq,
+                seq_len: state.seq_len,
+                seq_loaded: state.seq_loaded,
+                ..SchedState::new()
+            };
+        });
         CV.notify_all();
     }
     state

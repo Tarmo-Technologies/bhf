@@ -44,7 +44,6 @@ use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 /// Max fuzz-driven messages delivered per receive channel for one input before
 /// it reports "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
@@ -348,59 +347,68 @@ pub unsafe extern "C" fn semDelete(sem_id: *mut libc::c_void) -> libc::c_int {
 // A handle the shim did not create (item size unknown) delivers no data rather
 // than guessing a size and risking an overflow.
 
-struct QueueMeta {
-    handle: usize,
-    item_size: usize,
-}
-
 /// Synthetic queue-handle base — high enough not to collide with a real pointer
 /// the fast path might return, and used only as an opaque token our own hooks
 /// resolve back to an item size.
 const XQUEUE_HANDLE_BASE: usize = 0x0B0F_0000;
 const XQUEUE_CAP: usize = 256;
 
-/// Item sizes of queues this shim created. `try_lock` throughout: a queue hook
-/// can be reentered from a signal handler; on contention the receive falls back
-/// to "empty" (safe) rather than deadlocking.
-static XQUEUES: Mutex<Vec<QueueMeta>> = Mutex::new(Vec::new());
+static XQUEUES: XQueues = XQueues::new();
+
+/// The queues this shim created. The handle of one is its place.
+struct XQueues {
+    item_sizes: [AtomicUsize; XQUEUE_CAP],
+    created: AtomicUsize,
+    /// Where the search goes on for a queue that shares its handle.
+    next: AtomicUsize,
+}
+
+impl XQueues {
+    const fn new() -> Self {
+        Self {
+            item_sizes: [const { AtomicUsize::new(0) }; XQUEUE_CAP],
+            created: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// A handle whose receives deliver `item_size` bytes. The target may keep
+    /// one for the whole run, so none is ever taken back. In a full table a new
+    /// queue shares the handle of one with the same item size, each time the
+    /// next.
+    fn create(&self, item_size: usize) -> Option<usize> {
+        let before = self.created.fetch_add(1, Ordering::Relaxed);
+        if let Some(place) = self.item_sizes.get(before) {
+            place.store(item_size, Ordering::Relaxed);
+            return Some(XQUEUE_HANDLE_BASE + before);
+        }
+        let from = self.next.load(Ordering::Relaxed);
+        let mut places = (from..from + XQUEUE_CAP).map(|place| place % XQUEUE_CAP);
+        let same = |place: &usize| self.item_sizes[*place].load(Ordering::Relaxed) == item_size;
+        let place = places.find(same)?;
+        self.next.store(place + 1, Ordering::Relaxed);
+        Some(XQUEUE_HANDLE_BASE + place)
+    }
+
+    /// `None` for a handle this shim did not make.
+    fn item_size(&self, handle: *mut libc::c_void) -> Option<usize> {
+        let place = (handle as usize).checked_sub(XQUEUE_HANDLE_BASE)?;
+        let created = self.created.load(Ordering::Relaxed).min(XQUEUE_CAP);
+        let sizes = &self.item_sizes[..created];
+        sizes.get(place).map(|size| size.load(Ordering::Relaxed))
+    }
+}
 
 unsafe fn xqueue_create(item_size: usize) -> *mut libc::c_void {
     if crate::fakes::mode::current().is_faking() {
-        let handle = XQUEUES
-            .try_lock()
-            .ok()
-            .and_then(|mut table| xqueue_handle(&mut table, item_size));
-        if let Some(handle) = handle {
+        if let Some(handle) = XQUEUES.create(item_size) {
             log_rtos(b"xQueueCreate", item_size as i64);
             return handle as *mut libc::c_void;
         }
-        // No handle / contended: a non-null one with no tracked size still
-        // lets the caller's NULL check pass; its receives deliver no data.
+        // No handle: a non-null one with no tracked size still lets the
+        // caller's NULL check pass; its receives deliver no data.
     }
     opaque_handle()
-}
-
-/// A handle whose receives deliver `item_size` bytes. The target may keep one
-/// for the whole run, so none is ever taken back. In a full table a new queue
-/// shares the handle of one with the same item size, each time the next.
-fn xqueue_handle(table: &mut Vec<QueueMeta>, item_size: usize) -> Option<usize> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    if table.len() < XQUEUE_CAP {
-        let handle = XQUEUE_HANDLE_BASE + table.len();
-        table.push(QueueMeta { handle, item_size });
-        return Some(handle);
-    }
-    let from = NEXT.load(Ordering::Relaxed);
-    let mut places = (from..from + table.len()).map(|place| place % table.len());
-    let place = places.find(|place| table[*place].item_size == item_size)?;
-    NEXT.store(place + 1, Ordering::Relaxed);
-    Some(table[place].handle)
-}
-
-fn xqueue_item_size(handle: *mut libc::c_void) -> Option<usize> {
-    let addr = handle as usize;
-    let table = XQUEUES.try_lock().ok()?;
-    table.iter().find(|q| q.handle == addr).map(|q| q.item_size)
 }
 
 /// `QueueHandle_t xQueueGenericCreate(UBaseType_t uxQueueLength,
@@ -427,7 +435,7 @@ pub unsafe extern "C" fn xQueueCreate(
 
 unsafe fn xqueue_receive(x_queue: *mut libc::c_void, pv_buffer: *mut libc::c_void) -> libc::c_int {
     if crate::fakes::mode::current().is_faking() {
-        let Some(item_size) = xqueue_item_size(x_queue) else {
+        let Some(item_size) = XQUEUES.item_size(x_queue) else {
             // Unknown queue (created outside the shim) — cannot size the copy
             // safely, so report empty rather than risk overrunning pvBuffer.
             return PD_FALSE;
@@ -514,9 +522,14 @@ unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {
         if buf_ptr.is_null() {
             return CFE_SB_NO_MESSAGE;
         }
-        let buf = cfe_msg_buf();
-        match deliver_body(b"CFE_SB_RcvMsg", buf, CFE_MSG_BUF_LEN, &CFE_DELIVERED) {
-            Some(_) => {
+        // On the real bus the messages of two pipes are apart from each other.
+        // Here a thread may be reading what another one's receive writes again.
+        let delivered = crate::tsan::unseen(|| {
+            let buf = cfe_msg_buf();
+            deliver_body(b"CFE_SB_RcvMsg", buf, CFE_MSG_BUF_LEN, &CFE_DELIVERED).map(|_| buf)
+        });
+        match delivered {
+            Some(buf) => {
                 *buf_ptr = buf as *mut libc::c_void;
                 CFE_SUCCESS
             }
@@ -681,5 +694,37 @@ impl crate::sdk::FakeResource for Rtos {
     }
     fn describe(&self) -> &'static str {
         "deliver fuzz input through vendor-RTOS receive channels (VxWorks msgQReceive/semTake, FreeRTOS xQueueReceive, cFS CFE_SB_RcvMsg) and map fuzz-controlled fixed-address MMIO"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Threads that create queues at the same time get a handle each, and each
+    /// handle has the item size it was asked for.
+    #[test]
+    fn queues_created_at_the_same_time_are_all_known() {
+        static QUEUES: XQueues = XQueues::new();
+        const EACH: usize = XQUEUE_CAP / 4;
+        let mut created: Vec<(usize, usize)> = std::thread::scope(|scope| {
+            let create = |size: usize| (QUEUES.create(size).unwrap(), size);
+            let threads = [0, 1, 2, 3].map(|part| {
+                scope.spawn(move || (part * EACH..(part + 1) * EACH).map(create).collect())
+            });
+            let created: [Vec<_>; 4] = threads.map(|thread| thread.join().unwrap());
+            created.concat()
+        });
+        created.sort_unstable();
+        let handles: Vec<usize> = created.iter().map(|(handle, _)| *handle).collect();
+        let all: Vec<usize> = (0..XQUEUE_CAP).map(|n| XQUEUE_HANDLE_BASE + n).collect();
+        assert_eq!(handles, all);
+        for (handle, size) in created {
+            assert_eq!(QUEUES.item_size(handle as *mut libc::c_void), Some(size));
+        }
+        let unknown = [0, XQUEUE_HANDLE_BASE - 1, XQUEUE_HANDLE_BASE + XQUEUE_CAP];
+        for handle in unknown {
+            assert_eq!(QUEUES.item_size(handle as *mut libc::c_void), None);
+        }
     }
 }

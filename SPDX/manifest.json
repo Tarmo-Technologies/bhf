@@ -1283,6 +1283,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/tsan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/tsan.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/clock_fake.rs",
       "license": "Apache-2.0"
     },
@@ -1356,6 +1364,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/support/mod.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/thread_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {

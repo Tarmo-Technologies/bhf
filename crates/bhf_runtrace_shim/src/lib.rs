@@ -50,6 +50,8 @@ pub mod sdk;
 pub mod seen;
 #[cfg(target_os = "linux")]
 pub mod symbolizer;
+#[cfg(target_os = "linux")]
+pub mod tsan;
 
 /// Re-export the manifest types so the existing test/code paths
 /// continue to work while the data itself lives in the cli-safe

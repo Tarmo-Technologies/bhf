@@ -265,7 +265,7 @@ pub(super) fn replace_current<R>(replace: impl FnOnce(&mut InputCopy) -> R) -> O
 /// another use of the input.
 fn with_published<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     super::input_file::follow();
-    LIVE_INPUT.with(|copy| copy.current().map(f)).flatten()
+    LIVE_INPUT.read(|copy| copy.current().map(f)).flatten()
 }
 
 /// Run `f` on the whole current input, the one the harness published else

@@ -2,6 +2,9 @@
 //! What the shim's integration tests share: the built shim, and a C probe
 //! compiled into a directory of its own to run with the shim preloaded.
 
+// Each test uses a part of it.
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -89,20 +92,46 @@ impl Probe {
             eprintln!("skipping: no C compiler");
             return None;
         };
-        let dir = test_dir();
-        let file = dir.path().join("probe.c");
-        std::fs::write(&file, source).unwrap();
-        let program = dir.path().join("probe");
-        let built = Command::new(cc)
-            .args(["-O1", "-fno-builtin", "-pthread", "-o"])
-            .arg(&program)
-            .arg(&file)
-            // Where glibc older than 2.34 has the message queues.
-            .arg("-lrt")
-            .status()
-            .unwrap();
+        let probe = Self::new(shim, source);
+        let built = probe.build(cc, &[]).status().unwrap();
         assert!(built.success(), "the probe must compile");
-        Some(Self { dir, shim, program })
+        Some(probe)
+    }
+
+    /// As [`compile`](Self::compile), under `sanitizer`; `None`, with the
+    /// reason on stderr, also where no compiler has that one.
+    pub fn compile_with_sanitizer(source: &str, sanitizer: &str) -> Option<Self> {
+        let probe = Self::new(shim_so()?, source);
+        let sanitize = format!("-fsanitize={sanitizer}");
+        let built = ["clang", "gcc"].iter().any(|cc| {
+            let mut build = probe.build(cc, &["-g", &sanitize]);
+            build.stderr(Stdio::null());
+            build.status().is_ok_and(|status| status.success())
+        });
+        if !built {
+            eprintln!("skipping: no compiler here builds with {sanitize}");
+        }
+        built.then_some(probe)
+    }
+
+    fn new(shim: PathBuf, source: &str) -> Self {
+        let dir = test_dir();
+        std::fs::write(dir.path().join("probe.c"), source).unwrap();
+        let program = dir.path().join("probe");
+        Self { dir, shim, program }
+    }
+
+    /// The command that compiles the probe with `cc`.
+    fn build(&self, cc: &str, flags: &[&str]) -> Command {
+        let mut command = Command::new(cc);
+        command
+            .args(["-O1", "-fno-builtin", "-pthread", "-o"])
+            .arg(&self.program)
+            .arg(self.path("probe.c"))
+            .args(flags)
+            // Where glibc older than 2.34 has the message queues.
+            .arg("-lrt");
+        command
     }
 
     /// A path in the probe's own directory.

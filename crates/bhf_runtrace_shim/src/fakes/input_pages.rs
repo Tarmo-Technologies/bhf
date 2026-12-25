@@ -93,8 +93,10 @@ impl InputView {
         // SAFETY: the view is `SHOWN_BYTES >= len` writable bytes that stay
         // mapped, and no other reference to them exists.
         let view = unsafe { std::slice::from_raw_parts_mut(self.start as *mut u8, self.len) };
-        let filled = crate::fakes::data::fill_bytes(resource, view);
-        view[filled..].fill(0);
+        crate::tsan::unseen(|| {
+            let filled = crate::fakes::data::fill_bytes(resource, view);
+            view[filled..].fill(0);
+        });
     }
 }
 
