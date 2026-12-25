@@ -127,7 +127,7 @@ impl<'a> Presets<'a> {
         if is_read || self.files.len() >= MAX_FILES {
             return;
         }
-        let Some(mut document) = workspace::read(self.tree, path, &[""], notes) else {
+        let Some(mut document) = workspace::read(self.tree, path, |_| true, notes) else {
             return;
         };
         let presets = match document.get_mut("configurePresets").map(Value::take) {

@@ -1445,15 +1445,19 @@ pub(crate) fn slash_text(path: &Path) -> String {
 /// (`C:/x`, `/x`) as given, the rest joined, then `.`/`..` folded.
 pub(crate) fn resolve_path(base: &Path, value: &str) -> PathBuf {
     let value = slashes(value.trim().trim_matches('"'));
-    let is_drive = value.len() >= 2
-        && value.as_bytes()[1] == b':'
-        && value.as_bytes()[0].is_ascii_alphabetic();
-    let joined = if is_drive || Path::new(&value).is_absolute() {
+    let joined = if is_rooted(&value) {
         PathBuf::from(&value)
     } else {
         base.join(&value)
     };
     normalize_lexically(&joined)
+}
+
+/// Whether `path` (`C:/x`, `/x`) names the same from every directory.
+pub(crate) fn is_rooted(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+    has_drive || Path::new(path).is_absolute()
 }
 
 /// Fold `.` and `..` components without touching the filesystem, and drop

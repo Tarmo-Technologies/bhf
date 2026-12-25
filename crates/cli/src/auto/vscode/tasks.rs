@@ -23,7 +23,7 @@ use super::tree::{is_wildcard, Tree};
 use super::variables::Variables;
 use super::workspace::{self, Folder};
 use super::{cut, listed, texts, Host, Platform, SHOWN_NAME, TEXT_WORK};
-use crate::auto::msbuild_import::{resolve_path, slash_text};
+use crate::auto::msbuild_import::{is_rooted, resolve_path, slash_text};
 use crate::generate_harness::{
     compile_command_leaf, is_c_or_cpp_translation_unit, is_compiler_launcher_leaf,
 };
@@ -117,7 +117,7 @@ impl Commands {
             left_out: BTreeMap::new(),
         };
         for file in &files {
-            for task in file.tasks.iter().filter(|task| !task.takes_open_file) {
+            for task in file.tasks.iter().filter(|task| !task.takes_open_file()) {
                 if !search.is_exhausted() {
                     for run in search.runs(host, file, task) {
                         commands.add_named(run, &mut search);
@@ -180,7 +180,7 @@ impl Commands {
         sources: &[PathBuf],
         search: &mut Search,
     ) {
-        if !file.tasks.iter().any(|task| task.takes_open_file) {
+        if !file.tasks.iter().any(Task::takes_open_file) {
             return;
         }
         for source in sources {
@@ -266,17 +266,22 @@ impl Search<'_> {
     /// A C compiler takes C++ as well, but a task for C++ goes first.
     fn compile_of_open(&mut self, host: &Host, file: &TaskFile, source: &Path) -> Option<Compile> {
         let mut second_choice = None;
-        for task in file.tasks.iter().filter(|task| task.takes_open_file) {
+        for task in file.tasks.iter().filter(|task| task.takes_open_file()) {
             for Run { compile, files, .. } in self.runs(host, file, task) {
                 let is_for_source = is_cpp(source) == Some(compile.is_cpp);
                 if compile.is_cpp && !is_for_source {
                     continue;
                 }
-                let names_source = files.iter().any(|operand| {
+                let mut names_source = false;
+                for operand in &files {
                     let sources = self.sources(&compile.directory, operand);
                     let found = sources.binary_search_by(|named| named.as_path().cmp(source));
-                    found.is_ok()
-                });
+                    names_source |= found.is_ok();
+                    let is_the_same = !task.names_open_file && is_rooted(operand);
+                    if is_the_same && sources.is_empty() && may_name_sources(operand) {
+                        self.miss(&compile.origin, operand);
+                    }
+                }
                 if names_source && is_for_source {
                     return Some(compile);
                 }
@@ -359,7 +364,9 @@ struct Task {
     /// Whether it is the one the editor's build command runs.
     is_default: bool,
     /// Whether its command names the file that is open in the editor.
-    takes_open_file: bool,
+    names_open_file: bool,
+    /// Whether it runs in a directory that depends on that file.
+    follows_open_file: bool,
     is_foreign: bool,
     /// The shell the command line is written for; none when the command is
     /// started without one.
@@ -395,7 +402,7 @@ impl<'a> TaskFile<'a> {
         notes: &mut Vec<String>,
     ) -> Option<Self> {
         let file = folder.file("tasks.json");
-        let document = workspace::read(tree, &file, &["cppbuild"], notes)?;
+        let document = workspace::read(tree, &file, mentions_compiler, notes)?;
         let mut variables = Variables::new(host, &folder.root, names, &folder.settings);
         variables.allow(MAX_WORK);
         variables.define_inputs(&document["inputs"]);
@@ -486,18 +493,20 @@ impl Task {
         let args: Vec<Text> = args.filter_map(Text::read).collect();
         let label = task["label"].as_str().or_else(|| task["taskName"].as_str());
         let label = cut(label.unwrap_or("without a name"), SHOWN_NAME);
+        let directory = layers.option("cwd").as_str().unwrap_or_default();
         let mut read = Self {
             origin: format!("{file} (task {label})"),
             is_default: match &task["group"]["isDefault"] {
                 Value::Bool(is_default) => *is_default,
                 pattern => pattern.is_string(),
             },
-            takes_open_file: command.names_open_file() || args.iter().any(Text::names_open_file),
+            names_open_file: command.names_open_file() || args.iter().any(Text::names_open_file),
+            follows_open_file: has_open_file(directory),
             is_foreign: false,
             shell: None,
             command,
             args,
-            directory: layers.option("cwd").as_str().unwrap_or_default().to_owned(),
+            directory: directory.to_owned(),
             env: layers.env(),
         };
         let is_shell_command = layers.get("isShellCommand").as_bool() == Some(true);
@@ -516,6 +525,11 @@ impl Task {
             }
         }
         Some(read)
+    }
+
+    /// Whether it is another command for each file that is open.
+    fn takes_open_file(&self) -> bool {
+        self.names_open_file || self.follows_open_file
     }
 
     /// Whether the command starts a compiler of Windows, and so is written
@@ -589,9 +603,8 @@ impl Task {
                 continue;
             };
             if driver_from_name(program).is_some() {
-                let mut run = self.run(tree, &directory, program, words);
-                run.left_out.extend(cwd.missing.clone());
-                runs.push(run);
+                let missing = cwd.missing.as_ref();
+                runs.push(self.run(tree, &directory, missing, program, words));
             } else if matches!(program.as_str(), "cd" | "chdir" | "pushd" | "Set-Location") {
                 match words.last() {
                     Some(Token::Word(to)) => directory = resolve_path(&directory, to),
@@ -604,18 +617,27 @@ impl Task {
         runs
     }
 
-    /// The run of `compiler` with `words` in `directory`.
-    fn run(&self, tree: &Tree, directory: &Path, compiler: &str, words: &[Token]) -> Run {
+    /// The run of `compiler` with `words` in `directory`, which stands in for
+    /// the one of the task when that is built on something `missing`.
+    fn run(
+        &self,
+        tree: &Tree,
+        directory: &Path,
+        missing: Option<&String>,
+        compiler: &str,
+        words: &[Token],
+    ) -> Run {
         let driver = driver_from_name(compiler);
         let speaks_cl = driver.is_some_and(|driver| driver.family == CompilerFamily::Msvc);
         let known = words.iter().filter_map(Token::word).collect();
         let arguments = Arguments::read(tree, known, directory, speaks_cl);
-        let mut left_out: Vec<String> = words.iter().filter_map(Token::unknown).collect();
+        let unknown = words.iter().filter_map(Token::unknown);
+        let mut left_out: Vec<String> = unknown.chain(missing.cloned()).collect();
         left_out.extend(arguments.left_out);
         let compile = Compile {
             directory: directory.to_path_buf(),
             libraries: arguments.libraries,
-            is_complete: !self.takes_open_file && left_out.is_empty(),
+            is_complete: !self.names_open_file && left_out.is_empty(),
             is_foreign: self.is_foreign,
             origin: self.origin.clone(),
             options: arguments.options,
@@ -692,8 +714,21 @@ impl Text {
     }
 
     fn names_open_file(&self) -> bool {
-        self.value.contains("${file") || self.value.contains("${relativeFile")
+        has_open_file(&self.value)
     }
+}
+
+/// Whether `text` has a variable for the file that is open in the editor.
+fn has_open_file(text: &str) -> bool {
+    text.contains("${file") || text.contains("${relativeFile")
+}
+
+/// Whether the `text` of a file that cannot be read has the name of a compiler
+/// in it.
+fn mentions_compiler(text: &str) -> bool {
+    let is_between = |ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',');
+    let mut words = text.split(is_between);
+    words.any(|word| word == "cppbuild" || driver_from_name(word).is_some())
 }
 
 #[cfg(test)]
@@ -944,6 +979,54 @@ mod tests {
         assert!(import.notes.is_empty(), "{:?}", import.notes);
     }
 
+    /// One that runs in the directory of the open file names other sources in
+    /// each directory, and is the build of those.
+    #[test]
+    fn a_task_that_runs_beside_the_open_file_is_for_every_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            ".vscode/c_cpp_properties.json",
+            r#"{"configurations": [{"name": "Linux", "includePath": [], "defines": ["MODE=1"]}]}"#,
+        );
+        write(
+            root,
+            ".vscode/tasks.json",
+            r#"{"tasks": [{
+                "label": "all here", "type": "shell",
+                "command": "gcc -Iinc main.c lib*.c ${workspaceFolder}/none/*.c -o app",
+                "options": {"cwd": "${fileDirname}"}
+            }]}"#,
+        );
+        write_sources(
+            root,
+            &[
+                "main.c",
+                "p/main.c",
+                "p/lib_a.c",
+                "q/sub/lib.c",
+                "q/other.c",
+            ],
+        );
+        let import = import_on(Platform::Linux, root);
+        for (file, dir) in [
+            ("main.c", Some("ROOT")),
+            ("p/main.c", Some("ROOT/p")),
+            ("p/lib_a.c", Some("ROOT/p")),
+            ("q/sub/lib.c", Some("ROOT/q/sub")),
+            ("q/other.c", None),
+        ] {
+            let expected = match dir {
+                Some(dir) => format!("clang -I{dir}/inc -c ROOT/{file}"),
+                None => format!("clang -DMODE=1 -c ROOT/{file}"),
+            };
+            assert_eq!(arguments(root, &import, file), Some(expected), "{file}");
+        }
+        assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
+        assert!(import.notes[0].ends_with("/none/*.c"), "{:?}", import.notes);
+    }
+
     #[test]
     fn the_command_of_the_system_is_split_by_its_rules() {
         let temp = tempfile::tempdir().unwrap();
@@ -1153,11 +1236,48 @@ mod tests {
         assert!(import.notes[0].contains("(task b): left out a command line of more"));
     }
 
-    /// Where a command runs decides which sources its names stand for.
+    /// A file that is broken is named when it is about a compiler, and not
+    /// when it is about something else.
+    #[test]
+    fn a_broken_file_of_a_build_is_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_sources(root, &["a.c"]);
+        for (kind, command, is_named) in [
+            ("cppbuild", "", true),
+            ("shell", r"C:\\MinGW64\\bin\\g++.exe", true),
+            ("shell", "cd src && arm-none-eabi-gcc -c a.c", true),
+            ("process", "cl", true),
+            ("shell", "python ${file} # as gccgo", false),
+            ("shell", "cargo clean", false),
+        ] {
+            let task = format!(r#"{{"type": "{kind}", "command": "{command}"}}"#);
+            write(
+                root,
+                ".vscode/tasks.json",
+                &format!(r#"{{"tasks": [{task} {task}]}}"#),
+            );
+            let notes = import_on(Platform::Linux, root).notes;
+            assert_eq!(notes.len(), usize::from(is_named), "{command}: {notes:?}");
+            let expected = ".vscode/tasks.json: not read: ";
+            assert!(
+                notes.iter().all(|note| note.starts_with(expected)),
+                "{notes:?}"
+            );
+        }
+    }
+
+    /// Where a command runs decides which sources its names stand for, and what
+    /// its paths are. The settings then add all they have.
     #[test]
     fn a_directory_that_is_not_known_is_reported() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        write(
+            root,
+            ".vscode/c_cpp_properties.json",
+            r#"{"configurations": [{"name": "Linux", "includePath": [], "defines": ["MODE=1"]}]}"#,
+        );
         write(
             root,
             ".vscode/tasks.json",
@@ -1168,7 +1288,7 @@ mod tests {
         );
         write_sources(root, &["a.c", "b.c"]);
         let import = import_on(Platform::Linux, root);
-        let command = "clang -DX -c ROOT/b.c".to_owned();
+        let command = "clang -DX -DMODE=1 -c ROOT/b.c".to_owned();
         assert_eq!(arguments(root, &import, "b.c"), Some(command));
         assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
         assert!(import.notes[0].contains("${command:ext.dir}"));

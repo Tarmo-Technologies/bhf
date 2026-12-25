@@ -153,7 +153,7 @@ fn add_workspace_file(
     folders: &mut BTreeMap<PathBuf, Folder>,
     notes: &mut Vec<String>,
 ) {
-    let Some(workspace) = read(tree, file, &["folders"], notes) else {
+    let Some(workspace) = read(tree, file, |text| text.contains("folders"), notes) else {
         return;
     };
     let base = file.parent().unwrap_or(tree.root());
@@ -207,7 +207,8 @@ impl Folder {
 
     fn with_own_settings(mut self, tree: &Tree, notes: &mut Vec<String>) -> Self {
         let file = self.file("settings.json");
-        if let Some(Value::Object(own)) = read(tree, &file, &["C_Cpp.", "cmake."], notes) {
+        let is_ours = |text: &str| text.contains("C_Cpp.") || text.contains("cmake.");
+        if let Some(Value::Object(own)) = read(tree, &file, is_ours, notes) {
             self.settings.own = own;
             self.settings_files.push(file);
         }
@@ -216,12 +217,12 @@ impl Folder {
 }
 
 /// The document in `file`, if it is there. One that is not JSON earns a note
-/// when it mentions one of `subjects`: the settings of a tree in another
-/// language are not this import's business.
+/// when its text `is_ours`: the settings of a tree in another language are not
+/// this import's business.
 pub(super) fn read(
     tree: &Tree,
     file: &Path,
-    subjects: &[&str],
+    is_ours: impl FnOnce(&str) -> bool,
     notes: &mut Vec<String>,
 ) -> Option<Value> {
     if !file.is_file() {
@@ -237,7 +238,7 @@ pub(super) fn read(
     let error = match jsonc::read(file) {
         Ok(text) => match jsonc::parse(&text) {
             Ok(document) => return Some(document),
-            Err(_) if !subjects.iter().any(|subject| text.contains(subject)) => return None,
+            Err(_) if !is_ours(&text) => return None,
             Err(error) => error,
         },
         Err(error) => error,
