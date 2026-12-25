@@ -1194,6 +1194,7 @@ BHF_NOCOV static void bhf_vp_constant(uint64_t value, unsigned width) {
  * JSONL log learn what the target compares with, and an input that reaches no
  * new code meets no new comparison: in the engine's loop they are written for
  * the inputs the engine arms the ring for, one run of each entry it keeps. */
+static void bhf_calls_put(int back);
 BHF_NOCOV static void bhf_cmp_refresh(void) {
     int armed = bhf_cmp_armed();
     int learning = armed || !bhf_framed || !bhf_cmp_map;
@@ -1210,6 +1211,7 @@ BHF_NOCOV static void bhf_cmp_refresh(void) {
     }
     if (learning && bhf_cmplog_fd >= 0) on |= BHF_CMP_ON_LOG;
     bhf_cmp_on = on;
+    bhf_calls_put(on != 0);
 }
 
 /* The instrumented modules (the program and its libraries). Each registers its
@@ -2203,6 +2205,162 @@ BHF_NOCOV static int bhf_read_n(int fd, void *buf, size_t n) {
     }
     return 1;
 }
+#if defined(__linux__)
+/* /proc/self/task has two links and one for each thread. 0 when unknown. */
+BHF_NOCOV static unsigned bhf_threads(void) {
+    struct stat tasks;
+    if (stat("/proc/self/task", &tasks) != 0 || tasks.st_nlink < 3) return 0;
+    return (unsigned)(tasks.st_nlink - 2);
+}
+
+/* Memory of its own, or, with MAP_SHARED, that of the processes forked from it
+ * too. MAP_FAILED when there is none. */
+BHF_NOCOV static void *bhf_map_own(size_t size, int sharing) {
+#if defined(SYS_mmap2)
+    const long call = SYS_mmap2;
+#else
+    const long call = SYS_mmap;
+#endif
+    return (void *)syscall(call, NULL, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS, -1,
+                           0L);
+}
+#endif
+
+/* The calls of the comparison hooks. The instrumented code makes one for every
+ * comparison, and for all but a few of a campaign's inputs the hook has nothing to
+ * record: the calls alone are up to half of the time of a target that compares
+ * much. A process that runs input after input takes them out of the program's code,
+ * and puts them back for an input that is recorded. */
+#if defined(__linux__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
+#define BHF_CALLS_MAX (1u << 20)
+struct bhf_text {
+    unsigned char *start;
+    size_t size;
+};
+static struct bhf_text bhf_text;
+/* Where the calls are, in bytes from the start of the program's code or, on
+ * AArch64, in instructions, with the number of the hook above them. */
+static uint32_t *bhf_calls = 0;
+static unsigned bhf_call_count = 0;
+static int bhf_calls_out = 0;
+#define BHF_HOOKS 16u
+static uintptr_t bhf_hooks[BHF_HOOKS];
+BHF_NOCOV static int bhf_text_has(struct dl_phdr_info *info, size_t size, void *data) {
+    struct bhf_text *text = (struct bhf_text *)data;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    int i;
+    (void)size;
+    for (i = 0; i < (int)info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t from = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        uintptr_t to = from + (uintptr_t)ph->p_memsz;
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        from &= ~(page - 1u);
+        text->start = (unsigned char *)from;
+        text->size = (size_t)(((to + page - 1u) & ~(page - 1u)) - from);
+        break;
+    }
+    return 1; /* the program is the first */
+}
+/* The number of the hook that the instruction at `at` calls, or BHF_HOOKS. An
+ * instruction that is not one, or the middle of one, could look like a call to
+ * exactly there: once in some ten thousand programs. */
+BHF_NOCOV static unsigned bhf_call_at(const unsigned char *at) {
+    uintptr_t to;
+    unsigned hook;
+#if defined(__x86_64__)
+    int32_t by;
+    if (*at != 0xe8) return BHF_HOOKS;
+    BHF_MEMCPY(&by, at + 1, 4);
+    to = (uintptr_t)at + 5u + (uintptr_t)(intptr_t)by;
+#else
+    uint32_t word;
+    BHF_MEMCPY(&word, at, 4);
+    if (word >> 26 != 0x25u) return BHF_HOOKS;
+    to = (uintptr_t)at + (uintptr_t)((intptr_t)(int32_t)(word << 6) / 16);
+#endif
+    for (hook = 0; hook < BHF_HOOKS; hook++)
+        if (bhf_hooks[hook] == to) return hook;
+    return BHF_HOOKS;
+}
+#if defined(__x86_64__)
+#define BHF_CALL_STEP 1u
+#define BHF_CALL_SIZE 5u
+#define BHF_CALL_PLACE(place, hook) (place)
+/* To a move of a number to %eax, which is as long, and back. The code behind a
+ * call has no use for what %eax held before it. */
+#define BHF_CALL_PUT(call, back) do { \
+    bhf_text.start[call] = (back) ? 0xe8 : 0xb8; \
+} while (0)
+#else
+#define BHF_CALL_STEP 4u
+#define BHF_CALL_SIZE 4u
+#define BHF_CALL_PLACE(place, hook) ((place) / 4u | (hook) << 28)
+/* To a NOP and back. */
+#define BHF_CALL_PUT(call, back) do { \
+    unsigned char *at = bhf_text.start + ((call) & 0x0fffffffu) * (size_t)4; \
+    uint32_t word = 0xd503201fu; \
+    if (back) \
+        word = 0x94000000u | (uint32_t)((bhf_hooks[(call) >> 28] - (uintptr_t)at) >> 2 & 0x3ffffffu); \
+    BHF_MEMCPY(at, &word, 4); \
+} while (0)
+#endif
+/* Find the calls, once the target has started. Not in a process with a second
+ * thread, which may be running the code that would change. */
+BHF_NOCOV static void bhf_calls_find(void) {
+    size_t at;
+    if (bhf_calls || bhf_ev_map || bhf_cmpp_map || bhf_threads() != 1) return;
+    bhf_hooks[0] = (uintptr_t)__sanitizer_cov_trace_cmp1;
+    bhf_hooks[1] = (uintptr_t)__sanitizer_cov_trace_cmp2;
+    bhf_hooks[2] = (uintptr_t)__sanitizer_cov_trace_cmp4;
+    bhf_hooks[3] = (uintptr_t)__sanitizer_cov_trace_cmp8;
+    bhf_hooks[4] = (uintptr_t)__sanitizer_cov_trace_const_cmp1;
+    bhf_hooks[5] = (uintptr_t)__sanitizer_cov_trace_const_cmp2;
+    bhf_hooks[6] = (uintptr_t)__sanitizer_cov_trace_const_cmp4;
+    bhf_hooks[7] = (uintptr_t)__sanitizer_cov_trace_const_cmp8;
+    bhf_hooks[8] = (uintptr_t)__sanitizer_cov_trace_cmpf;
+    bhf_hooks[9] = (uintptr_t)__sanitizer_cov_trace_cmpd;
+    bhf_hooks[10] = (uintptr_t)__sanitizer_cov_trace_switch;
+    bhf_hooks[11] = (uintptr_t)__sanitizer_cov_trace_div4;
+    bhf_hooks[12] = (uintptr_t)__sanitizer_cov_trace_div8;
+    dl_iterate_phdr(bhf_text_has, &bhf_text);
+    if (!bhf_text.start || bhf_text.size >> 30) return;
+    bhf_calls = (uint32_t *)bhf_map_own(BHF_CALLS_MAX * sizeof *bhf_calls, MAP_PRIVATE);
+    if (bhf_calls == MAP_FAILED) {
+        bhf_calls = 0;
+        return;
+    }
+    for (at = 0; at + BHF_CALL_SIZE <= bhf_text.size && bhf_call_count < BHF_CALLS_MAX;
+         at += BHF_CALL_STEP) {
+        unsigned hook = bhf_call_at(bhf_text.start + at);
+        if (hook < BHF_HOOKS)
+            bhf_calls[bhf_call_count++] = BHF_CALL_PLACE((uint32_t)at, (uint32_t)hook);
+    }
+    bhf_calls_put(0);
+}
+/* Put the calls back into the code, or take them out. */
+BHF_NOCOV static void bhf_calls_put(int back) {
+    const int changes = PROT_READ | PROT_WRITE | PROT_EXEC;
+    int last;
+    unsigned i;
+    if (!bhf_call_count || bhf_calls_out == !back) return;
+    /* The target has started a thread, which may be running the code: it is as
+     * it was compiled from here on. */
+    last = bhf_threads() != 1;
+    if ((!last || back) && !syscall(SYS_mprotect, bhf_text.start, bhf_text.size, changes)) {
+        for (i = 0; i < bhf_call_count; i++) BHF_CALL_PUT(bhf_calls[i], back);
+        syscall(SYS_mprotect, bhf_text.start, bhf_text.size, PROT_READ | PROT_EXEC);
+#if defined(__aarch64__)
+        __builtin___clear_cache((char *)bhf_text.start, (char *)bhf_text.start + bhf_text.size);
+#endif
+        bhf_calls_out = !back;
+    }
+    if (last) bhf_call_count = 0;
+}
+#else
+#define bhf_calls_find() ((void)0)
+BHF_NOCOV static void bhf_calls_put(int back) { (void)back; }
+#endif
 #define BHF_FRAME_MAX (1u << 20)
 #define BHF_NO_MORE 0xffffffffu /* instead of a size: no more inputs for this process */
 /* The next framed input, {u32 length, bytes}, in a heap allocation of exactly
@@ -2299,13 +2457,6 @@ struct bhf_zygote {
     sigset_t waiting;
 };
 
-/* /proc/self/task has two links and one for each thread. 0 when unknown. */
-BHF_NOCOV static unsigned bhf_threads(void) {
-    struct stat tasks;
-    if (stat("/proc/self/task", &tasks) != 0 || tasks.st_nlink < 3) return 0;
-    return (unsigned)(tasks.st_nlink - 2);
-}
-
 /* Milliseconds, of a clock that moves a few at a time and never back. */
 BHF_NOCOV static uint32_t bhf_now_ms(void) {
     /* The kernel's own struct timespec. */
@@ -2318,18 +2469,6 @@ BHF_NOCOV static uint32_t bhf_now_ms(void) {
 #endif
     return (uint32_t)((uint64_t)now[0] * 1000 + (uint64_t)now[1] / 1000000);
 }
-/* Memory of its own, or, with MAP_SHARED, that of the processes forked from it
- * too. MAP_FAILED when there is none. */
-BHF_NOCOV static void *bhf_map_own(size_t size, int sharing) {
-#if defined(SYS_mmap2)
-    const long call = SYS_mmap2;
-#else
-    const long call = SYS_mmap;
-#endif
-    return (void *)syscall(call, NULL, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS, -1,
-                           0L);
-}
-
 /* /proc/<pid>/statm, open; negative when it cannot be. */
 BHF_NOCOV static int bhf_open_statm(pid_t pid) {
     char path[40] = "/proc/", digits[24];
@@ -2560,6 +2699,7 @@ BHF_NOCOV static int bhf_zygote_main(void) {
      * every process. */
     fflush(NULL);
     if (bhf_threads() != 1) ready = BHF_ZYGOTE_REFUSED;
+    bhf_calls_find();
     /* A sanitizer reads the list of the loaded modules for its first report, and
      * so once for all that are forked from here. */
     if (__sanitizer_get_module_and_offset_for_pc) {
@@ -2657,6 +2797,7 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_c8_flush();
         bhf_input_running = 0;
         bhf_heap_count();
+        bhf_calls_find();
         if (bhf_write(answers, &ready, 1) != 1) return 1;
         for (;;) {
             uint32_t len;

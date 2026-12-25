@@ -60,6 +60,8 @@ The word is two 32-bit values. The second holds flags, and bit 0 says the harnes
 
 The same `trace-cmp` callbacks also feed RedQueen/cmplog input-to-state operand capture and value-profile dictionary mining. See [libFuzzer feature parity](libfuzzer-parity.md) for how these map to libFuzzer options.
 
+The engine asks for an input's comparisons once, in a run of its own after the input joined the queue. In every other run a callback would find nothing to do and return, and a target can make thousands of such calls for one input. On Linux (x86-64 and AArch64) the driver therefore takes the calls out of the harness's code in memory once it is about to run inputs, and puts them back for a run that is recorded. The binary on disk is not changed. A process with a second thread keeps its calls, because code that another thread may be running cannot be changed safely, and so does a run with `--comparison-progress` or with comparison evidence, which want every comparison.
+
 ### Comparison evidence
 
 The callbacks and the sanitizer's `__sanitizer_weak_hook_{memcmp,strcmp,...}` hooks also record comparison evidence for one finding. When `BHF_CMP_EVIDENCE` names a file, the driver writes every comparison of the run to it: integer compares and switch cases, `memcmp`/`bcmp` and the `str*cmp` family, with both operands, whether they were equal, and the call site. Unlike the cmplog ring, it keeps satisfied comparisons and zero operands. Comparisons the harness makes before it enters the target (its own decoding of the input) are discarded when it calls `bhf_target_enter`, so they cannot use up the 8192 records a run keeps. Calls from outside the executable are left out.

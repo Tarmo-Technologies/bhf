@@ -847,6 +847,128 @@ fn comparisons_are_recorded_for_the_inputs_the_ring_is_armed_for() {
     assert_eq!(word(&harness.read("ring"), 4), 0, "disarmed again");
 }
 
+/// A target that says how many calls of the comparison hooks its own code has,
+/// of the two it is compiled with, each time an input runs.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const COUNTS_CALLS: &str = "#include <string.h>\n#include <unistd.h>\n#include <fcntl.h>\n\
+     #include <stdlib.h>\n#include <pthread.h>\n\
+     #define HOOK __sanitizer_cov_trace_const_cmp4\n\
+     #define PLAIN __attribute__((noinline, no_sanitize(\"coverage\")))\n\
+     extern void HOOK(uint32_t, uint32_t);\n\
+     static volatile int sink;\n\
+     __attribute__((noinline)) static void gate(uint32_t word) {\n\
+       if (word == 0x11223344u) sink++;\n\
+       if ((word ^ sink) == 0x55667788u) sink++;\n\
+     }\n\
+     PLAIN static int calls(void) {\n\
+       const unsigned char *at = (const unsigned char *)gate, *to = (const unsigned char *)HOOK;\n\
+       int n = 0;\n\
+     #if defined(__x86_64__)\n\
+       for (int i = 0; i < 200; i++) {\n\
+         int32_t by; memcpy(&by, at + i + 1, 4);\n\
+         n += at[i] == 0xe8 && at + i + 5 + by == to;\n\
+       }\n\
+     #else\n\
+       for (int i = 0; i < 400; i += 4) {\n\
+         uint32_t word; memcpy(&word, at + i, 4);\n\
+         n += word >> 26 == 0x25 && at + i + (int32_t)(word << 6) / 16 == to;\n\
+       }\n\
+     #endif\n\
+       return n;\n\
+     }\n\
+     PLAIN static void *sleeps(void *arg) { pause(); return arg; }\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       uint32_t word; char text; int fd; pthread_t thread;\n\
+       if (size < 6) return 0;\n\
+       memcpy(&word, data, 4); gate(word);\n\
+       if (!memcmp(data, \"thread\", 6)) pthread_create(&thread, 0, sleeps, 0);\n\
+       text = (char)('0' + calls());\n\
+       fd = open(getenv(\"CALLS\"), O_WRONLY | O_CREAT | O_APPEND, 0600);\n\
+       if (write(fd, &text, 1) != 1) abort();\n\
+       close(fd);\n\
+       return 0;\n\
+     }\n";
+
+/// The instrumented code calls a hook for each comparison, which costs a target
+/// that compares much up to half of its time. In the loop those calls are there
+/// for the inputs that are recorded, and only for those.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn the_hooks_are_called_for_the_inputs_that_are_recorded() {
+    if !have("clang") {
+        return;
+    }
+    let harness = Harness::clang(
+        &[COUNTERS, "-fsanitize=address", "-pthread"],
+        &[],
+        COUNTS_CALLS,
+    );
+    let command = || {
+        let mut command = harness.command();
+        command
+            .env("BHF_CMP_SHM", harness.map("ring"))
+            .env("CALLS", harness.map("calls"));
+        command
+    };
+    let arm = |on: u8| harness.store("ring", 0, &[on, 0, 0, 0, 0, 0, 0, 0]);
+    let calls = || String::from_utf8(harness.read("calls")).unwrap();
+
+    let mut looped = Loop::start(command());
+    for input in [b"inputs", b"others"] {
+        assert!(looped.run(input));
+    }
+    assert_eq!(calls(), "00", "nothing is recorded");
+    for round in 1..=2 {
+        arm(1);
+        assert!(looped.run(b"inputs"));
+        let constants: Vec<_> = ring(&harness.read("ring"))
+            .into_iter()
+            .map(|pair| pair.a)
+            .collect();
+        for constant in [0x1122_3344u32, 0x5566_7788] {
+            assert!(
+                constants.contains(&constant.to_le_bytes().to_vec()),
+                "{constant:x} in {constants:x?}"
+            );
+        }
+        arm(0);
+        assert!(looped.run(b"inputs"));
+        assert_eq!(calls(), "00".to_string() + &"20".repeat(round));
+    }
+
+    // With a second thread the code is changed once more, back to what it was
+    // compiled to, and then left alone.
+    assert!(looped.run(b"thread"));
+    arm(1);
+    assert!(looped.run(b"inputs"));
+    arm(0);
+    assert!(looped.run(b"inputs"));
+    assert!(looped.run(b"inputs"));
+    assert_eq!(calls(), "0020200222");
+    drop(looped);
+
+    // A run on a file is one input: its code is as it was compiled.
+    std::fs::remove_file(harness.map("calls")).unwrap();
+    std::fs::write(harness.map("input.bin"), b"inputs").unwrap();
+    run_checked(command().arg(harness.map("input.bin")));
+    assert_eq!(calls(), "2");
+
+    // So is that of a loop whose every input is recorded.
+    std::fs::remove_file(harness.map("calls")).unwrap();
+    let mut progress = command();
+    progress.env("BHF_CMP_PROGRESS_SHM", harness.map("progress"));
+    let mut looped = Loop::start(progress);
+    assert!(looped.run(b"inputs"));
+    assert!(looped.run(b"inputs"));
+    assert_eq!(calls(), "22");
+}
+
 /// A constant is a token once, however often it is compared with among how many
 /// others, and in however many processes: the log has room for each.
 #[test]

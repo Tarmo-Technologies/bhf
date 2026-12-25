@@ -1436,6 +1436,71 @@ fn a_process_that_grows_with_every_input_is_renewed() {
     assert_eq!((ended.how, ended.value), (EXITED, 9 << 8));
 }
 
+/// None of its processes calls a hook for each comparison unless the comparisons
+/// are recorded, which they are for one input at a time.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn the_processes_call_no_hook_that_has_nothing_to_record() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &[
+            "-fsanitize=address",
+            "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+        ],
+        &format!(
+            "{NOTE}\
+             extern void __sanitizer_cov_trace_const_cmp4(uint32_t, uint32_t);\n\
+             static volatile int sink;\n\
+             __attribute__((noinline)) static void gate(uint32_t word) {{\n\
+               if (word == 0x11223344u) sink++;\n\
+             }}\n\
+             __attribute__((noinline, no_sanitize(\"coverage\"))) static int calls(void) {{\n\
+               const unsigned char *at = (const unsigned char *)gate;\n\
+               int n = 0;\n\
+               for (int i = 0; i < 100; i++) {{\n\
+                 int32_t by; memcpy(&by, at + i + 1, 4);\n\
+                 n += at[i] == 0xe8 && (uintptr_t)(at + i + 5 + by)\n\
+                        == (uintptr_t)__sanitizer_cov_trace_const_cmp4;\n\
+               }}\n\
+               return n;\n\
+             }}\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+               gate((uint32_t)size); note(\"%.*s %d\\n\", (int)size, data, calls()); return 0;\n\
+             }}\n"
+        ),
+    );
+    let ring = harness.dir.path().join("ring");
+    let arm = |on: u8| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&ring)
+            .unwrap();
+        file.write_all(&[on, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    };
+    arm(0);
+    let mut zygote = harness
+        .try_start_with(&[("BHF_CMP_SHM", ring.to_str().unwrap())])
+        .unwrap();
+    let here = Path::new("");
+    assert_eq!(zygote.run_in(here, b"alone", Limits::default()).code(), 0);
+    for _ in 0..2 {
+        zygote.persist(WAIT, Limits::default());
+        for (input, on) in [(b"first", 0), (b"armed", 1), (b"after", 0)] {
+            arm(on);
+            assert!(zygote.feed(input).is_none());
+        }
+        zygote.run_out();
+    }
+    assert_eq!(
+        harness.notes(),
+        ["alone 0", "first 0", "armed 1", "after 0", "first 0", "armed 1", "after 0"]
+    );
+}
+
 /// The names in `text` that come right before an opening parenthesis.
 fn called(text: &str) -> BTreeSet<&str> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -1453,7 +1518,7 @@ fn called(text: &str) -> BTreeSet<&str> {
 fn the_forking_process_calls_no_function_the_shim_stands_in_for() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let driver = std::fs::read_to_string(crates.join("../c_runtime/bhf_driver.c")).unwrap();
-    let from = driver.find("/* The zygote (BHF_ZYGOTE=1").unwrap();
+    let from = driver.find("/* /proc/self/task has two").unwrap();
     let to = from + driver[from..].find("BHF_NOCOV int main(").unwrap();
     let mut code = String::new();
     for (index, part) in driver[from..to].split("/*").enumerate() {
@@ -1464,7 +1529,9 @@ fn the_forking_process_calls_no_function_the_shim_stands_in_for() {
         };
     }
     let calls = called(&code);
-    assert!(calls.contains("bhf_map_own") && calls.contains("waitid"));
+    for name in ["bhf_map_own", "dl_iterate_phdr", "waitid"] {
+        assert!(calls.contains(name), "{name} is not in it");
+    }
 
     let mut stood_in_for = BTreeSet::new();
     let hooks = crates.join("bhf_runtrace_shim/src/hooks");
