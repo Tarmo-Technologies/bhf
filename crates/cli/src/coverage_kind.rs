@@ -333,22 +333,39 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
     if let Some(kind) = EdgeTables::of_elf(&sections).kind() {
         return Some(kind);
     }
-    let mut go = false;
     let (mut strings, mut info) = (Vec::new(), Vec::new());
     for section in &sections {
         match section.name.as_slice() {
-            b".gopclntab" | b".go.buildinfo" => go = true,
+            b".go.buildinfo" => return go_build(file, section.offset, section.size),
             b".debug_str" if section.readable => strings.push((section.offset, section.size)),
             b".debug_info" if section.readable => info.push((section.offset, section.size)),
             _ => {}
         }
     }
-    if go {
-        return Some(CoverageInstrumentation::GoCover);
-    }
     // GCC keeps an ELF producer in the merged string section; only without
     // one is it inline in `.debug_info`, the larger section.
     traced_debug_sections(file, if strings.is_empty() { &info } else { &strings })
+}
+
+/// The tag that a Go harness is built with when it has the counters of a fuzzer, and
+/// the one when it has the blocks of `-cover`. Go writes the tags of a build into the
+/// binary, and nothing of `-cover` or of the flags of its compiler for a dependency.
+pub(crate) const GO_COUNTERS_TAG: &str = "bhf_counters";
+pub(crate) const GO_BLOCKS_TAG: &str = "bhf_blocks";
+
+/// The coverage of a harness that Go built, by the tag in what Go says of the build
+/// at `offset`.
+fn go_build(file: &mut File, offset: u64, size: u64) -> Option<CoverageInstrumentation> {
+    /// Where the linker puts it when it has no section of its own: Go looks no further.
+    const START_OF_DATA: u64 = 1024 * 1024;
+    let bytes = read_at(file, offset, size.min(START_OF_DATA) as usize)?;
+    let info = &bytes[find(&bytes, b"\xff Go buildinf:")?..];
+    let with = |tag: &str| contains(info, format!("-tags={tag}\n").as_bytes());
+    if with(GO_COUNTERS_TAG) {
+        Some(CoverageInstrumentation::GoCounters)
+    } else {
+        with(GO_BLOCKS_TAG).then_some(CoverageInstrumentation::GoCover)
+    }
 }
 
 /// `TracePc` when one of the debug sections at (file offset, size) records a
@@ -392,6 +409,7 @@ fn pe(file: &mut File) -> Option<CoverageInstrumentation> {
         .flatten()
         .unwrap_or_default();
     let mut debug = Vec::new();
+    let mut data = None;
     for index in 0..sections {
         let header = &table[index * 40..index * 40 + 40];
         let short = &header[..8];
@@ -409,11 +427,16 @@ fn pe(file: &mut File) -> Option<CoverageInstrumentation> {
         }
         // A PE has no mergeable strings, so GCC writes a producer inline in
         // `.debug_info`: both sections are read.
+        let size = u64::from(endian.u32(header, 16)?);
+        let offset = u64::from(endian.u32(header, 20)?);
         if matches!(name, b".debug_str" | b".debug_info") {
-            let size = u64::from(endian.u32(header, 16)?);
-            let offset = u64::from(endian.u32(header, 20)?);
             debug.push((offset, size));
+        } else if name == b".data" {
+            data = Some((offset, size));
         }
+    }
+    if let Some(kind) = data.and_then(|(offset, size)| go_build(file, offset, size)) {
+        return Some(kind);
     }
     traced_debug_sections(file, &debug)
 }
@@ -613,7 +636,8 @@ mod tests {
     }
 
     /// A Go harness has a counter for each edge of the packages that were compiled
-    /// for a fuzzer, and else those of `-cover`, which no section counts.
+    /// for a fuzzer. No section counts the blocks of `-cover`, or says that there are
+    /// none: the tag that bhf builds with does, on every system.
     #[test]
     fn a_go_binary_built_for_a_fuzzer_is_told_from_any_other() {
         if cfg!(windows) || !have("go") {
@@ -646,9 +670,28 @@ mod tests {
         assert_eq!(kind, Some(CoverageInstrumentation::GoCounters));
         assert!((2..100).contains(&edges.unwrap()), "{edges:?}");
         assert_eq!(
-            build(&["-cover"]),
+            build(&["-cover", "-tags=bhf_blocks"]),
             (Some(CoverageInstrumentation::GoCover), Some(0))
         );
+        assert_eq!(build(&[]), (None, Some(0)));
+
+        for (tag, kind) in [
+            (GO_COUNTERS_TAG, Some(CoverageInstrumentation::GoCounters)),
+            (GO_BLOCKS_TAG, Some(CoverageInstrumentation::GoCover)),
+            ("other", None),
+        ] {
+            let status = Command::new("go")
+                .args(["build", "-o", "main.exe", &format!("-tags={tag}"), "."])
+                .current_dir(dir.path())
+                .env("GOTOOLCHAIN", "local")
+                .env("GOFLAGS", "")
+                .env("GOOS", "windows")
+                .env("CGO_ENABLED", "0")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{tag}");
+            assert_eq!(of_binary(&dir.path().join("main.exe")), kind, "{tag}");
+        }
     }
 
     /// What a finding says of its harness is a value of the published schema.

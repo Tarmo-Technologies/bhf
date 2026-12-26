@@ -2485,7 +2485,12 @@ fn discover_file(
                     return record_discovery_drop(path, "go", "parse", &format!("{error:?}"))
                 }
             };
-            for tgt in target_rank::rank_go_targets(&functions) {
+            let others = if target_rank::go_rank::lacks_a_constructor(&functions) {
+                crate::auto::go_build::package_constructors(path)
+            } else {
+                std::sync::Arc::default()
+            };
+            for tgt in target_rank::rank_go_targets_beside(&functions, &others) {
                 out.push(Candidate {
                     harness_id: stable_harness_id("H-G", path, tgt.line, &tgt.name),
                     lang: Lang::Go,
@@ -6689,5 +6694,38 @@ mod tests {
             fns.iter().any(|function| function.name == "parse"),
             "{fns:?}"
         );
+    }
+
+    /// The constructor that gives a Go type its data is often in another file than
+    /// its methods, which rank as readers of that data all the same.
+    #[test]
+    fn a_go_method_ranks_by_the_constructors_of_its_whole_package() {
+        const METHODS: &str = "package p\n\ntype Decoder struct{}\n\n\
+             func (d *Decoder) Decode(v any) error { return nil }\n";
+        const CONSTRUCTOR: &str = "func NewDecoder(r io.Reader) *Decoder { return nil }\n";
+        let root = tempfile::tempdir().unwrap();
+        let decode = || {
+            let found = discover(root.path()).unwrap();
+            let decode = found.into_iter().find(|c| c.name == "Decode").unwrap();
+            (decode.score, decode.input_reachability)
+        };
+        let write = |name: &str, text: &str| std::fs::write(root.path().join(name), text).unwrap();
+        write("go.mod", "module example.com/p\n\ngo 1.21\n");
+        write("decode.go", &format!("{METHODS}\n{CONSTRUCTOR}"));
+        let in_its_file = decode();
+        write("decode.go", METHODS);
+        let without = decode();
+        assert!(without.0 < in_its_file.0, "{without:?} {in_its_file:?}");
+        write(
+            "stream.go",
+            &format!("package p\n\nimport \"io\"\n\n{CONSTRUCTOR}"),
+        );
+        assert_eq!(decode(), in_its_file);
+        // It is read again when it changes.
+        write(
+            "stream.go",
+            "package p\n\nfunc NewDecoder(depth int) *Decoder { return nil }\n",
+        );
+        assert_eq!(decode(), without);
     }
 }

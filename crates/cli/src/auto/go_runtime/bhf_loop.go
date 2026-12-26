@@ -22,12 +22,13 @@ var bhfFrame [4 + 16<<10]byte
 // the harness is ready. The protocol is that of c_runtime/bhf_driver.c.
 func bhfServe(control *os.File, run func([]byte)) {
 	answer := []byte{1}
+	in := os.Stdin // a target may give the name another file
 	bhfCovInit()
 	if _, err := control.Write(answer); err != nil {
 		return
 	}
 	for {
-		input, size, ok := bhfNextInput(os.Stdin)
+		input, size, ok := bhfNextInput(in)
 		if !ok || size == bhfNoMore {
 			return
 		}

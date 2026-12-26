@@ -9,6 +9,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -56,6 +57,9 @@ var (
 	bhfMask     uint32 // the size of the maps less one
 	bhfClass    [256]byte
 	bhfTouched  []int
+
+	bhfGoroutines int  // that there are without an input
+	bhfOutlived   bool // the last input by some of its own, which count on
 )
 
 func bhfMapNamed(name string, size int) []byte {
@@ -100,21 +104,37 @@ func bhfCovInit() {
 	bhfSeen = bhfMapNamed("BHF_COV_SEEN_SHM", bhfSeenClasses+size+bhfAheadBytes)
 	bhfRing = bhfMapNamed("BHF_CMP_SHM", bhfRingBytes)
 	bhfTokens = bhfMapNamed("BHF_VP_SHM", bhfTokenBytes)
+	bhfTokensKnown()
+	if bhfSeen != nil {
+		// bhfRunAhead looks after each input whether something was logged of it.
+		atomic.StoreUint32(bhfWordOf(bhfSeen, 7), 1)
+	}
 	if extent := bhfMapNamed("BHF_COV_EXTENT_SHM", 8); extent != nil {
 		atomic.StoreUint32(bhfWordOf(extent, 0), uint32(len(bhfProgramCounters())))
 	}
 	// What start-up reached is no input's.
 	bhfCounters = bhfProgramCounters()
+	bhfForget()
+	bhfGoroutines = runtime.NumGoroutine()
+}
+
+func bhfForget() {
 	for i := range bhfCounters {
 		bhfCounters[i] = 0
 	}
 }
 
-func bhfCovClear() { bhfCmpBegin() }
+func bhfCovClear() {
+	if bhfOutlived {
+		bhfForget()
+	}
+	bhfCmpBegin()
+}
 
 // bhfCovRecord puts the counters of the input that ran into the maps and clears them.
 func bhfCovRecord() {
 	atomic.StoreUint32(&bhfCmpOn, 0)
+	bhfOutlived = runtime.NumGoroutine() > bhfGoroutines
 	if len(bhfCounters) == 0 || bhfNothingNew() {
 		return
 	}
@@ -183,6 +203,17 @@ func bhfNothingNew() bool {
 	return true
 }
 
+// bhfLogged is the size of the log of what the target opens, starts and sends
+// (BHF_RUNTRACE_LOG), of which the engine wants to know the input.
+func bhfLogged(log string) int64 {
+	if log != "" {
+		if file, err := os.Stat(log); err == nil {
+			return file.Size()
+		}
+	}
+	return 0
+}
+
 // bhfRunAhead runs the inputs that the engine made ahead, from the one it names on,
 // until one shows something, the time is over or all have run. Which one it was, if it
 // ends the process, is in the shared memory.
@@ -190,6 +221,8 @@ func bhfRunAhead(run func([]byte)) {
 	if bhfSeen == nil {
 		return
 	}
+	log := os.Getenv("BHF_RUNTRACE_LOG")
+	logged := bhfLogged(log)
 	inputs := bhfSeen[bhfSeenClasses+int(bhfMask)+1:]
 	began := time.Now()
 	limit := time.Duration(atomic.LoadUint32(bhfWordOf(bhfSeen, 6))) * time.Millisecond
@@ -210,7 +243,8 @@ func bhfRunAhead(run func([]byte)) {
 		atomic.StoreUint32(bhfWordOf(bhfSeen, 4), at)
 		atomic.StoreUint32(bhfWordOf(bhfSeen, 0), 0)
 		bhfRunInput(input, run)
-		if atomic.LoadUint32(bhfWordOf(bhfSeen, 0)) != bhfSeenNothingNew || time.Since(began) >= limit {
+		if atomic.LoadUint32(bhfWordOf(bhfSeen, 0)) != bhfSeenNothingNew ||
+			bhfLogged(log) != logged || time.Since(began) >= limit {
 			return
 		}
 	}
@@ -270,7 +304,7 @@ func bhfCmpRecord(place, site uint32, flags byte, a, b []byte) {
 	size := 8 + copy(record[8:], a)
 	size += copy(record[size:], b)
 	size = (size + 3) &^ 3
-	if _, known := bhfCmpSeen[string(record[:size])]; known || bhfCmpPairs[place] >= bhfPairsMost {
+	if _, known := bhfCmpSeen[string(record[:size])]; known {
 		return
 	}
 	used := int(atomic.LoadUint32(bhfWordOf(bhfRing, 1)) &^ bhfRingRecords)
@@ -281,6 +315,25 @@ func bhfCmpRecord(place, site uint32, flags byte, a, b []byte) {
 	bhfCmpSeen[string(record[:size])] = struct{}{}
 	copy(bhfRing[bhfRingHeader+used:], record[:size])
 	atomic.StoreUint32(bhfWordOf(bhfRing, 1), uint32(used+size)|bhfRingRecords)
+}
+
+// bhfTokensKnown reads what the processes before this one have logged.
+func bhfTokensKnown() {
+	if bhfTokens == nil {
+		return
+	}
+	used := int(atomic.LoadUint32(bhfWordOf(bhfTokens, 0)))
+	if used > bhfTokenBytes-4 {
+		return
+	}
+	for logged := bhfTokens[4:][:used]; len(logged) > 0; {
+		size := 1 + int(logged[0])
+		if size > len(logged) {
+			return
+		}
+		bhfTokenSet[string(logged[1:size])] = struct{}{}
+		logged = logged[size:]
+	}
 }
 
 // bhfToken adds to the log of what the target compares with, for the dictionary.
@@ -328,8 +381,19 @@ func bhfCmpIntegers(flags byte, a, b uint64, width int, place uint) {
 		return
 	}
 	defer atomic.StoreUint32(&bhfCmpBusy, 0)
-	if flags&bhfConstantA != 0 {
-		bhfConstant(a, width)
+	site := uint32(place)
+	if site == 0 {
+		site = 1
+	}
+	records, known := bhfCmpPairs[site]
+	if records >= bhfPairsMost {
+		return
+	}
+	if !known {
+		bhfCmpPairs[site] = 0
+		if flags&bhfConstantA != 0 {
+			bhfConstant(a, width)
+		}
 	}
 	// Equal operands are solved, and a zero is found all over an input: a small edit
 	// makes a small number of it.
@@ -340,10 +404,6 @@ func bhfCmpIntegers(flags byte, a, b uint64, width int, place uint) {
 	for i := 0; i < width; i++ {
 		operands[0][i], operands[1][i] = byte(a>>(8*uint(i))), byte(b>>(8*uint(i)))
 	}
-	site := uint32(place)
-	if site == 0 {
-		site = 1
-	}
 	bhfCmpRecord(site, site, bhfIsInteger|flags, operands[0][:width], operands[1][:width])
 }
 
@@ -352,6 +412,9 @@ func bhfCmpStrings(a, b string, place uint) {
 		return
 	}
 	defer atomic.StoreUint32(&bhfCmpBusy, 0)
+	if bhfCmpPairs[uint32(place)] >= bhfPairsMost {
+		return
+	}
 	if len(a) > bhfOperandMost {
 		a = a[:bhfOperandMost]
 	}
