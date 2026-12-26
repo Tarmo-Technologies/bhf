@@ -56,13 +56,8 @@ pub(super) fn ensure_binary(work_dir: &Path, harness_id: &str) -> Result<PathBuf
         "bhf fuzz: building {LIBFUZZER_BINARY} with `make libfuzzer` in {}",
         harness_dir.display()
     );
-    let mut make = Command::new("make");
-    make.current_dir(harness_dir).arg("libfuzzer");
-    let force_includes = crate::build::repair_force_includes(harness_dir);
-    crate::build::apply_c_family_make_env(&mut make, &[], &[], &force_includes, None);
-    let output =
-        crate::command_output::output_with_timeout(&mut make, Duration::from_secs(30 * 60))
-            .map_err(|error| format!("run `make libfuzzer`: {error}"))?;
+    let output = make_for_engine(harness_dir, &["libfuzzer".to_owned()])
+        .map_err(|error| format!("run `make libfuzzer`: {error}"))?;
     let exe = crate::auto::layout::harness_exe(harness_dir, LIBFUZZER_BINARY);
     if !output.status.success() || !exe.is_file() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -74,6 +69,24 @@ pub(super) fn ensure_binary(work_dir: &Path, harness_id: &str) -> Result<PathBuf
         ));
     }
     Ok(exe)
+}
+
+/// `make <args>` in `harness_dir`: a build of the harness for another engine. It links
+/// what the repairs of the fuzzed build found, which the Makefile does not name.
+pub(super) fn make_for_engine(
+    harness_dir: &Path,
+    args: &[String],
+) -> std::io::Result<std::process::Output> {
+    let limit = Duration::from_secs(30 * 60);
+    let recorded = crate::auto::coverage_replay::recorded_build(harness_dir);
+    if recorded.is_some() {
+        return crate::build::make_lane(harness_dir, recorded.as_ref(), args, limit);
+    }
+    let mut make = Command::new("make");
+    make.current_dir(harness_dir).args(args);
+    let force_includes = crate::build::repair_force_includes(harness_dir);
+    crate::build::apply_c_family_make_env(&mut make, &[], &[], &force_includes, None);
+    crate::command_output::output_with_timeout(&mut make, limit)
 }
 
 /// The run's directories under `<work>/libfuzzer/<harness>/`: libFuzzer's

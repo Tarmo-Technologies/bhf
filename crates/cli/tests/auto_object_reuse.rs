@@ -173,7 +173,8 @@ fn a_standard_that_does_not_help_generates_no_code() {
 }
 
 /// MemorySanitizer and ThreadSanitizer replay the corpus in builds of their
-/// own, which need the helper as much as the fuzzed build did.
+/// own, which need the helper as much as the fuzzed build did. So does the one of
+/// another engine.
 #[test]
 fn a_replay_build_links_what_the_repairs_found() {
     if !support::libfuzzer_toolchain_available("lane parts") {
@@ -192,4 +193,15 @@ fn a_replay_build_links_what_the_repairs_found() {
             "{lane}: {lanes:#}; stderr=\n{stderr}"
         );
     }
+    let harness = targets[0]["harness_id"].as_str().unwrap();
+    let output = support::bhf_cargo_command()
+        .current_dir(&*root)
+        .args(["fuzz", "--engine", "libfuzzer", "--time", "2"])
+        .args(["--sandbox", "none", "--harness", harness])
+        .arg(&work)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("make libfuzzer"), "{stderr}");
 }
