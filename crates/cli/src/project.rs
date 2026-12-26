@@ -703,7 +703,7 @@ fn plan_to_fuzz_args(
         deadline: None,
         print_final_stats: false,
         quiet: false,
-        rss_limit_mb: launch.rss_limit_mb.unwrap_or(0) as usize,
+        rss_limit_mb: launch.rss_limit_mb.map(|mb| mb as usize),
         fork_server: false,
         no_fork_server: false,
         differential_harness: None,
@@ -1004,7 +1004,7 @@ mod tests {
         );
         assert_eq!(args.time, Some(Duration::from_secs(30)));
         assert_eq!(args.max_len, 4096);
-        assert_eq!(args.rss_limit_mb, 512);
+        assert_eq!(args.rss_limit_mb, Some(512));
         // sandbox = true opts into the best available sandbox.
         assert!(matches!(args.sandbox, SandboxModeArg::Auto));
         // No runtime oracles declared → off (crash-only), the native default.

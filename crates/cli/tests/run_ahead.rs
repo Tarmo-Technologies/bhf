@@ -302,9 +302,8 @@ fn an_input_that_ends_the_process_is_found_out() {
     }
 }
 
-/// An input that takes more memory than it may is the one that is reported. The
-/// process that forked another watches it as it runs; what a harness that was
-/// started has taken is looked at after each input, so that one gets no rounds.
+/// An input that takes more memory than it may is the one that is reported: that
+/// takes it longer than a round may go on for, so none runs after it.
 #[test]
 fn an_input_that_takes_too_much_memory_is_found_out() {
     if !clang_runs() {
@@ -320,8 +319,7 @@ fn an_input_that_takes_too_much_memory_is_found_out() {
     for inputs in [Inputs::InForks, Inputs::InOneStarted] {
         let pass = pass("memory", run, inputs, &args);
         assert_eq!(pass.number("executions"), 600);
-        let started = inputs == Inputs::InOneStarted;
-        assert_eq!(pass.in_rounds == 0, started, "{}", pass.in_rounds);
+        assert!(pass.in_rounds > 100, "{inputs:?}: {}", pass.in_rounds);
         let found = pass.found();
         assert_eq!(
             found,

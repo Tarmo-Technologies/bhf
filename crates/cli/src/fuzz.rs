@@ -433,13 +433,14 @@ pub struct FuzzArgs {
     #[arg(long, short = 'q')]
     pub quiet: bool,
 
-    /// Resident-memory ceiling in MB for a single C/C++ harness execution
-    /// (libFuzzer's `-rss_limit_mb`). An execution whose RSS exceeds this is
-    /// killed and reported as an out-of-memory finding. `0` (default) disables
-    /// it. bhf polls RSS in place of setting `RLIMIT_AS`, which would break
-    /// ASan's large virtual-address reservation.
-    #[arg(long = "rss-limit-mb", default_value_t = 0)]
-    pub rss_limit_mb: usize,
+    /// Resident-memory ceiling in MB for a harness process (libFuzzer's
+    /// `-rss_limit_mb`). An execution whose RSS exceeds this is killed and
+    /// reported as an out-of-memory finding. The default is a quarter of the
+    /// memory available, from 512 to 8192, as in `bhf auto`, and none with
+    /// `--engine winafl`; `0` disables it. bhf polls RSS in place of setting
+    /// `RLIMIT_AS`, which would break ASan's large virtual-address reservation.
+    #[arg(long = "rss-limit-mb")]
+    pub rss_limit_mb: Option<usize>,
 
     /// Use the persistent fork server, the builtin engine's default; this
     /// overrides `--no-fork-server` or `BHF_FORK_SERVER=0`. One harness process
@@ -775,6 +776,16 @@ impl FuzzArgs {
     /// we fall back to 256.
     pub(crate) fn effective_iterations(&self) -> usize {
         resolve_iterations(self.iterations, self.time.is_some())
+    }
+
+    /// The memory limit of a harness process, `0` for none: `--rss-limit-mb`, or
+    /// what `bhf auto` gives one. WinAFL limits what its target reserves instead,
+    /// of which there is no telling how much DynamoRIO adds to it.
+    fn rss_limit_mb(&self) -> usize {
+        self.rss_limit_mb.unwrap_or_else(|| match self.engine {
+            FuzzEngine::Winafl => 0,
+            _ => crate::auto::cli::default_auto_rss_limit_mb(),
+        })
     }
 }
 
@@ -2646,7 +2657,7 @@ pub(crate) fn run_one_target_programmatic_with_runner(
         quiet: true,
         // Per-harness memory cap so a fuzzer-controlled huge allocation is caught
         // as an OOM finding (BHF-209) instead of OOM-killing the host (#386).
-        rss_limit_mb,
+        rss_limit_mb: Some(rss_limit_mb),
         fork_server: false,
         no_fork_server: false,
         differential_harness: None,
@@ -3377,7 +3388,7 @@ fn afl_programmatic_args(
         len_control: DEFAULT_LEN_CONTROL,
         print_final_stats: false,
         quiet: true,
-        rss_limit_mb,
+        rss_limit_mb: Some(rss_limit_mb),
         fork_server: false,
         no_fork_server: false,
         differential_harness: None,
@@ -3439,7 +3450,7 @@ pub(crate) fn given_flags(args: &FuzzArgs) -> Vec<&'static str> {
         ("--dict", args.dict_file.is_some()),
         ("--cmplog-log", args.cmplog_log.is_some()),
         ("--len-control", args.len_control != DEFAULT_LEN_CONTROL),
-        ("--rss-limit-mb", args.rss_limit_mb != 0),
+        ("--rss-limit-mb", args.rss_limit_mb.is_some()),
         ("--fork-server", args.fork_server),
         ("--no-fork-server", args.no_fork_server),
         (
@@ -4343,10 +4354,9 @@ fn worker_passthrough_args(args: &FuzzArgs) -> Vec<String> {
         out.push("--timeout".to_owned());
         out.push(duration_arg(timeout.max(Duration::from_millis(1))));
     }
-    if args.rss_limit_mb > 0 {
-        out.push("--rss-limit-mb".to_owned());
-        out.push(args.rss_limit_mb.to_string());
-    }
+    // Worked out here, the default is the same for all of them.
+    out.push("--rss-limit-mb".to_owned());
+    out.push(args.rss_limit_mb().to_string());
     if let Some(qemu) = &args.qemu_user {
         out.push("--qemu-user".to_owned());
         out.push(qemu.display().to_string());
@@ -4522,6 +4532,7 @@ fn prepare_with_runner(
     runner: Option<replay_min::HarnessRunner>,
 ) -> Result<PreparedFuzzRun, String> {
     let iterations = args.effective_iterations();
+    let rss_limit_mb = args.rss_limit_mb();
     let sanitizers = parse_sanitizer_args(&args.sanitizers)?
         .runtime_set()
         .to_vec();
@@ -4886,7 +4897,7 @@ fn prepare_with_runner(
             &harness_path,
             runner.qemu_prefix().is_some(),
             &sandbox,
-            args.rss_limit_mb,
+            rss_limit_mb,
         )
     } else {
         None
@@ -4947,7 +4958,7 @@ fn prepare_with_runner(
         first_input_timeout: args.timeout.unwrap_or(PER_INPUT_TIMEOUT),
         deadline: args.deadline,
         print_final_stats: args.print_final_stats,
-        rss_limit_mb: args.rss_limit_mb,
+        rss_limit_mb,
         afl_max_len: None,
         afl_workers,
         extension_manifest: args.extension,
@@ -15075,14 +15086,14 @@ impl StartedHarness {
         self.outcome_of_frame(framed, Duration::ZERO)
     }
 
-    /// Whether what a harness does with one input is known once it has run
-    /// others after it: not how much memory it took, which is looked at when the
-    /// answer is there.
     fn runs_ahead(&self) -> bool {
-        self.resident.is_none() && !self.text_frames
+        !self.text_frames
     }
 
-    /// Have it run the inputs left for it in a file ([`ahead`]).
+    /// Have it run the inputs left for it in a file ([`ahead`]). How much memory
+    /// it has taken is looked at once they have run, and by then the one that
+    /// took it is still the last: it takes longer than [`ahead::TIME`] to fill
+    /// even the smallest default limit.
     fn run_ahead(&mut self) -> ForkOutcome {
         let framed = self.stdin.write_all(&ahead::FRAME.to_le_bytes());
         // It begins none after that time, so the last has had its own by then.
@@ -21167,18 +21178,34 @@ exit 0
     }
 
     #[test]
-    fn worker_passthrough_includes_rss_limit_only_when_set() {
+    fn the_memory_limit_is_a_quarter_of_what_there_is_unless_it_is_given() {
         let args_dir = tmpdir();
         let mut args = fuzz_args_for_worker_passthrough(&args_dir, StructuredInputMode::Auto);
-        args.rss_limit_mb = 0;
-        assert!(!worker_passthrough_args(&args)
-            .iter()
-            .any(|a| a == "--rss-limit-mb"));
-        args.rss_limit_mb = 2048;
-        let passthrough = worker_passthrough_args(&args);
-        assert!(passthrough
-            .windows(2)
-            .any(|pair| pair[0] == "--rss-limit-mb" && pair[1] == "2048"));
+        // Of every worker, too: each would work out another one.
+        let limit = |args: &FuzzArgs| {
+            let passthrough = worker_passthrough_args(args);
+            let at = passthrough.iter().position(|a| a == "--rss-limit-mb");
+            let given: usize = passthrough[at.unwrap() + 1].parse().unwrap();
+            assert!(given.abs_diff(args.rss_limit_mb()) <= given / 4);
+            given
+        };
+        for (given, expected) in [
+            (None, 512..=8192),
+            (Some(0), 0..=0),
+            (Some(20_000), 20_000..=20_000),
+        ] {
+            args.rss_limit_mb = given;
+            let limit = limit(&args);
+            assert!(expected.contains(&limit), "{given:?}: {limit}");
+            let flag = given_flags(&args).contains(&"--rss-limit-mb");
+            assert_eq!(flag, given.is_some());
+        }
+        // Not the memory its target takes is what WinAFL limits.
+        args.engine = FuzzEngine::Winafl;
+        args.rss_limit_mb = None;
+        assert_eq!(args.rss_limit_mb(), 0);
+        args.rss_limit_mb = Some(300);
+        assert_eq!(args.rss_limit_mb(), 300);
     }
 
     #[test]
@@ -21748,7 +21775,7 @@ exit 0
         args.dict_file = Some(args_dir.join("tokens.dict"));
         args.cmplog_log = Some(args_dir.join("cmplog.txt"));
         args.len_control = DEFAULT_LEN_CONTROL + 1;
-        args.rss_limit_mb = 64;
+        args.rss_limit_mb = Some(64);
         args.fork_server = true;
         args.no_fork_server = true;
         args.qemu_user = Some(PathBuf::from("qemu-arm"));
@@ -24250,7 +24277,7 @@ computed = "crc16(op, len, seq, body, opt)"
             len_control: DEFAULT_LEN_CONTROL,
             print_final_stats: false,
             quiet: true,
-            rss_limit_mb: 0,
+            rss_limit_mb: None,
             fork_server: false,
             no_fork_server: false,
             differential_harness: None,
