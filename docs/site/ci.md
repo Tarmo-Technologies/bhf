@@ -96,6 +96,8 @@ Before a run is judged, `bhf ci` replays the findings an earlier run stored agai
 
 A work dir restored from a CI cache still holds its last run's findings in `results/findings/`. Before the run they move to `regressions/`, one per root cause, so they are checked as regressions instead of being counted again as this run's findings. Their minimized inputs (`min_testcase.bin`, else `testcase.bin`) also seed the run, so the engines run them first. The summary gives the counts, and the `--ci-json` result has a `regressions` object listing the ids that `reproduced`, were `fixed`, or could not be replayed (`unverified`).
 
+A run of a change's files (`--changed-since`, `--changed-paths-from`, and the action on a pull request) builds the harnesses of those files only. A stored finding that names none of them, neither as its target nor in its stack, is not replayed and does not count for any gate: it stays in `regressions/` until a run looks at its file, such as the scheduled run of the whole tree. The log and the summary say how many there are, and `regressions.out_of_scope` in the `--ci-json` result lists them.
+
 ## Requirements
 
 - **`fetch-depth: 0`** on `actions/checkout`. A shallow clone lacks the base commit, so `bhf ci` cannot compute the changed files and exits `1`.

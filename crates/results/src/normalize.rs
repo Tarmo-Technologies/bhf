@@ -695,6 +695,11 @@ fn split_source_evidence(text: &str) -> Option<(&str, u64, Option<String>)> {
     None
 }
 
+/// The file of a `source` evidence line (`file:line[:function]`).
+pub fn source_evidence_file(text: &str) -> Option<&str> {
+    split_source_evidence(text).map(|(file, _, _)| file)
+}
+
 /// The record's own `cluster_key_full`, else the loader's. The persisted value
 /// is what the emitter wrote and what importers already key on; the loader
 /// recomputes from the stack when `cluster_normalized_frames` is absent, and

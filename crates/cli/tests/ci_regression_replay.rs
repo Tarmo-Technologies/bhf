@@ -97,6 +97,73 @@ fn a_stored_finding_fails_the_gate_until_it_is_fixed() {
     );
 }
 
+/// A run of a change's files does not fail for what is stored for another file
+/// (#473), whether the changed file has a target or not. The finding stays
+/// stored, and a run of the whole tree replays it.
+#[test]
+fn a_finding_of_a_file_outside_the_change_waits_for_a_run_that_has_it() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("skipping: no clang");
+        return;
+    }
+    let root = TestDir::new("ci-regression-scope");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("tag.c"), BUGGY).unwrap();
+    std::fs::write(
+        src.join("sum.c"),
+        "#include <stddef.h>\n#include <stdint.h>\n\n\
+         unsigned sum_all(const uint8_t *data, size_t len) {\n  unsigned sum = 0;\n  \
+         for (size_t i = 0; i < len; i++) sum += data[i];\n  return sum;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("helper.py"), "LIMIT = 4\n").unwrap();
+    let work = root.join("work");
+    let gate = std::ffi::OsStr::new("--pr-gate");
+    let confirmed = std::ffi::OsStr::new("confirmed");
+
+    let (exit, first, stderr) = ci_with(&src, &work, &root.join("first.json"), &[gate, confirmed]);
+    assert_eq!(exit, 1, "{first:#}\n{stderr}");
+
+    for changed in ["sum.c", "helper.py"] {
+        let list = root.join("changed.txt");
+        std::fs::write(&list, format!("{}\n", src.join(changed).display())).unwrap();
+        // A restored cache has no harness binaries.
+        let _ = std::fs::remove_dir_all(work.join("harnesses"));
+        let summary = root.join(format!("{changed}.md"));
+        let (exit, scoped, stderr) = ci_with(
+            &src,
+            &work,
+            &root.join(format!("{changed}.json")),
+            &[
+                gate,
+                confirmed,
+                "--changed-paths-from".as_ref(),
+                list.as_os_str(),
+                "--summary-file".as_ref(),
+                summary.as_os_str(),
+            ],
+        );
+        assert_eq!(exit, 0, "{changed}: {scoped:#}\n{stderr}");
+        assert_eq!(scoped["total_findings"], 0, "{changed}: {scoped:#}");
+        assert_eq!(
+            scoped["regressions"]["replayed"], 0,
+            "{changed}: {scoped:#}"
+        );
+        let waiting = scoped["regressions"]["out_of_scope"].as_array().unwrap();
+        assert!(!waiting.is_empty(), "{changed}: {scoped:#}\n{stderr}");
+        assert!(stderr.contains("outside this change"), "{stderr}");
+        let markdown = std::fs::read_to_string(&summary).unwrap();
+        assert!(markdown.contains("outside this change"), "{markdown}");
+    }
+
+    let (exit, whole, stderr) = ci_with(&src, &work, &root.join("whole.json"), &[gate, confirmed]);
+    assert_eq!(exit, 1, "{whole:#}\n{stderr}");
+    let reproduced = whole["regressions"]["reproduced"].as_array().unwrap();
+    assert!(!reproduced.is_empty(), "{whole:#}\n{stderr}");
+    assert_eq!(whole["regressions"]["out_of_scope"], serde_json::json!([]));
+}
+
 /// A `--policy` gate is one gate among those the run applies (#448): a
 /// passing policy does not hide a failing `--fail-on` or a stored finding that
 /// still reproduces, and the run passes only when every gate passes. The
