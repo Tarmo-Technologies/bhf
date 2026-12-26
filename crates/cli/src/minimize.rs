@@ -239,14 +239,14 @@ impl Drop for ScratchDir {
 
 fn minimize_c_engine_until(
     finding_dir: &Path,
-    runner: &replay_min::HarnessRunner,
+    given: &replay_min::HarnessRunner,
     strategy: MinimizeStrategy,
     io: CEngineIo,
     deadline: Option<std::time::Instant>,
     allow_other_crash: bool,
     grammar: Option<&fuzz_engine_builtin::Grammar>,
 ) -> anyhow::Result<MinimizeSummary> {
-    let harness = runner.harness_path();
+    let harness = given.harness_path();
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     let testcase_path = finding_dir.join("testcase.bin");
@@ -302,7 +302,7 @@ fn minimize_c_engine_until(
     let scratch = ScratchDir::create(finding_dir.join("minimize_tmp"))?;
     let tmp_dir = scratch.path();
     // Files that the target writes go with it.
-    let runner = &runner.clone().with_current_dir(tmp_dir);
+    let runner = std::cell::RefCell::new(given.clone().with_current_dir(tmp_dir));
     let input = match io {
         CEngineIo::ArgvFile => crate::replay::CInput::ArgvFile,
         CEngineIo::Stdin => crate::replay::CInput::Stdin,
@@ -311,7 +311,7 @@ fn minimize_c_engine_until(
     // fuzz child's sanitizer options (UBSan prints and continues by default)
     // and, for an argv harness, the recorded runtime mode and injected env,
     // so a finding reproduces as the crash it was recorded as.
-    let mut env = crate::replay::replay_env(&raw, runner, input);
+    let mut env = crate::replay::replay_env(&raw, given, input);
     // An oracle, assertion or capability finding is shown again by what the
     // run does, which the runtrace shim records, as `bhf replay` decides it.
     let recorded_oracle = crate::replay_oracle::Recorded::from_finding(&raw);
@@ -342,7 +342,7 @@ fn minimize_c_engine_until(
         }
         // Its own process group: a timeout kills whatever the harness started.
         let run = crate::replay::run_c_harness(
-            runner,
+            &runner.borrow(),
             input,
             &path,
             Duration::from_secs(10),
@@ -380,7 +380,30 @@ fn minimize_c_engine_until(
     };
     let run_once = |bytes: &[u8]| run_in(&env, bytes);
 
-    let baseline_run = run_once(&original_input)?;
+    let shows_something = |run: &CEngineRun| {
+        let observed = run.observed.as_ref();
+        run.report.is_some() || observed.is_some_and(crate::replay_oracle::Observed::reproduced)
+    };
+    let mut baseline_run = run_once(&original_input)?;
+    // It may need a file that is where bhf was started, or one that a target left
+    // where the campaign runs them all.
+    let work_dir = finding_dir.ancestors().nth(3);
+    let campaign = work_dir.map(|work_dir| work_dir.join(crate::fuzz::SCRATCH_DIR));
+    let mut places = [
+        Some(given.clone()),
+        campaign
+            .filter(|dir| dir.is_dir())
+            .map(|dir| given.clone().with_current_dir(&dir)),
+    ]
+    .into_iter()
+    .flatten();
+    while !shows_something(&baseline_run) {
+        let Some(place) = places.next() else {
+            break;
+        };
+        runner.replace(place);
+        baseline_run = run_once(&original_input)?;
+    }
     let oracle_reproduced = baseline_run
         .observed
         .as_ref()
@@ -1420,6 +1443,45 @@ mod silent_abort_tests {
         );
         assert!(!scratch.exists());
         assert!(!Path::new("written-by-the-target").exists());
+    }
+
+    /// All targets of a campaign run in one directory, where some find a file that
+    /// another one left. Such a crash does not come back in an empty one.
+    #[test]
+    fn a_crash_that_needs_a_file_of_the_campaign_is_minimized() {
+        let root = tempdir().expect("tempdir");
+        let finding = magic_finding(
+            &root.path().join("work/results/findings"),
+            b"some BHFMAGIC and more",
+        );
+        let harness = root.path().join("needs-a-file.sh");
+        fs::write(
+            &harness,
+            "#!/bin/sh\n[ -f left-by-another ] || exit 0\n\
+             case \"$(cat \"$1\")\" in *BHFMAGIC*) kill -ABRT $$;; esac\n",
+        )
+        .expect("harness");
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let runner = replay_min::HarnessRunner::direct(&harness);
+        let minimize = || {
+            minimize_c_engine(
+                &finding,
+                &runner,
+                MinimizeStrategy::Bytes,
+                CEngineIo::ArgvFile,
+                false,
+                None,
+            )
+        };
+        assert!(minimize().is_err(), "there is no such file");
+        let campaign = root.path().join("work").join(crate::fuzz::SCRATCH_DIR);
+        fs::create_dir_all(&campaign).expect("campaign's directory");
+        fs::write(campaign.join("left-by-another"), "").expect("file");
+        minimize().expect("minimize");
+        assert_eq!(
+            fs::read(finding.join("min_testcase.bin")).unwrap(),
+            b"BHFMAGIC"
+        );
     }
 
     /// #369: a grammar finding of a C/C++ harness minimizes to a smaller

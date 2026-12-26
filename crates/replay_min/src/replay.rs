@@ -299,10 +299,12 @@ impl HarnessRunner {
     /// Start the harness in `dir` instead of in bhf's own directory, which is the
     /// user's: a target opens files by names out of its input. In a sandbox it
     /// writes to no directory but its own, so it starts where it did. Nor does an
-    /// interpreter move, whose driver may be named by a relative path.
+    /// interpreter move, whose driver may be named by a relative path, or an
+    /// emulator, whose arguments may name a sysroot so.
     pub fn with_current_dir(mut self, dir: &Path) -> Self {
-        if let (None, Ok(dir), Ok(harness)) = (
+        if let (None, None, Ok(dir), Ok(harness)) = (
             &self.launch,
+            &self.qemu_user,
             std::path::absolute(dir),
             std::path::absolute(&self.harness_path),
         ) {
@@ -784,6 +786,20 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static REPLAY_EVENT_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The arguments of an emulator may name a sysroot by a relative path, so it does not
+    /// move; the harness by itself does.
+    #[test]
+    fn an_emulated_harness_starts_where_bhf_was_started() {
+        let dir = Path::new("elsewhere");
+        let args = vec!["-L".to_owned(), "./sysroot".to_owned()];
+        let emulated = HarnessRunner::qemu_user("./qemu", args, "harness").with_current_dir(dir);
+        assert_eq!(emulated.current_dir, None);
+        assert_eq!(emulated.harness_path(), Path::new("harness"));
+        let direct = HarnessRunner::direct("harness").with_current_dir(dir);
+        assert_eq!(direct.current_dir, std::path::absolute(dir).ok());
+        assert!(direct.harness_path().is_absolute());
+    }
 
     #[test]
     fn computed_signatures_returns_empty_for_empty_testcases() {

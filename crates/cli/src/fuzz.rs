@@ -290,7 +290,7 @@ fn sink_subject_is_bhf_housekeeping(
 const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf", "/dev/shm/bhf"];
 
 /// The directory of a work dir that its harnesses start in.
-const SCRATCH_DIR: &str = "fuzz_scratch";
+pub(crate) const SCRATCH_DIR: &str = "fuzz_scratch";
 
 fn ensure_harness_scratch(work_dir: &Path) -> Result<PathBuf, String> {
     let scratch = work_dir.join(SCRATCH_DIR);
