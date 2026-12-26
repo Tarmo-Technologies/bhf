@@ -109,7 +109,7 @@ irm "$Base/bhf-installer.ps1" | iex
 irm "$Base/bhf-daemon-installer.ps1" | iex       # optional: RPC/MCP service
 ```
 
-Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, VS Code projects, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
+Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, VS Code projects and fuzzing from VS Code, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
 
 ### Docker
 

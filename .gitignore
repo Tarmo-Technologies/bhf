@@ -4,6 +4,7 @@
 /ada_runtime/obj/
 /editors/vscode/node_modules/
 /editors/vscode/out/
+/editors/vscode/*.vsix
 /target/
 /bhf_work/
 /dist/

@@ -1,8 +1,8 @@
 {
   "name": "bhf-vscode",
   "displayName": "BHF",
-  "description": "Thin VS Code client for BHF findings.",
-  "version": "0.1.0",
+  "description": "Fuzzes the open project with BHF and shows its findings as problems.",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "publisher": "tarmo-technologies",
   "repository": {
@@ -29,6 +29,9 @@
     "onCommand:bhf.openReproducer"
   ],
   "main": "./out/extension.js",
+  "files": [
+    "out/*.js"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
@@ -273,6 +276,7 @@
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "test": "npm run compile && node --test out/test/*.test.js",
     "test:editor": "npm run compile && node out/test/editor/run.js"

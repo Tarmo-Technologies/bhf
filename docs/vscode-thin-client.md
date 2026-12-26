@@ -4,6 +4,19 @@
 
 The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project with `bhf auto` in a terminal of the editor, and shows each finding as a problem at its line, with CodeLens actions to replay and minimize it. It needs the `bhf` program ([Install](site/install.md)); `bhf-daemon` is optional.
 
+## Installation
+
+Build the extension from the source tree of the release whose `bhf` you use, and install it. This takes [Node.js](https://nodejs.org) 22 or later:
+
+```sh
+cd editors/vscode
+npm ci
+npx --yes "@vscode/vsce" package --skip-license --out bhf.vsix
+code --install-extension bhf.vsix
+```
+
+[Fuzzing from VS Code](site/windows.md#fuzzing-from-vs-code) has all the steps to the first finding on Windows.
+
 ## Fuzzing
 
 | Command | What it does |
