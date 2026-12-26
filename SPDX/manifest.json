@@ -2155,6 +2155,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/lost_report.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/outgrown.rs",
       "license": "Apache-2.0"
     },

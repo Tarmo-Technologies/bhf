@@ -272,8 +272,8 @@ fn an_exit_is_the_end_of_a_run() {
 }
 
 /// An input on which an assertion fails is rejected, and once a run alone has said
-/// that this is why the process ends there, the next one takes no such run. The crash
-/// of an input next to those is still a finding.
+/// that this is why the process ends there, most of the next ones take no such run. The
+/// crash of an input next to those is still a finding.
 #[test]
 fn a_failed_assertion_is_the_end_of_a_run() {
     if !clang_runs() {
@@ -287,10 +287,11 @@ fn a_failed_assertion_is_the_end_of_a_run() {
     let forked = pass("assert", "", run, &["R1", "xy"], &args, With::Forks);
     assert_eq!(forked.found, only("BHF-201", "past_the_end"));
     let ends = &forked.summary["execution"]["process_ends"];
-    assert!(ends["exited"].as_u64() > Some(200), "{ends}");
-    // The first failure on each path that the driver calls the target by, and what
-    // is run again of the crash.
-    assert!(ends["crashed"].as_u64() < Some(40), "{ends}");
+    let count = |end: &str| ends[end].as_u64().unwrap();
+    assert!(count("exited") > 200, "{ends}");
+    // The first failures on each path that the driver calls the target by, one in
+    // sixteen of the others, and what is run again of the crash.
+    assert!(count("crashed") < 40 + count("exited") / 8, "{ends}");
     assert!(
         forked.summary["execution"]["stateful_crashes"].is_null(),
         "{:#}",

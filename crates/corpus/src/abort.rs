@@ -108,45 +108,116 @@ pub fn is_rejection(stderr: &str) -> bool {
         || said.contains("panic:")
 }
 
-/// How the lines begin that glibc and the C++ runtime print before they abort: for
-/// a heap that was overrun, a call they cannot go on after.
+/// What glibc and the C++ runtime print before they abort: for a heap that was
+/// overrun, a call they cannot go on after. Some go on, with `(fast)` or a number.
+/// Whole messages, as an allocator's own trace begins like some of them:
+/// `malloc(): 64 bytes`.
 const RUNTIME_WORDS: &[&str] = &[
-    "malloc(): ",
-    "malloc_consolidate(): ",
-    "free(): ",
-    "realloc(): ",
-    "munmap_chunk(): ",
-    "mremap_chunk(): ",
-    "double free or corruption",
-    "corrupted size vs. prev_size",
+    "malloc(): corrupted top size",
+    "malloc(): corrupted unsorted chunks",
+    "malloc(): invalid next size",
+    "malloc(): invalid next->prev_inuse",
+    "malloc(): invalid size",
+    "malloc(): largebin double linked list corrupted",
+    "malloc(): memory corruption",
+    "malloc(): mismatching next->prev_size",
+    "malloc(): smallbin double linked list corrupted",
+    "malloc(): unaligned fastbin chunk detected",
+    "malloc(): unaligned tcache chunk detected",
+    "malloc(): unsorted double linked list corrupted",
+    "malloc_consolidate(): invalid chunk size",
+    "malloc_consolidate(): unaligned fastbin chunk detected",
+    "free(): corrupted unsorted chunks",
+    "free(): double free detected in tcache",
+    "free(): invalid next size",
+    "free(): invalid pointer",
+    "free(): invalid size",
+    "free(): too many chunks detected in tcache",
+    "free(): unaligned chunk detected in tcache",
+    "realloc(): invalid next size",
+    "realloc(): invalid old size",
+    "realloc(): invalid pointer",
+    "munmap_chunk(): invalid pointer",
+    "mremap_chunk(): invalid pointer",
+    "tcache_thread_shutdown(): unaligned tcache chunk detected",
+    "break adjusted to free malloc space",
     "corrupted double-linked list",
+    "corrupted size vs. prev_size",
+    "double free or corruption",
+    "invalid fastbin entry (free)",
     "Fatal glibc error: ",
-    "*** Error in ",
     "pure virtual method called",
+    "deleted virtual method called",
     "terminate called without an active exception",
     "terminate called recursively",
 ];
 
-/// The line in `stderr` in which the C or the C++ runtime says why it ends the
+/// How the words of the C++ runtime end that has a line of `std::terminate()` follow.
+const VIRTUAL_CALL: &str = " virtual method called";
+
+/// How an older glibc begins, which has a backtrace and the memory map follow.
+const OLDER_GLIBC: &str = "*** Error in `";
+
+/// The words in `stderr` in which the C or the C++ runtime says why it ends the
 /// process: `free(): invalid pointer`, `*** buffer overflow detected ***:
-/// terminated`.
+/// terminated`. It aborts right after them, so what the process wrote last is asked.
 pub fn runtime_words(stderr: &str) -> Option<&str> {
-    stderr.lines().map(str::trim_end).find(|line| {
-        RUNTIME_WORDS.iter().any(|words| line.starts_with(words))
-            || (line.starts_with("*** ") && line.contains(" ***: "))
-    })
+    let said = Abort::find(stderr).map_or(stderr, |abort| abort.before);
+    let lines = || said.lines().map(str::trim_end);
+    if let Some(error) = lines().find(|line| line.starts_with(OLDER_GLIBC)) {
+        return Some(error);
+    }
+    let mut last = lines().rev().filter(|line| !is_about_the_abort(line));
+    let words = words_of_a_runtime(last.next()?)?;
+    let before = last.next().filter(|line| line.ends_with(VIRTUAL_CALL));
+    Some(before.and_then(words_of_a_runtime).unwrap_or(words))
+}
+
+/// Whether `line` is empty, or came after the words of the process: with what a
+/// sanitizer's report begins (a rule, or `==9==` before its `ERROR:`), or what
+/// qemu-user says of the signal.
+fn is_about_the_abort(line: &str) -> bool {
+    let is_rule = |line: &str| {
+        let number = line.trim_matches('=');
+        number.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    line.is_empty()
+        || (line.starts_with("==") && is_rule(line))
+        || line.ends_with("Sanitizer:DEADLYSIGNAL")
+        || line.starts_with("qemu: uncaught target signal ")
+}
+
+/// Those `line` ends with. The target may have printed some of a line before.
+fn words_of_a_runtime(line: &str) -> Option<&str> {
+    let at = RUNTIME_WORDS
+        .iter()
+        .find_map(|words| line.find(words))
+        // `__fortify_fail`, whatever for.
+        .or_else(|| {
+            let at = line.find("*** ")?;
+            (line[at..].contains(" ***: ") && line.ends_with("terminated")).then_some(at)
+        })?;
+    Some(&line[at..])
 }
 
 /// Whether `frame`, on top of the stack of an `abort()`, is between that call and
 /// the signal, or of the check in a C library that made it.
 fn leads_to_the_signal(frame: &StackFrame) -> bool {
-    let function = frame.function.as_str();
+    let function = without_offset(&frame.function);
     matches!(
         function,
         "abort" | "raise" | "gsignal" | "kill" | "tgkill" | "pthread_kill"
     ) || actionability::is_libc_frame(function, frame.file.as_deref())
         // A C library without debug information.
         || (frame.file.is_none() && function.starts_with("__"))
+}
+
+/// `function` as the runtime for macOS gives one without sources: `abort+0x78`.
+fn without_offset(function: &str) -> &str {
+    match function.rsplit_once("+0x") {
+        Some((name, offset)) if offset.bytes().all(|byte| byte.is_ascii_hexdigit()) => name,
+        _ => function,
+    }
 }
 
 /// `frames` (`module+0xoffset`, as [`crate::sanitizer::unsymbolized_frames`] reads
