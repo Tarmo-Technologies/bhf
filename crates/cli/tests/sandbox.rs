@@ -79,7 +79,7 @@ fn a_sandbox_is_found_by_its_name() {
     let tools = TestDir::new("sandbox-tools");
     let run = "printf '%s\\n' \"$*\" >> \"$0.log\"\n\
                while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"";
-    let path = std::env::join_paths([&tools.to_path_buf(), Path::new("/usr/bin")]).unwrap();
+    let path = std::env::join_paths([&*tools, Path::new("/usr/bin")]).unwrap();
     for (sandbox, tool) in [("firejail", "firejail"), ("bubblewrap", "bwrap")] {
         let stand_in = script(&tools, tool, run);
         let output = bhf_fuzz(
@@ -131,7 +131,7 @@ fn a_sandbox_that_has_to_be_there_and_does_not_work_is_an_error() {
     ] {
         for workers in ["1", "2"] {
             let output = bhf_fuzz(&work, sandbox, &["--iterations", "5", "--workers", workers])
-                .env("PATH", tools.to_path_buf())
+                .env("PATH", &**tools)
                 .output()
                 .unwrap();
             let stderr = stderr(&output);
@@ -157,7 +157,7 @@ fn auto_goes_without_a_sandbox_and_says_so_once() {
         "echo 'bwrap: no user namespaces' >&2\nexit 1",
     );
     let output = bhf_fuzz(&work, &[], &["--iterations", "5"])
-        .env("PATH", tools.to_path_buf())
+        .env("PATH", &*tools)
         .output()
         .unwrap();
     let mode = &summary(&output)["sandbox"]["mode"];
@@ -171,6 +171,118 @@ fn auto_goes_without_a_sandbox_and_says_so_once() {
     assert_eq!(said.len(), 1, "{stderr}");
     assert!(said[0].contains("no user namespaces"), "{stderr}");
     assert!(said[0].contains("firejail is not installed"), "{stderr}");
+}
+
+/// What runs a sandbox's program and nothing else, after `first`.
+fn stand_in(dir: &Path, name: &str, first: &str) -> PathBuf {
+    let run = "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"";
+    script(dir, name, &format!("{first}\n{run}"))
+}
+
+/// bhf starts itself in a sandbox to make single runs there. One in which it does
+/// not start is none that works, and is not recorded as the harness's.
+#[test]
+fn auto_takes_no_sandbox_in_which_bhf_does_not_start() {
+    let Some((work, started)) = marking_harness("sandbox-without-bhf") else {
+        return;
+    };
+    let tools = TestDir::new("tools-without-bhf");
+    let refuse = "for arg; do :; done\n\
+                  case $arg in __*) echo 'bhf is not here' >&2; exit 1;; esac";
+    stand_in(&tools, "firejail", refuse);
+    let path = std::env::join_paths([&*tools, Path::new("/usr/bin")]).unwrap();
+    let more = ["--no-fork-server", "--iterations", "5"];
+    let output = bhf_fuzz(&work, &["--sandbox-tool", "firejail"], &more)
+        .args(["--sandbox", "auto"])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(summary(&output)["sandbox"]["mode"], "none");
+    assert!(started.exists());
+    let stderr = stderr(&output);
+    assert!(stderr.contains("bhf is not here"), "{stderr}");
+    let output = bhf_fuzz(&work, &["--sandbox", "firejail"], &more)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+}
+
+/// The sandbox of the single runs is there for all of them, also when the thread
+/// is gone that needed it first: a slow input is run again in the background, and
+/// then once more beside nothing else.
+#[test]
+fn a_single_run_does_not_lose_its_sandbox() {
+    let work = TestDir::new("kept-sandbox");
+    let target = "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\
+         #include <unistd.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size >= 4 && memcmp(data, \"SLOW\", 4) == 0) usleep(150000);\n\
+           return 0;\n\
+         }\n";
+    if !build_driver_harness(&work, HARNESS, target) {
+        return;
+    }
+    let tools = TestDir::new("plain-tools");
+    let tool = stand_in(&tools, "bwrap", "");
+    for round in 0..4 {
+        let output = bhf_fuzz(
+            &work,
+            &["--sandbox", "bubblewrap", "--sandbox-tool"],
+            &[tool.to_str().unwrap()],
+        )
+        .args(["--seed-input", "SLOW", "--seed-input", "okay"])
+        .args(["--iterations", "4", "--deadline", "100ms"])
+        .arg("--no-saved-corpus")
+        .env("BHF_ZYGOTE", "0")
+        .output()
+        .unwrap();
+        let summary = summary(&output);
+        let findings = summary["findings"].as_array().unwrap();
+        assert!(!findings.is_empty(), "round {round}: {summary:#}");
+        fs::remove_dir_all(work.join("results")).unwrap();
+    }
+}
+
+/// The target runs beside the process that says how its run ended, as the same
+/// user, and cannot say it for that.
+#[test]
+fn a_target_does_not_speak_for_its_sandbox() {
+    let work = TestDir::new("forged-answer");
+    let told = work.join("told");
+    let target = "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+         #include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           const char *lie = \"{\\\"Ran\\\":{\\\"status\\\":0,\\\"took\\\":{\\\"secs\\\":0,\"\n\
+             \"\\\"nanos\\\":0},\\\"stderr\\\":70368744177664}}\\n\";\n\
+           char path[64];\n\
+           if (size != 4 || memcmp(data, \"TELL\", 4) != 0) return 0;\n\
+           snprintf(path, sizeof path, \"/proc/%d/fd/1\", (int)getppid());\n\
+           int parent = open(path, O_WRONLY);\n\
+           if (parent >= 0 && write(parent, lie, strlen(lie)) > 0)\n\
+             close(open(TOLD, O_CREAT | O_WRONLY, 0600));\n\
+           return 0;\n\
+         }\n"
+    .replace("TOLD", &format!("{:?}", told.display().to_string()));
+    if !build_driver_harness(&work, HARNESS, &target) {
+        return;
+    }
+    let tools = TestDir::new("beside-the-target");
+    let tool = stand_in(&tools, "firejail", "");
+    let output = bhf_fuzz(
+        &work,
+        &["--sandbox", "firejail", "--sandbox-tool"],
+        &[tool.to_str().unwrap()],
+    )
+    .args(["--no-fork-server", "--iterations", "5"])
+    .args(["--seed-input", "TELL"])
+    .output()
+    .unwrap();
+    assert_eq!(summary(&output)["findings"], serde_json::json!([]));
+    assert!(
+        !told.exists(),
+        "the target wrote to the stdout of its parent"
+    );
 }
 
 /// The other engines start the harness themselves, without a sandbox: one that
@@ -341,6 +453,7 @@ fn names_in(dir: &Path) -> BTreeSet<String> {
 /// A campaign on [`TARGET`] in a new work dir in `parent`. What the target made
 /// outside of that is removed.
 fn campaign(parent: &Path, sandbox: &str, more: &[&str]) -> Option<(Campaign, Place)> {
+    fs::create_dir_all(parent).unwrap();
     let root = tempfile::Builder::new()
         .prefix("bhf-sandboxed-")
         .tempdir_in(parent)
@@ -466,24 +579,51 @@ fn the_start_of_a_sandbox_is_in_no_runs_time() {
     if !build_driver_harness(&work, HARNESS, &target) {
         return;
     }
-    let tools = TestDir::new("slow-tools");
-    let slow = script(
-        &tools,
-        "firejail",
-        "echo start >> \"$0.log\"\nsleep 2\nexport IN_THE_SANDBOX=1\n\
-         while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"",
+    check_runs_in_a_slow_sandbox(&work, &runs, &["--deadline", "1s"]);
+}
+
+/// So it is for a harness that reads its input from stdin and writes a log of
+/// events, as one of an Ada target does.
+#[test]
+fn the_start_of_a_sandbox_is_in_no_run_from_stdin() {
+    let work = TestDir::new("slow-sandbox-stdin");
+    let runs = work.join("runs");
+    let dir = work.join("harnesses").join(HARNESS);
+    fs::create_dir_all(&dir).unwrap();
+    let run = format!(
+        "cat > /dev/null\n[ -n \"$BHF_EVENTS_PATH\" ] || exit 1\n\
+         [ -n \"$IN_THE_SANDBOX\" ] && echo in >> '{0}' || echo no >> '{0}'",
+        runs.display()
     );
+    script(&dir, "main", &run);
+    check_runs_in_a_slow_sandbox(&work, &runs, &["--timeout", "1s"]);
+}
+
+/// Run the harness 40 times in a sandbox that takes two seconds to start, and
+/// check that no run was late for that, and where the runs were.
+fn check_runs_in_a_slow_sandbox(work: &Path, runs: &Path, limit: &[&str]) {
+    let tools = TestDir::new("slow-tools");
+    let first = "echo start >> \"$0.log\"\nsleep 2\nexport IN_THE_SANDBOX=1";
+    let slow = stand_in(&tools, "firejail", first);
     let output = bhf_fuzz(
-        &work,
+        work,
         &["--sandbox", "firejail", "--sandbox-tool"],
         &[slow.to_str().unwrap()],
     )
-    .args(["--no-fork-server", "--iterations", "40", "--deadline", "1s"])
+    .args(["--no-fork-server", "--iterations", "40"])
+    .args(limit)
     .output()
     .unwrap();
     let summary = summary(&output);
     assert_eq!(summary["findings"], serde_json::json!([]), "{summary:#}");
-    let runs = fs::read_to_string(&runs).unwrap();
+    assert!(summary["hangs"].is_null(), "{summary:#}");
+    check_runs(runs, &tools);
+}
+
+/// Check that there were 40 runs, by what the harness wrote to `runs`, all of
+/// them in the sandbox of `tools`, and that this was started a few times only.
+fn check_runs(runs: &Path, tools: &Path) {
+    let runs = fs::read_to_string(runs).unwrap();
     assert!(runs.lines().all(|run| run == "in"), "{runs}");
     let starts = fs::read_to_string(tools.join("firejail.log")).unwrap();
     let (runs, starts) = (runs.lines().count(), starts.lines().count());
@@ -519,16 +659,16 @@ fn wait_for<T>(mut is: impl FnMut() -> Option<T>) -> Option<T> {
 #[test]
 fn a_harness_that_hangs_ends_with_bhf() {
     let work = TestDir::new("killed-bhf");
-    let held = work.join("held");
+    // In its working directory, the one that it can write to in bubblewrap.
+    let held = work.join("fuzz_scratch/held");
     let target = "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n\
          #include <sys/file.h>\n#include <unistd.h>\n\
          int bhf_run_one(const uint8_t *data, size_t size) {\n\
            if (size != 4 || data[0] != 'h') return 0;\n\
-           flock(open(HELD, O_CREAT | O_RDWR, 0600), LOCK_EX);\n\
+           flock(open(\"held\", O_CREAT | O_RDWR, 0600), LOCK_EX);\n\
            for (;;) pause();\n\
-         }\n"
-    .replace("HELD", &format!("{:?}", held.display().to_string()));
-    if !build_driver_harness(&work, HARNESS, &target) {
+         }\n";
+    if !build_driver_harness(&work, HARNESS, target) {
         return;
     }
     for sandbox in ["none", "firejail", "bubblewrap"] {

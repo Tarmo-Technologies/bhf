@@ -678,10 +678,12 @@ impl SymccStage {
             ));
             return;
         }
-        // Under the harness's sandbox, which binds the scratch dir (the
-        // input's, and SymCC's output dir and coverage map under it)
-        // read-write: a strict sandbox that cannot run stops the stage.
-        let mut command = match self.config.runner.command_wrapped(&input) {
+        // Under the harness's sandbox, in which SymCC writes its inputs and its
+        // coverage map to the scratch dir: a strict sandbox that cannot run
+        // stops the stage.
+        let runner = self.config.runner.clone();
+        let runner = runner.with_rw_binds([self.scratch.clone()]);
+        let mut command = match runner.command_wrapped(&input) {
             Ok(command) => command,
             Err(error) => {
                 self.summary.stopped = Some(format!(

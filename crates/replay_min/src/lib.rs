@@ -9,6 +9,7 @@ pub mod process;
 pub mod raised;
 mod remembered;
 pub mod replay;
+mod run_path;
 pub mod sandbox;
 mod sanitizer_runtime;
 
@@ -25,8 +26,10 @@ pub use minimize::{
 };
 pub use raised::{closest_to, raised_exceptions, RaisedException};
 pub use replay::{
-    replay, replay_report_with_runner, replay_with_runner, HarnessRunner, Launch, ReplayError,
-    ReplayReport, ReplayResult,
+    replay, replay_report_with_runner, replay_with_runner, HarnessFile, HarnessRunner, Launch,
+    ReplayError, ReplayReport, ReplayResult,
 };
-pub use sandbox::{firejail_gave_up, firejail_to_program, SandboxConfig, SandboxMetadata};
+pub use sandbox::{
+    firejail_gave_up, firejail_to_program, try_sandboxes_with, SandboxConfig, SandboxMetadata,
+};
 pub use sanitizer_runtime::SanitizerRuntime;

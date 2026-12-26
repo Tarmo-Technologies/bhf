@@ -238,12 +238,14 @@ pub(crate) fn harness_runner_with_wrapper(
         },
     };
     // The runtrace shim, for the executable oracles to fire in a sandbox too,
-    // and what an interpreted lane's launcher runs.
+    // what an interpreted lane's launcher runs, and the tree that the target is
+    // of, for the files it reads there.
     let shim = crate::auto::shim_path::locate();
     let launched = crate::launch_spec::named_paths(runner.harness_path());
+    let scanned = std::env::var_os("BHF_SCAN_ROOT").map(PathBuf::from);
     let runner = runner
         .with_sandbox(sandbox_config(sandbox, sandbox_tool, sandbox_strict))
-        .with_ro_binds(shim.into_iter().chain(launched));
+        .with_ro_binds(shim.into_iter().chain(launched).chain(scanned));
     if let Ok(Some(why)) = runner.without_sandbox() {
         say_there_is_no_sandbox(&why);
     }

@@ -17,6 +17,7 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// The sandbox a harness is to run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,8 +177,8 @@ impl Tool {
         remembered(&TRIED, asked, |(tool, runtime)| tool.tried(*runtime))
     }
 
-    /// Run `true` in the sandbox this makes, with one after the other of the ways
-    /// to start a program in it, until one works.
+    /// Start a program in the sandbox this makes ([`try_sandboxes_with`]), with one
+    /// after the other of the ways to do that, until one works.
     fn tried(&self, runtime: SanitizerRuntime) -> Result<Sandbox, String> {
         let mut first_reason = None;
         for (isolation, end) in self.kind.starts(runtime) {
@@ -187,7 +188,15 @@ impl Tool {
                 isolation,
                 end,
             };
-            match runs_true(sandbox.isolated(), &sandbox.end) {
+            let (program, arg) = tried_program();
+            let command = sandbox.command(&Needs {
+                harness: &program,
+                read: &[],
+                written: Vec::new(),
+                events: None,
+                env: &[],
+            });
+            match runs(command, &program, arg) {
                 Ok(()) => return Ok(sandbox),
                 Err(why) => first_reason.get_or_insert(why),
             };
@@ -278,8 +287,8 @@ pub fn firejail_to_program(firejail: &Path, runtime: SanitizerRuntime) -> Vec<&'
     remembered(&TRIED, (firejail.to_path_buf(), runtime), |_| {
         let works = |end: &End| {
             let mut command = Command::new(firejail);
-            command.args(["--quiet", "--net=none"]);
-            runs_true(command, end).is_ok()
+            command.args(["--quiet", "--net=none"]).args(end);
+            runs(command, &program_true(), None).is_ok()
         };
         let mut ends = firejail_ends(runtime);
         ends.iter()
@@ -300,13 +309,12 @@ pub(crate) struct Sandbox {
 /// What a harness needs of the host in its sandbox.
 pub(crate) struct Needs<'a> {
     pub harness: &'a Path,
-    /// The file with its input, or the one it writes its events to, which need
-    /// not exist.
-    pub io_file: &'a Path,
-    /// Files and directories it reads.
+    /// Files and directories it reads, the file with its input among them.
     pub read: &'a [PathBuf],
     /// Directories it writes to.
     pub written: Vec<PathBuf>,
+    /// The file it writes its events to, which need not exist.
+    pub events: Option<&'a Path>,
     /// What it has on top of bhf's own environment.
     pub env: &'a [(String, String)],
 }
@@ -387,12 +395,30 @@ impl Sandbox {
     }
 }
 
-/// Run `true` with `command` and the arguments that `end` it, or say why that
+/// What a sandbox is tried with in place of `true`, and its argument.
+static TRIED_WITH: OnceLock<(PathBuf, &str)> = OnceLock::new();
+
+/// Take a sandbox for one that works when `program` ends well in it with `arg`,
+/// and no input. The first call counts, and only for what is tried after it.
+pub fn try_sandboxes_with(program: PathBuf, arg: &'static str) {
+    let _ = TRIED_WITH.set((program, arg));
+}
+
+fn tried_program() -> (PathBuf, Option<&'static str>) {
+    match TRIED_WITH.get() {
+        Some((program, arg)) => (program.clone(), Some(arg)),
+        None => (program_true(), None),
+    }
+}
+
+fn program_true() -> PathBuf {
+    find(Path::new("true"), std::env::var_os("PATH")).unwrap_or_else(|| "/bin/true".into())
+}
+
+/// Run `program` with `command`, which starts it in a sandbox, or say why that
 /// does not work.
-fn runs_true(mut command: Command, end: &End) -> Result<(), String> {
-    let program =
-        find(Path::new("true"), std::env::var_os("PATH")).unwrap_or_else(|| "/bin/true".into());
-    command.args(end).arg(program);
+fn runs(mut command: Command, program: &Path, arg: Option<&str>) -> Result<(), String> {
+    command.arg(program).args(arg);
     command.stdin(Stdio::null()).stdout(Stdio::null());
     let mut last = Err(String::new());
     for _ in 0..START_ATTEMPTS {
@@ -479,7 +505,8 @@ fn bind_what_it_needs(command: &mut Command, needs: &Needs<'_>) {
             command.arg(option).arg(&path).arg(&path);
         }
     };
-    let read = needs.read.iter().map(PathBuf::as_path);
+    let libraries = library_dirs(needs);
+    let read = needs.read.iter().chain(&libraries).map(PathBuf::as_path);
     for path in read.chain([needs.harness]).flat_map(places) {
         if let Some(entry) = emptied_entry(&path) {
             bind("--ro-bind", entry);
@@ -490,20 +517,35 @@ fn bind_what_it_needs(command: &mut Command, needs: &Needs<'_>) {
             bind("--bind", path);
         }
     }
-    if let Some(dir) = needs.io_file.parent() {
-        if emptied().any(|emptied| emptied == dir) {
-            // The file alone, which has to be there for that.
-            let _ = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(needs.io_file);
-            bind("--bind", needs.io_file.to_path_buf());
-        } else {
-            for dir in places(dir) {
-                bind("--bind", dir);
-            }
+    let Some((events, dir)) = needs.events.and_then(|file| Some((file, file.parent()?))) else {
+        return;
+    };
+    if emptied().any(|emptied| emptied == dir) {
+        // The file alone, which has to be there for that.
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(events);
+        bind("--bind", events.to_path_buf());
+    } else {
+        for dir in places(dir) {
+            bind("--bind", dir);
         }
     }
+}
+
+/// Where the loader finds the libraries of the harness: the directories that the
+/// harness itself says, and those of `LD_LIBRARY_PATH`.
+fn library_dirs(needs: &Needs<'_>) -> Vec<PathBuf> {
+    const NAME: &str = "LD_LIBRARY_PATH";
+    let given = needs.env.iter().rfind(|(name, _)| name == NAME);
+    let path = given
+        .map(|(_, value)| OsString::from(value))
+        .or_else(|| std::env::var_os(NAME))
+        .unwrap_or_default();
+    let mut dirs = crate::run_path::library_dirs(needs.harness);
+    dirs.extend(std::env::split_paths(&path));
+    dirs
 }
 
 /// Where `path` is bound for a program to find it there: where it really is,
@@ -641,9 +683,9 @@ mod tests {
         ] {
             let command = sandbox(kind).command(&Needs {
                 harness: Path::new("/work/main"),
-                io_file: Path::new("/work/input"),
                 read: &[],
                 written: Vec::new(),
+                events: None,
                 env: &env,
             });
             let arguments = arguments(&command);
@@ -666,9 +708,9 @@ mod tests {
         let of_cargo = |read: PathBuf| {
             let command = sandbox(Kind::Firejail).command(&Needs {
                 harness: Path::new("/work/main"),
-                io_file: Path::new("/work/input"),
                 read: &[read],
                 written: Vec::new(),
+                events: None,
                 env: &[],
             });
             let mut arguments = arguments(&command);
@@ -704,11 +746,12 @@ mod tests {
         };
         let own = |option: &str, path: PathBuf| (option.to_owned(), path);
         let harness = at("harnesses/H-1/main");
+        let events = at("work/replay/events.jsonl");
         let mut needs = Needs {
             harness: &harness,
-            io_file: &at("work/replay/events.jsonl"),
             read: &["/usr/lib".into(), at("gone")],
             written: vec![at("work/fuzz_shm"), "/tmp".into()],
+            events: Some(&events),
             env: &[],
         };
         assert_eq!(
@@ -723,11 +766,37 @@ mod tests {
         // A file in `/tmp` itself is bound alone, and made for that.
         let events = tempfile::Builder::new().tempfile_in("/tmp").unwrap();
         let events = events.into_temp_path().to_path_buf();
-        needs.io_file = &events;
+        needs.events = Some(&events);
         needs.written.clear();
         assert!(!events.exists());
         assert_eq!(bound(&needs)[1..], [own("--bind", events.clone())]);
         assert!(events.exists());
         fs::remove_file(&events).unwrap();
+
+        // An input is only read, with what lies beside it.
+        let others = tempfile::tempdir_in("/tmp").unwrap();
+        let input = others.path().join("crash.bin");
+        fs::write(&input, "").unwrap();
+        let input = [input];
+        needs.events = None;
+        needs.read = &input;
+        assert_eq!(
+            bound(&needs),
+            [
+                own("--ro-bind", others.path().to_path_buf()),
+                own("--ro-bind", project.path().to_path_buf()),
+            ]
+        );
+
+        // So are the libraries that the user has the loader look for there.
+        let path = [(
+            "LD_LIBRARY_PATH".to_owned(),
+            format!("/usr/lib:{}", others.path().join("lib").display()),
+        )];
+        fs::create_dir(others.path().join("lib")).unwrap();
+        needs.read = &[];
+        needs.env = &path;
+        let libraries = own("--ro-bind", others.path().to_path_buf());
+        assert!(bound(&needs).contains(&libraries), "{:?}", bound(&needs));
     }
 }

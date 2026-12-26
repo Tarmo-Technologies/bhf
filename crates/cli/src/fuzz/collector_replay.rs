@@ -58,6 +58,8 @@ impl CollectorHarness {
         std::fs::write(&file, input).with_context(|| format!("write {}", file.display()))?;
         let mut command = self
             .runner
+            .clone()
+            .with_rw_binds([self.tmp_dir.clone()])
             .command_wrapped(&file)
             .map_err(|error| anyhow!("{error}"))?;
         command

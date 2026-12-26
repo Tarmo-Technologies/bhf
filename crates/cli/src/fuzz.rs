@@ -10318,13 +10318,16 @@ pub(crate) const PER_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow the parent process without bound.
 fn max_captured_stderr_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
-        "BHF_MAX_HARNESS_OUTPUT_BYTES",
+        MAX_HARNESS_OUTPUT_ENV,
         1024,
         4 * crate::resource_limits::MIB,
         4 * crate::resource_limits::MIB,
-        64 * crate::resource_limits::MIB,
+        MOST_HARNESS_OUTPUT_BYTES,
     )
 }
+
+const MAX_HARNESS_OUTPUT_ENV: &str = "BHF_MAX_HARNESS_OUTPUT_BYTES";
+const MOST_HARNESS_OUTPUT_BYTES: usize = 64 * crate::resource_limits::MIB;
 
 /// Maximum event-log data admitted from one execution. The event runtime is
 /// normally tiny, but the scanned program is untrusted and can inherit or write
@@ -10461,6 +10464,9 @@ struct SpawnTweaks<'a> {
     stack_on_timeout: Option<Duration>,
     /// The inputs that the same process is to run after the first.
     then: &'a [PathBuf],
+    /// The harness reads its input from stdin, and not from the file that its
+    /// command line names.
+    on_stdin: bool,
 }
 
 /// One run of a harness in a process of its own.
@@ -10469,6 +10475,8 @@ struct OneRun {
     runner: replay_min::HarnessRunner,
     /// The files with its inputs, the harness's last arguments.
     inputs: Vec<PathBuf>,
+    /// The first of them is its stdin, and none is an argument.
+    on_stdin: bool,
     /// The directory it starts in.
     scratch: PathBuf,
     timeout: Duration,
@@ -10714,6 +10722,7 @@ fn run_and_time(
             .with_env(extra_env.iter().cloned())
             .with_rw_binds([shared_scratch(scratch).to_path_buf()]),
         inputs: [&[input_path.to_path_buf()], tweaks.then].concat(),
+        on_stdin: tweaks.on_stdin,
         scratch: scratch.to_path_buf(),
         timeout,
         rss_limit_mb,
@@ -10785,10 +10794,15 @@ fn run_in_a_process(
     let mut timeout_cmd = runner
         .command_wrapped(&run.inputs[0])
         .map_err(|error| error.to_string())?;
+    if run.on_stdin {
+        let input = fs::File::open(&run.inputs[0])
+            .map_err(|error| format!("read '{}': {error}", run.inputs[0].display()))?;
+        timeout_cmd.stdin(input);
+    } else {
+        timeout_cmd.args(&run.inputs).stdin(Stdio::null());
+    }
     timeout_cmd
         .current_dir(&run.scratch)
-        .args(&run.inputs)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     apply_runaway_rlimits(&mut timeout_cmd);
@@ -12645,82 +12659,36 @@ fn run_harness_with_protocol(
     // Gone however the run ends: an error return used to leave it behind.
     let _events_file = RemovedOnDrop(&events_path);
     let scratch = ensure_harness_scratch(work_dir)?;
-    let mut command = runner
+    // The whole input is its stdin: the AdaFuzz runtime reads framed stdin only
+    // under BHF_FRAMED, set by the fork-server.
+    let input_path = write_fuzz_input(work_dir, input)?;
+    let _input_file = RemovedOnDrop(&input_path);
+    let events_env = (
+        "BHF_EVENTS_PATH".to_owned(),
+        events_path.display().to_string(),
+    );
+    let runner = &runner
         .clone()
-        .with_env(extra_env.iter().cloned())
-        .with_rw_binds([scratch.clone()])
-        .command_for_events(&events_path)
-        .map_err(|error| error.to_string())?;
-    command
-        .current_dir(&scratch)
-        .env("BHF_EVENTS_PATH", &events_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    apply_runaway_rlimits(&mut command);
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "failed to start harness '{}': {error}",
-            runner.harness_path().display()
-        )
-    })?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "failed to open harness stdin".to_owned())?;
-        // Raw input: per-spawn feeds the whole input as stdin (the AdaFuzz
-        // runtime reads framed stdin only under BHF_FRAMED, set by the
-        // fork-server). Closing stdin afterwards is the harness loop's EOF.
-        //
-        // A harness that exits (or stops reading) before consuming the whole
-        // input closes the pipe, so `write_all` returns BrokenPipe. That is NOT a
-        // harness error — the process ran, and its exit code / stderr below are
-        // the real signal (an immediate `exit N` rejection, or a sanitizer crash
-        // on the first bytes). Swallow BrokenPipe; only a genuine I/O error aborts.
-        if let Err(error) = stdin.write_all(input) {
-            if error.kind() != std::io::ErrorKind::BrokenPipe {
-                kill_process_group(&mut child);
-                let _ = child.wait();
-                return Err(format!("write harness stdin: {error}"));
-            }
-        }
-    }
-    // Signal EOF to the harness's read loop. `wait_with_output` used to drop the
-    // stdin handle implicitly; we poll for exit below (to enforce a wall-clock
-    // timeout), so close it explicitly here or the harness blocks awaiting EOF.
-    drop(child.stdin.take());
-    // Drain stderr on a thread so a chatty harness cannot fill the pipe buffer
-    // and stall on write. The collector itself is bounded because target output
-    // is untrusted and this path executes once per fuzz input.
-    let stderr_reader = drain_child_stderr(child.stderr.take());
-    // Enforce `per_input_timeout` as a WALL-CLOCK bound. A hung harness sits at
-    // 0% CPU blocked on I/O, so `apply_runaway_rlimits`' RLIMIT_CPU (CPU-time)
-    // never fires for it — `wait_with_output` here would block the engine
-    // forever. The C/libFuzzer lane already wall-clock-bounds its wait in
-    // `run_c_libfuzzer_single_input`; this is the matching guard for the
-    // event-log per-spawn lane (the #412 deadlock class).
-    let exit_status = match replay_min::process::wait_exit_within(&mut child, per_input_timeout) {
-        Ok(Some(status)) => Some(crate::replay::harness_status(runner, status)),
-        Ok(None) => {
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            None
-        }
-        Err(error) => {
-            // The harness may still be running: stop it, as a timeout does.
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            return Err(format!(
-                "wait for harness '{}': {error}",
-                runner.harness_path().display()
-            ));
-        }
+        .with_env([events_env])
+        .with_rw_binds(events_path.parent().map(Path::to_path_buf));
+    // The timeout is a wall-clock bound: a hung harness sits at 0% CPU blocked
+    // on I/O, so `apply_runaway_rlimits`' RLIMIT_CPU never fires for it.
+    let tweaks = SpawnTweaks {
+        on_stdin: true,
+        ..SpawnTweaks::default()
     };
-    let stderr_bytes = stderr_reader
-        .and_then(join_stderr_drain)
-        .unwrap_or_default();
+    let output = run_with_timeout(
+        runner,
+        &input_path,
+        per_input_timeout,
+        extra_env,
+        &scratch,
+        0,
+        tweaks,
+    )?;
+    let stderr_bytes = output.stderr;
+    let hung = stderr_bytes.ends_with(timed_out_note(per_input_timeout).as_bytes());
+    let exit_status = (!hung).then_some(output.status);
     let Some(status) = exit_status else {
         // Timed out: a hung input produces no coverage. Discard any partial
         // event log and return a no-event run marked hung, rather than
@@ -13464,11 +13432,7 @@ pub(crate) fn trace_arguments(
         corpus::decoded_args::TRACE_ARGS_ENV.to_owned(),
         "1".to_owned(),
     ));
-    let stderr = match mode {
-        TraceInput::ArgvFile => run_traced_argv(runner, work_dir, input, &env, limits),
-        TraceInput::Stdin => run_traced_stdin(harness, work_dir, input, &env, limits),
-    };
-    match stderr {
+    match run_traced(runner, work_dir, input, mode, &env, limits) {
         Ok(stderr) => {
             let text = String::from_utf8_lossy(&stderr);
             let args = corpus::decoded_args::parse_arg_trace(&text);
@@ -13493,23 +13457,18 @@ pub(crate) fn trace_arguments(
     }
 }
 
-fn run_traced_argv(
+/// What `runner`'s harness writes to stderr when it runs on `input`, which it
+/// reads as `mode` says.
+fn run_traced(
     runner: &replay_min::HarnessRunner,
     work_dir: &Path,
     input: &[u8],
+    mode: TraceInput,
     env: &[(String, String)],
     limits: TraceLimits,
 ) -> Result<Vec<u8>, String> {
-    let dir = work_dir.join("fuzz_inputs");
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("create fuzz inputs dir '{}': {error}", dir.display()))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!("trace-{}-{nonce}.bin", std::process::id()));
-    fs::write(&path, input)
-        .map_err(|error| format!("write trace input '{}': {error}", path.display()))?;
+    let path = write_fuzz_input(work_dir, input)?;
+    let _input_file = RemovedOnDrop(&path);
     let output = run_with_timeout(
         runner,
         &path,
@@ -13517,45 +13476,12 @@ fn run_traced_argv(
         env,
         &ensure_harness_scratch(work_dir)?,
         limits.rss_limit_mb,
-        SpawnTweaks::default(),
+        SpawnTweaks {
+            on_stdin: matches!(mode, TraceInput::Stdin),
+            ..SpawnTweaks::default()
+        },
     );
-    let _ = fs::remove_file(&path);
     Ok(output?.stderr)
-}
-
-fn run_traced_stdin(
-    harness: &Path,
-    work_dir: &Path,
-    input: &[u8],
-    env: &[(String, String)],
-    limits: TraceLimits,
-) -> Result<Vec<u8>, String> {
-    let mut command = std::process::Command::new(harness);
-    command
-        .current_dir(ensure_harness_scratch(work_dir)?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    apply_runaway_rlimits(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("spawn '{}': {error}", harness.display()))?;
-    let stderr_reader = drain_child_stderr(child.stderr.take());
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input);
-    }
-    let too_big = |pid| {
-        limits.rss_limit_mb > 0 && process_rss_mb(pid).is_some_and(|rss| rss > limits.rss_limit_mb)
-    };
-    replay_min::process::guard_process_group(&child)
-        .wait_then_kill_unless(&mut child, limits.timeout, too_big)
-        .map_err(|error| format!("poll '{}': {error}", harness.display()))?;
-    Ok(stderr_reader
-        .and_then(join_stderr_drain)
-        .unwrap_or_default())
 }
 
 /// Record the decoded arguments of a new C/C++ finding: re-run its testcase
