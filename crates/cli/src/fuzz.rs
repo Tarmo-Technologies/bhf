@@ -5328,6 +5328,10 @@ const COV_SEEN_ENV: &str = "BHF_COV_SEEN_SHM";
 const COV_SEEN_FILE: &str = "coverage_seen.shm";
 /// Where in it the classes of hit counts begin, a byte for each edge.
 const COV_SEEN_CLASSES: usize = 4096;
+
+/// The byte an edge has in the map a campaign leaves when only runs reached it
+/// whose inputs are not in the corpus: they crashed or hung. Harnesses write 1.
+const COV_ONLY_DISCARDED: u8 = 0x80;
 #[cfg(all(test, unix))]
 const COV_SEEN_WRITTEN: u32 = 1;
 #[cfg(any(unix, windows))]
@@ -5561,6 +5565,7 @@ impl CoverageTracker {
         };
         // Start from whatever coverage already exists (so a later pass only counts
         // edges beyond the earlier passes' accumulated bitmap as "new").
+        tracker.take_marked_out();
         tracker.input_increased_coverage();
         tracker.say_how_deep_is_new();
         Some(tracker)
@@ -5725,12 +5730,29 @@ impl CoverageTracker {
     }
 
     /// Leave every edge the runs reached in the edge map ([`Self::reached`]),
-    /// for whoever reads it once the campaign has ended.
+    /// for whoever reads it once the campaign has ended. One that no input which
+    /// was kept reaches is marked as such, for the next campaign on the map.
     fn publish(&mut self) {
         self.fill_in_edges();
         for edge in self.only_discarded() {
             // SAFETY: the edge was read from the mapping, which is writable.
-            unsafe { std::ptr::write_volatile(self.map.add(edge as usize), 1) };
+            unsafe { std::ptr::write_volatile(self.map.add(edge as usize), COV_ONLY_DISCARDED) };
+        }
+    }
+
+    /// Take what [`Self::publish`] marked out of the map again: an input that
+    /// reaches it and can be kept is news.
+    fn take_marked_out(&mut self) {
+        for edge in self.edges_not_credited() {
+            // SAFETY: the edge was read from the mapping, which is writable, and
+            // no run is under way.
+            unsafe {
+                let byte = self.map.add(edge as usize);
+                if std::ptr::read_volatile(byte) == COV_ONLY_DISCARDED {
+                    std::ptr::write_volatile(byte, 0);
+                    self.discarded.insert(edge);
+                }
+            }
         }
     }
 
@@ -18010,9 +18032,16 @@ mod coverage_tracker_tests {
         // The edge, and both classes of hit counts: no input had them.
         assert_eq!(run(&mut tracker, || maps.hit(&[(1, 9), (70, 1)])), (1, 2));
         assert_eq!(tracker.reached(), 3, "none is counted twice");
-        // The one only the crash reached is in the map the campaign leaves.
+        // The one only the crash reached is in the map the campaign leaves, and
+        // still new to the next one.
         tracker.publish();
         assert_eq!(maps.edges(), [1, 70, 9000]);
+        drop(tracker);
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(tracker.reached(), 3);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(70, 1)])).0, 0);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(9000, 1)])).0, 1);
+        assert_eq!(tracker.reached(), 3);
     }
 
     /// A run of an input that ran before (to record its comparisons) makes
