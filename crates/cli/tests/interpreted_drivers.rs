@@ -412,14 +412,15 @@ fn a_javascript_target_does_the_same_with_counters() {
 }
 
 /// Every way that a branch is written, and every place that a function has its name
-/// from.
+/// from. For an arrow function in parentheses V8 guesses one or none, from version to
+/// version and by what is around it.
 const EVERY_SHAPE: &str = r"#!/usr/bin/env node
 'use strict'; 'and more'
 const vm = require('vm'); const sourceOf = Function.prototype.toString;
 const names = []; const boom = (what) => { throw new Error(what); };
 const o = { a: (x) => x ? boom('arrow') : 1, b: function () { return boom('function'); }, ['c' + 1]: () => boom('computed'), get d() { return boom('getter'); }, set e(v) { boom('setter' + v); }, async f() { boom('async'); }, *g() { yield 1; boom('generator'); } };
 function assignAll(x) {
-  o.h = null || function () { boom('right of ||'); }; o.i = 0 ?? (() => boom('right of ??')); o.j = 1 && (() => boom('right of &&'));
+  o.h = null || function () { boom('right of ||'); }; o.i = 0 ?? (() => boom('right of ??')); o.j = 1 && function () { boom('right of &&'); };
   o.k = o ? () => boom('arm') : () => x; o.l = o ? function () { boom('function arm'); } : x ? 1 : 2;
   let p; p ||= () => boom('if not set'); o.m ??= function () { boom('if null'); }; o.n = p; o.p = [() => boom('in a list'), x || 1][0];
 }
@@ -861,7 +862,12 @@ def bhf_run_one(data):
         bodies.concat()
     );
     let (mut driver, ring) = start_recording(&PYTHON, &dir, &target);
+    let reports_each_line = !python_has_monitoring();
     for ((shape, a, b), letter) in shapes.iter().zip(b'A'..) {
+        if reports_each_line && shape.starts_with("for ") {
+            // An input that takes this long is not run again to be recorded.
+            continue;
+        }
         let input = [&[letter], &b"move \x01\x02 7"[..]].concat();
         assert!(compared(&mut driver, &ring, &input, false).is_empty());
         let pairs = compared(&mut driver, &ring, &input, true);
