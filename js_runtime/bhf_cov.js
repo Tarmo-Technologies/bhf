@@ -425,6 +425,42 @@ function restore(text) {
   return restorePlaces(restoreNames(comparisons.restore(restoreSource(text))));
 }
 
+// What a function says its source is. A target can hand that on to where there are no
+// counters: to a worker, to another context, to a browser.
+const sourceText = Function.prototype.toString;
+const texts = new Map(); // by what V8 says
+const { toString } = {
+  toString() {
+    if (this === toString) return sourceText.call(sourceText);
+    const text = sourceText.call(this);
+    if (!text.includes('__bhf_')) return text;
+    if (!texts.has(text)) texts.set(text, textBefore(text));
+    return texts.get(text);
+  },
+};
+
+// The part of a file that is `text` with its counters.
+function textBefore(text) {
+  for (const { code, put } of files.values()) {
+    const start = code.indexOf(text);
+    if (start < 0) continue;
+    const parts = [];
+    let from = start;
+    let moved = 0;
+    for (let i = 0; i < put.length; i += 2) {
+      const at = put[i] + moved;
+      moved += put[i + 1];
+      if (at < start) continue;
+      if (at >= start + text.length) break;
+      parts.push(code.slice(from, at));
+      from = at + put[i + 1];
+    }
+    parts.push(code.slice(from, start + text.length));
+    return parts.join('');
+  }
+  return text;
+}
+
 // V8 shows what it could not call or go through as the source has it.
 function restoreSource(text) {
   const counter = new RegExp(`\\(${HITS}\\[\\d+\\] , `);
@@ -556,6 +592,8 @@ function install() {
     askV8();
     return;
   }
+  const attributes = Object.getOwnPropertyDescriptor(Function.prototype, 'toString');
+  Object.defineProperty(Function.prototype, 'toString', { ...attributes, value: toString });
   const compile = Module.prototype._compile;
   Module.prototype._compile = function (content, filename, ...rest) {
     const counted = withCounters(content, filename);

@@ -240,12 +240,16 @@ struct Driver(Child);
 impl Driver {
     /// Run `input`, and come back when the driver has.
     fn run(&mut self, input: &[u8]) {
+        self.give(input);
+        let answer = self.0.stdout.as_mut().unwrap().read_exact(&mut [0]);
+        answer.expect("the driver answers");
+    }
+
+    fn give(&mut self, input: &[u8]) {
         let frames = self.0.stdin.as_mut().unwrap();
         let length = u32::try_from(input.len()).unwrap();
         frames.write_all(&length.to_le_bytes()).unwrap();
         frames.write_all(input).unwrap();
-        let answer = self.0.stdout.as_mut().unwrap().read_exact(&mut [0]);
-        answer.expect("the driver answers");
     }
 
     /// Its resident size, in KiB.
@@ -402,23 +406,25 @@ fn a_javascript_target_does_the_same_with_counters() {
         return;
     }
     let dir = TestDir::new("driver-js-counters");
-    let (without, source) = javascript_error(&dir, EVERY_SHAPE, &[], None);
+    let (without, uncounted) = javascript_error(&dir, EVERY_SHAPE, &[], None);
     assert!(without.contains("chain 2 two"), "{without}");
     assert!(without.contains("at o.l (/"), "{without}");
     let (with, counted) = javascript_error(&dir, EVERY_SHAPE, &[], Some(&edge_map(&dir)));
     assert_eq!(with, without);
-    // The target prints its own source.
-    assert!(counted.len() > source.len(), "{counted}");
+    // The target says whether there are counters, and shows its source without them.
+    assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
 }
 
 /// Every way that a branch is written, and every place that a function has its name
-/// from.
+/// from. For an arrow function in parentheses V8 guesses one or none, from version to
+/// version and by what is around it.
 const EVERY_SHAPE: &str = r"#!/usr/bin/env node
 'use strict'; 'and more'
+const vm = require('vm'); const sourceOf = Function.prototype.toString;
 const names = []; const boom = (what) => { throw new Error(what); };
 const o = { a: (x) => x ? boom('arrow') : 1, b: function () { return boom('function'); }, ['c' + 1]: () => boom('computed'), get d() { return boom('getter'); }, set e(v) { boom('setter' + v); }, async f() { boom('async'); }, *g() { yield 1; boom('generator'); } };
 function assignAll(x) {
-  o.h = null || function () { boom('right of ||'); }; o.i = 0 ?? (() => boom('right of ??')); o.j = 1 && (() => boom('right of &&'));
+  o.h = null || function () { boom('right of ||'); }; o.i = 0 ?? (() => boom('right of ??')); o.j = 1 && function () { boom('right of &&'); };
   o.k = o ? () => boom('arm') : () => x; o.l = o ? function () { boom('function arm'); } : x ? 1 : 2;
   let p; p ||= () => boom('if not set'); o.m ??= function () { boom('if null'); }; o.n = p; o.p = [() => boom('in a list'), x || 1][0];
 }
@@ -482,7 +488,9 @@ exports.run = async function run(data) {
   try { await o.f(); } catch (e) { log.push(e.stack); }
   try { [1].forEach((x) => { [x].map(function () { boom('nested'); }); }); } catch (e) { log.push(e.stack); }
   log.push(names.join(), [...'hijklmnp'].map((k) => o[k].name).join());
-  console.log(String(run));
+  log.push(String(run), `${compares}`, sourceOf.call(B), String(sourceOf), `${o.l} ${Math.max}`, String(table) + o.a);
+  log.push(vm.runInNewContext(`(${dangling})(1) + (${noDefault})(1)`));
+  console.log(typeof __bhf_hits === 'object' && __bhf_hits.some(Boolean));
   throw new Error(log.join('\n'));
 };
 ";
@@ -516,7 +524,7 @@ fn a_transpiled_target_has_the_places_of_its_source_with_counters() {
     // and a line that gives it an input that fails.
     let target = "\
 var e=Object.defineProperty;var i=Object.getOwnPropertyDescriptor;var c=Object.getOwnPropertyNames;var g=Object.prototype.hasOwnProperty;var u=(r,n)=>{for(var o in n)e(r,o,{get:n[o],enumerable:!0})},f=(r,n,o,t)=>{if(n&&typeof n==\"object\"||typeof n==\"function\")for(let s of c(n))!g.call(r,s)&&s!==o&&e(r,s,{get:()=>n[s],enumerable:!(t=i(n,s))||t.enumerable});return r};var h=r=>f(e({},\"__esModule\",{value:!0}),r);var w={};u(w,{run:()=>l});module.exports=h(w);var l=r=>{if(r.length>2){let n=o=>o>0&&r[o]===\"x\"?p(\"x at \"+o):r[o];return n(0)||n(1)||n(2)}};function p(r){let n=r.toUpperCase();throw new Error(n)}0&&(module.exports={run});
-module.exports = { run: () => { console.log(String(l)); l('0x') || l(['', '', 'x']); } };
+module.exports = { run: () => { console.log(typeof __bhf_hits === 'object' && __bhf_hits.some(Boolean)); l('0x') || l(['', '', 'x']); } };
 //# sourceMappingURL=target.js.map
 ";
     std::fs::write(
@@ -525,13 +533,13 @@ module.exports = { run: () => { console.log(String(l)); l('0x') || l(['', '', 'x
     )
     .unwrap();
     let maps = ["--enable-source-maps"];
-    let (without, source) = javascript_error(&dir, target, &maps, None);
+    let (without, uncounted) = javascript_error(&dir, target, &maps, None);
     for place in ["target.ts:14:9", "target.ts:5:11", "target.ts:8:7"] {
         assert!(without.contains(place), "{without}");
     }
     let (with, counted) = javascript_error(&dir, target, &maps, Some(&edge_map(&dir)));
     assert_eq!(with, without);
-    assert!(counted.len() > source.len(), "{counted}");
+    assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
 }
 
 /// Either way that a branch goes has an edge the other has not, however the source
@@ -858,7 +866,12 @@ def bhf_run_one(data):
         bodies.concat()
     );
     let (mut driver, ring) = start_recording(&PYTHON, &dir, &target);
+    let reports_each_line = !python_has_monitoring();
     for ((shape, a, b), letter) in shapes.iter().zip(b'A'..) {
+        if reports_each_line && shape.starts_with("for ") {
+            // An input that takes this long is not run again to be recorded.
+            continue;
+        }
         let input = [&[letter], &b"move \x01\x02 7"[..]].concat();
         assert!(compared(&mut driver, &ring, &input, false).is_empty());
         let pairs = compared(&mut driver, &ring, &input, true);
@@ -1161,6 +1174,7 @@ const fs = require('fs');
 exports.run = (file) => {
   fs.writeFileSync(`${file}.out`, 'beside');
   fs.appendFileSync(__dirname + '/seen', `${file} ${fs.readFileSync(file)}\\n`);
+  if (fs.readFileSync(file, 'utf8') === 'the last') process.exit(1);
 };
 ";
     let mut child = JAVASCRIPT
@@ -1175,12 +1189,18 @@ exports.run = (file) => {
     let mut driver = Driver(child);
     driver.run(b"first");
     driver.run(b"second");
+    // The target can end the process, and so can a finding, before its call returns.
+    driver.give(b"the last");
+    driver.0.wait().unwrap();
     let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
     let files: Vec<(&str, &str)> = seen
         .lines()
         .map(|line| line.split_once(' ').unwrap())
         .collect();
-    assert_eq!((files[0].1, files[1].1), ("first", "second"));
+    assert_eq!(
+        (files[0].1, files[1].1, files[2].1),
+        ("first", "second", "the last")
+    );
     assert_ne!(files[0].0, files[1].0);
     let memory = Path::new("/dev/shm/bhf-test-js-can-write");
     let in_memory = std::fs::write(memory, "").is_ok() && std::fs::remove_file(memory).is_ok();
