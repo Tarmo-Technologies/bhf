@@ -402,19 +402,20 @@ fn a_javascript_target_does_the_same_with_counters() {
         return;
     }
     let dir = TestDir::new("driver-js-counters");
-    let (without, source) = javascript_error(&dir, EVERY_SHAPE, &[], None);
+    let (without, uncounted) = javascript_error(&dir, EVERY_SHAPE, &[], None);
     assert!(without.contains("chain 2 two"), "{without}");
     assert!(without.contains("at o.l (/"), "{without}");
     let (with, counted) = javascript_error(&dir, EVERY_SHAPE, &[], Some(&edge_map(&dir)));
     assert_eq!(with, without);
-    // The target prints its own source.
-    assert!(counted.len() > source.len(), "{counted}");
+    // The target says whether there are counters, and shows its source without them.
+    assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
 }
 
 /// Every way that a branch is written, and every place that a function has its name
 /// from.
 const EVERY_SHAPE: &str = r"#!/usr/bin/env node
 'use strict'; 'and more'
+const vm = require('vm'); const sourceOf = Function.prototype.toString;
 const names = []; const boom = (what) => { throw new Error(what); };
 const o = { a: (x) => x ? boom('arrow') : 1, b: function () { return boom('function'); }, ['c' + 1]: () => boom('computed'), get d() { return boom('getter'); }, set e(v) { boom('setter' + v); }, async f() { boom('async'); }, *g() { yield 1; boom('generator'); } };
 function assignAll(x) {
@@ -482,7 +483,9 @@ exports.run = async function run(data) {
   try { await o.f(); } catch (e) { log.push(e.stack); }
   try { [1].forEach((x) => { [x].map(function () { boom('nested'); }); }); } catch (e) { log.push(e.stack); }
   log.push(names.join(), [...'hijklmnp'].map((k) => o[k].name).join());
-  console.log(String(run));
+  log.push(String(run), `${compares}`, sourceOf.call(B), String(sourceOf), `${o.l} ${Math.max}`, String(table) + o.a);
+  log.push(vm.runInNewContext(`(${dangling})(1) + (${noDefault})(1)`));
+  console.log(typeof __bhf_hits === 'object' && __bhf_hits.some(Boolean));
   throw new Error(log.join('\n'));
 };
 ";
@@ -516,7 +519,7 @@ fn a_transpiled_target_has_the_places_of_its_source_with_counters() {
     // and a line that gives it an input that fails.
     let target = "\
 var e=Object.defineProperty;var i=Object.getOwnPropertyDescriptor;var c=Object.getOwnPropertyNames;var g=Object.prototype.hasOwnProperty;var u=(r,n)=>{for(var o in n)e(r,o,{get:n[o],enumerable:!0})},f=(r,n,o,t)=>{if(n&&typeof n==\"object\"||typeof n==\"function\")for(let s of c(n))!g.call(r,s)&&s!==o&&e(r,s,{get:()=>n[s],enumerable:!(t=i(n,s))||t.enumerable});return r};var h=r=>f(e({},\"__esModule\",{value:!0}),r);var w={};u(w,{run:()=>l});module.exports=h(w);var l=r=>{if(r.length>2){let n=o=>o>0&&r[o]===\"x\"?p(\"x at \"+o):r[o];return n(0)||n(1)||n(2)}};function p(r){let n=r.toUpperCase();throw new Error(n)}0&&(module.exports={run});
-module.exports = { run: () => { console.log(String(l)); l('0x') || l(['', '', 'x']); } };
+module.exports = { run: () => { console.log(typeof __bhf_hits === 'object' && __bhf_hits.some(Boolean)); l('0x') || l(['', '', 'x']); } };
 //# sourceMappingURL=target.js.map
 ";
     std::fs::write(
@@ -525,13 +528,13 @@ module.exports = { run: () => { console.log(String(l)); l('0x') || l(['', '', 'x
     )
     .unwrap();
     let maps = ["--enable-source-maps"];
-    let (without, source) = javascript_error(&dir, target, &maps, None);
+    let (without, uncounted) = javascript_error(&dir, target, &maps, None);
     for place in ["target.ts:14:9", "target.ts:5:11", "target.ts:8:7"] {
         assert!(without.contains(place), "{without}");
     }
     let (with, counted) = javascript_error(&dir, target, &maps, Some(&edge_map(&dir)));
     assert_eq!(with, without);
-    assert!(counted.len() > source.len(), "{counted}");
+    assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
 }
 
 /// Either way that a branch goes has an edge the other has not, however the source
