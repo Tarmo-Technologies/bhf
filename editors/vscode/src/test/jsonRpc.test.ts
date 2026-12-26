@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import childProcess, { type SpawnOptions } from "node:child_process";
 import test from "node:test";
 
-import { encodeFrame, FrameDecoder } from "../jsonRpc";
+import { encodeFrame, FrameDecoder, StdioJsonRpcClient } from "../jsonRpc";
 
 test("encodeFrame writes LSP-style content length framing", () => {
   const frame = encodeFrame({ jsonrpc: "2.0", id: 1, result: { ok: true } });
@@ -61,4 +62,11 @@ test("FrameDecoder rejects noninteger and unsafe content lengths", () => {
     () => new FrameDecoder(() => {}).push(Buffer.from("Content-Length: 99999999999999999999\r\n\r\n")),
     /safe integer/,
   );
+});
+
+test("the daemon gets no window of its own on Windows", (t) => {
+  const spawn = t.mock.method(childProcess, "spawn");
+  new StdioJsonRpcClient(process.execPath, ["-e", ""]).dispose();
+  const [, , options] = spawn.mock.calls[0].arguments as unknown as [string, string[], SpawnOptions];
+  assert.equal(options.windowsHide, true);
 });

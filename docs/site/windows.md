@@ -62,7 +62,7 @@ Install another language's toolchain only for a lane you run. [Notes and limitat
 Download the `bhf-x86_64-pc-windows-msvc.zip` archive from the GitHub release and verify its `.sha256` sidecar, or use the release's PowerShell installer:
 
 - For normal terminal use, install only `bhf`. The installer downloads the CLI ZIP automatically, so you do not need both files.
-- Add `bhf-daemon-installer.ps1` (or the daemon ZIP and sidecar) only for IDE, JSON-RPC, or read-only MCP use. The CLI does not require the daemon.
+- Add `bhf-daemon-installer.ps1` (or the daemon ZIP and sidecar) only for GNAT Studio, JSON-RPC, or read-only MCP use. The CLI and the VS Code extension do not require the daemon.
 - Ignore `bhf_runtrace_shim-*` and `bhf_cc_intercept-*`: they are Linux-only `LD_PRELOAD` components with no Windows archives.
 - `source.tar.gz`, `dist-manifest.json` and the checksum files are for source audit, automation or manual verification; they are not programs to install.
 
@@ -340,6 +340,36 @@ The harnesses of `src\frame.c` and `src\checksum.c` are built with the macro and
 - **Windows SDK:** bhf builds with the SDK of its [environment](#the-visual-studio-environment), the newest one when it sets that up itself. When `windowsSdkVersion` asks for another, the run says so. To build with that one, start bhf in a Command Prompt that `vcvarsall.bat x64 10.0.22621.0` has set up.
 
 A compile database or a Visual Studio solution goes before all of this, and beside a CMake, Make or other build file the settings only add what bhf's reading of that file leaves out. [C and C++: VS Code workspaces](c-cpp.md#vs-code-workspaces) has the rules, every field that is read, workspaces with several folders, and the presets and settings of a CMake project.
+
+### Fuzzing from VS Code
+
+bhf has a VS Code extension that starts these runs from the editor and shows each finding at its line. From the installation to the first finding:
+
+1. Install `bhf.exe` ([Getting `bhf.exe`](#getting-bhfexe)) and the build tools ([Prerequisites](#prerequisites)). The extension does not need the daemon.
+2. Build the extension from the source of the same release and install it. This takes git and [Node.js](https://nodejs.org) 22 or later:
+
+   ```powershell
+   git clone --depth 1 --branch $Version https://github.com/Tarmo-Technologies/bhf C:\src\bhf
+   cd C:\src\bhf\editors\vscode
+   npm ci
+   npx --yes "@vscode/vsce" package --skip-license --out bhf.vsix
+   code --install-extension bhf.vsix
+   ```
+
+3. Open the folder of the project (`code C:\src\frames`) and confirm that you trust its authors. A run builds and executes the project's code, so the commands are off in Restricted Mode.
+4. Press Ctrl+Shift+P and choose `BHF: Fuzz Workspace`. To fuzz less, right-click a source file and choose `BHF: Fuzz This File`, or put the cursor in a function and choose `BHF: Fuzz Function at Cursor`. The run is a `bhf auto` with the settings in `.vscode`, as above, and shows its progress in a terminal of its own.
+5. When the run ends, a message says how many findings there are. `Show Problems` opens the Problems panel, where a click on a finding leads to its line, with the actions `Replay this finding` and `Minimize` above it. `Open Report` opens the report of the run.
+
+Search the settings (Ctrl+,) for `bhf` to change how it fuzzes, or put them in `.vscode\settings.json` of the project:
+
+```json
+{
+    "bhf.perTargetTime": 30,
+    "bhf.vscodeConfig": "Win32"
+}
+```
+
+The extension finds `bhf.exe` on the `PATH` and where the installer puts it. For one elsewhere, set `bhf.cliPath` to its path (`"C:\\tools\\bhf\\bhf.exe"` in the JSON file). `BHF: Stop Fuzzing` types Ctrl-C in the terminal, since bhf takes no keys on Windows; the findings up to then are kept, and the extension has their report written. [VS Code thin client](../vscode-thin-client.md) describes every command and setting.
 
 ## Software that only builds on Windows (MSVC / Win32)
 

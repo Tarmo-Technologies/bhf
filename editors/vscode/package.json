@@ -1,8 +1,8 @@
 {
   "name": "bhf-vscode",
   "displayName": "BHF",
-  "description": "Thin VS Code client for BHF findings.",
-  "version": "0.1.0",
+  "description": "Fuzzes the open project with BHF and shows its findings as problems.",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "publisher": "tarmo-technologies",
   "repository": {
@@ -19,12 +19,33 @@
   ],
   "activationEvents": [
     "onStartupFinished",
+    "onCommand:bhf.fuzzWorkspace",
+    "onCommand:bhf.fuzzFile",
+    "onCommand:bhf.fuzzFunction",
+    "onCommand:bhf.stopFuzzing",
     "onCommand:bhf.refreshFindings",
     "onCommand:bhf.replayFinding",
     "onCommand:bhf.minimizeFinding",
     "onCommand:bhf.openReproducer"
   ],
   "main": "./out/extension.js",
+  "files": [
+    "out/*.js"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "BHF shows the findings that are saved in the folder and runs nothing. To fuzz, replay and minimize, it builds and runs the project's code.",
+      "restrictedConfigurations": [
+        "bhf.cliPath",
+        "bhf.daemonPath",
+        "bhf.harnessPath",
+        "bhf.extraArgs",
+        "bhf.workDir",
+        "bhf.findingsDir"
+      ]
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -42,44 +63,204 @@
     ],
     "commands": [
       {
+        "command": "bhf.fuzzWorkspace",
+        "title": "BHF: Fuzz Workspace",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "bhf.fuzzFile",
+        "title": "BHF: Fuzz This File",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "bhf.fuzzFunction",
+        "title": "BHF: Fuzz Function at Cursor",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "bhf.stopFuzzing",
+        "title": "BHF: Stop Fuzzing"
+      },
+      {
         "command": "bhf.refreshFindings",
         "title": "BHF: Refresh Findings"
       },
       {
         "command": "bhf.replayFinding",
-        "title": "BHF: Replay Finding"
+        "title": "BHF: Replay Finding",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.minimizeFinding",
-        "title": "BHF: Minimize Finding"
+        "title": "BHF: Minimize Finding",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.openReproducer",
-        "title": "BHF: Open Reproducer"
+        "title": "BHF: Open Reproducer",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "bhf.replayFinding",
+          "when": "false"
+        },
+        {
+          "command": "bhf.minimizeFinding",
+          "when": "false"
+        },
+        {
+          "command": "bhf.openReproducer",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "bhf.fuzzFile",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "bhf.fuzzFile",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@1"
+        },
+        {
+          "command": "bhf.fuzzFunction",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@2"
+        }
+      ]
+    },
     "configuration": {
       "title": "BHF",
       "properties": {
-        "bhf.daemonPath": {
-          "type": "string",
-          "default": "bhf-daemon",
-          "description": "Path to the BHF daemon executable."
-        },
         "bhf.cliPath": {
           "type": "string",
           "default": "bhf",
-          "description": "Path to the BHF CLI executable."
+          "description": "The BHF program: a name to look up on the PATH, or a path, relative to the workspace folder unless absolute.",
+          "scope": "machine-overridable"
+        },
+        "bhf.daemonPath": {
+          "type": "string",
+          "default": "bhf-daemon",
+          "description": "The BHF daemon, a name or a path like bhf.cliPath. Optional: without it the extension reads the findings itself.",
+          "scope": "machine-overridable"
+        },
+        "bhf.perTargetTime": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Seconds to fuzz each function (--per-target-time). Empty: as .bhf.toml in the folder says, else 60."
+        },
+        "bhf.campaignTime": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Seconds that a whole run may take (--campaign-time): when they are over, no new target is started. Empty: no limit."
+        },
+        "bhf.engine": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "enum": [
+            "",
+            "builtin",
+            "afl++",
+            "builtin,afl++",
+            "winafl"
+          ],
+          "enumItemLabels": [
+            "Default",
+            "builtin",
+            "AFL++",
+            "builtin and AFL++",
+            "WinAFL"
+          ],
+          "enumDescriptions": [
+            "As .bhf.toml in the folder says, else builtin.",
+            "The coverage-guided engine that is part of BHF.",
+            "AFL++, for C, C++, COBOL, Fortran, Rust and Ada. It needs afl-fuzz and afl-clang-fast on the PATH.",
+            "Both, each for half of the time.",
+            "WinAFL, for C and C++ on Windows. It needs WinAFL and DynamoRIO."
+          ],
+          "description": "Fuzz engine (--engine)."
+        },
+        "bhf.sanitizers": {
+          "type": "array",
+          "default": [],
+          "uniqueItems": true,
+          "scope": "resource",
+          "items": {
+            "type": "string",
+            "enum": [
+              "asan",
+              "ubsan",
+              "lsan",
+              "msan",
+              "tsan",
+              "hwasan",
+              "cfi",
+              "realtime",
+              "none"
+            ]
+          },
+          "description": "Sanitizers for C and C++ targets (--sanitizers); on Windows these are asan and ubsan. Empty: as .bhf.toml in the folder says, else asan and ubsan."
+        },
+        "bhf.jobs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Targets to build and fuzz at the same time (--jobs). Empty: as .bhf.toml in the folder says, else half of the processor cores, at most 8."
+        },
+        "bhf.vscodeConfig": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Configuration to build with (--vscode-config): the name of one in .vscode/c_cpp_properties.json, or of a configure preset in CMakePresets.json. Empty: as .bhf.toml in the folder says, else the one for this system."
+        },
+        "bhf.workDir": {
+          "type": "string",
+          "default": "bhf_work",
+          "scope": "resource",
+          "description": "Work directory for the results of runs (--work-dir), relative to the workspace folder unless absolute. BHF leaves it out when it looks for targets."
+        },
+        "bhf.extraArgs": {
+          "type": "array",
+          "default": [],
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "description": "More arguments for bhf auto, each one an item of its own, for example --include-dir and then tools."
         },
         "bhf.findingsDir": {
           "type": "string",
-          "default": "results/findings",
-          "description": "Findings directory to load through the daemon, relative to the workspace root unless absolute. `bhf auto` writes findings to `<work-dir>/results/findings`."
+          "default": "",
+          "scope": "resource",
+          "description": "Directory to load findings from, relative to the workspace folder unless absolute. Empty: the findings in the work directory (results/findings in it)."
         },
         "bhf.harnessPath": {
           "type": "string",
           "default": "",
-          "description": "Optional harness path used by replay and minimize actions."
+          "description": "Optional harness path used by replay and minimize actions.",
+          "scope": "machine-overridable"
         },
         "bhf.minimizeStrategy": {
           "type": "string",
@@ -88,14 +269,17 @@
             "typed"
           ],
           "default": "bytes",
-          "description": "Minimization strategy used by the Minimize CodeLens action."
+          "description": "Minimization strategy used by the Minimize CodeLens action.",
+          "scope": "resource"
         }
       }
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test out/test/*.test.js"
+    "test": "npm run compile && node --test out/test/*.test.js",
+    "test:editor": "npm run compile && node out/test/editor/run.js"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",

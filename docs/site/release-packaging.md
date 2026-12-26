@@ -29,7 +29,7 @@ A GitHub Release contains the all-in-one Linux bundle with its `install.sh`, per
 | Windows terminal or CI | `bhf-installer.ps1`, or the `bhf-*.zip` and its `.sha256` sidecar |
 | Linux terminal or CI, basic features | `bhf-installer.sh`, or the Linux `bhf-*.tar.xz` and its sidecar |
 | Linux, full `bhf auto` on real projects | the Linux CLI plus `bhf_runtrace_shim` and `bhf_cc_intercept`, as three installers or three archives with sidecars |
-| IDE, JSON-RPC or read-only MCP | add the `bhf-daemon` installer or archive for your OS |
+| GNAT Studio, JSON-RPC or read-only MCP | add the `bhf-daemon` installer or archive for your OS |
 | Source audit or rebuild | `source.tar.gz` and `source.tar.gz.sha256` |
 | Release automation | `dist-manifest.json` plus the checksum sidecars, or `sha256.sum` for the full archive set |
 

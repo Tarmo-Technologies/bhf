@@ -43,7 +43,7 @@ The CLI `auto` command fuzzes all sixteen lanes; each narrower CLI command state
 
 ## IDE clients
 
-The VS Code extension and the GNAT Studio plugin use the daemon for analysis. They present findings at source locations and run the `bhf` CLI for replay, minimization and reproducer workflows.
+The VS Code extension and the GNAT Studio plugin load findings through the daemon; the VS Code extension reads their files itself when no daemon is installed. They present findings at source locations and run the `bhf` CLI for replay, minimization and reproducer workflows. The VS Code extension also [starts fuzz runs](../vscode-thin-client.md#fuzzing) with the CLI.
 
 ## Security modes
 

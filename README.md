@@ -42,7 +42,7 @@ Then install the compiler or interpreter for each language you want to fuzz. C a
 | Run basic CLI workflows on Linux | `bhf-installer.sh`, or `bhf-x86_64-unknown-linux-gnu.tar.xz` (`bhf-aarch64-unknown-linux-gnu.tar.xz` on 64-bit ARM) plus its `.sha256` file |
 | Get the Linux runtime audit, sink oracles and fake resources | Add `bhf_runtrace_shim-installer.sh`, or the matching `bhf_runtrace_shim-*.tar.xz` archive |
 | Recover C/C++ builds with `--probe-build` or `--build-command` | Add `bhf_cc_intercept-installer.sh`, or the matching `bhf_cc_intercept-*.tar.xz` archive |
-| Use an IDE, JSON-RPC or the read-only MCP service | Add `bhf-daemon-installer.sh` / `.ps1`, or the matching daemon archive |
+| Use GNAT Studio, JSON-RPC or the read-only MCP service | Add `bhf-daemon-installer.sh` / `.ps1`, or the matching daemon archive |
 | Audit or rebuild the release source | `source.tar.gz` plus `source.tar.gz.sha256` |
 | Automate or verify downloads | Each archive's `.sha256` file, or `sha256.sum` for all of them; `dist-manifest.json` describes every component |
 
@@ -109,7 +109,7 @@ irm "$Base/bhf-installer.ps1" | iex
 irm "$Base/bhf-daemon-installer.ps1" | iex       # optional: RPC/MCP service
 ```
 
-Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, VS Code projects, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
+Open a new PowerShell after installing the tools. bhf finds Visual Studio, the Windows SDK and clang itself, so you do not need a Developer shell. The [Windows guide](docs/site/windows.md) covers `winget` and w64devkit setups, Visual Studio solutions, VS Code projects and fuzzing from VS Code, the `--cc cl` MSVC lane, WinAFL, and how each language lane behaves on Windows.
 
 ### Docker
 
