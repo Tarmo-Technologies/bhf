@@ -46,6 +46,8 @@ export interface RunEnd {
   hasReport: boolean;
   /** Whether the Problems panel shows the findings of this work directory. */
   areShown: boolean;
+  /** How many of these the panel leaves out, as they have no place in a source file. */
+  withoutPlace: number;
 }
 
 /** Runs `bhf auto` on the current directory; every setting is an argument of its own. */
@@ -175,7 +177,20 @@ export function endMessage(end: RunEnd): UserMessage {
       actions: [...report, "Open Settings"],
     };
   }
-  return { level: "information", text, actions: [...report, "Show Problems"] };
+  if (end.withoutPlace === 0) {
+    return { level: "information", text, actions: [...report, "Show Problems"] };
+  }
+  return {
+    level: "information",
+    text: `${text} ${explainMissing(end)}`,
+    actions: end.withoutPlace < end.after.length ? [...report, "Show Problems"] : report,
+  };
+}
+
+function explainMissing({ after, withoutPlace }: RunEnd): string {
+  const which = after.length === 1 ? "It" : `${withoutPlace} of them`;
+  const [have, them] = withoutPlace === 1 ? ["has", "it"] : ["have", "them"];
+  return `${which} ${have} no place in a source file, so only the report shows ${them}.`;
 }
 
 function countFindings({ before, after }: RunEnd): string {

@@ -57,7 +57,10 @@ export class FuzzRuns implements vscode.Disposable {
   private run: FuzzRun | undefined;
   private readonly subscriptions: vscode.Disposable[];
 
-  constructor(private readonly loadFindings: (folder: vscode.WorkspaceFolder) => Promise<void>) {
+  /** `loadFindings` shows the findings of a folder and returns how many of them have no place to show. */
+  constructor(
+    private readonly loadFindings: (folder: vscode.WorkspaceFolder) => Promise<number>,
+  ) {
     this.subscriptions = [
       vscode.tasks.onDidStartTaskProcess((event) => this.began(event)),
       vscode.tasks.onDidEndTaskProcess((event) => void this.ended(event.execution, event.exitCode)),
@@ -191,7 +194,7 @@ export class FuzzRuns implements vscode.Disposable {
     if (stopped && !isReported()) {
       await writeReport(run);
     }
-    await this.loadFindings(run.folder);
+    const withoutPlace = await this.loadFindings(run.folder);
     await present(
       run,
       endMessage({
@@ -202,6 +205,7 @@ export class FuzzRuns implements vscode.Disposable {
         after: snapshot(run.workDir).findings,
         hasReport: isReported(),
         areShown: isSamePath(findingsOf(run.workDir), readConfig(run.folder).findingsDir),
+        withoutPlace,
       }),
     );
   }

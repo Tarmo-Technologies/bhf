@@ -9,8 +9,14 @@ import {
   diagnosticDescriptors,
   type BhfFinding,
 } from "../findings";
+import type { FindingFolder } from "../places";
 
-const folder = { root: "/work/project", realRoot: "/work/project", exists: () => true };
+const folder: FindingFolder = {
+  root: "/work/project",
+  realRoot: "/work/project",
+  exists: () => true,
+  fuzzedBy: () => undefined,
+};
 
 const finding: BhfFinding = {
   id: "F-0001-alpha",
@@ -177,7 +183,7 @@ test("a finding has the severity that the reports of bhf give it", () => {
 test("on Windows the actions show in a file that the editor spells in another case", () => {
   const diagnostics = diagnosticDescriptors(
     [{ id: "F-0000-aa", target: { source_path: "C:/Lib/Src/a.c", line: 3 } }],
-    { root: "c:\\work", realRoot: "C:\\work", exists: () => false },
+    { ...folder, root: "c:\\work", realRoot: "C:\\work" },
     path.win32,
   );
   const lenses = codeLensDescriptors(diagnostics, "c:\\lib\\src\\a.c", path.win32);

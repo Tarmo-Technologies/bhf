@@ -14,12 +14,16 @@ const WHOLE_FOLDER = { what: "demo", files: [], targets: [] };
 
 let runs: FuzzRuns;
 let refreshed: vscode.WorkspaceFolder[];
+/** How many of the loaded findings have no place in a source file. */
+let withoutPlace: number;
 
 beforeEach(() => {
   editor.reset();
   refreshed = [];
+  withoutPlace = 0;
   runs = new FuzzRuns(async (folder) => {
     refreshed.push(folder);
+    return withoutPlace;
   });
 });
 
@@ -79,6 +83,13 @@ test("the end of a run loads its findings and offers its report", async () => {
   const [command, uri] = editor.executedCommands[0];
   assert.equal(command, "markdown.showPreview");
   assert.equal((uri as vscode.Uri).fsPath, path.join(root, "bhf_work/results/INDEX.md"));
+});
+
+test("the end of a run says how many findings only the report has", async () => {
+  const { folder } = setUp({ exit: 0, findings: ["F-0000-aa", "F-MEM-0000"] });
+  withoutPlace = 1;
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.match((await editor.message()).text, /: 2 findings\. 1 of them has no place/);
 });
 
 test("a later run says how many of the findings are new", async () => {

@@ -7,13 +7,23 @@ import path from "node:path";
 import type { BhfFinding } from "./findings";
 import { pathWithin, type Paths } from "./paths";
 
+/** The function that a run fuzzed, as bhf records it. */
+export interface FuzzedFunction {
+  name?: string;
+  source_path?: string;
+  line?: number;
+}
+
 /** The open folder that a finding belongs to. */
 export interface FindingFolder {
   /** Its path as the editor has it. */
   root: string;
   /** Its path without symbolic links, as bhf writes it. */
   realRoot: string;
+  /** Whether a file in the folder is there. */
   exists(file: string): boolean;
+  /** The function that the harness of this ID fuzzes, if the run kept a record of it. */
+  fuzzedBy(harness: string): FuzzedFunction | undefined;
 }
 
 /** A place in a file with an absolute path; line and column count from 1. */
@@ -31,10 +41,9 @@ interface Location {
 }
 
 /**
- * Where the editor shows a finding: at the first of its locations whose file
- * is known. A relative path may be a mere file name, as in the stack traces of
- * Java, so it counts when that file is in the folder or next to the source that
- * was fuzzed.
+ * Where the editor shows a finding: at the first of its locations whose file is
+ * there, else at the function that its harness fuzzes. When neither is there, as
+ * for a run on another system, it is the first location with an absolute path.
  */
 export function placeOf(
   finding: BhfFinding,
@@ -42,29 +51,77 @@ export function placeOf(
   paths: Paths = path,
 ): Place | undefined {
   const locations = locationsOf(finding);
-  if (locations.length === 0) {
-    return undefined;
-  }
-  const directories = [
-    folder.root,
-    ...readLocation(finding.target).map(({ file }) =>
-      paths.dirname(editorPath(file, folder, paths)),
-    ),
-  ];
-  const fileOf = ({ file }: Location) =>
-    paths.isAbsolute(file)
-      ? editorPath(file, folder, paths)
-      : directories
-          .map((directory) => paths.resolve(directory, file))
-          .filter((candidate) => pathWithin(folder.root, candidate, paths) !== undefined)
-          .find((candidate) => folder.exists(candidate));
-
-  const location = locations.find((candidate) => fileOf(candidate)) ?? locations[0];
-  return {
-    file: fileOf(location) ?? editorPath(location.file, folder, paths),
+  const toPlace = (location: Location, file: string): Place => ({
+    file,
     line: location.line ?? 1,
     column: location.column ?? columnFor(location, locations),
+  });
+  const firstThere = (candidates: Location[]): Place | undefined => {
+    for (const location of candidates) {
+      const file = findSource(location, finding, folder, paths);
+      if (file) {
+        return toPlace(location, file);
+      }
+    }
+    return undefined;
   };
+  const elsewhere = locations.find(({ file }) => paths.isAbsolute(file));
+  return (
+    firstThere(locations) ??
+    firstThere(readLocation(folder.fuzzedBy(String(finding.harness_id)))) ??
+    (elsewhere && toPlace(elsewhere, editorPath(elsewhere.file, folder, paths)))
+  );
+}
+
+/** The source file of a location, unless it is one in the folder that is not there. */
+function findSource(
+  { file }: Location,
+  finding: BhfFinding,
+  folder: FindingFolder,
+  paths: Paths,
+): string | undefined {
+  const isInside = (candidate: string) =>
+    pathWithin(folder.root, candidate, paths) !== undefined;
+  if (paths.isAbsolute(file)) {
+    const source = editorPath(file, folder, paths);
+    // Looking for a file elsewhere could reach out to the network for a path in the record.
+    return !isInside(source) || folder.exists(source) ? source : undefined;
+  }
+  return directoriesFor(file, finding, folder, paths)
+    .map((directory) => paths.resolve(directory, file))
+    .find((candidate) => isInside(candidate) && folder.exists(candidate));
+}
+
+/**
+ * The directories that a relative path can start at: the folder and that of the
+ * source that was fuzzed. A Java stack frame has the mere name of the file, and
+ * its function says which package the file is in.
+ */
+function directoriesFor(
+  file: string,
+  { actionability, target }: BhfFinding,
+  folder: FindingFolder,
+  paths: Paths,
+): string[] {
+  const [fuzzed] = readLocation(target);
+  const near = fuzzed ? paths.dirname(editorPath(fuzzed.file, folder, paths)) : folder.root;
+  const sink = actionability?.sink;
+  const packages =
+    /\.java$/i.test(file) && sink?.file === file ? packagesOf(String(sink.function ?? "")) : [];
+  return packages.length > 0
+    ? directoriesUp(near, folder.root, paths).map((directory) => paths.join(directory, ...packages))
+    : [folder.root, near];
+}
+
+/** The names of the packages in `com.acme.wire.Codec.decode`. */
+function packagesOf(method: string): string[] {
+  return method.split(".").slice(0, -2);
+}
+
+/** A directory in the folder and those above it, up to the folder. */
+function directoriesUp(directory: string, root: string, paths: Paths): string[] {
+  const way = pathWithin(root, directory, paths);
+  return way ? [directory, ...directoriesUp(paths.dirname(directory), root, paths)] : [root];
 }
 
 /** Every location in a finding, the best one to show first. */
@@ -79,6 +136,8 @@ function locationsOf({ actionability, exception, target }: BhfFinding): Location
     exception?.explicit_raise,
     exception?.location,
     actionability?.sink,
+    target?.location,
+    { file: exception?.source_file, line: exception?.source_line },
     target,
   ].flatMap(readLocation);
 }

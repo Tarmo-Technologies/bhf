@@ -2,14 +2,17 @@
 
 /** Reads findings from the files of a run, for when no daemon does it. */
 
-import { constants } from "node:fs";
+import { constants, lstatSync, readFileSync } from "node:fs";
 import { access, lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { BhfFinding } from "./findings";
+import type { FuzzedFunction } from "./places";
 
 /** What an answer of the daemon can hold, too. */
 const MAX_BYTES = 64 * 1024 * 1024;
+
+const MAX_RECORD_BYTES = 1024 * 1024;
 
 /**
  * The findings in a directory such as `results/findings`. It follows no
@@ -36,6 +39,28 @@ export async function readFindings(directory: string, maxBytes = MAX_BYTES): Pro
     }
   }
   return findings.sort((one, other) => (one.id < other.id ? -1 : 1));
+}
+
+/**
+ * The function that a harness fuzzes, from the record that a run keeps in its
+ * work directory; undefined when there is none.
+ */
+export function readFuzzedFunction(
+  findingsDir: string,
+  harness: string,
+): FuzzedFunction | undefined {
+  if (!/^\w[\w.-]*$/.test(harness)) {
+    return undefined;
+  }
+  const file = path.resolve(findingsDir, "..", "..", "harnesses", harness, "result.json");
+  try {
+    const status = lstatSync(file);
+    return status.isFile() && status.size <= MAX_RECORD_BYTES
+      ? parseObject(readFileSync(file, "utf8"))
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseObject(text: string): Record<string, unknown> | undefined {

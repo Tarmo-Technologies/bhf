@@ -5,7 +5,7 @@ import fs from "node:fs";
 import * as vscode from "vscode";
 
 import { readConfig, localFolders, type ExtensionConfig } from "./configuration";
-import { readFindings } from "./findingFiles";
+import { readFindings, readFuzzedFunction } from "./findingFiles";
 import {
   codeLensDescriptors,
   diagnosticDescriptors,
@@ -57,9 +57,12 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
     this.show();
   }
 
-  async refreshFolder(folder: vscode.WorkspaceFolder): Promise<void> {
+  /** Loads the findings of one folder; returns how many of them have no place in a source file. */
+  async refreshFolder(folder: vscode.WorkspaceFolder): Promise<number> {
     await this.load(folder);
     this.show();
+    const { findings, problems } = this.loaded.get(keyOf(folder)) ?? { findings: [], problems: [] };
+    return findings.length - problems.length;
   }
 
   /** Whether any open folder had a findings directory at the last refresh. */
@@ -107,7 +110,8 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
       const problems = diagnosticDescriptors(findings, {
         root,
         realRoot: fs.realpathSync.native(root),
-        exists: fs.existsSync,
+        exists: isFile,
+        fuzzedBy: (harness) => readFuzzedFunction(config.findingsDir, harness),
       });
       this.loaded.set(keyOf(folder), { folder, findings, problems });
     } catch (error) {
@@ -154,6 +158,14 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
       this.diagnostics.set(vscode.Uri.file(file), diagnostics);
     });
     this.lensesChanged.fire();
+  }
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
   }
 }
 
