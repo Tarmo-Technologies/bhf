@@ -83,6 +83,21 @@ impl Backend {
             _ => Self::Cl,
         }
     }
+
+    /// The library that objects with coverage need. Its start-up code finds the
+    /// driver's exported `__sanitizer_cov_8bit_counters_init` and hands it the
+    /// counters, which clang's own objects do themselves.
+    fn coverage_library(self) -> Option<&'static str> {
+        (self == Self::Cl).then_some("libsancov.lib")
+    }
+}
+
+/// What a link of objects with coverage needs when it does not go through this
+/// front end: for cl's, CMake starts link.exe.
+pub(crate) fn coverage_linker_flags() -> Vec<String> {
+    let compiler = std::env::var(REAL_COMPILER_ENV).unwrap_or_default();
+    let library = Backend::for_compiler(&compiler).coverage_library();
+    library.map(str::to_owned).into_iter().collect()
 }
 
 fn is_source(arg: &str) -> bool {
@@ -146,6 +161,7 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
     let mut output: Option<String> = None;
     let mut compile_only = false;
     let mut syntax_only = false;
+    let mut shared = false;
     let mut preprocess = false;
     let mut defines_probe = false;
     let mut debug = false;
@@ -169,6 +185,7 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
             "-E" => preprocess = true,
             "-dM" => defines_probe = true,
             "-fsyntax-only" => syntax_only = true,
+            "-shared" => shared = true,
             "-" => inputs.push("-".to_owned()),
             "-o" => output = Some(operand(&mut index, "")?),
             "-O0" | "-Og" => compile_args.push("/Od".to_owned()),
@@ -332,6 +349,9 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
         out.stdin_source = Some(if cpp_mode == Some(true) { "cpp" } else { "c" });
     }
     let links = !(compile_only || syntax_only || preprocess);
+    if links && shared {
+        compile_args.push("/LD".to_owned());
+    }
     if syntax_only {
         compile_args.push("/Zs".to_owned());
     } else if preprocess {
@@ -368,10 +388,8 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
             "/DEBUG".to_owned(),
             "/INCREMENTAL:NO".to_owned(),
         ];
-        if coverage && backend == Backend::Cl {
-            // Its start-up code finds the driver's exported
-            // `__sanitizer_cov_8bit_counters_init` and hands it the counters.
-            tail.push("libsancov.lib".to_owned());
+        if let Some(library) = backend.coverage_library().filter(|_| coverage) {
+            tail.push(library.to_owned());
         }
         tail.extend(link_args);
         out.args.extend(tail.iter().cloned());
@@ -422,7 +440,9 @@ pub(crate) fn split_commands(split: &SplitLink, object_dir: &Path) -> Vec<Vec<St
     let mut link = split
         .compile_args
         .iter()
-        .filter(|arg| arg.starts_with("/fsanitize") || *arg == "/nologo" || arg.starts_with("/Z7"))
+        .filter(|arg| {
+            arg.starts_with("/fsanitize") || ["/nologo", "/Z7", "/LD"].contains(&arg.as_str())
+        })
         .cloned()
         .collect::<Vec<_>>();
     if let Some(output) = &split.output {
@@ -1203,6 +1223,30 @@ mod tests {
         );
         let unique = translate(&words("-o main main.c widget.c"), Backend::Cl).unwrap();
         assert!(!unique.split.unwrap().has_colliding_objects());
+    }
+
+    /// CMake takes this front end for Clang when that is behind it, and links a DLL
+    /// with `-shared`.
+    #[test]
+    fn a_shared_library_is_a_dll() {
+        let has = |args: &[String], wanted: &str| args.iter().any(|arg| arg == wanted);
+        for backend in [Backend::Cl, Backend::ClangCl] {
+            let dll = translate(
+                &words("-nostdlib -shared -o codec.dll -Xlinker /implib:codec.lib codec.obj -lkernel32"),
+                backend,
+            )
+            .unwrap()
+            .args;
+            let link = dll.iter().position(|arg| arg == "/link").unwrap();
+            assert!(has(&dll[..link], "/LD") && has(&dll[..link], "/Fe:codec.dll"));
+            assert!(has(&dll[link..], "/implib:codec.lib"), "{dll:?}");
+            let object = translate(&words("-shared -c -o codec.obj codec.c"), backend).unwrap();
+            assert!(!has(&object.args, "/LD"), "{:?}", object.args);
+
+            let alike = translate(&words("-shared -o x.dll a/util.c b/util.c"), backend).unwrap();
+            let commands = split_commands(&alike.split.unwrap(), Path::new("objs"));
+            assert!(has(commands.last().unwrap(), "/LD"), "{commands:?}");
+        }
     }
 
     #[test]

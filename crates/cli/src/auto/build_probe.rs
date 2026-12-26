@@ -293,9 +293,13 @@ impl ProbeInstrumentation {
         ));
         instrumentation.cxx = cxx;
         instrumentation.cxx_flags = cxx_flags;
-        if family == CompilerFamily::Gcc {
+        match family {
             // The clang-only libstdc++ search-path repair does not apply.
-            instrumentation.linker_flags.clear();
+            CompilerFamily::Gcc => instrumentation.linker_flags.clear(),
+            CompilerFamily::Msvc => {
+                instrumentation.linker_flags = crate::msvc_cc::coverage_linker_flags();
+            }
+            CompilerFamily::Clang => {}
         }
         instrumentation
     }
@@ -4729,6 +4733,35 @@ mod tests {
             .c_flags
             .iter()
             .any(|flag| flag == "-fno-sanitize=function,vptr,alignment"));
+    }
+
+    /// CMake compiles with bhf's front end for cl, and links with link.exe itself:
+    /// the first program that it tries needs what cl's coverage does.
+    #[test]
+    fn a_probe_with_cl_links_the_library_of_its_coverage() {
+        let cl = crate::toolchain::EffectiveCompilers {
+            cc: "bhf-cl".to_owned(),
+            cxx: "bhf-cl".to_owned(),
+            explicit: true,
+        };
+        let probe = ProbeInstrumentation::for_selection_with(
+            &multicore_fuzz::SanitizerSelection::Default,
+            &cl,
+            |_, _| Some(harness_gen::compiler_family::CompilerFamily::Msvc),
+            |_, _, _| true,
+        );
+        let args = cmake_probe_args(
+            Path::new("tree"),
+            Path::new("probe"),
+            true,
+            true,
+            &probe,
+            &Configuration::default(),
+        );
+        for kind in ["EXE", "SHARED", "MODULE"] {
+            let flag = format!("-DCMAKE_{kind}_LINKER_FLAGS=libsancov.lib");
+            assert!(args.contains(&flag), "{args:?}");
+        }
     }
 
     /// The coverage hooks object reaches CMake's and make's linker flags as a
