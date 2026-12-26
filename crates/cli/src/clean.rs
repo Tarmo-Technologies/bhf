@@ -138,6 +138,7 @@ fn clean_targets(args: &CleanArgs) -> Vec<&'static str> {
             "env-capsules",
             "events",
             "java-build-cache",
+            crate::object_cache::DIR,
             "sbom",
             "static-scan",
             "vcs_recovery",
@@ -247,6 +248,7 @@ mod tests {
             "discovery-cache.json",
             "fuzz_inputs",
             "fuzz_shm",
+            "object-cache",
         ] {
             assert!(
                 targets.contains(&expected),

@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the builds of one `bhf auto` sweep share: the objects of the sources
+//! that several targets link, and, for the lanes after the fuzzed build, the
+//! parts that repairs gave it.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::process::Command;
+
+mod support;
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+use test_support::TestDir;
+
+/// A project whose parsers need a helper from another file, which only the
+/// repair of the failed link finds.
+fn write_project(src: &Path, parsers: &[&str]) {
+    fs::create_dir_all(src).unwrap();
+    let mut parser_c =
+        String::from("extern int field_sum(const unsigned char *d, unsigned long n);\n");
+    for (index, parser) in parsers.iter().enumerate() {
+        parser_c += &format!(
+            "int {parser}(const unsigned char *d, unsigned long n) {{\n\
+             \x20   if (n < 2 || d[0] != {index}) return -1;\n\
+             \x20   return field_sum(d + 1, n - 1);\n\
+             }}\n"
+        );
+    }
+    fs::write(src.join("parsers.c"), parser_c).unwrap();
+    fs::write(
+        src.join("fields.c"),
+        "int field_sum(const unsigned char *d, unsigned long n) {\n\
+         \x20   int sum = 0;\n\
+         \x20   for (unsigned long i = 0; i < n; i++) sum += d[i];\n\
+         \x20   return sum;\n\
+         }\n",
+    )
+    .unwrap();
+}
+
+/// `bhf auto src` with a clang that writes each of its command lines to `log`.
+fn sweep(root: &Path, src: &Path, log: &Path, args: &[&str]) -> String {
+    let tools = root.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    fs::write(
+        tools.join("clang"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nPATH='{path}' exec clang \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tools.join("clang"), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = support::bhf_cargo_command()
+        .current_dir(root)
+        .env("PATH", format!("{}:{path}", tools.display()))
+        .args(["auto", "--work-dir"])
+        .arg(root.join("work"))
+        .args(["--per-target-time", "1"])
+        .args(args)
+        .arg(src)
+        .output()
+        .expect("run bhf auto");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn targets(work: &Path) -> Vec<serde_json::Value> {
+    let run = fs::read_to_string(work.join("auto/run.json")).expect("run.json exists");
+    let run: serde_json::Value = serde_json::from_str(&run).expect("run.json parses");
+    run["targets"].as_array().expect("targets").clone()
+}
+
+#[test]
+fn a_sweep_compiles_a_source_once_for_all_of_its_targets() {
+    if !support::libfuzzer_toolchain_available("object reuse") {
+        eprintln!("skipping: clang+libfuzzer unavailable");
+        return;
+    }
+    let root = TestDir::new("object reuse");
+    let (src, work, log) = (root.join("src"), root.join("work"), root.join("calls"));
+    let parsers = ["parse_header", "parse_record", "parse_trailer"];
+    write_project(&src, &parsers);
+    // Left by a run that was cut off, whose bhf is gone.
+    let links = work.join("object-cache/bin");
+    fs::create_dir_all(&links).unwrap();
+    symlink(root.join("gone/bhf"), links.join("clang")).unwrap();
+    let stderr = sweep(&root, &src, &log, &["--jobs", "2"]);
+
+    let targets = targets(&work);
+    for parser in parsers {
+        let target = targets.iter().find(|target| target["name"] == parser);
+        let outcome = target.map(|target| &target["outcome"]["outcome"]);
+        assert_eq!(
+            outcome.and_then(serde_json::Value::as_str),
+            Some("built_and_fuzzed"),
+            "{parser}; stderr=\n{stderr}"
+        );
+    }
+    let calls = fs::read_to_string(&log).unwrap();
+    let compiles = |source: &str, lane: &str| {
+        let of_source = |call: &&str| {
+            call.contains(source) && call.contains(lane) && !call.contains("-fsyntax-only")
+        };
+        calls.lines().filter(of_source).count()
+    };
+    for (source, lane) in [
+        ("/parsers.c", "-fsanitize=address"),
+        ("/fields.c", "-fsanitize=address"),
+        ("/parsers.c", "-fcoverage-mapping"),
+        ("/bhf_driver.c", ""),
+    ] {
+        assert_eq!(compiles(source, lane), 1, "{source} {lane}:\n{calls}");
+    }
+    assert!(!work.join("object-cache").exists());
+
+    // By hand, `make` runs the compiler itself.
+    let harness = work
+        .join("harnesses")
+        .join(targets[0]["harness_id"].as_str().unwrap());
+    let by_hand = Command::new("make")
+        .args(["-B", "main"])
+        .current_dir(&harness)
+        .env(
+            "AUTO_EXTRA_SOURCES",
+            format!("\"{}\"", src.join("fields.c").display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        by_hand.status.success(),
+        "{}",
+        String::from_utf8_lossy(&by_hand.stderr)
+    );
+}

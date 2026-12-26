@@ -87,6 +87,7 @@ mod llm;
 mod minimize;
 mod model;
 mod msvc_cc;
+mod object_cache;
 mod offline_symbolize;
 mod ossfuzz_import;
 mod pack;
@@ -943,6 +944,11 @@ where
 /// A child that an orchestrator spawned ends with its exit code then too: it
 /// did all it was asked to.
 pub fn main() -> ! {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = object_cache::run_as_compiler(&argv) {
+        std::process::exit(code);
+    }
+    object_cache::set_program();
     let code = run_from(std::env::args());
     if !results_are_deferred() {
         replay_min::interrupt::end_if_requested();

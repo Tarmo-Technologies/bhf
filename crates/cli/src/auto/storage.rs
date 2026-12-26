@@ -45,6 +45,8 @@ pub(crate) struct WorkDirBudget {
 struct Growth {
     /// The bytes that were left up to the ceiling then.
     room: u64,
+    /// The bytes that the kept objects took then.
+    objects: u64,
     bytes: u64,
     targets: usize,
 }
@@ -53,33 +55,39 @@ impl Growth {
     /// The most targets that finish between two measurements.
     const MAX_TARGETS: usize = 100;
 
-    fn since(measured: u64, max_bytes: u64) -> Self {
+    fn since(measured: u64, max_bytes: u64, objects: u64) -> Self {
         Self {
             room: max_bytes.saturating_sub(measured),
+            objects,
             bytes: 0,
             targets: 0,
         }
     }
 
-    /// Count a finished target, and say whether the directory has to be measured
-    /// again. The sum leaves out what a target writes elsewhere (its findings)
-    /// and the targets still running, so it may use up only half of the room.
-    fn add(&mut self, bytes: u64) -> bool {
+    /// Count a finished target, with the kept objects taking `objects` bytes,
+    /// and say whether the directory has to be measured again. The sum leaves
+    /// out what a target writes elsewhere (its findings) and the targets still
+    /// running, so it may use up only half of the room.
+    fn add(&mut self, bytes: u64, objects: u64) -> bool {
         self.bytes = self.bytes.saturating_add(bytes);
         self.targets += 1;
-        self.bytes >= self.room / 2 || self.targets >= Self::MAX_TARGETS
+        let grown = self
+            .bytes
+            .saturating_add(objects.saturating_sub(self.objects));
+        grown >= self.room / 2 || self.targets >= Self::MAX_TARGETS
     }
 }
 
 impl WorkDirBudget {
     pub(crate) fn new(work_dir: &Path, max_mib: u64) -> std::io::Result<Self> {
         let max_bytes = max_mib.saturating_mul(1024 * 1024);
-        let bytes = work_dir_size_bytes(work_dir)?;
+        let bytes = measure(work_dir, max_bytes)?;
+        let objects = object_bytes(work_dir)?;
         Ok(Self {
             max_bytes,
             exhausted: AtomicBool::new(max_bytes > 0 && bytes >= max_bytes),
             last_bytes: AtomicU64::new(bytes),
-            growth: Mutex::new(Growth::since(bytes, max_bytes)),
+            growth: Mutex::new(Growth::since(bytes, max_bytes, objects)),
         })
     }
 
@@ -92,15 +100,16 @@ impl WorkDirBudget {
         }
         let harness = work_dir_size_bytes(&harness_dir(work_dir, harness_id))?;
         let corpus = work_dir_size_bytes(&work_dir.join("corpus").join(harness_id))?;
+        let objects = object_bytes(work_dir)?;
         let mut growth = self.growth.lock().unwrap_or_else(|p| p.into_inner());
         if self.exhausted() {
             return Ok(true);
         }
-        if !growth.add(harness.saturating_add(corpus)) {
+        if !growth.add(harness.saturating_add(corpus), objects) {
             return Ok(false);
         }
-        let bytes = work_dir_size_bytes(work_dir)?;
-        *growth = Growth::since(bytes, self.max_bytes);
+        let bytes = measure(work_dir, self.max_bytes)?;
+        *growth = Growth::since(bytes, self.max_bytes, object_bytes(work_dir)?);
         self.last_bytes.store(bytes, Ordering::SeqCst);
         if bytes >= self.max_bytes {
             self.exhausted.store(true, Ordering::SeqCst);
@@ -120,6 +129,20 @@ impl WorkDirBudget {
     pub(crate) fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
+}
+
+fn object_bytes(work_dir: &Path) -> std::io::Result<u64> {
+    work_dir_size_bytes(&work_dir.join(crate::object_cache::DIR))
+}
+
+/// The size of the work directory. The kept objects only save time, so they are
+/// removed before they would make it reach the ceiling.
+fn measure(work_dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
+    let bytes = work_dir_size_bytes(work_dir)?;
+    if max_bytes > 0 && bytes >= max_bytes && crate::object_cache::remove(work_dir)? {
+        return work_dir_size_bytes(work_dir);
+    }
+    Ok(bytes)
 }
 
 /// Remove compiler caches that are never needed to replay or explain a completed
@@ -177,6 +200,9 @@ pub(crate) fn compact_work_dir(work_dir: &Path) -> std::io::Result<CompactResult
     let before_bytes = work_dir_size_bytes(work_dir)?;
     let build = compact_build_caches(work_dir)?;
     let mut removed_paths = build.removed_paths;
+    if crate::object_cache::remove(work_dir)? {
+        removed_paths += 1;
+    }
     for scratch in ["fuzz_scratch", "fuzz_inputs", "events"] {
         if remove_directory_if_owned(&work_dir.join(scratch))? {
             removed_paths += 1;
@@ -369,6 +395,38 @@ mod tests {
             "{targets}"
         );
         assert!(measured <= 2, "measured {measured} times");
+    }
+
+    /// The kept objects count towards the ceiling, but it is they that go when
+    /// it is reached, not the rest of the sweep.
+    #[test]
+    fn kept_objects_give_way_before_the_ceiling_stops_a_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let objects = work.join(crate::object_cache::DIR).join("units");
+        let write = |path: PathBuf, mib: usize| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![1_u8; mib * 1024 * 1024]).unwrap();
+        };
+        let budget = WorkDirBudget::new(work, 8).unwrap();
+        write(work.join("harnesses/H-1/main"), 3);
+        write(objects.join("a.o"), 4);
+        assert!(!budget.checkpoint(work, "H-1").unwrap());
+        assert!(objects.is_dir(), "7 of 8 MiB");
+        write(objects.join("b.o"), 2);
+        assert!(!budget.checkpoint(work, "H-2").unwrap());
+        assert!(!objects.exists(), "9 of 8 MiB, 3 without the objects");
+        assert!(budget.last_bytes() < 4 * 1024 * 1024);
+
+        write(work.join("harnesses/H-3/main"), 6);
+        assert!(budget.checkpoint(work, "H-3").unwrap());
+
+        write(objects.join("c.o"), 1);
+        assert!(WorkDirBudget::new(work, 8).unwrap().exhausted());
+        assert!(!objects.exists());
+        write(objects.join("d.o"), 1);
+        assert_eq!(compact_work_dir(work).unwrap().removed_paths, 1);
+        assert!(!objects.exists());
     }
 
     #[cfg(unix)]
