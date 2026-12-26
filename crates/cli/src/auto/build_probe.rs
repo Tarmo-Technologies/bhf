@@ -1423,18 +1423,27 @@ fn probe_coverage_hooks_flag(
     probe_dir: &Path,
     instrumentation: &ProbeInstrumentation,
 ) -> Option<String> {
+    coverage_hooks_flag(probe_dir, &shared_hooks_dir(), instrumentation)
+}
+
+/// [`probe_coverage_hooks_flag`] with the directory to use when `probe_dir`
+/// cannot be.
+fn coverage_hooks_flag(
+    probe_dir: &Path,
+    shared: &Path,
+    instrumentation: &ProbeInstrumentation,
+) -> Option<String> {
     if !instrumentation.uses_gcc_coverage() {
         return None;
     }
     let (dir, stem) = if is_one_linker_word(probe_dir) {
         (probe_dir.to_path_buf(), "bhf-coverage-hooks".to_owned())
     } else {
-        let shared = shared_hooks_dir();
-        if !is_one_linker_word(&shared) {
+        if !is_one_linker_word(shared) || !super::private_dir::ready(shared) {
             bhfeprintln!(
                 "bhf auto: --probe-build: note: GCC's coverage hooks need a directory whose \
-                 path has no spaces or commas, and neither {} nor {} qualifies; the programs \
-                 the project's build links may fail to link",
+                 path has no spaces or commas and that only you can write to, and neither {} nor \
+                 {} qualifies; the programs the project's build links may fail to link",
                 probe_dir.display(),
                 shared.display()
             );
@@ -1446,7 +1455,10 @@ fn probe_coverage_hooks_flag(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         instrumentation.cc.hash(&mut hasher);
         PROBE_COVERAGE_HOOKS.hash(&mut hasher);
-        (shared, format!("hooks-{:016x}", hasher.finish()))
+        (
+            shared.to_path_buf(),
+            format!("hooks-{:016x}", hasher.finish()),
+        )
     };
     std::fs::create_dir_all(&dir).ok()?;
     let object = dir.join(format!("{stem}.o"));
@@ -1471,7 +1483,7 @@ fn probe_coverage_hooks_flag(
 
 /// Where the hooks go that cannot be in the probe directory.
 fn shared_hooks_dir() -> PathBuf {
-    std::env::temp_dir().join("bhf-coverage-hooks")
+    std::env::temp_dir().join(super::private_dir::name("bhf-coverage-hooks"))
 }
 
 /// Whether `path` stays one word in the linker flags of CMake and make and in a
@@ -4349,7 +4361,7 @@ fn build_command(
     env: &[(String, String)],
     sandbox_program: Option<&Path>,
 ) -> Command {
-    let hooks = Some(shared_hooks_dir()).filter(|hooks| hooks.is_dir());
+    let hooks = Some(shared_hooks_dir()).filter(|hooks| super::private_dir::is_private(hooks));
     let home = writable_probe_home(cwd);
     let mut command = match sandbox_program {
         Some(program) if program.file_name().and_then(|n| n.to_str()) == Some("bwrap") => {
@@ -4788,7 +4800,7 @@ mod tests {
     #[test]
     fn a_sandboxed_build_sees_the_shared_coverage_hooks() {
         let hooks = shared_hooks_dir();
-        fs::create_dir_all(&hooks).unwrap();
+        assert!(crate::auto::private_dir::ready(&hooks));
         let hooks = hooks.display();
         let tree = tmpdir();
         let args = |sandbox: &str| {
@@ -4806,6 +4818,49 @@ mod tests {
             firejail.contains(&format!("--whitelist={hooks} --read-only={hooks} ")),
             "{firejail}"
         );
+    }
+
+    /// The hooks are linked into every program of a build, so they are not put
+    /// where another user could put them, or has left a link to elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn the_shared_coverage_hooks_are_in_a_directory_of_this_user_alone() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tmpdir();
+        let spaced = dir.join("a probe");
+        fs::create_dir(&spaced).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let gcc = harness_gen::compiler_family::CompilerFamily::Gcc;
+        let instrumentation = ProbeInstrumentation {
+            // The hooks are compiled with it, and it is all that is asked of it.
+            cc: "gcc".to_owned(),
+            cxx: "g++".to_owned(),
+            c_flags: vec![gcc.coverage_flag().to_owned()],
+            cxx_flags: Vec::new(),
+            linker_flags: Vec::new(),
+        };
+        assert!(instrumentation.uses_gcc_coverage());
+        let flag = |shared: &Path| coverage_hooks_flag(&spaced, shared, &instrumentation);
+
+        let own = dir.join("own");
+        if flag(&own).is_none() {
+            eprintln!("skipping: gcc unavailable");
+            return;
+        }
+        assert_eq!(mode(&own), 0o700);
+
+        let open = dir.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let link = dir.join("link");
+        symlink(&own, &link).unwrap();
+        for shared in [&open, &link] {
+            assert_eq!(flag(shared), None, "{}", shared.display());
+        }
+        assert_eq!(fs::read_dir(&open).unwrap().count(), 0);
+        let name = shared_hooks_dir();
+        let user = unsafe { libc::geteuid() }.to_string();
+        assert!(name.display().to_string().ends_with(&user), "{name:?}");
     }
 
     /// A build runs what it has just made, which the default filter of firejail

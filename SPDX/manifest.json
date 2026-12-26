@@ -1751,6 +1751,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/private_dir.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/progress.rs",
       "license": "Apache-2.0"
     },
