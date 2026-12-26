@@ -561,7 +561,7 @@ pub struct FuzzArgs {
     pub rng_seed: Option<u64>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one when neither works on this host.
+    /// runs without one, which it says, when neither works on this host.
     #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
     pub sandbox: SandboxModeArg,
 
@@ -570,12 +570,13 @@ pub struct FuzzArgs {
     #[arg(long, default_value_t = actionability::RunMode::Reporting)]
     pub mode: actionability::RunMode,
 
-    /// The firejail or bubblewrap executable to use.
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     pub sandbox_tool: Option<PathBuf>,
 
-    /// Fail when the requested sandbox is unavailable, in place of running
-    /// without it.
+    /// Fail when `auto` finds no sandbox that works, in place of running without
+    /// one. A sandbox that is named always has to work.
     #[arg(long)]
     pub sandbox_strict: bool,
 
@@ -2013,7 +2014,7 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         bhfeprintln!("{error}");
         return 2;
     }
-    if let Some(error) = saved_corpus_conflict(&args) {
+    if let Some(error) = saved_corpus_conflict(&args).or_else(|| sandbox_conflict(&args)) {
         bhfeprintln!("{error}");
         return 2;
     }
@@ -3586,6 +3587,27 @@ fn saved_corpus_conflict(args: &FuzzArgs) -> Option<String> {
     })
 }
 
+/// Why a sandbox that has to be there cannot apply to this run: the other
+/// engines start the harness themselves, without one.
+fn sandbox_conflict(args: &FuzzArgs) -> Option<String> {
+    let named = matches!(
+        args.sandbox,
+        SandboxModeArg::Firejail | SandboxModeArg::Bubblewrap
+    );
+    let engine = engine_arg_name(args.engine);
+    let flag = if named {
+        format!("--sandbox {}", sandbox_arg_name(args.sandbox))
+    } else {
+        "--sandbox-strict".to_owned()
+    };
+    ((named || args.sandbox_strict) && args.engine != FuzzEngine::Builtin).then(|| {
+        format!(
+            "bhf fuzz {flag}: only the builtin engine runs the harness in a sandbox, and \
+             --engine {engine} starts it without one; remove {flag} or --engine {engine}"
+        )
+    })
+}
+
 /// Why `--engine` cannot run with `--target-transport` or
 /// `--protocol-profile`, which drive the builtin engine's transport and
 /// session lanes.
@@ -3690,6 +3712,20 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
     // says about the harness is said here, once.
     for note in multicore_harness_notes(&args, &harness_path) {
         bhfeprintln!("note: {note}");
+    }
+    // So is whether its sandbox works.
+    if args.engine == FuzzEngine::Builtin {
+        if let Err(error) = harness_runner_for(
+            harness_path.clone(),
+            args.qemu_user.clone(),
+            args.qemu_args.clone(),
+            args.sandbox,
+            args.sandbox_tool.clone(),
+            args.sandbox_strict,
+        ) {
+            bhfeprintln!("{error}");
+            return 3;
+        }
     }
     // Every worker loads the runtime oracles it is given; one it cannot load
     // fails here, once, as a single-worker run does, before any worker starts.
@@ -4533,9 +4569,15 @@ fn prepare_with_runner(
     }
 
     let harness_path = find_harness_executable(&work_dir, &args.harness, args.engine)?;
+    // The other engines start the harness themselves, without a sandbox: the
+    // run's record says so.
+    let sandbox_mode = match args.engine {
+        FuzzEngine::Builtin => args.sandbox,
+        _ => SandboxModeArg::None,
+    };
     // #331: the SymCC stage's runs take the harness's sandbox.
     let sandbox = crate::symcc::Sandbox {
-        mode: args.sandbox,
+        mode: sandbox_mode,
         tool: args.sandbox_tool.clone(),
         strict: args.sandbox_strict,
     };
@@ -4554,7 +4596,7 @@ fn prepare_with_runner(
                 peer,
                 args.qemu_user.clone(),
                 args.qemu_args.clone(),
-                args.sandbox,
+                sandbox_mode,
                 args.sandbox_tool.clone(),
                 args.sandbox_strict,
             )?)
@@ -4567,7 +4609,7 @@ fn prepare_with_runner(
             harness_path.clone(),
             args.qemu_user,
             args.qemu_args,
-            args.sandbox,
+            sandbox_mode,
             args.sandbox_tool,
             args.sandbox_strict,
         )?,
@@ -12325,28 +12367,6 @@ fn native_target_exe(harness: &Path) -> Option<PathBuf> {
 /// The runtrace log of a run whose events nothing reads.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-/// The directory of the `BHF_RUNTRACE_LOG` path in `extra_env`, if set, so
-/// it can be bound into the sandbox for the harness to write runtrace events.
-/// The null device needs no directory: a sandbox has its own, and binding the
-/// host's `/dev` would undo that.
-fn runtrace_log_dir(extra_env: &[(String, String)]) -> Option<PathBuf> {
-    extra_env
-        .iter()
-        .find(|(key, value)| key == "BHF_RUNTRACE_LOG" && value != NULL_DEVICE)
-        .and_then(|(_, value)| Path::new(value).parent().map(Path::to_path_buf))
-}
-
-/// Loader environment a setuid Firejail removes before launching the target.
-/// The runner carries it through Firejail's explicit `--env=` channel; direct
-/// and bubblewrap runs continue to inherit the ordinary `Command` environment.
-pub(crate) fn sandbox_loader_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
-    extra_env
-        .iter()
-        .filter(|(key, _)| key == "LD_PRELOAD" || key == "LD_LIBRARY_PATH")
-        .cloned()
-        .collect()
-}
-
 /// #416: inputs already recorded as crash findings, read from
 /// `<work>/findings/*/testcase.bin`. A crashing input is a finding, not a clean
 /// coverage seed, so it must be kept out of the persisted corpus — even when a
@@ -12584,17 +12604,10 @@ fn run_harness_with_protocol(
     // Gone however the run ends: an error return used to leave it behind.
     let _events_file = RemovedOnDrop(&events_path);
     let scratch = ensure_harness_scratch(work_dir)?;
-    // When a runtrace log is configured (the executable oracles read it), bind
-    // its directory read-write into the sandbox so the harness can write events
-    // from inside it. No-op when not sandboxed or when it is the events dir.
-    let mut runner_owned = runner
-        .clone()
-        .with_sandbox_env(sandbox_loader_env(extra_env));
-    if let Some(dir) = runtrace_log_dir(extra_env) {
-        runner_owned = runner_owned.with_rw_binds([dir]);
-    }
-    let runner = &runner_owned;
     let mut command = runner
+        .clone()
+        .with_env(extra_env.iter().cloned())
+        .with_rw_binds([scratch.clone()])
         .command_for_events(&events_path)
         .map_err(|error| error.to_string())?;
     command
@@ -12603,9 +12616,6 @@ fn run_harness_with_protocol(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        command.env(k, v);
-    }
     apply_runaway_rlimits(&mut command);
     let mut child = command.spawn().map_err(|error| {
         format!(
@@ -12651,7 +12661,7 @@ fn run_harness_with_protocol(
     // `run_c_libfuzzer_single_input`; this is the matching guard for the
     // event-log per-spawn lane (the #412 deadlock class).
     let exit_status = match replay_min::process::wait_exit_within(&mut child, per_input_timeout) {
-        Ok(Some(status)) => Some(status),
+        Ok(Some(status)) => Some(crate::replay::harness_status(runner, status)),
         Ok(None) => {
             kill_process_group(&mut child);
             let _ = child.wait();
@@ -14955,14 +14965,10 @@ impl StartedHarness {
         // from then on the server owns it.
         let unstarted = RemovedOnDrop(&events_path);
         let scratch = ensure_harness_scratch(work_dir)?;
-        let mut runner_owned = runner
-            .clone()
-            .with_sandbox_env(sandbox_loader_env(extra_env));
-        if let Some(dir) = runtrace_log_dir(extra_env) {
-            runner_owned = runner_owned.with_rw_binds([dir]);
-        }
-        let runner = &runner_owned;
         let mut command = runner
+            .clone()
+            .with_env(extra_env.iter().cloned())
+            .with_rw_binds([scratch.clone()])
             .command_for_events(&events_path)
             .map_err(|error| error.to_string())?;
         command
@@ -14973,9 +14979,6 @@ impl StartedHarness {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for (k, v) in extra_env {
-            command.env(k, v);
-        }
         apply_runaway_rlimits(&mut command);
         let mut child = command
             .spawn()
@@ -19069,22 +19072,6 @@ mod framed_input_tests {
         let declared = u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize;
         assert_eq!(declared, input.len());
         assert_eq!(&out[4..], input);
-    }
-}
-
-#[cfg(test)]
-mod runtrace_log_dir_tests {
-    /// The sandbox shows the harness its log's directory, but not the host's
-    /// `/dev` for a log that goes nowhere.
-    #[test]
-    fn only_a_log_that_is_read_has_a_directory() {
-        let of = |log: &str| {
-            let env = [("BHF_RUNTRACE_LOG".to_owned(), log.to_owned())];
-            super::runtrace_log_dir(&env)
-        };
-        assert_eq!(of("/work/run/log.jsonl"), Some("/work/run".into()));
-        assert_eq!(of(super::NULL_DEVICE), None);
-        assert_eq!(super::runtrace_log_dir(&[]), None);
     }
 }
 

@@ -47,16 +47,17 @@ pub struct MinimizeArgs {
     pub qemu_args: Vec<String>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one when neither works on this host.
+    /// runs without one, which it says, when neither works on this host.
     #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
     pub sandbox: SandboxModeArg,
 
-    /// The firejail or bubblewrap executable to use.
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     pub sandbox_tool: Option<PathBuf>,
 
-    /// Fail when the requested sandbox is unavailable, in place of running
-    /// without it.
+    /// Fail when `auto` finds no sandbox that works, in place of running without
+    /// one. A sandbox that is named always has to work.
     #[arg(long)]
     pub sandbox_strict: bool,
 

@@ -4402,7 +4402,8 @@ fn build_command(
                     c.arg(format!("--env=LD_PRELOAD={value}"));
                 }
             }
-            c.args(replay_min::firejail_to_program(program, true));
+            let runtime = replay_min::SanitizerRuntime::ANY;
+            c.args(replay_min::firejail_to_program(program, runtime));
             c.args(args);
             c.current_dir(cwd);
             for (key, value) in env {

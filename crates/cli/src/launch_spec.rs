@@ -14,7 +14,7 @@
 //! the tests check it on Linux.
 
 use replay_min::Launch;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The launch spec of the harness file `harness_name`, beside it.
 pub(crate) fn spec_file_name(harness_name: &str) -> String {
@@ -40,12 +40,30 @@ pub(crate) fn write(harness: &Path, launch: &Launch) -> std::io::Result<()> {
 /// The launch spec beside `harness`, if this host runs from it and there is
 /// one.
 pub(crate) fn launch_for(harness: &Path) -> Option<Launch> {
-    if !launch_specs_apply() {
-        return None;
-    }
+    launch_specs_apply().then(|| read(harness)).flatten()
+}
+
+fn read(harness: &Path) -> Option<Launch> {
     let name = harness.file_name()?.to_string_lossy();
     let bytes = std::fs::read(harness.with_file_name(spec_file_name(&name))).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The files and directories that the launch spec beside `harness` names, as its
+/// launcher does: the interpreter, the driver, and the target's tree.
+pub(crate) fn named_paths(harness: &Path) -> Vec<PathBuf> {
+    let Some(launch) = read(harness) else {
+        return Vec::new();
+    };
+    let values = launch.env.iter().map(|(_, value)| value);
+    launch
+        .args
+        .iter()
+        .chain(values)
+        .flat_map(std::env::split_paths)
+        .chain([launch.program])
+        .filter(|path| path.is_absolute() && path.exists())
+        .collect()
 }
 
 /// `dirs` joined as this host's search path (`PYTHONPATH`, a classpath):
@@ -81,5 +99,28 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(launch_for(&harness), None, "only where specs apply");
         }
+    }
+
+    #[test]
+    fn a_launch_spec_names_what_the_launcher_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, driver) = (dir.path().join("tree"), dir.path().join("driver.py"));
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(&driver, "").unwrap();
+        let harness = dir.path().join("main");
+        assert_eq!(named_paths(&harness), Vec::<PathBuf>::new());
+        let launch = Launch {
+            program: driver.clone(),
+            args: vec!["-B".to_owned(), driver.display().to_string()],
+            env: vec![
+                ("BHF_MODE".to_owned(), "main".to_owned()),
+                (
+                    "PYTHONPATH".to_owned(),
+                    search_path(&[&tree, &dir.path().join("gone")]),
+                ),
+            ],
+        };
+        write(&harness, &launch).unwrap();
+        assert_eq!(named_paths(&harness), [driver.clone(), tree, driver]);
     }
 }

@@ -122,6 +122,9 @@ fn replay_subcommand_qemu_user_wraps_harness() {
         qemu_path.to_str().unwrap(),
         "--qemu-arg=-L",
         "--qemu-arg=/opt/aarch64-sysroot",
+        // The stand-in writes its log outside of the sandbox.
+        "--sandbox",
+        "none",
     ]);
 
     assert_eq!(exit, 0);
@@ -533,6 +536,9 @@ fn minimize_subcommand_qemu_user_wraps_harness() {
         qemu_path.to_str().unwrap(),
         "--qemu-arg=--sysroot",
         "--qemu-arg=/opt/aarch64-sysroot",
+        // The stand-in writes its log outside of the sandbox.
+        "--sandbox",
+        "none",
     ]);
 
     assert_eq!(exit, 0);
@@ -2858,7 +2864,12 @@ fn the_recorded_runner_runs_the_harness_everywhere() {
     assert!(text(&out.stderr).contains(&note), "{}", text(&out.stderr));
     assert_eq!(runs(), 1, "replay ran under the runner");
 
-    let out = bhf(&["minimize".as_ref(), finding.as_os_str()]);
+    let out = bhf(&[
+        "minimize".as_ref(),
+        finding.as_os_str(),
+        "--sandbox".as_ref(),
+        "none".as_ref(),
+    ]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let after_minimize = runs();
     assert!(after_minimize > 1, "minimize ran under the runner");
@@ -3709,6 +3720,8 @@ fn a_timed_out_replay_leaves_no_child_behind() {
     let out = Command::new(env!("CARGO_BIN_EXE_bhf"))
         .args(["replay", "--finding"])
         .arg(&finding)
+        // The child has another pid in a sandbox.
+        .args(["--sandbox", "none"])
         .output()
         .expect("run bhf replay");
     let stdout = String::from_utf8_lossy(&out.stdout);
