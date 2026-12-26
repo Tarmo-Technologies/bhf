@@ -8372,7 +8372,8 @@ fn run_builtin_with_progress(
             time = time.into_iter().chain(rechecked.time).min();
             edges_hit = rechecked.edges;
             if let (true, Some(watch), Some(edges)) = (
-                rechecked.settled && rechecked.holds && !rechecked.moved_on,
+                // One that the target rejects may end the process at each look.
+                rechecked.settled && rechecked.holds && !rechecked.moved_on && !run.rejected,
                 state_watch.as_mut(),
                 &edges_hit,
             ) {

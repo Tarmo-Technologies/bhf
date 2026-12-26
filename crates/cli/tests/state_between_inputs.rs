@@ -37,7 +37,7 @@ fn build_into(dir: &Path, processes: &Path, first: &str) {
     let table: String = (0..12).map(|n| format!("step_{n}, ")).collect();
     let source = format!(
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
-         #include <string.h>\n\
+         #include <string.h>\n#include <assert.h>\n\
          #ifndef _WIN32\n#include <sys/mman.h>\n#include <unistd.h>\n#endif\n\
          static volatile int sink;\n{steps}\
          __attribute__((no_sanitize(\"coverage\"))) static void note_process(void) {{\n\
@@ -223,6 +223,36 @@ fn a_target_that_does_as_a_new_one_would_keeps_its_process() {
         assert_eq!(pass.stuck(), 0, "{name}: {:#}", pass.summary);
         assert_eq!(pass.renewed(), 0, "{name}: {:#}", pass.summary);
         assert_eq!(pass.processes, 1, "{name}: {:#}", pass.summary);
+    }
+}
+
+/// Nor is one with an assertion that some input fails, which ends the process it is in:
+/// each time that input runs again to see how the target does, for one. How it ended is
+/// known of a fork; of a process that was started, only that it did.
+#[test]
+fn a_target_that_fails_an_assertion_is_not_stuck() {
+    if !clang_runs() {
+        return;
+    }
+    let asserts = "if (size > 4 && data[0] == 'S') {\n\
+                       uint8_t sum = 0;\n\
+                       for (size_t i = 1; i < size; i++) sum += data[i];\n\
+                       if ((sum & 0x3f) == 0x15) { step_2(); step_3(); assert(size < 4); }\n\
+                   }";
+    for (forks, executions, end) in [(true, "150000", "exited"), (false, "20000", "died")] {
+        if forks && cfg!(windows) {
+            continue;
+        }
+        let pass = pass("asserts", asserts, forks, &["--iterations", executions]);
+        let ended = pass.summary["execution"]["process_ends"][end].as_u64();
+        assert!(ended > Some(16), "{:#}", pass.summary);
+        assert_eq!(pass.stuck(), 0, "{:#}", pass.summary);
+        assert_eq!(pass.renewed(), 0, "{:#}", pass.summary);
+        assert!(
+            !pass.stderr.contains("did not come out of"),
+            "{}",
+            pass.stderr
+        );
     }
 }
 
