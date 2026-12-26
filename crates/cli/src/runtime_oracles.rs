@@ -138,7 +138,6 @@ impl RuntimeOracles {
 /// input also in a target that never calls `bhf_shim_set_fuzz_input`. This
 /// process's own copy is closed when it is dropped, once the target is started.
 pub(crate) struct PublishedInput {
-    #[cfg(unix)]
     _file: std::fs::File,
 }
 
