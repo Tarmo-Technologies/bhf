@@ -349,7 +349,7 @@ export BHF_MSAN_LIBCXX=/opt/msan-libcxx
 
 Use the LLVM release of the clang that builds the harnesses. Without `BHF_MSAN_LIBCXX` a C++ harness's `make msan` stops with that message, the replay skips it, and the run lists uninitialized reads as unobservable in C++.
 
-On a kernel with 32 bits of mmap randomization, an MSan process sometimes lands in an address-space layout that clashes with its shadow memory and re-runs itself with randomization off; a container's default seccomp profile refuses that (`MemorySanitizer: CHECK failed: msan_linux.cpp ... ADDR_NO_RANDOMIZE`), and so does firejail's, the sandbox that bhf uses where it is installed (`FATAL: MemorySanitizer can not mmap the shadow memory`). The process stopped before it ran the input, so bhf runs it again, up to 8 times.
+MSan and TSan keep their shadow memory at addresses of their own. On a kernel with 32 bits of mmap randomization (`vm.mmap_rnd_bits`, the default of Ubuntu 24.04) the program or one of its libraries often lies there, and the process ends before it runs the input (`FATAL: MemorySanitizer can not mmap the shadow memory`, `FATAL: ThreadSanitizer: unexpected memory mapping`). bhf therefore starts every binary that has one of these runtimes with randomization off, also in firejail, whose default seccomp filter refuses the call for it: such a harness runs with `--seccomp=!personality`, and every other one with the default filter. A container's default seccomp profile refuses it as well (`MemorySanitizer: CHECK failed: msan_linux.cpp ... ADDR_NO_RANDOMIZE`). bhf then starts an MSan process again, up to 8 times, until its addresses are free.
 
 ## The ThreadSanitizer replay
 

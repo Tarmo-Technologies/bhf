@@ -494,32 +494,12 @@ const REPLAY_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
 /// [`bounded_replay_output`]: crate::command_output::bounded_replay_output
 fn replay_command(bin: &Path) -> Command {
     let mut cmd = crate::command_output::killed_after(bin, 10);
-    disable_address_randomization(&mut cmd);
+    // A wild pointer's faulting address is then the same on every identical
+    // replay, and a perturbed byte that moves it shows. Where randomization
+    // stays on, the baseline stability check notices.
+    replay_min::fixed_addresses::give(&mut cmd);
     cmd
 }
-
-/// Run the replay (and, through `timeout`, the harness it execs) with
-/// address-space randomization off, so a wild pointer's faulting address is the
-/// same on every identical replay and a perturbed byte that moves it shows.
-#[cfg(target_os = "linux")]
-fn disable_address_randomization(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: personality(2) is a plain syscall, safe between fork and exec; the
-    // closure allocates nothing. A refusal (seccomp) leaves randomization on,
-    // which the baseline stability check then detects.
-    unsafe {
-        command.pre_exec(|| {
-            let current = libc::personality(0xffff_ffff);
-            if current != -1 {
-                libc::personality((current | libc::ADDR_NO_RANDOMIZE) as libc::c_ulong);
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn disable_address_randomization(_command: &mut Command) {}
 
 /// Whether the replays can run with address-space randomization off. A
 /// container's default seccomp profile (Docker's, even with
@@ -973,7 +953,7 @@ mod tests {
         assert_eq!(persona(), before, "the probe must restore the persona");
         let mut child = Command::new("cat");
         child.arg("/proc/self/personality");
-        disable_address_randomization(&mut child);
+        replay_min::fixed_addresses::give(&mut child);
         let out = child.output().expect("run cat");
         let text = String::from_utf8_lossy(&out.stdout);
         let flags = u64::from_str_radix(text.trim(), 16).expect("hex persona");

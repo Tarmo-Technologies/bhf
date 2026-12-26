@@ -102,6 +102,7 @@ pub(crate) fn replay_command(bin: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(bin);
     command.env("DEBUGINFOD_URLS", "");
     crate::command_output::run_target_beside_binary(&mut command, bin);
+    replay_min::fixed_addresses::give_if_needed(&mut command, bin);
     command
 }
 

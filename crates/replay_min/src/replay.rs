@@ -374,6 +374,9 @@ impl HarnessRunner {
             )
         };
         crate::process::dump_no_core(&mut command);
+        if self.qemu_user.is_none() {
+            crate::fixed_addresses::give_if_needed(&mut command, &self.harness_path);
+        }
         Ok(command)
     }
 }
@@ -625,31 +628,61 @@ fn probe_bwrap(program: &Path) -> BwrapProbe {
 /// minimization takes the crash for a clean run.
 const FIREJAIL_FIRST_EXIT: &str = "--deterministic-exit-code";
 
-/// Whether the firejail at `program` takes [`FIREJAIL_FIRST_EXIT`] (0.9.66
-/// and later do; an earlier one stops at an option it does not know). Asked
-/// once per program, by running `true` under it.
+/// What starts a program in firejail with fixed addresses, the best first: an
+/// option that leaves personality(2) out of what its default filter refuses,
+/// and setarch, since firejail is a setuid program, for which the kernel turns
+/// randomization on again. With the option alone LLVM's MSan and TSan runtimes
+/// can still turn it off for themselves.
+const FIREJAIL_WITH_FIXED_ADDRESSES: [&[&str]; 2] = [
+    &["--seccomp=!personality", "--", "setarch", "-R"],
+    &["--seccomp=!personality", "--"],
+];
+
+/// The end of a command line of the firejail at `firejail`, up to the program
+/// that it is to start. With `fixed_addresses` the program gets those where
+/// that works, which is tried once.
+pub fn firejail_to_program(firejail: &Path, fixed_addresses: bool) -> &'static [&'static str] {
+    FIREJAIL_WITH_FIXED_ADDRESSES
+        .into_iter()
+        .filter(|_| fixed_addresses)
+        .find(|end| firejail_runs(firejail, end))
+        .unwrap_or(&["--"])
+}
+
+/// Whether the firejail at `program` takes [`FIREJAIL_FIRST_EXIT`], which it
+/// does from 0.9.66 on.
 fn firejail_reports_first_exit(program: &Path) -> bool {
+    firejail_runs(program, &[FIREJAIL_FIRST_EXIT, "--"])
+}
+
+/// Whether the firejail at `program` starts a program with a command line that
+/// ends so. It stops at an option it does not know. Asked once for each, by
+/// running `true` under it.
+fn firejail_runs(program: &Path, end: &'static [&'static str]) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    type Answers = HashMap<(PathBuf, &'static [&'static str]), bool>;
+    static CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(known) = cache.lock().expect("firejail probe cache").get(program) {
+    let asked = (program.to_path_buf(), end);
+    if let Some(known) = cache.lock().expect("firejail probe cache").get(&asked) {
         return *known;
     }
     let target = find_on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
     let mut command = Command::new(program);
     command
-        .args(["--quiet", "--net=none", FIREJAIL_FIRST_EXIT, "--"])
+        .args(["--quiet", "--net=none"])
+        .args(end)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let takes_it = matches!(command.status(), Ok(status) if status.success());
+    let runs = matches!(command.status(), Ok(status) if status.success());
     cache
         .lock()
         .expect("firejail probe cache")
-        .insert(program.to_path_buf(), takes_it);
-    takes_it
+        .insert(asked, runs);
+    runs
 }
 
 /// Run the static prefix of our real sandbox command against `/bin/true`,
@@ -706,7 +739,9 @@ fn wrap_command<'a>(
             for (key, value) in sandbox_env {
                 command.arg(format!("--env={key}={value}"));
             }
-            command.arg("--");
+            let fixed_addresses =
+                program == harness_path && crate::fixed_addresses::needed_by(harness_path);
+            command.args(firejail_to_program(&firejail, fixed_addresses));
             command.arg(program);
             command.args(args);
             if program != harness_path {
@@ -1238,24 +1273,12 @@ mod tests {
         let capture_path = root.join("stdin.bin");
         let harness_path = compile_stdin_capture_harness(&root, &capture_path);
         let log_path = root.join("sandbox-argv.txt");
-        let old_firejail = root.join("old_firejail");
-        // Refuses the option as firejail does an unknown one; otherwise runs
-        // what follows `--`, logging its arguments.
-        fs::write(
-            &old_firejail,
-            format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  \
-                 [ \"$arg\" = --deterministic-exit-code ] && exit 1\ndone\n\
-                 printf '%s\\n' \"$@\" > '{}'\n\
-                 while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
-                log_path.display()
-            ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&old_firejail, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let old_firejail = stand_in_firejail(
+            &root,
+            "old_firejail",
+            "--deterministic-exit-code",
+            &log_path,
+        );
         let runner = HarnessRunner::direct(harness_path.clone())
             .with_sandbox(SandboxConfig::firejail(old_firejail));
         let testcase = b"bhf-old-firejail-marker\n".to_vec();
@@ -1270,6 +1293,71 @@ mod tests {
             !sandbox_argv.contains("--deterministic-exit-code"),
             "{sandbox_argv}"
         );
+    }
+
+    /// A stand-in for firejail: it stops at the option `refused`, as firejail
+    /// does at one it does not know, and otherwise logs its arguments and runs
+    /// what follows `--`.
+    #[cfg(unix)]
+    fn stand_in_firejail(root: &Path, name: &str, refused: &str, log: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join(name);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  [ \"$arg\" = '{refused}' ] && exit 1\ndone\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// In firejail, a harness whose sanitizer's runtime needs fixed addresses
+    /// gets the call that fixes them through the filter, and its start fixed.
+    /// Any other harness keeps the default filter, and so does every one under
+    /// a firejail that does not take the option.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firejail_lets_only_a_harness_that_needs_it_fix_its_addresses() {
+        let _guard = replay_event_file_lock();
+        let (_root_guard, root) = temp_dir("firejail-addresses");
+        let log = root.join("sandbox-argv.txt");
+        let plain = compile_stdin_capture_harness(&root, &root.join("stdin.bin"));
+        // What follows an ELF file's sections is not loaded.
+        let shadowed = root.join("shadowed_harness");
+        fs::copy(&plain, &shadowed).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&shadowed)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"\0__tsan_init\0"))
+            .unwrap();
+        let argv = |firejail: &Path, harness: &Path| {
+            let runner =
+                HarnessRunner::direct(harness).with_sandbox(SandboxConfig::firejail(firejail));
+            signatures_for_input_with_runner(&runner, b"x").unwrap();
+            fs::read_to_string(&log).unwrap()
+        };
+        let current = stand_in_firejail(&root, "firejail", "none", &log);
+        let old = stand_in_firejail(&root, "firejail-old", "--seccomp=!personality", &log);
+
+        let fixed = argv(&current, &shadowed);
+        assert!(fixed.contains("--seccomp=!personality\n"), "{fixed}");
+        assert!(
+            fixed.ends_with(&format!("setarch\n-R\n{}\n", shadowed.display())),
+            "{fixed}"
+        );
+        for (firejail, harness) in [(&current, &plain), (&old, &shadowed), (&old, &plain)] {
+            let argv = argv(firejail, harness);
+            assert!(!argv.contains("--seccomp"), "{argv}");
+            assert!(
+                argv.ends_with(&format!("--\n{}\n", harness.display())),
+                "{argv}"
+            );
+        }
     }
 
     #[test]

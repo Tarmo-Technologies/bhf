@@ -5151,6 +5151,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/fixed_addresses.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/interrupt.rs",
       "license": "Apache-2.0"
     },
@@ -5188,6 +5192,10 @@
     },
     {
       "path": "crates/replay_min/tests/replay.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/tests/sandbox.rs",
       "license": "Apache-2.0"
     },
     {
