@@ -29,6 +29,7 @@
 //! ([`loose_package_module`]).
 
 use crate::auto::candidate::Candidate;
+use crate::coverage_kind::{GO_BLOCKS_TAG, GO_COUNTERS_TAG};
 use go_parser::{
     parse_go_data_types, parse_go_functions, parse_go_package, GoDataType, GoFunc, GoParam,
 };
@@ -190,63 +191,19 @@ pub fn build_go_harness(
             skip: false,
         };
     }
-    let go_mod = format!(
-        "module {harness_module}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n",
-        harness_module = harness_module_path(&module_path),
-        module_path = module_path,
-        version = placeholder_module_version(&module_path),
-        // go.mod uses Go string-literal quoting, not shell quoting. A bare
-        // local replacement path breaks when the source directory has spaces.
-        // The copy of a package outside every module is named relative to the
-        // go.mod: it moves with the harness dir (a capsule ships both), and
-        // no spelling of the dir (a Windows 8.3 short name) has to match.
-        root = serde_json::to_string(&match mod_root.strip_prefix(&auto_dir) {
-            Ok(relative) => format!("./{}", relative.to_string_lossy().replace('\\', "/")),
-            Err(_) => mod_root.to_string_lossy().into_owned(),
-        })
-        .expect("serializing a path string cannot fail"),
-    );
-    if let Err(e) = std::fs::write(auto_dir.join("go.mod"), &go_mod) {
+    if let Err(e) = write_harness_go_mod(&auto_dir, &mod_root, &module_path) {
         return GoBuildResult::Failed {
             reason: format!("write go.mod: {e}"),
             skip: false,
         };
     }
-
-    // Resolve the dependency graph (offline-tolerant) then build the binary.
-    // GOTOOLCHAIN=local: use the INSTALLED Go, never auto-download a newer toolchain
-    // a target's `go 1.x` directive asks for (that needs network + is an env limit,
-    // not a bhf failure). The version-compatible majority then still builds.
     // `main.exe` on Windows, so the harness runs from cmd and PowerShell too.
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
-    // `go mod tidy` reaches the module graph and can sit indefinitely on a wedged
-    // proxy or a huge closure, so it is bounded like every other spawn.
-    let mut tidy = Command::new(&go);
-    tidy.args(["mod", "tidy"])
-        .current_dir(&auto_dir)
-        .env("GOFLAGS", "-mod=mod")
-        .env("GOTOOLCHAIN", "local");
-    let _ =
-        crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
     let scope = GoCoverageScope {
         module_path: &module_path,
         import_path: &import_path,
     };
-    let mut build = go_build_harness(&go, &auto_dir, &bin, &scope, None);
-    // Many modern modules DECLARE a newer `go` directive than the installed
-    // toolchain but never use its features. Under GOTOOLCHAIN=local that
-    // directive HARD-fails the build ("module … requires go >= 1.2x"), which
-    // previously blocked every such module wholesale. Retry once with a
-    // `-overlay` that lowers the TARGET module's go.mod directive to the local
-    // toolchain — non-mutating (the scanned tree is never edited). A module
-    // whose code is actually version-compatible now builds; one that genuinely
-    // uses newer features still fails on the real symbol and skips cleanly below.
-    let version_gated = build.as_ref().is_ok_and(is_version_gated);
-    if version_gated {
-        if let Some(overlay) = write_lowered_go_overlay(&auto_dir, &mod_root, &go) {
-            build = go_build_harness(&go, &auto_dir, &bin, &scope, Some(&overlay));
-        }
-    }
+    let build = resolve_and_build(&go, &auto_dir, &mod_root, &bin, &scope);
     match build {
         Ok(out) if out.status.success() && bin.is_file() => match load_harness(&bin, &auto_dir) {
             Err(reason) => GoBuildResult::NotEntered { reason },
@@ -257,10 +214,7 @@ pub fn build_go_harness(
             // A target needing external modules we can't fetch offline, or a newer Go
             // toolchain than installed, is an ENVIRONMENT limit, not a bhf failure
             // — skip cleanly.
-            let skip = stderr.contains("cannot find module")
-                || stderr.contains("missing go.sum")
-                || stderr.contains("dial tcp")
-                || stderr.contains("no required module")
+            let skip = is_unresolved(&out)
                 || stderr.contains("toolchain not available")
                 || stderr.contains("download go1")
                 || stderr.contains("requires go >=");
@@ -274,6 +228,76 @@ pub fn build_go_harness(
             skip: false,
         },
     }
+}
+
+/// Write the go.mod of the harness in `auto_dir`, for the target's module at
+/// `mod_root`, and beside it the sums of what that module needs.
+fn write_harness_go_mod(
+    auto_dir: &Path,
+    mod_root: &Path,
+    module_path: &str,
+) -> std::io::Result<()> {
+    let go_mod = format!(
+        "module {harness_module}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n{others}",
+        harness_module = harness_module_path(module_path),
+        version = placeholder_module_version(module_path),
+        // go.mod uses Go string-literal quoting, not shell quoting. A bare
+        // local replacement path breaks when the source directory has spaces.
+        // The copy of a package outside every module is named relative to the
+        // go.mod: it moves with the harness dir (a capsule ships both), and
+        // no spelling of the dir (a Windows 8.3 short name) has to match.
+        root = serde_json::to_string(&match mod_root.strip_prefix(auto_dir) {
+            Ok(relative) => format!("./{}", relative.to_string_lossy().replace('\\', "/")),
+            Err(_) => mod_root.to_string_lossy().into_owned(),
+        })
+        .expect("serializing a path string cannot fail"),
+        others = other_modules(mod_root, module_path),
+    );
+    // Nothing then has to ask the network for them.
+    let _ = std::fs::copy(mod_root.join("go.sum"), auto_dir.join("go.sum"));
+    std::fs::write(auto_dir.join("go.mod"), go_mod)
+}
+
+/// Resolve the dependencies of the harness in `auto_dir`, for the target's module at
+/// `mod_root`, and build it.
+fn resolve_and_build(
+    go: &Path,
+    auto_dir: &Path,
+    mod_root: &Path,
+    bin: &Path,
+    scope: &GoCoverageScope,
+) -> std::io::Result<std::process::Output> {
+    let place = GoPlace::of_its_own(auto_dir);
+    // `go mod tidy` reaches the module graph and can sit indefinitely on a wedged
+    // proxy or a huge closure, so it is bounded like every other spawn.
+    let mut tidy = place.go(go);
+    tidy.args(["mod", "tidy"]);
+    let _ =
+        crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
+    let mut build = go_build_harness(go, auto_dir, bin, scope, &place);
+    // Many modern modules DECLARE a newer `go` directive than the installed
+    // toolchain but never use its features. Under GOTOOLCHAIN=local that
+    // directive HARD-fails the build ("module … requires go >= 1.2x"), which
+    // previously blocked every such module wholesale. Retry once with a
+    // `-overlay` that lowers the TARGET module's go.mod directive to the local
+    // toolchain — non-mutating (the scanned tree is never edited). A module
+    // whose code is actually version-compatible now builds; one that genuinely
+    // uses newer features still fails on the real symbol and skips cleanly.
+    let mut lowered = None;
+    if build.as_ref().is_ok_and(is_version_gated) {
+        lowered = write_lowered_go_overlay(auto_dir, mod_root, go);
+        if lowered.is_some() {
+            let overlay = lowered.as_deref();
+            build = go_build_harness(go, auto_dir, bin, scope, &GoPlace { overlay, ..place });
+        }
+    }
+    if build.as_ref().is_ok_and(is_unresolved) {
+        let inside = go_build_inside(go, auto_dir, mod_root, bin, scope, lowered.as_deref());
+        if inside.as_ref().is_some_and(|out| out.status.success()) {
+            return Ok(inside.expect("it was built"));
+        }
+    }
+    build
 }
 
 /// The build's load gate (#398): run the built harness with
@@ -716,9 +740,106 @@ fn module_path_element(package_dir: &Path) -> String {
 fn harness_module_path(module_path: &str) -> String {
     let base = module_path.trim_end_matches('/');
     if base.is_empty() {
-        return "bhfharness".to_owned();
+        return GO_HARNESS_DIR.to_owned();
     }
-    format!("{base}/bhfharness")
+    format!("{base}/{GO_HARNESS_DIR}")
+}
+
+/// Where the module at `mod_root` has others from, for the go.mod of a harness, as Go
+/// takes this from the main module only: its `replace` directives, and what the
+/// workspace (`go.work`) that it is part of says. Not one for `module_path` itself.
+fn other_modules(mod_root: &Path, module_path: &str) -> String {
+    let canonical = |dir: &Path| crate::workdir::plain_canonical(dir);
+    let in_dir = |dir: &Path, path: &str| dir.join(path).to_string_lossy().into_owned();
+    let workspace = mod_root
+        .ancestors()
+        .find(|dir| dir.join("go.work").is_file())
+        .map(|dir| {
+            let used = go_mod_directives(&dir.join("go.work"))
+                .into_iter()
+                .filter(|(directive, words)| directive == "use" && !words.is_empty())
+                .map(|(_, words)| in_dir(dir, &words[0]))
+                .collect::<Vec<_>>();
+            (dir.join("go.work"), used)
+        })
+        .filter(|(_, used)| {
+            let root = canonical(mod_root);
+            used.iter().any(|dir| canonical(Path::new(dir)) == root)
+        });
+    let (work, used) = workspace.unzip();
+    let used = used.unwrap_or_default();
+
+    let mut replaced: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    // The workspace has the last word.
+    let files = work.into_iter().chain([mod_root.join("go.mod")]);
+    for file in files.chain(used.iter().map(|dir| Path::new(dir).join("go.mod"))) {
+        for (directive, words) in go_mod_directives(&file) {
+            let Some(arrow) = words.iter().position(|word| word == "=>") else {
+                continue;
+            };
+            let (old, mut new) = (words[..arrow].to_vec(), words[arrow + 1..].to_vec());
+            let known = replaced.iter().any(|(known, _)| *known == old);
+            if directive != "replace" || old.is_empty() || new.is_empty() || known {
+                continue;
+            }
+            if new[0].starts_with('.') {
+                new[0] = in_dir(file.parent().unwrap_or(mod_root), &new[0]);
+            }
+            replaced.push((old, new));
+        }
+    }
+    for dir in used {
+        let go_mod = std::fs::read_to_string(Path::new(&dir).join("go.mod")).unwrap_or_default();
+        let name = module_path_of(&go_mod);
+        if let Some(name) = name.filter(|name| !replaced.iter().any(|(old, _)| old[0] == *name)) {
+            replaced.push((vec![name], vec![dir]));
+        }
+    }
+    let quoted = |word: &String| serde_json::Value::from(word.as_str()).to_string();
+    let line = |words: &[String]| words.iter().map(quoted).collect::<Vec<_>>().join(" ");
+    replaced
+        .iter()
+        .filter(|(old, _)| old[0] != module_path)
+        .map(|(old, new)| format!("\nreplace {} => {}\n", line(old), line(new)))
+        .collect()
+}
+
+/// The directives in a go.mod or go.work, each with its words, of a block too.
+fn go_mod_directives(file: &Path) -> Vec<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut block: Option<String> = None;
+    let mut directives = Vec::new();
+    for line in text.lines() {
+        let mut words = go_mod_words(line);
+        match &block {
+            _ if words.is_empty() => {}
+            Some(_) if words[0] == ")" => block = None,
+            Some(directive) => directives.push((directive.clone(), words)),
+            None if words.get(1).is_some_and(|word| word == "(") => block = Some(words.remove(0)),
+            None => directives.push((words.remove(0), words)),
+        }
+    }
+    directives
+}
+
+/// The words of a line of a go.mod, which can be quoted, without its comment.
+fn go_mod_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() && !rest.starts_with("//") {
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '`'));
+        let (word, after) = match quote {
+            Some(quote) => rest[1..].split_once(quote).unwrap_or((&rest[1..], "")),
+            None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+        };
+        words.push(if quote == Some('"') {
+            word.replace("\\\\", "\\")
+        } else {
+            word.to_owned()
+        });
+        rest = after.trim_start();
+    }
+    words
 }
 
 /// Coverage scopes in preference order. The generated main package must be in
@@ -1873,7 +1994,7 @@ const GO_OS_FILES: [(&str, &str); 4] = [
 /// The part of a harness that is the same for each, beside `bhf_harness.go`: the
 /// loop that takes the engine's inputs, and what it reports of each. Of the two
 /// files for the latter a build has one: `bhf_counters.go` with the tag
-/// [`COUNTERS_TAG`], for packages compiled with a fuzzer's counters
+/// [`GO_COUNTERS_TAG`], for packages compiled with a fuzzer's counters
 /// ([`go_build_harness`]), else `bhf_blocks.go`, for `go build -cover` and for a
 /// build without coverage.
 pub(crate) const GO_RUNTIME_FILES: [(&str, &str); 7] = [
@@ -1888,9 +2009,6 @@ pub(crate) const GO_RUNTIME_FILES: [(&str, &str); 7] = [
     GO_OS_FILES[2],
     GO_OS_FILES[3],
 ];
-
-/// The build tag of a harness whose target has a fuzzer's counters.
-const COUNTERS_TAG: &str = "bhf_counters";
 
 const GO_OS_UNIX: &str = r#"// SPDX-License-Identifier: Apache-2.0
 // Generated by bhf (native Go lane): the harness runtime's POSIX half. Do not edit.
@@ -2612,32 +2730,34 @@ fn stage_and_build_fuzz_test(
             .replace('\\', "/")
     );
     let go_mod = format!(
-        "module {harness}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n",
+        "module {harness}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n{others}",
         version = placeholder_module_version(&module_path),
         root = serde_json::to_string(&relative_copy).expect("serializing a path string cannot fail"),
+        others = find_go_module(&files[0].path)
+            .map(|(mod_root, module_path)| other_modules(&mod_root, &module_path))
+            .unwrap_or_default(),
     );
+    let _ = std::fs::copy(copy_root.join("go.sum"), auto_dir.join("go.sum"));
     std::fs::write(auto_dir.join("go.mod"), go_mod).map_err(|e| io("write go.mod", e))?;
 
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
     let _ = std::fs::remove_file(&bin);
-    let mut tidy = Command::new(go);
-    tidy.args(["mod", "tidy"])
-        .current_dir(auto_dir)
-        .env("GOFLAGS", "-mod=mod")
-        .env("GOTOOLCHAIN", "local");
+    let place = GoPlace::of_its_own(auto_dir);
+    let mut tidy = place.go(go);
+    tidy.args(["mod", "tidy"]);
     let _ =
         crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
     let scope = GoCoverageScope {
         module_path: &module_path,
         import_path: &import_path,
     };
-    let mut build = go_build_harness(go, auto_dir, &bin, &scope, None);
+    let mut build = go_build_harness(go, auto_dir, &bin, &scope, &place);
     let version_gated = build.as_ref().is_ok_and(is_version_gated);
     if let (true, Some(go_mod), Some(local)) = (version_gated, gated_go_mod, local_go_minor(go)) {
         // The copy is bhf's own, so its `go` directive is lowered in place.
         if let Ok(text) = std::fs::read_to_string(&go_mod) {
             if std::fs::write(&go_mod, lower_go_mod_directive(&text, &local)).is_ok() {
-                build = go_build_harness(go, auto_dir, &bin, &scope, None);
+                build = go_build_harness(go, auto_dir, &bin, &scope, &place);
             }
         }
     }
@@ -2645,10 +2765,7 @@ fn stage_and_build_fuzz_test(
         Ok(out) if out.status.success() && bin.is_file() => Ok(()),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let skip = stderr.contains("cannot find module")
-                || stderr.contains("missing go.sum")
-                || stderr.contains("dial tcp")
-                || stderr.contains("no required module")
+            let skip = is_unresolved(&out)
                 || stderr.contains("toolchain not available")
                 || stderr.contains("requires go >=");
             let first = stderr
@@ -2689,16 +2806,13 @@ impl GoCoverageScope<'_> {
         let harness = harness_module_path(self.module_path);
         let counted = |packages: &str| format!("-gcflags={packages}=-d=libfuzzer");
         let with_counters = |packages: Vec<String>, most_edges| {
-            let mut args = vec![format!("-tags={COUNTERS_TAG}")];
+            let mut args = vec![format!("-tags={GO_COUNTERS_TAG}")];
             // Of the patterns that a package matches the last one counts.
             args.extend(packages);
             // The harness would count itself. No calls inlined into it: a target that
             // is short enough would be there without its counters.
             args.push(format!("-gcflags={harness}=-l"));
             args.push(format!("-gcflags={harness}/{FUZZ_SHIM_DIR}="));
-            if go_minor.is_none_or(|minor| minor >= 23) {
-                args.push("-ldflags=-checklinkname=0".to_owned());
-            }
             GoBuild { args, most_edges }
         };
         let everywhere = [counted("all"), "-gcflags=std=".to_owned()]
@@ -2710,6 +2824,7 @@ impl GoCoverageScope<'_> {
             .into_iter()
             .map(|pattern| {
                 vec![
+                    format!("-tags={GO_BLOCKS_TAG}"),
                     "-cover".to_owned(),
                     "-covermode=atomic".to_owned(),
                     // `-cover` alone instruments only the packages being BUILT, which
@@ -2731,9 +2846,20 @@ impl GoCoverageScope<'_> {
             args,
             most_edges: usize::MAX,
         }))
+        .map(|mut build| {
+            // The target can say such names as well.
+            if go_minor.is_none_or(|minor| minor >= FIRST_TO_CHECK_LINKNAMES) {
+                build.args.push("-ldflags=-checklinkname=0".to_owned());
+            }
+            build
+        })
         .collect()
     }
 }
+
+/// The first Go 1 release whose linker refuses the names of the standard library in
+/// other packages, and has a flag for not looking.
+const FIRST_TO_CHECK_LINKNAMES: u32 = 23;
 
 /// A `go build` of a harness.
 struct GoBuild {
@@ -2782,37 +2908,145 @@ fn is_version_gated(build: &std::process::Output) -> bool {
     !build.status.success() && String::from_utf8_lossy(&build.stderr).contains("requires go >=")
 }
 
-/// `go build` the harness module in `auto_dir`, with the best coverage of
-/// [`GoCoverageScope::builds`] that it can have.
+/// Whether `go build` did not find a module that the harness needs, or could not
+/// download it.
+fn is_unresolved(build: &std::process::Output) -> bool {
+    const SAID: [&str; 12] = [
+        "cannot find module",
+        "missing go.sum",
+        "no required module",
+        "dial tcp",
+        "i/o timeout",
+        "module lookup disabled",
+        "unrecognized import path",
+        "unknown revision",
+        "404 Not Found",
+        "410 Gone",
+        "could not read Username",
+        "invalid version",
+    ];
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    !build.status.success() && SAID.iter().any(|said| stderr.contains(said))
+}
+
+/// Where a harness is built, and as which package.
+#[derive(Clone, Copy)]
+struct GoPlace<'a> {
+    dir: &'a Path,
+    package: &'a str,
+    /// A file for `-overlay`.
+    overlay: Option<&'a Path>,
+    /// `dir` is a module that bhf wrote, and not the target's. A workspace (`go.work`)
+    /// that the work directory is in does not have it.
+    own_module: bool,
+}
+
+impl<'a> GoPlace<'a> {
+    fn of_its_own(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            package: ".",
+            overlay: None,
+            own_module: true,
+        }
+    }
+
+    /// The command `go`, in this place.
+    fn go(&self, go: &Path) -> Command {
+        let mut command = Command::new(go);
+        // GOTOOLCHAIN=local: use the INSTALLED Go, never auto-download a newer
+        // toolchain a target's `go 1.x` directive asks for (that needs network + is
+        // an env limit, not a bhf failure). The version-compatible majority then
+        // still builds.
+        command
+            .current_dir(self.dir)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOWORK", "off");
+        if self.own_module {
+            command.env("GOFLAGS", "-mod=mod");
+        } else {
+            command.env("GOFLAGS", "-mod=vendor");
+        }
+        command
+    }
+}
+
+/// `go build` the harness in `auto_dir` as a package of the target's own module at
+/// `mod_root`, where `-overlay` has its files without writing any. Go then finds the
+/// modules that the target needs as for the target's own build, in its `vendor`
+/// directory. `lowered` is the overlay of [`write_lowered_go_overlay`]. `None` when
+/// the module has no such directory, or this could not be asked for.
+fn go_build_inside(
+    go: &Path,
+    auto_dir: &Path,
+    mod_root: &Path,
+    bin: &Path,
+    scope: &GoCoverageScope,
+    lowered: Option<&Path>,
+) -> Option<std::process::Output> {
+    if !mod_root.join("vendor").join("modules.txt").is_file() {
+        return None;
+    }
+    let here = std::path::absolute(auto_dir).ok()?;
+    let there = std::path::absolute(mod_root).ok()?.join(GO_HARNESS_DIR);
+    if there.exists() || here.starts_with(&there) {
+        return None;
+    }
+    let mut overlay: serde_json::Value = match lowered {
+        Some(lowered) => serde_json::from_slice(&std::fs::read(lowered).ok()?).ok()?,
+        None => serde_json::json!({ "Replace": {} }),
+    };
+    let runtime = GO_RUNTIME_FILES.iter().map(|(name, _)| *name);
+    for name in std::iter::once("bhf_harness.go").chain(runtime) {
+        overlay["Replace"][there.join(name).to_str()?] = here.join(name).to_str()?.into();
+    }
+    let file = here.join("bhf_inside_overlay.json");
+    std::fs::write(&file, overlay.to_string()).ok()?;
+    let place = GoPlace {
+        dir: mod_root,
+        package: &format!("./{GO_HARNESS_DIR}"),
+        overlay: Some(&file),
+        own_module: false,
+    };
+    let bin = std::path::absolute(bin).ok()?;
+    go_build_harness(go, auto_dir, &bin, scope, &place).ok()
+}
+
+/// The directory of the harness's package in [`go_build_inside`], and the last element
+/// of its path wherever it is ([`harness_module_path`]).
+const GO_HARNESS_DIR: &str = "bhfharness";
+
+/// `go build` the harness whose files are in `auto_dir`, in `place`, with the best
+/// coverage of [`GoCoverageScope::builds`] that it can have.
 fn go_build_harness(
     go: &Path,
     auto_dir: &Path,
     bin: &Path,
     scope: &GoCoverageScope,
-    overlay: Option<&Path>,
+    place: &GoPlace,
 ) -> std::io::Result<std::process::Output> {
     let go_minor =
         local_go_minor(go).and_then(|version| version.split_once('.')?.1.parse::<u32>().ok());
     let mut last = Err(std::io::Error::other("no build was tried"));
     for build in scope.builds(go_minor) {
-        let mut cmd = Command::new(go);
+        let mut cmd = place.go(go);
         // Flags MUST precede the `.` package argument — `go build` stops parsing
         // flags at the first non-flag, so an `-overlay` placed after `.` is
         // silently treated as a package pattern and ignored.
         cmd.args(["build", "-o"]).arg(bin).args(&build.args);
-        if let Some(overlay) = overlay {
+        if let Some(overlay) = place.overlay {
             cmd.arg(format!("-overlay={}", overlay.display()));
         }
-        cmd.arg(".")
-            .current_dir(auto_dir)
-            .env("GOFLAGS", "-mod=mod")
-            .env("GOTOOLCHAIN", "local");
+        cmd.arg(place.package);
         last = crate::command_output::output_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(30 * 60),
         );
         let Ok(out) = &last else { continue };
-        if is_version_gated(out) {
+        // The flags make no difference to either, but that `-coverpkg` names packages
+        // which the harness does not need.
+        let names_more = build.args.iter().any(|arg| arg.starts_with("-coverpkg"));
+        if is_version_gated(out) || (is_unresolved(out) && !names_more) {
             break;
         }
         let built = out.status.success() && bin.is_file();
@@ -3252,6 +3486,8 @@ func main() {{
 	// Keep the control pipe (stdout) and point stdout at the null device, so
 	// the fuzz test's prints can't corrupt the sync stream.
 	control := bhfControlPipe()
+	// An input that fails the test leaves its coverage too.
+	testing.OnExit = bhfCovRecord
 	loop := func(run func([]byte)) {{
 		if os.Getenv("BHF_FRAMED") != "" {{
 			bhfServe(control, func(data []byte) {{ runOne(run, data) }})
@@ -3606,6 +3842,9 @@ func callerStack() []byte {
 	return []byte(strings.Join(out, "\n") + "\n")
 }
 
+// OnExit is called before an input that failed ends the process.
+var OnExit = func() {}
+
 // runInput decodes one input into the fuzz target's arguments and calls it.
 // A failure the target reports through its *T (t.Error, t.Fatal) is a
 // finding, as it is to go test.
@@ -3624,6 +3863,7 @@ func (f *F) runInput(data []byte) {
 			strings.TrimSpace(strings.Join(t.messages, " ")) + "\n")
 		os.Stderr.Write(t.stack)
 		_ = os.Stderr.Sync()
+		OnExit()
 		os.Exit(86)
 	}
 }
@@ -5119,17 +5359,11 @@ func main() {{
         let harness = dir.join("harness");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&harness).unwrap();
-        std::fs::write(project.join("go.mod"), "module example.com/m\n\ngo 1.18\n").unwrap();
+        if !project.join("go.mod").exists() {
+            std::fs::write(project.join("go.mod"), "module example.com/m\n\ngo 1.18\n").unwrap();
+        }
         std::fs::write(project.join("parse.go"), source).unwrap();
-        std::fs::write(
-            harness.join("go.mod"),
-            format!(
-                "module example.com/m/bhfharness\n\ngo 1.18\n\n\
-                 require example.com/m v0.0.0\n\nreplace example.com/m => {}\n",
-                project.display()
-            ),
-        )
-        .unwrap();
+        write_harness_go_mod(&harness, &project, "example.com/m").unwrap();
         let call = plain(&func("Parse", &[("data", takes)], false)).unwrap();
         let main_go = generate_main_go("example.com/m", &call.body, false);
         for (name, text) in
@@ -5142,7 +5376,7 @@ func main() {{
             module_path: "example.com/m",
             import_path: "example.com/m",
         };
-        let build = go_build_harness(go, &harness, &bin, &scope, None).unwrap();
+        let build = resolve_and_build(go, &harness, &project, &bin, &scope).unwrap();
         assert!(
             build.status.success(),
             "{}",
@@ -5492,14 +5726,16 @@ func Parse(args []string) int {
         assert_eq!(
             covers,
             [
-                "-cover -covermode=atomic -coverpkg=example.com/m/...,example.com/m/bhfharness",
-                "-cover -covermode=atomic -coverpkg=example.com/m/codec,example.com/m/bhfharness",
+                "-tags=bhf_blocks -cover -covermode=atomic \
+                 -coverpkg=example.com/m/...,example.com/m/bhfharness",
+                "-tags=bhf_blocks -cover -covermode=atomic \
+                 -coverpkg=example.com/m/codec,example.com/m/bhfharness",
                 "",
             ]
         );
         // From Go 1.23 on, and for one that does not say, the linker is told.
         for minor in [Some(23), None] {
-            for build in &scope.builds(minor)[..2] {
+            for build in scope.builds(minor) {
                 assert_eq!(build.args.last().unwrap(), "-ldflags=-checklinkname=0");
             }
         }
@@ -5526,6 +5762,141 @@ func Parse(args []string) int {
         assert_eq!(edges, 1);
     }
 
+    /// Go takes the modules that a target needs from the main module, which is the
+    /// harness: a target finds them as in its own build, whether its go.mod names a
+    /// directory for one, a workspace has it, or its `vendor` directory does. The work
+    /// directory can be in the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_has_the_modules_of_its_own_build() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_go() {
+            eprintln!("skip: needs go");
+            return;
+        }
+        const USES: &str = "package m\n\nimport \"example.com/common/count\"\n\n\
+            func Parse(data []byte) int { return count.Of(data) }\n";
+        const COUNT: &str = "package count\n\nfunc Of(data []byte) int {\n\
+            \tif len(data) > 3 {\n\t\treturn 1\n\t}\n\treturn 0\n}\n";
+        const NEEDS: &str = "module example.com/m\n\ngo 1.18\n\nrequire example.com/common v1.2.3";
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for from in ["replace", "workspace", "vendor"] {
+            let dir = tempfile::tempdir().unwrap();
+            let go = dir.path().join("offline").join("go");
+            write(
+                go.clone(),
+                &format!(
+                    "#!/bin/sh\nGOPROXY=off exec {} \"$@\"\n",
+                    which::which("go").unwrap().display()
+                ),
+            );
+            std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let project = dir.path().join("project");
+            let common = dir.path().join("a common one");
+            if from == "vendor" {
+                write(project.join("go.mod"), &format!("{NEEDS}\n"));
+                write(
+                    project.join("vendor/modules.txt"),
+                    "# example.com/common v1.2.3\n## explicit; go 1.18\nexample.com/common/count\n",
+                );
+                write(
+                    project.join("vendor/example.com/common/count/count.go"),
+                    COUNT,
+                );
+            } else {
+                write(
+                    common.join("go.mod"),
+                    "module example.com/common\n\ngo 1.18\n",
+                );
+                write(common.join("count/count.go"), COUNT);
+            }
+            if from == "replace" {
+                write(
+                    project.join("go.mod"),
+                    &format!("{NEEDS}\n\nreplace (\n\texample.com/common => \"../a common one\" // near\n)\n"),
+                );
+            } else if from == "workspace" {
+                write(project.join("go.mod"), &format!("{NEEDS}\n"));
+                write(
+                    dir.path().join("go.work"),
+                    "go 1.18\n\nuse (\n\t./project\n\t\"./a common one\"\n)\n",
+                );
+            }
+            let bin = build_parse_harness(dir.path(), &go, USES);
+            assert!(!project.join(GO_HARNESS_DIR).exists());
+            let mut served = Served::start(&bin, dir.path());
+            served.run(b"abcdef");
+            let edges = served.map("BHF_COV_SHM");
+            assert!(edges.iter().any(|&edge| edge != 0), "{from}");
+        }
+    }
+
+    /// The directives of the target's go.mod that a harness needs, however they are
+    /// written. A directory is named from the root, and the target is where it is.
+    #[test]
+    fn the_replacements_of_a_module_are_those_of_its_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("m");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/m // replace a => b\n\n\
+             replace example.com/one => ../one\n\
+             replace (\n\t\"example.com/two\" v1.0.0 => example.com/three v1.2.0 // a fork\n\
+             \n\texample.com/m => ../elsewhere\n)\n\
+             exclude example.com/four v1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            other_modules(&root, "example.com/m"),
+            format!(
+                "\nreplace \"example.com/one\" => {}\n\
+                 \nreplace \"example.com/two\" \"v1.0.0\" => \"example.com/three\" \"v1.2.0\"\n",
+                serde_json::json!(root.join("../one"))
+            )
+        );
+        // A workspace that does not have the module says nothing of it.
+        std::fs::write(
+            dir.path().join("go.work"),
+            "use ./other\nreplace a => ./b\n",
+        )
+        .unwrap();
+        assert!(!other_modules(&root, "example.com/m").contains("\"a\""));
+    }
+
+    /// Without a module that it needs a target does not build however it is asked:
+    /// one that waits for a silent network waits once.
+    #[cfg(unix)]
+    #[test]
+    fn a_module_that_is_not_found_is_looked_for_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let asked = dir.path().join("asked");
+        std::fs::write(
+            &go,
+            format!(
+                "#!/bin/sh\ncase $1 in env) echo go1.22.2; exit;; esac\n\
+                 echo \"$1\" >> {}\n\
+                 echo 'go: example.com/a@v1.0.0: dial tcp 10.0.0.1:443: i/o timeout' >&2\nexit 1\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scope = GoCoverageScope {
+            module_path: "example.com/m",
+            import_path: "example.com/m",
+        };
+        let bin = dir.path().join("main");
+        let build = resolve_and_build(&go, dir.path(), dir.path(), &bin, &scope).unwrap();
+        assert!(is_unresolved(&build));
+        assert_eq!(std::fs::read_to_string(&asked).unwrap(), "mod\nbuild\n");
+    }
+
     /// A module that does not build with a fuzzer's counters has the blocks of
     /// `-cover`, and one that does not build so either has none, and is run.
     #[cfg(unix)]
@@ -5537,8 +5908,8 @@ func Parse(args []string) int {
             return;
         }
         for (refused, label) in [
-            ("libfuzzer", "go-cover"),
-            ("libfuzzer* | *cover", "go-cover"),
+            ("libfuzzer", Some("go-cover")),
+            ("libfuzzer* | *cover", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let go = dir.path().join("go");
@@ -5555,7 +5926,7 @@ func Parse(args []string) int {
             let bin = build_parse_harness(dir.path(), &go, PARSE);
             assert_eq!(
                 crate::coverage_kind::of_binary(&bin).map(|kind| kind.label()),
-                Some(label)
+                label
             );
             let mut served = Served::start(&bin, dir.path());
             served.run(b"abxxxxxhij");
