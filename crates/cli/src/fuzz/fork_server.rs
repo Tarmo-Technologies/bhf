@@ -8,13 +8,14 @@
 //! runs again in another fork, alone, and the process that goes on is one more:
 //! none of that takes a start of the harness, which for a target that crashes
 //! often was most of the run's time. An input on which the target calls
-//! `exit()` has run, and only the process is another one afterwards.
+//! `exit()` has run, and only the process is another one afterwards. So has one
+//! that fails an assertion, once a run alone has said that this is what it does.
 //!
 //! Any other harness is started for the loop ([`StartedHarness`]), and again
 //! each time it ends.
 
 use super::stateful_crash::Recent;
-use super::{leak_check_asked_for, zygote, HarnessRun, StartedHarness};
+use super::{failed_assertion, leak_check_asked_for, outgrown, zygote, HarnessRun, StartedHarness};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,6 +30,13 @@ const LIFETIME: Duration = Duration::from_secs(10);
 /// One that has to be started goes on for so many times what that took: the
 /// runtimes of some languages take some seconds more to be as quick as before.
 const STARTS_PER_LIFETIME: u32 = 1000;
+
+/// How many times what the slowest of the inputs that a run keeps takes any other
+/// may take, once the target is known to hang.
+const PATIENCE: u32 = 20;
+
+/// The least that is. The host can be busy with something else for that long.
+const LEAST_PATIENCE: Duration = Duration::from_millis(200);
 
 /// What bhf's driver answers an input with that left more blocks on the heap
 /// than it found there (`BHF_RAN_AND_KEPT` in `c_runtime/bhf_driver.c`). After
@@ -59,6 +67,11 @@ pub(super) struct Ends {
     exited: AtomicUsize,
     timed_out: AtomicUsize,
     died: AtomicUsize,
+    /// The assertions seen to fail. One that fails again ends the process as an
+    /// `exit()` does.
+    pub(super) assertions: failed_assertion::Known,
+    /// What is known of the inputs that end it by the memory they take.
+    pub(super) outgrown: outgrown::Known,
 }
 
 /// [`Ends`], for the run's summary.
@@ -222,6 +235,18 @@ impl ForkServer {
         self.recent.clear();
     }
 
+    /// The target is known to hang, and an input it hangs on takes all the time it
+    /// may: `first` as the first of a process, and `each` as another. Where processes
+    /// are forked, the next ones are stopped after what one that ends would hardly
+    /// take, by the `longest` that takes. The target can load something for its first
+    /// input, so what those took counts for the first of the next process.
+    pub(super) fn expect_hangs(&mut self, first: Duration, each: Duration, longest: Duration) {
+        if let Process::Forked(process) = &mut self.process {
+            let to_load = process.slowest_first().max(longest);
+            process.hold_to(patience(first, to_load), patience(each, longest));
+        }
+    }
+
     /// Whether this process has gone on for as long as one does.
     pub(super) fn has_had_its_time(&self) -> bool {
         self.began.elapsed() >= self.lifetime
@@ -309,20 +334,16 @@ impl ForkServer {
                 kept_memory,
                 ..HarnessRun::default()
             })),
-            zygote::Fed::Exited(status) => {
-                self.ends.exited.fetch_add(1, Ordering::Relaxed);
-                if self.in_step {
-                    return ForkOutcome::Died;
-                }
-                // The next one is forked while the caller looks at this run.
-                if let Process::Forked(process) = &mut self.process {
-                    process.start_over();
-                    self.process_is_new();
-                }
-                ForkOutcome::Ran(Box::new(HarnessRun {
-                    rejected: !status.success(),
+            zygote::Fed::Exited(status) => return self.exited(status.success()),
+            zygote::Fed::TooBig if self.ends.outgrown.is_known() && !self.in_step => {
+                self.ends.died.fetch_add(1, Ordering::Relaxed);
+                return self.ended_as(HarnessRun {
+                    sanitizer: Some(super::rss_limit_report()),
                     ..HarnessRun::default()
-                }))
+                });
+            }
+            zygote::Fed::Crashed(output) if self.ends.assertions.left(&output) => {
+                return self.exited(false)
             }
             // A sanitizer ends the process so, and its report is lost when
             // the target closed the descriptor it goes to.
@@ -336,6 +357,29 @@ impl ForkServer {
             zygote::Fed::TooBig | zygote::Fed::Gone => ForkOutcome::Died,
         };
         self.counted(outcome)
+    }
+
+    /// The target ended the process: the input has run, and is rejected unless that
+    /// was a `success`.
+    fn exited(&mut self, success: bool) -> ForkOutcome {
+        self.ends.exited.fetch_add(1, Ordering::Relaxed);
+        if self.in_step {
+            return ForkOutcome::Died;
+        }
+        self.ended_as(HarnessRun {
+            rejected: !success,
+            ..HarnessRun::default()
+        })
+    }
+
+    /// The process ended on an input whose `run` that was. The next one is forked
+    /// while the caller looks at it.
+    fn ended_as(&mut self, run: HarnessRun) -> ForkOutcome {
+        if let Process::Forked(process) = &mut self.process {
+            process.start_over();
+            self.process_is_new();
+        }
+        ForkOutcome::Ran(Box::new(run))
     }
 
     /// `outcome`, with an end of the process counted.
@@ -388,6 +432,31 @@ impl ForkServer {
         match run {
             zygote::Forked::Ran(output) => Some((output, begun.elapsed())),
             zygote::Forked::Cancelled | zygote::Forked::NotRun => None,
+        }
+    }
+}
+
+fn patience(timeout: Duration, longest: Duration) -> Duration {
+    let enough = longest.saturating_mul(PATIENCE).max(LEAST_PATIENCE);
+    enough.min(timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A target whose inputs take long gets all of the time that was asked for.
+    #[test]
+    fn a_target_that_hangs_is_waited_for_by_how_long_it_takes_otherwise() {
+        let millis = Duration::from_millis;
+        for (timeout, longest, expected) in [
+            (10_000, 1, 200),
+            (10_000, 30, 600),
+            (10_000, 700, 10_000),
+            (100, 1, 100),
+        ] {
+            let patience = patience(millis(timeout), millis(longest));
+            assert_eq!(patience, millis(expected), "{timeout} {longest}");
         }
     }
 }

@@ -128,8 +128,8 @@ fn replay_capture_libcob(bin: &Path, input: &Path) -> Option<LibcobDiag> {
     let mut command = std::process::Command::new(bin);
     command.arg(input);
     crate::command_output::run_target_beside_binary(&mut command, bin);
-    let out =
-        crate::command_output::output_with_timeout(&mut command, Duration::from_secs(15)).ok()?;
+    let (out, _) =
+        crate::command_output::replay_output(&mut command, Duration::from_secs(15)).ok()?;
     first_diagnostic(&String::from_utf8_lossy(&out.stderr))
 }
 

@@ -647,11 +647,10 @@ impl CRun {
             return Some(crate::fuzz::rss_limit_report());
         }
         let stderr = String::from_utf8_lossy(&self.stderr);
-        corpus::parse_sanitizer_report(&stderr).or_else(|| {
-            let status = self.status.filter(|_| !self.timed_out)?;
-            crate::fatal_signal::classify(&status, &stderr)
-                .map(|_| crate::fuzz::fatal_signal_report(&status, &stderr))
-        })
+        match self.status.filter(|_| !self.timed_out) {
+            Some(status) => crate::fuzz::crash_of(&status, &stderr),
+            None => corpus::parse_sanitizer_report(&stderr),
+        }
     }
 
     /// The crash this run reported, as bhf records a crash of the finding
@@ -2271,6 +2270,9 @@ pub(crate) fn replay_c(
         } else {
             format!("no crash: {}", run.exit().text)
         });
+        if crate::leak_check::was_refused(&String::from_utf8_lossy(&run.stderr)) {
+            notes.push(crate::leak_check::NOTE.to_owned());
+        }
     }
     if let (crash_identity::Verdict::Unverified, Some(report)) = (verdict, &report) {
         notes.extend(unverified_notes(

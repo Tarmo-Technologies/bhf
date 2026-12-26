@@ -16,7 +16,9 @@ use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::process::{kill_process_group, wait_exit_within, DRAIN_GRACE};
+use crate::process::{
+    guard_process_group, kill_process_group, wait_exit_within, Ended, DRAIN_GRACE,
+};
 
 /// How long the pipe of an exited child must have been silent before the
 /// process that still holds it is left to itself.
@@ -51,6 +53,8 @@ pub struct ChildOutput {
     pub status: ExitStatus,
     /// Whether it was killed for running too long.
     pub timed_out: bool,
+    /// Whether it was killed on the word of the caller of [`output_unless`].
+    pub stopped: bool,
     pub stdout: Captured,
     pub stderr: Captured,
 }
@@ -297,14 +301,7 @@ pub fn output_within(
     keep: Keep,
     tee: bool,
 ) -> std::io::Result<ChildOutput> {
-    let stdout = child.stdout.take().map(|pipe| match tee {
-        true => Capture::teed(pipe, keep, std::io::stdout()),
-        false => Capture::start(pipe, keep),
-    });
-    let stderr = child.stderr.take().map(|pipe| match tee {
-        true => Capture::teed(pipe, keep, std::io::stderr()),
-        false => Capture::start(pipe, keep),
-    });
+    let pipes = Pipes::of(&mut child, keep, tee);
     let waited = wait_exit_within(&mut child, timeout);
     if !matches!(waited, Ok(Some(_))) {
         kill_process_group(&mut child);
@@ -312,17 +309,67 @@ pub fn output_within(
     let status = child.wait();
     let exited = Instant::now();
     let timed_out = waited?.is_none();
-    let finish = |capture: Option<Capture>| {
-        capture
-            .map(|capture| capture.finish(exited))
-            .unwrap_or_default()
-    };
     Ok(ChildOutput {
-        status: status?,
         timed_out,
-        stdout: finish(stdout),
-        stderr: finish(stderr),
+        ..pipes.finish(status?, exited)
     })
+}
+
+/// [`output_within`] for a `child` that leads its own process group, which is
+/// killed when the child ends, and as soon as `stop`, asked with the child's pid
+/// every few milliseconds while it runs, says so.
+pub fn output_unless(
+    mut child: Child,
+    timeout: Duration,
+    keep: Keep,
+    stop: impl FnMut(u32) -> bool,
+) -> std::io::Result<ChildOutput> {
+    let mut group = guard_process_group(&child);
+    let pipes = Pipes::of(&mut child, keep, false);
+    let (status, ended) = group.wait_then_kill_unless(&mut child, timeout, stop)?;
+    let exited = Instant::now();
+    let status = status.map_or_else(|| child.wait(), Ok)?;
+    Ok(ChildOutput {
+        timed_out: ended == Ended::TimedOut,
+        stopped: ended == Ended::Stopped,
+        ..pipes.finish(status, exited)
+    })
+}
+
+/// A child's piped stdout and stderr, being read.
+struct Pipes {
+    stdout: Option<Capture>,
+    stderr: Option<Capture>,
+}
+
+impl Pipes {
+    fn of(child: &mut Child, keep: Keep, tee: bool) -> Self {
+        let stdout = child.stdout.take().map(|pipe| match tee {
+            true => Capture::teed(pipe, keep, std::io::stdout()),
+            false => Capture::start(pipe, keep),
+        });
+        let stderr = child.stderr.take().map(|pipe| match tee {
+            true => Capture::teed(pipe, keep, std::io::stderr()),
+            false => Capture::start(pipe, keep),
+        });
+        Self { stdout, stderr }
+    }
+
+    /// What there is once the child has ended with `status`, at `exited`.
+    fn finish(self, status: ExitStatus, exited: Instant) -> ChildOutput {
+        let finish = |capture: Option<Capture>| {
+            capture
+                .map(|capture| capture.finish(exited))
+                .unwrap_or_default()
+        };
+        ChildOutput {
+            status,
+            timed_out: false,
+            stopped: false,
+            stdout: finish(self.stdout),
+            stderr: finish(self.stderr),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +589,38 @@ mod tests {
         end_helper(&output.stderr.bytes);
         assert!(took >= DRAIN_GRACE && took < PATIENCE, "{took:?}");
         assert!(output.stdout.bytes.starts_with(b"first\n"));
+    }
+
+    /// The word of the caller ends the child and all it started, and what it wrote
+    /// is there. One that ends on its own is not stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_is_stopped_on_the_callers_word() {
+        let has_said = std::env::temp_dir().join(format!("bhf-has-said-{}", std::process::id()));
+        let script = format!(
+            "echo said; : > '{}'; sleep 30 & sleep 30",
+            has_said.display()
+        );
+        let started = Instant::now();
+        let stopped = output_unless(child(&script), PATIENCE, Keep::Ends(1024), |_| {
+            has_said.exists()
+        });
+        let took = started.elapsed();
+        let _ = std::fs::remove_file(&has_said);
+        let stopped = stopped.unwrap();
+        assert!(stopped.stopped && !stopped.timed_out && !stopped.status.success());
+        assert_eq!(stopped.stdout.bytes, b"said\n");
+        assert!(took < PATIENCE, "{took:?}");
+
+        let kept = Keep::Ends(1024);
+        let ended = output_unless(child("echo said; exit 3"), PATIENCE, kept, |_| false).unwrap();
+        assert!(!ended.stopped && !ended.timed_out);
+        assert_eq!(ended.status.code(), Some(3));
+        assert_eq!(ended.stdout.bytes, b"said\n");
+
+        let timeout = Duration::from_millis(300);
+        let late = output_unless(child("sleep 30"), timeout, kept, |_| false).unwrap();
+        assert!(!late.stopped && late.timed_out);
     }
 
     /// Without a timeout the wait lasts as long as the child.

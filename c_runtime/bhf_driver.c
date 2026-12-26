@@ -2279,7 +2279,9 @@ BHF_UNCHECKED static int bhf_c8_nothing_new(void) {
     return 1;
 }
 
-BHF_NOCOV static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
+/* A function of its own, so that a sanitizer's report has the same caller below
+ * the target's frames whichever loop the input came from. */
+BHF_NOCOV BHF_NOINLINE static void bhf_run_one_bytes(const uint8_t *data, size_t size) {
     int rc;
     BHF_PUBLISH_INPUT(data, size);
     bhf_diff_begin();

@@ -451,10 +451,11 @@ fn classify_variants(
 /// the memory-locator line we parse (`located N bytes after region`) is emitted by
 /// ASan's shadow analysis, NOT symbolization, so it survives.
 ///
-/// An input that loops (a flipped length or count byte can do that) is killed
-/// at [`REPLAY_BOUND`] and stands for no crash: the run is bounded by bhf
-/// itself, as no `timeout` wrapper runs on Windows or on a host without
-/// coreutils.
+/// An input that loops or takes all memory (a flipped length or count byte can do
+/// that) is killed, at [`REPLAY_BOUND`] or at
+/// [`crate::command_output::replay_memory_mb`], and stands for no crash: the run is
+/// bounded by bhf itself, as no `timeout` wrapper runs on Windows or on a host
+/// without coreutils.
 ///
 /// The replay runs beside the binary, so the binary and the scratch input are
 /// made absolute first: a relative `--work-dir` would otherwise resolve against
@@ -473,7 +474,7 @@ fn replay_facts(bin: &Path, input: &[u8]) -> Option<CrashFacts> {
     );
     let _ = std::fs::remove_file(&scratch);
     let (out, cut_off) = out.ok()?;
-    if cut_off {
+    if cut_off.is_some() {
         return None;
     }
     let stderr = String::from_utf8_lossy(&out.stderr);

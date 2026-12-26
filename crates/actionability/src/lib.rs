@@ -3050,11 +3050,13 @@ fn has_word(hay: &str, word: &str) -> bool {
 /// The UBSan check kind of a UBSan finding, from structured fields first: the
 /// kind in `exception.name` (`UBSAN_MISSING_RETURN`), then UBSan's check name
 /// (`exception.check`), and only then the report text after `runtime error:`.
-/// `None` for a finding that is not UBSan's.
+/// `None` for a finding that is not UBSan's, and for a fatal signal, which its runtime
+/// reports as ASan's does.
 fn ubsan_kind(raw: &Value, name: &str, sanitizer: &str, message: &str) -> Option<&'static str> {
     let upper = name.to_ascii_uppercase();
     let prefixed = upper.strip_prefix("UBSAN_");
-    if sanitizer != "ubsan" && prefixed.is_none() {
+    let is_signal = message.starts_with("ERROR: UndefinedBehaviorSanitizer: ");
+    if is_signal || (sanitizer != "ubsan" && prefixed.is_none()) {
         return None;
     }
     // `UBSAN_MISSING_RETURN`, or a bare `missing-return` on a UBSan record.
@@ -3271,7 +3273,9 @@ fn classify_bug(raw: &Value) -> BugClass {
     if has("global-buffer-overflow") {
         return BugClass::GlobalBufferOverflow;
     }
-    if sanitizer == "lsan" || has("memory-leak") || has("detected memory leaks") {
+    // LeakSanitizer's runtime also reports a fatal signal, as ASan's does.
+    let lost = sanitizer == "lsan" && !message.starts_with("ERROR: LeakSanitizer: ");
+    if lost || has("memory-leak") || has("detected memory leaks") {
         return BugClass::MemoryLeak;
     }
     // ASan's refused allocations: `calloc parameters overflow` and its

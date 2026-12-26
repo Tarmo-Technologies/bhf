@@ -253,3 +253,47 @@ fn a_crash_of_one_input_is_a_finding() {
     assert_eq!(pass.findings(), 1, "{}", pass.stderr);
     assert_eq!(pass.seen(), 0);
 }
+
+/// An `abort()` that takes what an input before it left is saved too. A failed
+/// assertion is the target's word on its input, and that takes the harness to say,
+/// since the process that crashed is not heard.
+#[test]
+fn an_abort_over_two_inputs_is_saved_and_a_failed_assertion_is_not() {
+    if !clang_runs() {
+        return;
+    }
+    let pass_that_ends = |name: &str, end: &str| {
+        let run = format!(
+            "if (size < 5) return 0;\n\
+             if (!memcmp(data, \"open!\", 5)) opened = 1;\n\
+             if (!memcmp(data, \"using\", 5) && opened) {end};"
+        );
+        let seeds = ["--seed-input", "open!", "--seed-input", "using"];
+        let args = [&seeds[..], &["--iterations", "2000"]].concat();
+        pass(name, "#include <assert.h>\nstatic int opened;", &run, &args)
+    };
+    let aborted = pass_that_ends("abort", "abort()");
+    assert_eq!(aborted.findings(), 0, "{}", aborted.stderr);
+    let saved = aborted.saved();
+    assert_eq!(saved.len(), 1, "{}", aborted.stderr);
+    assert_eq!(saved[0].kind, "fatal-signal");
+    assert_eq!(saved[0].inputs.len(), 2);
+    assert!(
+        saved[0].report.contains("in bhf_run_one"),
+        "{}",
+        saved[0].report
+    );
+
+    let asserted = pass_that_ends("assert", "assert(!opened)");
+    assert_eq!(asserted.findings(), 0, "{}", asserted.stderr);
+    assert_eq!((asserted.seen(), asserted.saved().len()), (0, 0));
+    assert!(
+        !asserted.stderr.contains("crash(es)"),
+        "{}",
+        asserted.stderr
+    );
+    assert!(!asserted
+        .root
+        .join("work/fuzz_runs/H-CRASH-stateful")
+        .exists());
+}

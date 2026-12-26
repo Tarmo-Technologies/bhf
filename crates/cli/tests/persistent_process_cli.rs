@@ -30,16 +30,19 @@ fn clang_runs() -> bool {
 /// as. `run` is the body of `bhf_run_one(data, size)`, for a size over 0.
 fn target(starts: &Path, start_up: &str, run: &str) -> String {
     format!(
-        "#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+        "#include <assert.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n#include <stdint.h>\n\
          #include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\
          static void *idle(void *arg) {{ for (;;) pause(); return arg; }}\n\
+         __attribute__((no_sanitize(\"coverage\"))) static void say(const char *what) {{\n\
+             int log = open(\"{starts}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
+             if (write(log, what, strlen(what)) < 0) _exit(9);\n\
+             close(log);\n\
+         }}\n\
          __attribute__((constructor, no_sanitize(\"coverage\"))) static void started(void) {{\n\
              const char *as = getenv(\"BHF_FRAMED\") ? \"loop\\n\"\n\
                  : getenv(\"BHF_ZYGOTE\") && strcmp(getenv(\"BHF_ZYGOTE\"), \"1\") == 0 ? \"forks\\n\"\n\
                  : \"alone\\n\";\n\
-             int log = open(\"{starts}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
-             if (write(log, as, strlen(as)) < 0) _exit(9);\n\
-             close(log);\n\
+             say(as);\n\
              (void)idle;\n\
              {start_up}\n\
          }}\n\
@@ -50,10 +53,25 @@ fn target(starts: &Path, start_up: &str, run: &str) -> String {
              return past + data[0];\n\
          }}\n\
          __attribute__((noinline)) static int on_a(size_t size) {{ return (int)size * 3; }}\n\
+         static int nest(const uint8_t *data, size_t size, unsigned at);\n\
+         __attribute__((noinline)) static int list(const uint8_t *data, size_t size, unsigned at) {{\n\
+             return nest(data, size, at + 1) + 1;\n\
+         }}\n\
+         __attribute__((noinline)) static int pair(const uint8_t *data, size_t size, unsigned at) {{\n\
+             return data[at % size] & 4 ? nest(data, size, at + 1) + 2 : nest(data, size, at + 3) + 3;\n\
+         }}\n\
+         __attribute__((noinline)) static int nest(const uint8_t *data, size_t size, unsigned at) {{\n\
+             switch (data[at % size] >> 3 & 3) {{\n\
+             case 0: return list(data, size, at) + 4;\n\
+             case 1: return pair(data, size, at) + 5;\n\
+             case 2: return list(data, size, at + 1) + 6;\n\
+             default: return pair(data, size, at + 1) + 7;\n\
+             }}\n\
+         }}\n\
          __attribute__((noinline)) static int spin(void) {{ volatile int on = 1; while (on) {{}} return on; }}\n\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\
              static int runs;\n\
-             (void)past_the_end; (void)on_a; (void)spin;\n\
+             (void)past_the_end; (void)on_a; (void)spin; (void)nest;\n\
              runs++;\n\
              if (size == 0) return 0;\n\
              {run}\n\
@@ -253,6 +271,33 @@ fn an_exit_is_the_end_of_a_run() {
     assert_eq!(edges(&forked), edges(&started));
 }
 
+/// An input on which an assertion fails is rejected, and once a run alone has said
+/// that this is why the process ends there, the next one takes no such run. The crash
+/// of an input next to those is still a finding.
+#[test]
+fn a_failed_assertion_is_the_end_of_a_run() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run =
+        "if (size > 1 && data[0] == 'R' && data[1] == '0') return past_the_end(data, size);\n\
+               assert(data[0] != 'R');";
+    let args = ["--iterations", "1500"];
+    let forked = pass("assert", "", run, &["R1", "xy"], &args, With::Forks);
+    assert_eq!(forked.found, only("BHF-201", "past_the_end"));
+    let ends = &forked.summary["execution"]["process_ends"];
+    assert!(ends["exited"].as_u64() > Some(200), "{ends}");
+    // The first failure on each path that the driver calls the target by, and what
+    // is run again of the crash.
+    assert!(ends["crashed"].as_u64() < Some(40), "{ends}");
+    assert!(
+        forked.summary["execution"]["stateful_crashes"].is_null(),
+        "{:#}",
+        forked.summary
+    );
+}
+
 /// A target that closes the descriptors it did not open, as a daemon does, still
 /// has its crashes reported: what the sanitizer says goes to one of them.
 #[test]
@@ -315,6 +360,100 @@ fn a_hang_does_not_take_a_start_for_the_next_input() {
     assert!(observed >= Some(2), "{:#}", pass.summary);
     assert_eq!(pass.starts("loop"), 0, "{:?}", pass.starts);
     assert!(pass.starts("forks") <= 2, "{:?}", pass.starts);
+}
+
+/// Once the pass has re-run the hangs it does, the others do not take `--timeout`
+/// each.
+#[test]
+fn a_target_that_hangs_often_is_not_waited_for_each_time() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "while (data[0] & 1) { usleep(100000); say(\"waits\\n\"); }";
+    let args = ["--iterations", "100", "--timeout", "1s"];
+    let seeds = ["B2", "D4", "A1", "C3"];
+    let pass = pass("hangs", "", run, &seeds, &args, With::Forks);
+    let rules: Vec<_> = pass.found.iter().map(|(rule, _)| rule.as_str()).collect();
+    assert_eq!(rules, ["BHF-230"], "{}", pass.stderr);
+    let hangs = &pass.summary["hangs"];
+    let observed = hangs["observed"].as_u64().unwrap() as usize;
+    assert!(observed > 12, "{hangs}");
+    assert_eq!(hangs["confirmed"], 4, "{hangs}");
+    // In tenths of a second: `--timeout` for each of the four, twice that for its
+    // re-run, and a fifth of it for any other.
+    let waited = pass.starts("waits");
+    let all_of_it = 4 * (10 + 20);
+    assert!(waited < all_of_it + 5 * (observed - 4), "{waited} {hangs}");
+}
+
+/// The first input of a process can take longer than any that the queue knows of: a
+/// process that was stopped left a lock, and the next one waits for it.
+#[test]
+fn a_target_that_hangs_often_has_the_time_that_a_first_input_takes() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "static int held;\n\
+               if (!held && open(\"lock\", O_CREAT | O_EXCL, 0600) < 0) usleep(300000);\n\
+               held = 1;\n\
+               while (data[0] & 1) usleep(1000);\n\
+               say(\"ends\\n\");";
+    let args = ["--iterations", "60", "--timeout", "500ms"];
+    let pass = pass("lock", "", run, &["B2", "D4"], &args, With::Forks);
+    let hangs = &pass.summary["hangs"];
+    assert_eq!(hangs["confirmed"], 4, "{hangs}");
+    // About every sixth input hangs, and every process that follows waits.
+    assert!(hangs["observed"].as_u64() < Some(20), "{hangs}");
+}
+
+/// Nor does an input that takes too much memory take it twice, once some have.
+#[test]
+fn a_target_that_takes_much_memory_often_does_not_take_it_twice_each_time() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "if (data[0] & 1) {\n\
+                   say(\"filled\\n\");\n\
+                   size_t much = (size_t)300 << 20;\n\
+                   volatile char *block = malloc(much);\n\
+                   for (size_t at = 0; at < much; at += 4096) block[at] = 1;\n\
+                   usleep(300000);\n\
+                   free((void *)block);\n\
+               }";
+    let args = ["--iterations", "120", "--rss-limit-mb", "150"];
+    let pass = pass("fills", "", run, &SEEDS, &args, With::Forks);
+    let rules: Vec<_> = pass.found.iter().map(|(rule, _)| rule.as_str()).collect();
+    assert_eq!(rules, ["BHF-209"], "{}", pass.stderr);
+    let ends = &pass.summary["execution"]["process_ends"];
+    let died = ends["died"].as_u64().unwrap() as usize;
+    let filled = pass.starts("filled");
+    assert!(died > 16 && filled < died + 8, "{filled} {ends}");
+}
+
+/// Each way down a recursion ends with another function on top of the stack.
+/// Only a few of them are worth a run with symbols.
+#[test]
+fn a_recursion_is_not_symbolized_for_every_way_through_it() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "if (data[0] & 1) return nest(data, size, 0);";
+    let args = ["--iterations", "400"];
+    let pass = pass("recursion", "", run, &SEEDS, &args, With::Forks);
+    let rules: BTreeSet<_> = pass.found.iter().map(|(rule, _)| rule.as_str()).collect();
+    assert_eq!(rules, BTreeSet::from(["BHF-207"]), "{}", pass.stderr);
+    let crashed = &pass.summary["execution"]["process_ends"]["crashed"];
+    assert!(crashed.as_u64() > Some(60), "{crashed}");
+    let symbolized = pass.starts("alone");
+    assert!(
+        symbolized < 12,
+        "{symbolized} of {crashed}: {:?}",
+        pass.found
+    );
 }
 
 /// An input that takes more than `--rss-limit-mb` is a finding, whoever holds it

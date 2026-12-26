@@ -359,6 +359,11 @@ impl Pool {
         self.typical
     }
 
+    /// The longest that an entry takes, of those it is known of.
+    pub(super) fn longest_time(&self) -> Option<Duration> {
+        self.iter().filter_map(|entry| entry.standing.time).max()
+    }
+
     /// One more entry takes `time`.
     fn timed(&mut self, time: Option<Duration>) {
         if let Some(time) = time {

@@ -154,10 +154,9 @@ pub fn sanitizer_signature(report: &crate::sanitizer::SanitizerReport) -> String
         hasher.update(b"|check=");
         hasher.update(check.as_bytes());
     }
-    let ubsan = report.sanitizer == Some(crate::sanitizer::Sanitizer::UndefinedBehaviorSanitizer);
     if let Some(site) = report
         .fault_site()
-        .filter(|_| ubsan || report.stack.is_empty())
+        .filter(|_| report.is_ubsan_check() || report.stack.is_empty())
     {
         hasher.update(b"|site=");
         hasher.update(site.as_bytes());

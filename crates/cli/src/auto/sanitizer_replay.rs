@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::auto::lanes::{self, LaneStatus};
 use crate::auto::replay_log::ReplayLog;
 use crate::auto::replays::Target;
+use crate::command_output::{replay_memory_mb, CutOff};
 
 /// A sanitizer `bhf auto --sanitizers` runs only as a corpus replay through a
 /// build of its own, never in the fuzzed build (#297): control-flow integrity
@@ -150,6 +151,8 @@ pub(crate) enum RunOutcome {
     Completed,
     /// It ran past the run timeout and was killed.
     TimedOut,
+    /// It took more memory than a target may and was killed.
+    OutOfMemory,
     /// It did not start.
     SpawnFailed,
     /// It was not run: the input hung under another sanitizer.
@@ -161,8 +164,18 @@ impl RunOutcome {
         match self {
             RunOutcome::Completed => "completed",
             RunOutcome::TimedOut => "timeout",
+            RunOutcome::OutOfMemory => "memory_limit",
             RunOutcome::SpawnFailed => "spawn_failed",
             RunOutcome::SkippedKnownHang => "skipped_known_hang",
+        }
+    }
+}
+
+impl From<CutOff> for RunOutcome {
+    fn from(cut_off: CutOff) -> Self {
+        match cut_off {
+            CutOff::Time => RunOutcome::TimedOut,
+            CutOff::Memory => RunOutcome::OutOfMemory,
         }
     }
 }
@@ -271,20 +284,24 @@ pub(crate) fn has_build(harness_dir: &Path, lane: &str) -> bool {
 /// Names the harnesses that did not build with `flag`, when there are any:
 /// their corpus was not replayed for `what`.
 pub(crate) fn unbuilt_note(unbuilt: &[String], flag: &str, what: &str) -> Option<String> {
+    (!unbuilt.is_empty()).then(|| {
+        format!(
+            "{} harness(es) did not build with {flag}: {}; their corpus is UNMEASURED for {what}",
+            unbuilt.len(),
+            named(unbuilt)
+        )
+    })
+}
+
+/// The first few of `harnesses`, and how many more there are.
+fn named(harnesses: &[String]) -> String {
     const NAMED: usize = 5;
-    let (named, more) = unbuilt.split_at(unbuilt.len().min(NAMED));
+    let (named, more) = harnesses.split_at(harnesses.len().min(NAMED));
     let more = match more.len() {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    (!unbuilt.is_empty()).then(|| {
-        format!(
-            "{} harness(es) did not build with {flag}: {}{more}; their corpus is UNMEASURED for \
-             {what}",
-            unbuilt.len(),
-            named.join(", ")
-        )
-    })
+    named.join(", ") + &more
 }
 
 /// How many of `all` targets were replayed: `3`, or `2 of 3`.
@@ -303,6 +320,8 @@ pub struct ReplayBounds {
     pub(crate) per_harness: Duration,
     /// The [`digest`] of each input that timed out under a sanitizer.
     hangs: Mutex<HashSet<[u8; 32]>>,
+    /// The harness of each run that was cut off, by what the replay looks for.
+    cut_off: Mutex<BTreeMap<(&'static str, CutOff), Vec<String>>>,
     log: Option<ReplayLog>,
 }
 
@@ -313,7 +332,8 @@ impl ReplayBounds {
         Self {
             run_timeout: run_timeout(timeout),
             per_harness,
-            hangs: Mutex::new(HashSet::new()),
+            hangs: Mutex::default(),
+            cut_off: Mutex::default(),
             log: work_dir.map(ReplayLog::open),
         }
     }
@@ -324,7 +344,8 @@ impl ReplayBounds {
         Self {
             run_timeout,
             per_harness: Duration::MAX,
-            hangs: Mutex::new(HashSet::new()),
+            hangs: Mutex::default(),
+            cut_off: Mutex::default(),
             log: None,
         }
     }
@@ -342,6 +363,40 @@ impl ReplayBounds {
         if let Ok(mut hangs) = self.hangs.lock() {
             hangs.insert(digest(harness_id, input));
         }
+    }
+
+    /// A run of the harness that was to tell about its `what` was cut off.
+    pub(crate) fn note_cut_off(&self, what: &'static str, harness_id: &str, cut_off: CutOff) {
+        if let Ok(mut runs) = self.cut_off.lock() {
+            let harnesses = runs.entry((what, cut_off)).or_default();
+            harnesses.push(harness_id.to_owned());
+        }
+    }
+
+    /// What the replays did not measure for that.
+    pub(crate) fn cut_off_notes(&self) -> Vec<String> {
+        let Ok(runs) = self.cut_off.lock() else {
+            return Vec::new();
+        };
+        let note = |((what, cut_off), harnesses): (&(&str, CutOff), &Vec<String>)| {
+            let limit = match cut_off {
+                CutOff::Time => "ran past the time limit".to_owned(),
+                CutOff::Memory => format!(
+                    "took more than {} MiB (--rss-limit-mb)",
+                    replay_memory_mb().unwrap_or_default()
+                ),
+            };
+            let runs = harnesses.len();
+            let mut harnesses = harnesses.clone();
+            harnesses.sort();
+            harnesses.dedup();
+            format!(
+                "{runs} replayed input(s) of {} {limit} and were stopped: they are UNMEASURED for \
+                 {what}",
+                named(&harnesses)
+            )
+        };
+        runs.iter().map(note).collect()
     }
 
     /// Drop what an earlier run logged about the harnesses that
@@ -489,6 +544,29 @@ mod tests {
         assert_eq!(line["elapsed_ms"], 1004);
         assert_eq!(line["timeout_ms"], 1000);
         assert_eq!(line["outcome"], "timeout");
+    }
+
+    #[test]
+    fn what_a_cut_off_replay_did_not_measure_is_said_once_for_each_limit() {
+        let limit = replay_memory_mb().expect("there is one by default");
+        let bounds = ReplayBounds::unbounded(Duration::from_secs(1));
+        assert!(bounds.cut_off_notes().is_empty());
+        for harness in ["H-2", "H-1", "H-2"] {
+            bounds.note_cut_off("capabilities", harness, CutOff::Memory);
+        }
+        bounds.note_cut_off("capabilities", "H-3", CutOff::Time);
+        assert_eq!(
+            bounds.cut_off_notes(),
+            [
+                "1 replayed input(s) of H-3 ran past the time limit and were stopped: they are \
+                 UNMEASURED for capabilities"
+                    .to_owned(),
+                format!(
+                    "3 replayed input(s) of H-1, H-2 took more than {limit} MiB \
+                     (--rss-limit-mb) and were stopped: they are UNMEASURED for capabilities"
+                )
+            ]
+        );
     }
 
     /// The build of a harness for a sanitizer: which harness has one, and what

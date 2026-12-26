@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How one run is bounded, and where it runs.
 pub(super) struct ForkedRun<'a> {
@@ -238,6 +238,8 @@ pub(super) struct Persistent {
     process: Option<HasRun>,
     /// How many inputs were run.
     runs: u64,
+    /// See [`Self::slowest_first`].
+    slowest_first: Duration,
     standing: Standing,
 }
 
@@ -268,6 +270,7 @@ impl Persistent {
                 limits,
                 process: None,
                 runs: 0,
+                slowest_first: Duration::ZERO,
                 standing,
             })),
             Start::TurnedDown | Start::Cancelled => {
@@ -276,6 +279,19 @@ impl Persistent {
             }
             Start::Silent => Err(super::no_ready_byte(handshake_timeout)),
         }
+    }
+
+    /// From the next process on, its first input may take no longer than `first`,
+    /// and a later one no longer than `each`.
+    pub(super) fn hold_to(&mut self, first: Duration, each: Duration) {
+        self.limits.first = first;
+        self.limits.each = each;
+    }
+
+    /// The longest that the first input of a process has taken, of those that ran
+    /// to an end.
+    pub(super) fn slowest_first(&self) -> Duration {
+        self.slowest_first
     }
 
     /// Run `input` in the process, or in a new one if there is none.
@@ -300,7 +316,11 @@ impl Persistent {
     fn send(&mut self, frame: Frame<'_>, limit: Duration, count: usize) -> Fed {
         let had = self.process.replace(HasRun::Something);
         let new = had.is_none().then_some(&self.limits);
+        let first = (had != Some(HasRun::Something)).then(Instant::now);
         let fed = self.zygote.feed(new, frame, limit);
+        if let (Some(began), Fed::Ran { .. } | Fed::Exited(_)) = (first, &fed) {
+            self.slowest_first = self.slowest_first.max(began.elapsed());
+        }
         match fed {
             Fed::Ran { .. } => self.runs += count as u64,
             Fed::Gone => {

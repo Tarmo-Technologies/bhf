@@ -767,8 +767,9 @@ pub struct AutoArgs {
     /// `address,undefined`. Each harness is compiled and linked with exactly
     /// that `-fsanitize=` set (plus coverage instrumentation), and every fuzz
     /// pass runs with the matching `<SAN>_OPTIONS`
-    /// (`abort_on_error=1:halt_on_error=1:detect_leaks=1`), so a UBSan or LSan
-    /// report is a crash the engine saves, as with `bhf fuzz --sanitizers`.
+    /// (`abort_on_error=1:halt_on_error=1:handle_abort=1:detect_leaks=1`), so
+    /// a UBSan or LSan report is a crash the engine saves, as with `bhf fuzz
+    /// --sanitizers`.
     /// `asan`, `ubsan` and `lsan` combine; `msan` and `tsan` each go alone. On
     /// an AArch64 host, `hwasan` (HWAddressSanitizer) takes ASan's place: it
     /// finds the same memory errors with pointer tags; it is refused beside
@@ -2904,6 +2905,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             args.campaign_time.map(std::time::Duration::from_secs),
         );
     }
+    crate::command_output::set_replay_memory(args.rss_limit_mb);
     if std::env::var_os("BHF_PROFILE").is_some() {
         bhfeprintln!(
             "[prof] campaign_deadline in {:?} (split_mode={split_mode})",
@@ -3427,6 +3429,9 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     if let Some(not_replayed) = &not_replayed {
         bhfeprintln!("bhf auto: {not_replayed}");
     }
+    for note in replays.bounds.cut_off_notes() {
+        bhfeprintln!("bhf auto: {note}");
+    }
 
     // MemorySanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate MSan build to surface uninitialized-memory reads (CWE-457) that
@@ -3462,8 +3467,8 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     if tsan.unmeasured > 0 {
         bhfeprintln!(
             "bhf auto: ThreadSanitizer — {} corpus input(s) never completed a replay run \
-             (it timed out, here or under MemorySanitizer); those inputs are UNMEASURED for \
-             data races, not clean",
+             (it timed out, here or under MemorySanitizer, or took more memory than \
+             --rss-limit-mb); those inputs are UNMEASURED for data races, not clean",
             tsan.unmeasured
         );
     }

@@ -264,10 +264,16 @@ impl Replays<'_> {
             seen.cfi = cfi::replay(target, self.bounds);
         }
         if let Some(preload) = &self.lanes.capabilities {
-            seen.capabilities = capability::profile(target, preload);
+            seen.capabilities = capability::profile(target, preload, self.bounds);
         }
         if self.lanes.coverage {
-            seen.coverage = coverage_replay::measure(self.work_dir, target, llvm, self.source_root);
+            seen.coverage = coverage_replay::measure(
+                self.work_dir,
+                target,
+                llvm,
+                self.source_root,
+                self.bounds,
+            );
         }
         seen
     }
@@ -604,6 +610,66 @@ mod tests {
         assert_eq!(msan::write_findings(work, &replayed).findings, 2);
         assert_eq!(finding(work, "F-MSAN-0000")["harness_id"], "H-slow");
         assert_eq!(finding(work, "F-MSAN-0001")["harness_id"], "H-quick");
+    }
+
+    /// A replay runs another build than the fuzz pass did, or runs it in another
+    /// way. The inputs that take no more than they may are measured.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_input_that_takes_all_memory_is_cut_off_in_every_replay() {
+        use crate::command_output::{greedy, set_replay_memory};
+        set_replay_memory(greedy::LIMIT_MB);
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let target = Target::new(work, "H-C0001");
+        std::fs::create_dir_all(&target.dir).unwrap();
+        std::fs::create_dir_all(&target.queue).unwrap();
+        for (name, input) in [("1", "less"), ("2", greedy::INPUT), ("3", "less, too")] {
+            std::fs::write(target.queue.join(name), input).unwrap();
+        }
+        greedy::write_target(&target.dir.join("main"));
+        let makefile = "msan tsan cfi cov:\n\tcp main main_$@\n";
+        std::fs::write(target.dir.join("Makefile"), makefile).unwrap();
+        let recipe = r#"{"schema_version":1,"native":true,"extra_sources":[],"extra_includes":[]}"#;
+        std::fs::write(target.dir.join("coverage-build-recipe.json"), recipe).unwrap();
+
+        let bounds = ReplayBounds::unbounded(Duration::from_secs(50));
+        let lanes = Lanes {
+            msan: true,
+            tsan: true,
+            memory: true,
+            cfi: true,
+            capabilities: Some(String::new()),
+            ..Lanes::default()
+        };
+        let started = Instant::now();
+        let replayed = replay_all(work, lanes, &bounds);
+        let tools = ("llvm-profdata".to_owned(), "llvm-cov".to_owned());
+        let coverage = coverage_replay::measure(work, &target, Some(&tools), None, &bounds);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(50), "{took:?}");
+
+        let notes = bounds.cut_off_notes();
+        let stopped = format!(
+            "1 replayed input(s) of H-C0001 took more than {} MiB (--rss-limit-mb) and were \
+             stopped: they are UNMEASURED for ",
+            greedy::LIMIT_MB
+        );
+        let unmeasured: Vec<_> = notes.iter().map(|n| n.strip_prefix(&stopped)).collect();
+        let expected = [
+            "capabilities",
+            "control-flow integrity",
+            "source coverage",
+            "uninitialized reads",
+        ];
+        assert_eq!(unmeasured, expected.map(Some), "{notes:?}");
+        assert_eq!(coverage, coverage_replay::CoverageTotals::default());
+        assert_eq!(tsan::write_findings(work, &replayed).unmeasured, 1);
+        let (_, seen) = replayed.targets().next().unwrap();
+        assert!(seen.capabilities.is_some());
+        // The memory profile measured it by then.
+        assert_eq!(memprofile::write_findings(work, &replayed), 1);
+        assert_eq!(finding(work, "F-MEM-0000")["harness_id"], "H-C0001");
     }
 
     #[test]

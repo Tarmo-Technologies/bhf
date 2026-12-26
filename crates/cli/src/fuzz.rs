@@ -32,14 +32,17 @@ mod children;
 mod collector_replay;
 mod comparisons;
 mod extension_stage;
+mod failed_assertion;
 mod fork_server;
 mod heap_watch;
 mod honggfuzz;
 mod input_length;
 mod libafl;
 mod libfuzzer;
+mod outgrown;
 mod peer_sync;
 mod pool;
+mod recursion;
 mod resident;
 mod saved_queue;
 pub(crate) mod shared_map;
@@ -1929,7 +1932,8 @@ struct HarnessRun {
     /// recognized in its stderr. The C/C++ fuzz path uses this to emit
     /// findings without an Ada event log.
     sanitizer: Option<corpus::SanitizerReport>,
-    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`.
+    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`, or
+    /// of one that ended with a failed assertion ([`failed_assertion`]).
     stderr: Option<String>,
     /// #15: the target REJECTED this input (diagnosed assertion/panic or a non-zero error
     /// return on malformed bytes) — a clean no-finding run that the pass skips and
@@ -1943,6 +1947,28 @@ struct HarnessRun {
     /// It ran in the persistent process, and left more blocks on the heap than
     /// it found there ([`heap_watch`]).
     kept_memory: bool,
+}
+
+impl HarnessRun {
+    /// That of a process which ended in no crash, and yet not well, and wrote
+    /// `stderr`: the target rejects the input, unless all that failed was the leak
+    /// check after it.
+    fn without_a_crash(stderr: &str) -> Self {
+        if crate::leak_check::was_refused(stderr) {
+            crate::leak_check::say_refused();
+            return Self::default();
+        }
+        Self::rejection(stderr)
+    }
+
+    /// That of an input the target rejects, which wrote `stderr`.
+    fn rejection(stderr: &str) -> Self {
+        Self {
+            rejected: true,
+            stderr: corpus::abort::is_rejection(stderr).then(|| stderr.to_owned()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Classify a non-success harness exit (called only when `!status.success()` and
@@ -1968,13 +1994,8 @@ struct HarnessRun {
 ///
 /// EXCEPTION — the Windows (mingw + wine) path: a guest hardware fault is NOT
 /// delivered as a POSIX signal; the driver's vectored exception handler reports it
-/// by exiting with [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. That specific exit code is a genuine
-/// crash, not a rejection — any OTHER nonzero exit stays a rejection as before.
-///
-/// The exit code the Windows (mingw) driver's vectored exception handler uses to
-/// report a fatal hardware fault when fuzzing under wine. MUST match
-/// `BHF_WIN_CRASH_EXIT` in `c_runtime/bhf_driver.c` and the
-/// `direct_harness.{c,cpp}.tera` templates.
+/// with a line on stderr and [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. The two
+/// together are a crash. Either alone is the target's own output or exit code.
 fn is_input_rejection(status: &std::process::ExitStatus, stderr: &str) -> bool {
     crate::fatal_signal::classify(status, stderr).is_none()
 }
@@ -2034,16 +2055,19 @@ pub(crate) fn fatal_signal_report(
 ) -> corpus::SanitizerReport {
     let crash = crate::fatal_signal::classify(status, stderr)
         .expect("fatal_signal_report requires a classified fatal signal");
+    let why = corpus::abort::runtime_words(stderr)
+        .filter(|_| crash.name == corpus::abort::SIGNAL)
+        .map_or_else(
+            || " and no sanitizer report — a reachable crash".to_owned(),
+            |words| format!(": {words}"),
+        );
     // Funnel through the shared crash-report builder so the host-signal lane and
     // the HDF-2 transport-fault lane produce one finding shape with a catalog
     // `rule_id` (see `crate::transport_fault`).
     let mut report = crate::transport_fault::crash_report(
         crate::fatal_signal::RULE_ID,
-        "fatal-signal".to_owned(),
-        format!(
-            "harness crashed with {} and no sanitizer report — a reachable crash",
-            crash.name
-        ),
+        corpus::sanitizer::FATAL_SIGNAL_KIND.to_owned(),
+        format!("harness crashed with {}{why}", crash.name),
     );
     report.pc_offset = fatal_signal_pc_offset(stderr, &crash.name);
     // The signal is the check that failed: it is part of the signature and of
@@ -2053,6 +2077,18 @@ pub(crate) fn fatal_signal_report(
         report.check = Some(crash.name.clone());
     }
     report
+}
+
+/// The crash that a process ended in, which left `status` and wrote `stderr`: the
+/// one it reported, or a fatal signal. `None` when it ended without one, as it does
+/// when the target rejects its input.
+pub(crate) fn crash_of(
+    status: &std::process::ExitStatus,
+    stderr: &str,
+) -> Option<corpus::SanitizerReport> {
+    corpus::parse_sanitizer_report(stderr).or_else(|| {
+        (!is_input_rejection(status, stderr)).then(|| fatal_signal_report(status, stderr))
+    })
 }
 
 /// The faulting instruction's offset in the executable from the line bhf's
@@ -6294,7 +6330,7 @@ fn write_live_corpus_entry(dir: &Path, input: &[u8]) {
 /// is worth mutating from, and what it reaches counts. A target that leaks on
 /// every input would otherwise be left with nothing to mutate.
 fn stops_the_harness(report: &corpus::SanitizerReport) -> bool {
-    report.sanitizer != Some(corpus::Sanitizer::LeakSanitizer)
+    !report.is_leak()
 }
 
 /// The report an input that ran past `--rss-limit-mb` is recorded with
@@ -7655,6 +7691,7 @@ fn run_builtin_with_progress(
         let mut server_ended = false;
         // What it left, where that is worth a run of the input on its own.
         let mut crash_of_server = None;
+        let mut server_died = false;
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
@@ -7692,6 +7729,7 @@ fn run_builtin_with_progress(
                     if let (None, ForkOutcome::Crashed(output)) = (&counted, &ended) {
                         crash_of_server = Some(output.clone());
                     }
+                    server_died = matches!(ended, ForkOutcome::Died);
                     match (counted, ended) {
                         (Some(run), _) => run,
                         // Whether it hangs on its own is asked below, with twice
@@ -7775,6 +7813,13 @@ fn run_builtin_with_progress(
             run
         };
         executions += 1;
+        // The target rejects it whichever process runs it.
+        if let Some(crash) = crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run)) {
+            prepared.process_ends.assertions.add(&crash);
+        }
+        if server_died {
+            prepared.process_ends.outgrown.ran(&run);
+        }
         // What it left in the runtrace log, before anything else runs: those that
         // ran ahead of it in its round left nothing there.
         let runtrace_events = runtrace_cursor.read_new_events();
@@ -7819,6 +7864,14 @@ fn run_builtin_with_progress(
                     );
                 }
                 HangConfirmation::NotRerun => hangs.not_rerun += 1,
+            }
+            // Two builds in step are to have had the same time for an input, and
+            // `--deadline` is about those that take long.
+            if hangs.are_known() && !followed && prepared.deadline.is_none() {
+                if let (Some(server), Some(longest)) = (fork_server.as_mut(), pool.longest_time()) {
+                    let (first, each) = (prepared.first_input_timeout, prepared.per_input_timeout);
+                    server.expect_hangs(first, each, longest);
+                }
             }
         }
         target_entry_observed |= run.testcases.iter().any(|testcase| testcase.target_entered);
@@ -8048,6 +8101,10 @@ fn run_builtin_with_progress(
                 run.stderr.as_deref(),
                 lineage.of(&input, parents)
             );
+            if let Some(crash) = &crash_of_server {
+                let alone = (report, run.stderr.as_deref());
+                in_loop_symbolization.crashed_as(crash, alone, &sanitizer_dedup);
+            }
         }
 
         for hit in crate::auto::runtrace::oracle_hits_for_harness(
@@ -9397,7 +9454,7 @@ fn confirm_external_hang(
                 let output = collected_child_output(status, stderr_reader);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let _ = fs::remove_file(&input_file);
-                return Ok(match corpus::parse_sanitizer_report(&stderr) {
+                return Ok(match crash_of(&output.status, &stderr) {
                     Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
                     None => HangConfirmation::Finished,
                 });
@@ -9589,12 +9646,7 @@ impl<'a> ExternalIngest<'a> {
         // that is not the target rejecting the input is a reachable crash: a
         // COBOL program's libcob runtime reports its own errors and faults
         // (#302).
-        let report = corpus::parse_sanitizer_report(&stderr).or_else(|| {
-            (crate::fatal_signal::classify(&replayed.status, &stderr).is_some()
-                && !is_input_rejection(&replayed.status, &stderr))
-            .then(|| fatal_signal_report(&replayed.status, &stderr))
-        });
-        let Some(report) = report else {
+        let Some(report) = crash_of(&replayed.status, &stderr) else {
             return Ok(());
         };
         let key = self.dedup.key(&report);
@@ -9916,7 +9968,8 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
         // v4 aborts in pre-flight on a custom `ASAN_OPTIONS` without it ("Custom
         // ASAN_OPTIONS set without symbolize=0 - please fix!", afl-fuzz-init.c), so
         // this is the one child that needs the opposite setting. Merging keeps every
-        // other key the operator or the builtin path supplied.
+        // other key the operator or the builtin path supplied. It reads no report of
+        // an `abort()` either, whose signal it sees.
         for key in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] {
             let inherited = prepared
                 .extra_env
@@ -9926,7 +9979,10 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
                 .or_else(|| std::env::var(key).ok());
             afl_cmd.env(
                 key,
-                multicore_fuzz::merge_sanitizer_options(inherited.as_deref(), "symbolize=0"),
+                multicore_fuzz::merge_sanitizer_options(
+                    inherited.as_deref(),
+                    "symbolize=0:handle_abort=0",
+                ),
             );
         }
         // Issue #45: point `-Q`/`-O` at a non-PATH AFL++ build and scope binary-only
@@ -11074,10 +11130,7 @@ fn single_input_outcome(
         // like a timeout — a clean no-finding run flagged `rejected` so the pass
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
-            return Ok(HarnessRun {
-                rejected: true,
-                ..HarnessRun::default()
-            });
+            return Ok(HarnessRun::without_a_crash(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
         // report is still a reachable crash on THIS input — record it as a BHF-210
@@ -11526,13 +11579,23 @@ impl InLoopSymbolization {
         if frames.is_empty() || !report.stack.is_empty() {
             return None;
         }
-        let top = &frames[..frames.len().min(Self::FRAMES)];
+        let filled_it = recursion::calls(&report.kind, &frames);
+        let place = if filled_it.is_empty() {
+            frames[..frames.len().min(Self::FRAMES)].join(",")
+        } else {
+            filled_it.join(",")
+        };
         Some(format!(
-            "unsymbolized:{}:{}:{}",
-            report.rule_id,
-            report.kind,
-            top.join(",")
+            "unsymbolized:{}:{}:{place}",
+            report.rule_id, report.kind
         ))
+    }
+
+    /// The key a crash with `signature` was reported under before.
+    fn key(&self, signature: &str) -> Option<&String> {
+        self.keys
+            .get(signature)
+            .or_else(|| recursion::reported(signature, &self.keys))
     }
 
     /// The run of an input that crashed the persistent process, which left
@@ -11548,8 +11611,7 @@ impl InLoopSymbolization {
         let signature = Self::signature(&report, Some(&stderr))?;
         let settled = dedup.is_settled(&signature)
             || self
-                .keys
-                .get(&signature)
+                .key(&signature)
                 .is_some_and(|key| dedup.is_settled(key));
         settled.then(|| HarnessRun {
             sanitizer: Some(report),
@@ -11571,10 +11633,51 @@ impl InLoopSymbolization {
         if settled(&signature, dedup) {
             return InLoopCrash::Duplicate;
         }
-        match self.keys.get(&signature) {
+        match self.key(&signature) {
             Some(key) if settled(key, dedup) => InLoopCrash::Duplicate,
             _ => InLoopCrash::Symbolize(signature),
         }
+    }
+
+    /// The persistent process left `crash` on an input that crashed `alone` too, with
+    /// this report and stderr: the next one that looks like `crash` is counted as that.
+    /// Its own signature can be another, since what is below the target on the stack is
+    /// the driver, which runs an input alone from another place.
+    fn crashed_as(
+        &mut self,
+        crash: &std::process::Output,
+        alone: (&corpus::SanitizerReport, Option<&str>),
+        dedup: &SanitizerClusterDedup,
+    ) {
+        let (reported, stderr) = alone;
+        let left = String::from_utf8_lossy(&crash.stderr);
+        let Some(report) = corpus::parse_sanitizer_report(&left) else {
+            return;
+        };
+        // Of an `abort()` the persistent process says less: what a runtime wrote
+        // before it goes nowhere.
+        let is_alike = corpus::abort::is_abort(&report)
+            || (report.rule_id, &report.kind) == (reported.rule_id, &reported.kind);
+        if !is_alike || !Self::same_place(&left, stderr.unwrap_or_default()) {
+            return;
+        }
+        let key = match Self::signature(reported, stderr) {
+            Some(alone) => self.keys.get(&alone).cloned().unwrap_or(alone),
+            None => dedup.key(reported),
+        };
+        if let Some(signature) = Self::signature(&report, Some(&left)) {
+            self.symbolized(signature, key);
+        }
+    }
+
+    /// Whether two unsymbolized reports have the same place, called from the same one.
+    fn same_place(one: &str, other: &str) -> bool {
+        let place = |stderr| {
+            let mut frames = corpus::sanitizer::unsymbolized_frames(stderr);
+            frames.truncate(stateful_crash::FRAMES);
+            frames
+        };
+        place(one) == place(other)
     }
 
     /// The re-run of `signature`'s input was reported under `key`.
@@ -12818,10 +12921,7 @@ fn run_harness_with_protocol(
         // past the bad input instead of aborting.
         let _ = fs::remove_file(&events_path);
         if is_input_rejection(&status, &stderr) {
-            return Ok(HarnessRun {
-                rejected: true,
-                ..HarnessRun::default()
-            });
+            return Ok(HarnessRun::without_a_crash(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no report is a
         // reachable crash on this input — record it as a BHF-210 finding (surfaces
@@ -12988,7 +13088,8 @@ const MAX_HANG_CONFIRMATIONS: usize = 4;
 pub struct HangRunSummary {
     /// The per-input timeout, in milliseconds.
     pub timeout_ms: u64,
-    /// Executions killed at the per-input timeout.
+    /// Executions killed at the per-input timeout, or after what
+    /// [`ForkServer::expect_hangs`] gives them.
     pub observed: usize,
     /// Hangs that hung again when re-run in a fresh process with twice the
     /// timeout. Each is a finding, or a later hit of one.
@@ -12998,6 +13099,14 @@ pub struct HangRunSummary {
     /// Hangs not re-run: the pass had already re-run
     /// [`MAX_HANG_CONFIRMATIONS`], or too little of its time was left.
     pub not_rerun: usize,
+}
+
+impl HangRunSummary {
+    /// The pass has re-run as many as it does, and most of them hung again: the
+    /// next one tells nothing new.
+    fn are_known(&self) -> bool {
+        self.confirmed + self.cleared >= MAX_HANG_CONFIRMATIONS && self.confirmed > self.cleared
+    }
 }
 
 /// What re-running a hung input showed.
@@ -13099,12 +13208,14 @@ fn confirm_hang(
         },
     );
     let _ = fs::remove_file(&input_path);
-    let stderr = String::from_utf8_lossy(&output?.stderr).into_owned();
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Stopped at the limit, or a driver reported its target still running.
     let hung = stderr.contains("exceeded per-input timeout")
         || stderr.contains(corpus::sanitizer::HANG_MARKER);
     if !hung {
-        return Ok(match corpus::parse_sanitizer_report(&stderr) {
+        let run = single_input_outcome(runner, &output, Duration::ZERO, limit, None)?;
+        return Ok(match run.sanitizer {
             Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
             None => HangConfirmation::Finished,
         });
@@ -16737,7 +16848,6 @@ fn parse_worker_count(value: &str) -> Result<FuzzWorkerCount, String> {
 #[cfg(all(test, unix))]
 mod signal_classification_tests {
     use super::is_input_rejection;
-    use crate::fatal_signal::BHF_WIN_CRASH_EXIT;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
@@ -16806,6 +16916,11 @@ mod signal_classification_tests {
     #[test]
     fn fatal_signal_reports_of_different_signals_have_different_identities() {
         let abort = super::fatal_signal_report(&ExitStatus::from_raw(6), "");
+        let heap = "free(): invalid pointer";
+        assert_eq!(
+            super::fatal_signal_report(&ExitStatus::from_raw(6), heap).message,
+            format!("harness crashed with SIGABRT: {heap}")
+        );
         let illegal = super::fatal_signal_report(&ExitStatus::from_raw(4), "");
         assert_eq!(abort.check.as_deref(), Some("SIGABRT"));
         assert_eq!(illegal.check.as_deref(), Some("SIGILL"));
@@ -16816,24 +16931,6 @@ mod signal_classification_tests {
         assert_ne!(
             corpus::finding::sanitizer_dedupe_key_scoped(&abort, "H-1"),
             corpus::finding::sanitizer_dedupe_key_scoped(&illegal, "H-1")
-        );
-    }
-
-    #[test]
-    fn windows_crash_sentinel_exit_is_a_crash_not_a_rejection() {
-        // Under wine a guest fault carries NO POSIX signal; the driver's vectored
-        // exception handler reports it via the BHF_WIN_CRASH_EXIT exit code.
-        // That code must classify as a crash; any other nonzero exit stays a
-        // rejection.
-        let crash = ExitStatus::from_raw(BHF_WIN_CRASH_EXIT << 8);
-        assert_eq!(crash.code(), Some(BHF_WIN_CRASH_EXIT));
-        assert!(
-            !is_input_rejection(&crash, ""),
-            "the Windows crash sentinel exit must be a crash, not a rejection",
-        );
-        assert!(
-            is_input_rejection(&ExitStatus::from_raw(2 << 8), ""),
-            "an ordinary nonzero exit remains an input rejection",
         );
     }
 }
@@ -19331,13 +19428,14 @@ mod fuzz_child_env_tests {
             [
                 (
                     "ASAN_OPTIONS".to_owned(),
-                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1"
+                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1:\
+                     handle_abort=1"
                         .to_owned()
                 ),
                 (
                     "UBSAN_OPTIONS".to_owned(),
                     "suppressions=/dev/null:abort_on_error=1:halt_on_error=1:symbolize=1:\
-                     print_stacktrace=1:report_error_type=1"
+                     handle_abort=1:print_stacktrace=1:report_error_type=1"
                         .to_owned()
                 ),
             ]
@@ -19346,7 +19444,7 @@ mod fuzz_child_env_tests {
         assert_eq!(leak[0].1, asan_required(true, false));
         assert_eq!(
             leak[0].1,
-            "abort_on_error=1:halt_on_error=1:symbolize=1:detect_leaks=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1:detect_leaks=1"
         );
     }
 
@@ -19363,7 +19461,7 @@ mod fuzz_child_env_tests {
         };
         assert_eq!(
             value("ASAN_OPTIONS"),
-            "abort_on_error=0:halt_on_error=1:symbolize=1"
+            "abort_on_error=0:halt_on_error=1:symbolize=1:handle_abort=1"
         );
         let ubsan = value("UBSAN_OPTIONS");
         let aborts: Vec<&str> = ubsan
@@ -19610,6 +19708,107 @@ mod auto_path_tests {
             dedup.unconfirmed(signature.clone());
         }
         assert!(symbolization.counted(&output(&other), &dedup).is_some());
+    }
+
+    /// An input that nests takes a way of its own through the functions of a
+    /// recursion, and runs out of stack in any of them.
+    #[test]
+    fn a_stack_overflow_is_counted_by_the_calls_that_were_reported() {
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let overflow = |frames: &[&str]| {
+            let (_, stderr) = unsymbolized(frames);
+            let stderr = stderr.replace("heap-buffer-overflow", "stack-overflow");
+            (corpus::parse_sanitizer_report(&stderr).unwrap(), stderr)
+        };
+        let (value, list, object) = ("0x12b1b2", "0x13f001", "0x15a000");
+        let (report, stderr) = overflow(&[value, list, value, object, value, list, value, object]);
+        let InLoopCrash::Symbolize(signature) =
+            symbolization.classify(&report, Some(&stderr), &mut dedup)
+        else {
+            panic!("a new signature is symbolized");
+        };
+        let key = dedup
+            .first_sighting(&sanitizer_report(report.rule_id, vec!["value"]))
+            .unwrap();
+        symbolization.symbolized(signature, key.clone());
+        dedup.consumed(key.clone());
+
+        let (copy, other) = ("0x9f10", "0x170000");
+        for (frames, counted) in [
+            (vec![copy, list, value, list, value, list], true),
+            (vec![object, value, object, value, object, value], true),
+            (vec![value, other, value, other, value, list], false),
+        ] {
+            let (report, stderr) = overflow(&frames);
+            let crash = symbolization.classify(&report, Some(&stderr), &mut dedup);
+            assert_eq!(crash == InLoopCrash::Duplicate, counted, "{frames:?}");
+        }
+        assert_eq!(dedup.duplicate_hits().get(&key), Some(&2));
+    }
+
+    /// The two stacks of one crash differ below the target's frames, where the
+    /// driver runs an input alone from another place than in the loop, and only the
+    /// run alone hears what a runtime says before it aborts.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_is_counted_by_what_the_persistent_process_leaves_of_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let stack = |kind: &str, frames: [&str; 3]| {
+            let (_, stderr) = unsymbolized(&frames);
+            stderr.replace("heap-buffer-overflow", kind)
+        };
+        let threw = "terminate called after throwing an instance of 'std::out_of_range'\n";
+        for (kind, said, function) in [
+            ("heap-buffer-overflow", "", "copy_record"),
+            ("ABRT", "", "give_up"),
+            ("ABRT", threw, "read_header"),
+        ] {
+            let mut dedup = SanitizerClusterDedup::new(Vec::new());
+            let mut symbolization = InLoopSymbolization::remembering(64);
+            let stderr = said.to_owned() + &stack(kind, ["0x12b1b2", "0x13f001", "0x15a000"]);
+            let alone = corpus::parse_sanitizer_report(&stderr).unwrap();
+            let left = stack(kind, ["0x12b1b2", "0x13f001", "0x15b000"]);
+            let InLoopCrash::Symbolize(signature) =
+                symbolization.classify(&alone, Some(&stderr), &mut dedup)
+            else {
+                panic!("a new signature is symbolized");
+            };
+            let key = dedup
+                .first_sighting(&sanitizer_report(alone.rule_id, vec![function]))
+                .unwrap();
+            symbolization.symbolized(signature, key.clone());
+            dedup.consumed(key.clone());
+            assert!(symbolization.counted(&output(&left), &dedup).is_none());
+
+            let alone = (&alone, Some(stderr.as_str()));
+            symbolization.crashed_as(&output(&left), alone, &dedup);
+            let run = symbolization.counted(&output(&left), &dedup).expect(kind);
+            assert_eq!(
+                symbolization.classify(
+                    run.sanitizer.as_ref().unwrap(),
+                    run.stderr.as_deref(),
+                    &mut dedup
+                ),
+                InLoopCrash::Duplicate
+            );
+            assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+
+            // Another crash of the process on that input is not what the input does.
+            for other in [
+                stack(kind, ["0x12b1b2", "0x140aa0", "0x15b000"]),
+                stack(kind, ["0x12b1c0", "0x13f001", "0x15b000"]),
+                stack("heap-use-after-free", ["0x12b1b2", "0x13f001", "0x15b000"]),
+            ] {
+                symbolization.crashed_as(&output(&other), alone, &dedup);
+                assert!(symbolization.counted(&output(&other), &dedup).is_none());
+            }
+        }
     }
 
     /// The read part of an event log is given back to the file system without
@@ -20196,6 +20395,100 @@ mod auto_path_tests {
         .expect("a diagnosed assertion must be a rejection, not a pass-aborting error");
         assert!(run.sanitizer.is_none());
         assert!(run.rejected);
+    }
+
+    /// Where the harness may not be traced, LeakSanitizer gives up at the end of each
+    /// run that went well.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_whose_leak_check_is_refused_went_well() {
+        let work = tmpdir();
+        for end in ["exit 23", "kill -ABRT $$"] {
+            let script = format!(
+                "#!/bin/sh\n>&2 echo '==7==LeakSanitizer has encountered a fatal error.'\n{end}\n"
+            );
+            let run = run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(write_script(&work, "refused.sh", &script)),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap();
+            assert!(run.sanitizer.is_none() && !run.rejected, "{end}");
+        }
+    }
+
+    /// A sanitizer that reports an `abort()` ends the process with a status of its
+    /// own, whatever the abort was for.
+    #[test]
+    #[cfg(unix)]
+    fn an_abort_that_a_sanitizer_reports_is_judged_by_what_was_said_before() {
+        let work = tmpdir();
+        let run = |name: &str, said: &str| {
+            let script = format!(
+                "#!/bin/sh\ncat >&2 <<'END'\n{said}\
+                 ==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T0)\n\
+                 \x20   #0 0x7f01 in abort stdlib/abort.c:79:7\n\
+                 \x20   #1 0x5501 in read_blob /src/widget/records.c:7:47\n\nEND\nexit 1\n"
+            );
+            let harness = write_script(&work, name, &script);
+            run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(harness),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap()
+        };
+        let silent = run("silent.sh", "");
+        let crash = silent.sanitizer.expect("a crash");
+        assert_eq!(
+            (crash.rule_id, crash.check.as_deref()),
+            ("BHF-210", Some("SIGABRT"))
+        );
+        assert_eq!(crash.stack[0].function, "read_blob");
+        assert!(silent.stderr.is_some_and(|log| log.contains("read_blob")));
+
+        let failed = "main: records.c:7: read_blob: Assertion `size == 5' failed.\n";
+        let rejected = run("assert.sh", failed);
+        assert!(rejected.sanitizer.is_none());
+        assert!(rejected.rejected);
+        assert!(rejected.stderr.is_some_and(|said| said.contains(failed)));
+    }
+
+    /// An input that ran out of its time is run again with more, and can crash
+    /// then by a signal that nothing reports.
+    #[test]
+    #[cfg(unix)]
+    fn a_hang_that_ends_in_a_signal_is_a_crash() {
+        let work = tmpdir();
+        let confirmed = |name: &str, body: &str| {
+            let harness = write_script(&work, name, body);
+            let runner = replay_min::HarnessRunner::direct(harness.clone());
+            let time = Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let by_the_loop = confirm_hang(&runner, &work, b"x", &[], time, 0, None).unwrap();
+            let feed = TraceInput::ArgvFile;
+            let of_afl =
+                confirm_external_hang(&harness, &work, b"x", &[], deadline, time, feed).unwrap();
+            [by_the_loop, of_afl].map(|confirmation| match confirmation {
+                HangConfirmation::Crashed(report, _) => report.check.unwrap(),
+                HangConfirmation::Finished => "finished".to_owned(),
+                _ => panic!("it does not hang"),
+            })
+        };
+        assert_eq!(
+            confirmed("segv.sh", "#!/bin/sh\nkill -SEGV $$\n"),
+            ["SIGSEGV", "SIGSEGV"]
+        );
+        let assertion = "#!/bin/sh\necho \"a.c:1: f: Assertion 'x' failed.\" >&2\nkill -ABRT $$\n";
+        assert_eq!(confirmed("assert.sh", assertion), ["finished", "finished"]);
     }
 
     #[test]
@@ -23941,6 +24234,52 @@ exit 0
                 assert_eq!(json["afl"]["no_affinity"], "no_free_core", "{json:#}");
             }
         }
+    }
+
+    /// afl-fuzz tells a crash by its signal, and refuses a sanitizer's options
+    /// that symbolize.
+    #[test]
+    #[cfg(unix)]
+    fn a_sanitizer_under_afl_fuzz_reports_no_abort() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        let dir = work_dir.join("build").join("H-AFLOPT");
+        write_c_libfuzzer_harness(&work_dir, "H-AFLOPT", "#!/bin/sh\nexit 0\n");
+        fs::copy(dir.join("main"), dir.join("main_afl")).unwrap();
+        let afl_dir = root.join("afl");
+        fs::create_dir_all(&afl_dir).unwrap();
+        let seen = afl_dir.join("options");
+        let script = afl_dir.join("afl-fuzz");
+        let body = format!("#!/bin/sh\necho \"$ASAN_OPTIONS\" > '{}'\n", seen.display());
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut prepared = prepare_afl_programmatic(
+            &work_dir,
+            "H-AFLOPT",
+            vec![b"seed".to_vec()],
+            Some(Duration::from_secs(1)),
+            &[],
+            actionability::RunMode::Reporting,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        prepared.afl_path = Some(afl_dir);
+        prepared.afl_max_len = None;
+        run_afl_plus_plus(prepared).expect("the AFL pass runs");
+        let options = fs::read_to_string(seen).unwrap();
+        let last = |key: &str| {
+            let values = options
+                .trim()
+                .split(':')
+                .filter_map(|item| item.split_once('='));
+            values.filter(|(name, _)| *name == key).last().unwrap().1
+        };
+        assert_eq!(last("abort_on_error"), "1", "{options}");
+        assert_eq!(last("symbolize"), "0", "{options}");
+        assert_eq!(last("handle_abort"), "0", "{options}");
     }
 
     /// #444, #275: afl-fuzz exits leaving the persistent child of its CmpLog

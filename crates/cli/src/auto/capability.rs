@@ -31,7 +31,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::ReplayBounds;
 use crate::auto::shim_path;
+use crate::command_output::CutOff;
 
 /// Cap corpus replays per harness so a huge queue can't stall the run.
 const MAX_CORPUS: usize = 400;
@@ -136,8 +138,9 @@ struct Triggered {
 }
 
 /// Profile what a native target's corpus makes it do, with the runtrace shim
-/// that `ld_preload` names.
-pub(crate) fn profile(target: &Target, ld_preload: &str) -> Option<Profile> {
+/// that `ld_preload` names. An input whose run is cut off is left out, and `bounds`
+/// told.
+pub(crate) fn profile(target: &Target, ld_preload: &str, bounds: &ReplayBounds) -> Option<Profile> {
     let Target {
         harness_id,
         dir: hdir,
@@ -148,6 +151,13 @@ pub(crate) fn profile(target: &Target, ld_preload: &str) -> Option<Profile> {
         return None;
     }
     let deadline = Instant::now() + PROFILE_BUDGET;
+    let capabilities_of = |input: &Path| {
+        let (caps, cut_off) = replay(&bin, input, ld_preload, hdir)?;
+        if let Some(cut_off) = cut_off {
+            bounds.note_cut_off("capabilities", harness_id, cut_off);
+        }
+        Some((caps, cut_off.is_none()))
+    };
     // Baseline: empty + deterministic unstructured buffers (no magic-gate structure).
     let baseline = baseline_inputs();
     let mut baseline_caps: BTreeSet<Capability> = BTreeSet::new();
@@ -159,12 +169,15 @@ pub(crate) fn profile(target: &Target, ld_preload: &str) -> Option<Profile> {
             return None;
         }
         let path = scratch.join(format!("base_{i}.bin"));
-        if std::fs::write(&path, input).is_ok()
-            && !replay_into(&bin, &path, ld_preload, hdir, &mut baseline_caps)
-        {
+        if std::fs::write(&path, input).is_err() {
+            continue;
+        }
+        // Without all of it, what any input does would be put down to the corpus.
+        let Some((caps, true)) = capabilities_of(&path) else {
             let _ = std::fs::remove_dir_all(&scratch);
             return None;
-        }
+        };
+        baseline_caps.extend(caps);
     }
 
     // Fuzz population: the coverage-guided corpus queue, with what each
@@ -175,13 +188,14 @@ pub(crate) fn profile(target: &Target, ld_preload: &str) -> Option<Profile> {
         if Instant::now() >= deadline {
             break;
         }
-        let mut caps = BTreeSet::new();
-        if !replay_into(&bin, &input, ld_preload, hdir, &mut caps) {
+        let Some((caps, completed)) = capabilities_of(&input) else {
             let _ = std::fs::remove_dir_all(&scratch);
             return None;
+        };
+        if completed {
+            fuzz_caps.extend(caps.iter().cloned());
+            reached.push((input, caps));
         }
-        fuzz_caps.extend(caps.iter().cloned());
-        reached.push((input, caps));
     }
     let _ = std::fs::remove_dir_all(&scratch);
 
@@ -260,15 +274,14 @@ pub(crate) fn operands_reached(
         .collect()
 }
 
-/// Replay one input through the harness under the shim, folding its runtrace into
-/// the capability set.
-fn replay_into(
+/// What the harness does on `input` under the shim, by its runtrace, and what cut
+/// the run off, if anything did. `None` when it did not run.
+fn replay(
     bin: &Path,
     input: &Path,
     ld_preload: &str,
     hdir: &Path,
-    caps: &mut BTreeSet<Capability>,
-) -> bool {
+) -> Option<(BTreeSet<Capability>, Option<CutOff>)> {
     let log = hdir.join("cap_runtrace.jsonl");
     let _ = std::fs::write(&log, "");
     let mut command = replay_command(bin);
@@ -283,18 +296,16 @@ fn replay_into(
         // (run without the shim's symbolizer scoping in this post-hoc replay), which
         // would wedge the whole capability pass on the first crashing input.
         .env("ASAN_OPTIONS", "abort_on_error=0:exitcode=0:symbolize=0");
-    // A replay cut off at its bound (by the `timeout` wrapper, or by bhf where
-    // none runs) is not a completed profile of the input.
-    let completed = crate::command_output::bounded_replay_output(
+    let ran = crate::command_output::bounded_replay_output(
         &mut command,
         std::time::Duration::from_secs(15),
-    )
-    .is_ok_and(|(_, cut_off)| !cut_off);
+    );
     let mut events = runtrace::parse_log(&log).unwrap_or_default();
     runtrace::dedupe_in_place(&mut events);
     let _ = std::fs::remove_file(&log);
-    fold_capabilities(&events, input, caps);
-    completed
+    let mut caps = BTreeSet::new();
+    fold_capabilities(&events, input, &mut caps);
+    ran.ok().map(|(_, cut_off)| (caps, cut_off))
 }
 
 /// Add the capabilities `events` show for a replay of `input` to `caps`. The

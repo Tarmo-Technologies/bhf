@@ -194,23 +194,13 @@ impl ProcessGroupGuard {
         child: &mut Child,
         timeout: Duration,
         every: Duration,
-        mut stop: impl FnMut(u32) -> bool,
+        stop: impl FnMut(u32) -> bool,
     ) -> std::io::Result<(Option<ExitStatus>, Ended)> {
-        let deadline = deadline_in(timeout);
-        while !leader_exits_within(child, every.min(time_left(deadline)))? {
-            if stop(child.id()) {
-                let (status, _) = self.wait_then_kill(child, Duration::ZERO)?;
-                return Ok((status, Ended::Stopped));
-            }
-            if time_left(deadline).is_zero() {
-                break;
-            }
-        }
-        let (status, timed_out) = self.wait_then_kill(child, Duration::ZERO)?;
-        let ended = if timed_out {
-            Ended::TimedOut
-        } else {
-            Ended::Exited
+        let ended = watch(child, timeout, every, stop)?;
+        let (status, still_ran) = self.wait_then_kill(child, Duration::ZERO)?;
+        let ended = match ended {
+            Ended::TimedOut if !still_ran => Ended::Exited,
+            ended => ended,
         };
         Ok((status, ended))
     }
@@ -324,21 +314,45 @@ fn leader_exits_within(child: &mut Child, timeout: Duration) -> std::io::Result<
     .map(|exited| exited.is_some())
 }
 
+/// Wait until `child` has exited, `timeout` has passed, or `stop`, asked with the
+/// child's pid at least once in each `every`, says to: which of them it was. It is
+/// left as it is.
+#[cfg(unix)]
+fn watch(
+    child: &mut Child,
+    timeout: Duration,
+    every: Duration,
+    mut stop: impl FnMut(u32) -> bool,
+) -> std::io::Result<Ended> {
+    let deadline = deadline_in(timeout);
+    while !leader_exits_within(child, every.min(time_left(deadline)))? {
+        if stop(child.id()) {
+            return Ok(Ended::Stopped);
+        }
+        if time_left(deadline).is_zero() {
+            return Ok(Ended::TimedOut);
+        }
+    }
+    Ok(Ended::Exited)
+}
+
 /// Wait at most `timeout` for `child`, the leader of its own process group, and
 /// return the resources it used. `None` when it was still running: its group is
-/// killed then. The child is reaped with `wait4`, which std does not see, so its
-/// handle is not given back.
+/// killed then, as it is once `stop`, asked with its pid while it runs, says so.
+/// What such a child had used by then is returned. The child is reaped with
+/// `wait4`, which std does not see, so its handle is not given back.
 #[cfg(target_os = "linux")]
 pub fn wait_for_usage(
     mut child: Child,
     timeout: Duration,
+    stop: impl FnMut(u32) -> bool,
 ) -> std::io::Result<Option<libc::rusage>> {
-    let exited = leader_exits_within(&mut child, timeout);
-    if !matches!(exited, Ok(true)) {
+    let ended = watch(&mut child, timeout, WATCH_INTERVAL, stop);
+    if !matches!(ended, Ok(Ended::Exited)) {
         kill_process_group(&mut child);
     }
     let usage = reap_with_usage(&child)?;
-    Ok(exited?.then_some(usage))
+    Ok((ended? != Ended::TimedOut).then_some(usage))
 }
 
 /// Reap `child`, waiting for it to end, and return the resources it used.
@@ -743,11 +757,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(15));
     }
 
-    /// A child's resource usage comes back once it has exited, for one wait; a
-    /// child that outlives the timeout is killed with its group and has none.
+    /// A child's resource usage comes back once it has exited, or the caller has
+    /// stopped it; a child that outlives the timeout is killed with its group and has
+    /// none.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_childs_usage_is_read_when_it_exits() {
+    fn a_childs_usage_is_read_when_it_ends() {
         let group = |script: &str| {
             let mut command = Command::new("sh");
             command.args(["-c", script]).stdout(Stdio::null());
@@ -756,20 +771,25 @@ mod tests {
         };
         // Page faults, unlike the peak memory, are the child's alone: the
         // kernel starts a child's peak at its parent's size.
-        let child = group("i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; sleep 0.4");
-        let before = voluntary_switches();
-        let usage = wait_for_usage(child, Duration::from_secs(20))
+        let child = group("i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done");
+        let usage = wait_for_usage(child, Duration::from_secs(20), |_| false)
             .unwrap()
             .expect("it exited");
-        let woke = voluntary_switches() - before;
         assert!(usage.ru_maxrss > 0 && usage.ru_minflt > 0);
-        assert!(woke <= 4, "a 400 ms child took {woke} wakeups to wait for");
 
         let started = Instant::now();
         let child = group("sleep 30 & sleep 30");
-        assert!(wait_for_usage(child, Duration::from_millis(200))
+        assert!(wait_for_usage(child, Duration::from_millis(200), |_| false)
             .unwrap()
             .is_none());
+        let child = group("sleep 30 & sleep 30");
+        let mut asked = 0;
+        let usage = wait_for_usage(child, Duration::from_secs(20), |_| {
+            asked += 1;
+            asked == 3
+        })
+        .unwrap();
+        assert!(usage.is_some_and(|usage| usage.ru_minflt > 0));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 

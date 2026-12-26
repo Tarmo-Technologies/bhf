@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
 use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome, Sites};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't
 /// stall the run; the coverage-diverse queue front is what matters for MSan.
@@ -100,25 +101,28 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
         let run_started = Instant::now();
         let mut run = Err(std::io::Error::other("not run"));
         for _ in 0..MSAN_START_ATTEMPTS {
-            run = crate::command_output::output_with_timeout_flagged(
+            run = crate::command_output::replay_output(
                 sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("MSAN_OPTIONS", "halt_on_error=1:exitcode=86:print_stats=0"),
                 bounds.run_timeout,
             );
-            if !matches!(&run, Ok((out, false)) if msan_could_not_start(&out.stderr)) {
+            if !matches!(&run, Ok((out, None)) if msan_could_not_start(&out.stderr)) {
                 break;
             }
         }
         let elapsed = run_started.elapsed();
         let out = match run {
-            Ok((out, false)) => {
+            Ok((out, None)) => {
                 bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::Completed);
                 out
             }
-            Ok((_, true)) => {
-                bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(harness_id, &bytes);
+            Ok((_, Some(cut_off))) => {
+                bounds.log_run("msan", harness_id, &path, elapsed, cut_off.into());
+                bounds.note_cut_off("uninitialized reads", harness_id, cut_off);
+                if cut_off == CutOff::Time {
+                    bounds.note_hang(harness_id, &bytes);
+                }
                 continue;
             }
             Err(_) => {
@@ -127,7 +131,8 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
             }
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.contains("MemorySanitizer") {
+        // Its runtime also reports a fatal signal, as an `ERROR:`.
+        if !stderr.contains("WARNING: MemorySanitizer:") {
             continue;
         }
         if let Some(site) = first_target_frame(&stderr, hdir) {
@@ -396,7 +401,8 @@ mod tests {
 
     /// An MSan finding carries the lineage of the queue entry that showed the
     /// read, from that entry's record beside the queue, names the entry, and
-    /// saves it as its testcase with MSan's report and the MSan build.
+    /// saves it as its testcase with MSan's report and the MSan build. An entry that
+    /// crashes that build has shown no read.
     #[test]
     #[cfg(unix)]
     fn an_msan_finding_carries_the_lineage_of_the_queue_entry_that_showed_it() {
@@ -427,7 +433,9 @@ mod tests {
                  '    #0 0x55 in classify /proj/src/uninit.c:8:5' >&2\n\
                exit 86\n\
              fi\n\
-             exit 0\n",
+             printf '%s\\n' '==1==ERROR: MemorySanitizer: SEGV on unknown address 0x2' \
+               '    #0 0x55 in advance /proj/src/uninit.c:20:5' >&2\n\
+             exit 86\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();

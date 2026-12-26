@@ -2123,6 +2123,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/failed_assertion.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/fork_server.rs",
       "license": "Apache-2.0"
     },
@@ -2147,11 +2151,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/outgrown.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/peer_sync.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/cli/src/fuzz/pool.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/recursion.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2232,6 +2244,10 @@
     },
     {
       "path": "crates/cli/src/launch_spec.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/leak_check.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2492,6 +2508,10 @@
     },
     {
       "path": "crates/cli/src/workdir.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/abort_findings.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4051,6 +4071,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/corpus/src/abort.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/corpus/src/assertion.rs",
       "license": "Apache-2.0"
     },
@@ -4108,6 +4132,10 @@
     },
     {
       "path": "crates/corpus/src/signature.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/corpus/tests/abort_reports.rs",
       "license": "Apache-2.0"
     },
     {
