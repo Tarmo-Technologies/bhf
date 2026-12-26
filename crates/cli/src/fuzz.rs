@@ -7364,6 +7364,8 @@ fn run_builtin_with_progress(
         let mut is_a_frame = false;
         // It ran with others that were made ahead, and this is what became of it.
         let mut has_run: Option<ForkOutcome> = None;
+        // How long the round took that it ran in.
+        let mut took = None;
         // Once the seeds have run, an input that an earlier run saved.
         let mut saved_input = (iteration >= initial_seed_count)
             .then(|| earlier.next_due(iteration))
@@ -7554,7 +7556,8 @@ fn run_builtin_with_progress(
             }
             // Making them can take an execution or a harness start. Do not start
             // another one after that has consumed the pass budget.
-            let over = pass_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let round_began = Instant::now();
+            let over = pass_deadline.is_some_and(|deadline| round_began >= deadline);
             let round = match (cov_tracker.as_ref(), fork_server.as_mut()) {
                 (Some(cov), Some(server)) if !over && !one_by_one => {
                     let left = state_watch
@@ -7565,6 +7568,8 @@ fn run_builtin_with_progress(
                 _ => None,
             };
             if let Some((quiet, outcome)) = round {
+                // A round ends with the first one that takes this long.
+                took = Some(round_began.elapsed());
                 executions += quiet.len();
                 next_iteration += quiet.len();
                 persistent_runs.run_ahead += quiet.len() + 1;
@@ -7668,7 +7673,11 @@ fn run_builtin_with_progress(
         let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
             match has_run.unwrap_or_else(|| server.run_one(&input)) {
                 ForkOutcome::Ran(run) => {
-                    time = (!ran_with_others).then(|| began.elapsed());
+                    let took = took.unwrap_or_else(|| began.elapsed());
+                    time = (!ran_with_others).then_some(took);
+                    if let crate::fuzz_lineage::InputParents::Mutated { base, .. } = parents {
+                        pool.child_took(base, took);
+                    }
                     from_fork_server = true;
                     *run
                 }

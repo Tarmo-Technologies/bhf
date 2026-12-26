@@ -37,6 +37,15 @@ const STOPPED_RUN_SELECTIONS: u64 = 32;
 /// What is left of the weight of an entry that is the way to no edge.
 const NO_WAY: f64 = 0.1;
 
+/// From what time on a child counts by the time it took ([`Pool::child_took`]). Less
+/// can be a wait for the CPU.
+const SLOW_CHILD: Duration = Duration::from_millis(50);
+
+/// How many times as long as the others an entry can take before its share of the
+/// run's time stops growing: the picks go by the root of a weight, so one that takes
+/// a hundred times as long has a tenth of the picks and ten times the time.
+const FAR: u32 = 100;
+
 /// The least time an entry is taken to need. What the loop does around an
 /// execution takes about as long.
 const SHORTEST: Duration = Duration::from_micros(5);
@@ -139,6 +148,9 @@ pub(super) struct Pool {
     budget: Budget,
     /// About how long its entries take, for one that is not known of.
     typical: Duration,
+    /// Its logarithm, whose mean it is: one that takes a thousand times as long as
+    /// the others counts no more than each of them.
+    typical_log: Option<f64>,
 }
 
 impl std::ops::Deref for Pool {
@@ -166,6 +178,7 @@ impl Pool {
             limits,
             budget,
             typical: SHORTEST,
+            typical_log: None,
         };
         for seed in seeds {
             pool.push(PoolEntry::seed(seed));
@@ -218,6 +231,25 @@ impl Pool {
     pub(super) fn child_stopped(&mut self, base: usize) {
         let standing = &mut self.entries[base].standing;
         standing.selections = standing.selections.saturating_add(STOPPED_RUN_SELECTIONS);
+        self.weigh(base);
+    }
+
+    /// A child of the entry at `base` took `time`, and ended well. A child is taken to
+    /// need what its parent does, and most do. But one can have a target reserve a
+    /// gigabyte that takes a few bytes itself, and others of the same parent will, too.
+    /// So it counts as the children that its parent could have had in that time.
+    pub(super) fn child_took(&mut self, base: usize, time: Duration) {
+        if time < SLOW_CHILD || !matches!(self.budget, Budget::Time) {
+            return;
+        }
+        let typical = self.typical;
+        let standing = &mut self.entries[base].standing;
+        let parents = standing.time.unwrap_or(typical).clamp(SHORTEST, LONGEST);
+        let children = time.min(LONGEST).as_nanos() / parents.as_nanos();
+        let children = u64::try_from(children).unwrap_or(u64::MAX);
+        standing.selections = standing
+            .selections
+            .saturating_add(children.saturating_sub(1));
         self.weigh(base);
     }
 
@@ -349,8 +381,11 @@ impl Pool {
 
     fn weight(&self, standing: &Standing) -> u64 {
         match self.budget {
-            Budget::Time => weight(standing, Some(standing.time.unwrap_or(self.typical))),
-            Budget::Executions => weight(standing, None),
+            Budget::Time => {
+                let time = standing.time.unwrap_or(self.typical);
+                weight(standing, Some(time), self.typical)
+            }
+            Budget::Executions => weight(standing, None, self.typical),
         }
     }
 
@@ -362,19 +397,24 @@ impl Pool {
     /// One more entry takes `time`.
     fn timed(&mut self, time: Option<Duration>) {
         if let Some(time) = time {
-            self.typical = (self.typical * 7 + time.min(LONGEST)) / 8;
+            let log = time.clamp(SHORTEST, LONGEST).as_secs_f64().ln();
+            let typical = self
+                .typical_log
+                .map_or(log, |typical| (typical * 7.0 + log) / 8.0);
+            self.typical_log = Some(typical);
+            self.typical = Duration::from_secs_f64(typical.exp());
         }
     }
 }
 
 /// An entry's selection weight, or none once it is retired: a retired entry (a
 /// known crasher) is never picked while another is left. `time` is what the
-/// entry takes, where the run's budget is time.
+/// entry takes, where the run's budget is time, and `typical` what the others do.
 ///
 /// Never less than 1 for the others: once every weight had come down to none,
 /// after some millions of executions, the pick was uniform, over the retired
 /// entries too.
-fn weight(standing: &Standing, time: Option<Duration>) -> u64 {
+fn weight(standing: &Standing, time: Option<Duration>, typical: Duration) -> u64 {
     if standing.retired {
         return 0;
     }
@@ -386,7 +426,11 @@ fn weight(standing: &Standing, time: Option<Duration>) -> u64 {
     // edges in a few microseconds, and one picked a million times that takes a
     // second. The units are small enough for the last of them.
     let weight = match time {
-        Some(time) => share * 1024.0 / time.clamp(SHORTEST, LONGEST).as_secs_f64(),
+        Some(time) => {
+            let time = time.clamp(SHORTEST, LONGEST).as_secs_f64();
+            let far = (typical * FAR).as_secs_f64();
+            share * 1024.0 / time * (far / time).min(1.0)
+        }
         None => share * 1_048_576.0,
     };
     (weight as u64).max(1)
@@ -696,12 +740,62 @@ mod tests {
         assert!((0.95..1.05).contains(&alike), "{alike}");
     }
 
+    /// From a hundred times what the others take on, an entry gets no more of the
+    /// run's time: at ten thousand times, a thousandth of the picks, and at a hundred a
+    /// tenth.
+    #[test]
+    fn an_entry_far_slower_than_the_others_gets_no_more_time_for_it() {
+        for (slow, picks) in [(micros(2_000), 0.1), (micros(200_000), 0.001)] {
+            let mut pool = Pool::of_seeds(vec![vec![0]; 41], ROOMY, Budget::Time);
+            for quick in 1..41 {
+                pool.seed_ran(quick, 9, micros(20), None);
+            }
+            pool.seed_ran(0, 9, slow, None);
+            // The slow one is one of them.
+            assert!(pool.typical_time() < Duration::from_micros(75));
+            for quick in 1..41 {
+                pool.seed_ran(quick, 9, micros(20), None);
+            }
+            let counts = picked(&mut pool, 400_000);
+            let others = counts[1..].iter().sum::<usize>() as f64 / 40.0;
+            let share = counts[0] as f64 / others;
+            assert!(
+                (picks * 0.6..picks * 1.6).contains(&share),
+                "{slow:?}: {share}"
+            );
+        }
+    }
+
+    /// A child that takes a second, of an entry that takes 20 microseconds, counts as
+    /// the 50,000 others that had room there. Not where the run ends after a number of
+    /// executions, nor for what may be a wait for the CPU.
+    #[test]
+    fn a_child_that_takes_long_counts_as_those_it_took_the_time_of() {
+        let selections = |budget, time| {
+            let mut pool = Pool::of_seeds(vec![vec![0], vec![1]], ROOMY, budget);
+            pool.seed_ran(0, 9, micros(20), None);
+            pool.seed_ran(1, 9, micros(20), None);
+            pool.child_took(0, time);
+            let counts = picked(&mut pool, 20_000);
+            (
+                pool.entries[0].standing.selections - counts[0] as u64,
+                counts[0],
+            )
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(selections(Budget::Time, second), (49_999, 0));
+        let (counted, picks) = selections(Budget::Time, second / 100);
+        assert!(counted == 0 && picks > 9_000, "{counted} {picks}");
+        let (counted, picks) = selections(Budget::Executions, second);
+        assert!(counted == 0 && picks > 9_000, "{counted} {picks}");
+    }
+
     /// What the loop does around a run takes as long as the shortest ones: an
     /// entry of a fraction of a microsecond is not picked ten times as often.
     #[test]
     fn the_quickest_entries_count_alike() {
         let standing = PoolEntry::kept(vec![1], 3, None).standing;
-        let of = |time| weight(&standing, Some(time));
+        let of = |time| weight(&standing, Some(time), micros(20));
         assert_eq!(of(Duration::from_nanos(1)), of(SHORTEST));
         assert_eq!(of(SHORTEST) / 2, of(SHORTEST * 2));
     }
