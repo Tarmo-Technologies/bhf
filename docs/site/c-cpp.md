@@ -166,7 +166,7 @@ A `$(...)` with no value leaves its include directory or define out, and the run
 
 ### VS Code workspaces
 
-bhf builds a project as its developers do in VS Code: with the compile commands of its tasks and the settings of the C/C++ extension. It reads `.vscode/c_cpp_properties.json`, `.vscode/tasks.json`, the `C_Cpp.default.*` entries of `.vscode/settings.json`, and the folders and settings of `*.code-workspace` files (comments and trailing commas included). It runs nothing: no task, and not even the compiler the settings name.
+bhf builds a project as its developers do in VS Code: with the compile commands of its tasks and the settings of the C/C++ extension. It reads `.vscode/c_cpp_properties.json`, `.vscode/tasks.json`, the `C_Cpp.default.*` entries of `.vscode/settings.json`, and the folders and settings of `*.code-workspace` files (comments and trailing commas included). It runs nothing: no task, and not even the compiler the settings name. The [VS Code extension](../vscode-thin-client.md#fuzzing) starts such a run from the editor.
 
 What describes the real build goes first, source by source:
 
