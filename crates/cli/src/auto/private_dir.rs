@@ -27,12 +27,20 @@ fn user() -> libc::uid_t {
 /// Create `dir` for this user alone, unless it is there. Whether it is
 /// [`is_private`] then.
 pub(crate) fn ready(dir: &Path) -> bool {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     // One that cannot be made is not there.
-    let _ = builder.create(dir);
+    let _ = create(dir);
     is_private(dir)
+}
+
+#[cfg(unix)]
+fn create(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 /// Whether `dir` is a real directory (not a symbolic link) owned by this user
