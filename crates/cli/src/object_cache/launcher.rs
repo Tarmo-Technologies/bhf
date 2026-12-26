@@ -189,3 +189,62 @@ fn exit_code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto::storage::{WorkDirBudget, DEFAULT_MAX_WORK_DIR_MIB};
+    use crate::object_cache::DIR;
+    use crate::test_support::TestDir;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    /// A target that finishes can find the work directory at its ceiling while
+    /// the sources of the other targets compile. The kept objects go, and what
+    /// these builds are writing stays.
+    #[test]
+    fn a_compile_goes_on_when_the_kept_objects_give_way() {
+        let work = TestDir::new("objects give way");
+        let compiler = work.join("clang");
+        // Compiles until it is told to end, or for twenty seconds.
+        fs::write(
+            &compiler,
+            "#!/bin/sh\n\
+             for word; do\n\
+             \x20 case $option in -o) object=$word ;; -MF) list=$word ;; esac\n\
+             \x20 option=$word\n\
+             done\n\
+             : > compiling\n\
+             for _ in $(seq 2000); do [ -e go ] && break; sleep 0.01; done\n\
+             echo 'unit: part.c' > \"$list\" && echo object > \"$object\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(work.join("part.c"), "").unwrap();
+        let cache = work.join(DIR);
+        let build = || {
+            let args = ["-c", "-o", "part.o", "part.c"].map(OsString::from);
+            let command = CompileCommand::parse(&args).unwrap();
+            let limit = DEFAULT_MAX_WORK_DIR_MIB << 20;
+            Launcher::new("clang", &compiler, &work, &cache, limit)
+                .and_then(|launcher| launcher.run(&command))
+                .unwrap()
+        };
+        let budget = WorkDirBudget::new(&work, 2).unwrap();
+        std::thread::scope(|scope| {
+            let building = scope.spawn(build);
+            while !work.join("compiling").exists() && !building.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let kept = cache.join("units/other.o");
+            fs::write(&kept, vec![1_u8; 3 << 20]).unwrap();
+            let full = budget.checkpoint(&work, "H-FINISHED");
+            fs::write(work.join("go"), "").unwrap();
+            assert!(!full.unwrap(), "2 MiB, of which the objects take 3");
+            assert!(!kept.exists());
+            assert_eq!(building.join().unwrap(), 0, "the build has failed");
+        });
+        assert_eq!(fs::read(work.join("part.o")).unwrap(), b"object\n");
+    }
+}
