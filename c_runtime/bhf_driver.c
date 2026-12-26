@@ -229,9 +229,10 @@ static int bhf_requests = -1, bhf_answers = -1;
  * what is made here would be left lying around. */
 BHF_NOCOV static int bhf_makes_files(void) {
 #ifdef _WIN32
+    HANDLE in = bhf_requests < 0 ? GetStdHandle(STD_INPUT_HANDLE)
+                                 : (HANDLE)_get_osfhandle(bhf_requests);
     if (!getenv("BHF_FRAMED")) return 1;
-    return PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), NULL, 0, NULL, NULL, NULL)
-        || GetLastError() != ERROR_BROKEN_PIPE;
+    return PeekNamedPipe(in, NULL, 0, NULL, NULL, NULL) || GetLastError() != ERROR_BROKEN_PIPE;
 #else
     struct pollfd in = {bhf_requests < 0 ? 0 : bhf_requests, POLLIN, 0};
     if (!getenv("BHF_FRAMED") && !getenv("BHF_ZYGOTE")) return 1;
