@@ -644,6 +644,7 @@ function loadRunOne() {
     };
   }
   if (argKind === 'path') {
+    INPUT_ROOTS.forEach(removeLeft);
     let dir = null;
     const remove = () => {
       if (dir !== null) fs.rmSync(dir, { recursive: true, force: true });
@@ -670,15 +671,26 @@ function loadRunOne() {
   };
 }
 
-// A new directory with these bytes in the file `input`: in memory where the host
-// has room for it there, as a file on a disk takes longer to make than most targets
-// take to read it.
+// Where input files are: in memory where the host has room for them there, as a file
+// on a disk takes longer to make than most targets take to read it.
+const INPUT_ROOTS = ['/dev/shm', require('os').tmpdir()];
+
+// The namespace in which this process has its id.
+const pidSpace = (() => {
+  try {
+    return String(fs.statSync('/proc/self/ns/pid').ino);
+  } catch (_) {
+    return '0';
+  }
+})();
+
+// A new directory with these bytes in the file `input`. Its name says whose it is.
 function inputDirectory(buf) {
   let failure;
-  for (const root of ['/dev/shm', require('os').tmpdir()]) {
+  for (const root of INPUT_ROOTS) {
     let dir;
     try {
-      dir = fs.mkdtempSync(path.join(root, 'bhf-js-'));
+      dir = fs.mkdtempSync(path.join(root, `bhf-js-${pidSpace}-${process.pid}-`));
       fs.writeFileSync(path.join(dir, 'input'), buf);
       return dir;
     } catch (error) {
@@ -687,6 +699,37 @@ function inputDirectory(buf) {
     }
   }
   throw failure;
+}
+
+// Remove the directories in `root` of processes that were killed, as one that hangs
+// is: nothing else would, and in memory they take room from all.
+function removeLeft(root) {
+  let names = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch (_) {
+    // This host has no such place.
+  }
+  for (const name of names) {
+    const [, space, pid] = /^bhf-js-(\d+)-(\d+)-/.exec(name) || [];
+    if (space !== pidSpace || isRunning(Number(pid))) continue;
+    const dir = path.join(root, name);
+    try {
+      // Another user could have a link take the place of theirs meanwhile.
+      const own = !process.getuid || fs.lstatSync(dir).uid === process.getuid();
+      if (own) fs.rmSync(dir, { recursive: true, force: true });
+    } catch (_) {
+      // Another process that starts has removed it.
+    }
+  }
+}
+
+function isRunning(pid) {
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
 }
 
 // --- framed protocol --------------------------------------------------------

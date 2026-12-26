@@ -1279,3 +1279,58 @@ exports.run = (file) => {
         assert!(!Path::new(file).parent().unwrap().exists(), "{file}");
     }
 }
+
+/// The files of a process that was killed, as one that hangs is, go when the next one
+/// starts. Those of one that is at work stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_input_file_of_a_killed_javascript_process_goes_with_the_next() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-killed");
+    let target = "\
+const fs = require('fs');
+exports.run = (file) => {
+  fs.mkdirSync(`${file}.d/inner`, { recursive: true });
+  fs.writeFileSync(`${file}.d/inner/beside`, 'beside');
+  fs.writeFileSync(`${__dirname}/${process.pid}.new`, file);
+  fs.renameSync(`${__dirname}/${process.pid}.new`, `${__dirname}/${process.pid}`);
+  const never = new Int32Array(new SharedArrayBuffer(4));
+  if (fs.readFileSync(file, 'utf8') === 'hang') Atomics.wait(never, 0, 0, 60000);
+};
+";
+    let start = |input: &[u8]| {
+        let mut child = JAVASCRIPT
+            .command(&dir, target)
+            .env("BHF_FRAMED", "1")
+            .env("BHF_JS_ARG", "path")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let mut driver = Driver(child);
+        driver.give(input);
+        let told = dir.join(driver.0.id().to_string());
+        for _ in 0..1000 {
+            if let Ok(file) = std::fs::read_to_string(&told) {
+                return (driver, PathBuf::from(file));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the target has no input");
+    };
+    let (mut killed, left) = start(b"hang");
+    let (mut at_work, held) = start(b"hang");
+    killed.0.kill().unwrap();
+    killed.0.wait().unwrap();
+    assert!(left.exists());
+    let (_next, _) = start(b"x");
+    assert!(!left.parent().unwrap().exists(), "{left:?}");
+    assert!(held.exists(), "{held:?}");
+    at_work.0.kill().unwrap();
+    at_work.0.wait().unwrap();
+    let (_last, _) = start(b"x");
+    assert!(!held.parent().unwrap().exists(), "{held:?}");
+}

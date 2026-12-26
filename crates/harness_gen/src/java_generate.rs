@@ -524,47 +524,76 @@ const TEMP_FILE_CALL: &str = "bhfFileOf(";
 /// a place for that.
 ///
 /// A fresh file per execution would leave one behind per iteration — millions
-/// over a campaign — so the file is created once and truncated on every write.
-/// `deleteOnExit` covers the ordinary end of the run, and a persistent-mode fuzz
-/// process reuses the same path for its whole life.
+/// over a campaign — so the file is created once and truncated on every write, and
+/// a persistent-mode fuzz process reuses the same path for its whole life. It is in
+/// a directory of its own, because a target can write beside it, as one that
+/// unpacks an archive does, and that is in memory too: it goes before the next
+/// input. A shutdown hook covers the ordinary end of the run.
 ///
-/// The file has the first number that no process at work holds the lock of, so
+/// The directory has the first number that no process at work holds the lock of, so
 /// that what a process that was killed leaves is taken over by a later one, and
 /// two in namespaces of their own, where both can have the same process id, never
 /// share one. The lock is on a file beside it, which stays: closing any descriptor
 /// of a file gives up the locks a process has on it, and the target opens and
-/// closes this one. `File.createTempFile` names it from `SecureRandom`, whose
+/// closes the input's. `File.createTempFile` names it from `SecureRandom`, whose
 /// first seeding can take seconds, longer than an input's timeout: a Windows
 /// session where the JVM's native seed source fails falls back to seeding from
 /// thread timing.
 const TEMP_FILE_HELPER: &str = concat!(
     "\x20   /** This input as a file, so that a File, Path or URI parameter is a real byte\n",
-    "\x20    *  channel: one file per process, written again for each input. */\n",
-    "\x20   private static java.io.File bhfTempFile;\n",
+    "\x20    *  channel: one file per process, written again for each input, in a directory\n",
+    "\x20    *  that has nothing of the input before. */\n",
+    "\x20   private static java.io.File bhfTempDir;\n",
     "\x20   private static java.nio.channels.FileLock bhfTempLock;\n",
     "\x20   private static java.io.File bhfFileOf(byte[] bytes) throws java.io.IOException {\n",
     "\x20       if (bhfTempLock == null) {\n",
-    "\x20           java.io.File dir = new java.io.File(\"/dev/shm\");\n",
-    "\x20           if (!dir.isDirectory() || !dir.canWrite()) {\n",
-    "\x20               dir = new java.io.File(System.getProperty(\"java.io.tmpdir\"));\n",
+    "\x20           java.io.File root = new java.io.File(\"/dev/shm\");\n",
+    "\x20           if (!root.isDirectory() || !root.canWrite()) {\n",
+    "\x20               root = new java.io.File(System.getProperty(\"java.io.tmpdir\"));\n",
     "\x20           }\n",
     "\x20           for (int n = 0; bhfTempLock == null; n++) {\n",
     "\x20               if (n == 1000) {\n",
-    "\x20                   throw new java.io.IOException(\"no free bhf-input file name in \" + dir);\n",
+    "\x20                   throw new java.io.IOException(\"no free bhf-input name in \" + root);\n",
     "\x20               }\n",
-    "\x20               bhfTempLock = bhfLock(new java.io.File(dir, \"bhf-input-\" + n + \".lock\"));\n",
-    "\x20               bhfTempFile = new java.io.File(dir, \"bhf-input-\" + n + \".bin\");\n",
+    "\x20               bhfTempDir = new java.io.File(root, \"bhf-input-\" + n);\n",
+    "\x20               if (!bhfTempDir.mkdir() && !bhfIsOwn(bhfTempDir.toPath())) continue;\n",
+    "\x20               bhfTempLock = bhfLock(new java.io.File(root, \"bhf-input-\" + n + \".lock\"));\n",
     "\x20           }\n",
-    "\x20           bhfTempFile.deleteOnExit();\n",
+    "\x20           Runtime.getRuntime().addShutdownHook(new Thread(() -> bhfRemove(bhfTempDir)));\n",
     "\x20       }\n",
-    "\x20       try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(bhfTempFile.toPath(),\n",
+    "\x20       java.io.File file = new java.io.File(bhfTempDir, \"input.bin\");\n",
+    "\x20       java.io.File[] left = bhfTempDir.listFiles();\n",
+    "\x20       if (left == null) {\n",
+    "\x20           bhfTempDir.mkdir();\n",
+    "\x20       } else {\n",
+    "\x20           for (java.io.File one : left) {\n",
+    "\x20               if (!one.equals(file)) bhfRemove(one);\n",
+    "\x20           }\n",
+    "\x20       }\n",
+    "\x20       try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file.toPath(),\n",
     "\x20               java.nio.file.StandardOpenOption.CREATE,\n",
     "\x20               java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,\n",
     "\x20               java.nio.file.StandardOpenOption.WRITE,\n",
     "\x20               java.nio.file.LinkOption.NOFOLLOW_LINKS)) {\n",
     "\x20           out.write(bytes);\n",
     "\x20       }\n",
-    "\x20       return bhfTempFile;\n",
+    "\x20       return file;\n",
+    "\x20   }\n",
+    "\x20   /** Whether this directory is one of this user's: all that is in it goes. */\n",
+    "\x20   private static boolean bhfIsOwn(java.nio.file.Path dir) throws java.io.IOException {\n",
+    "\x20       java.nio.file.LinkOption asItIs = java.nio.file.LinkOption.NOFOLLOW_LINKS;\n",
+    "\x20       java.nio.file.Path self = java.nio.file.Paths.get(\"/proc/self\");\n",
+    "\x20       return java.nio.file.Files.isDirectory(dir, asItIs) && (!java.nio.file.Files.exists(self)\n",
+    "\x20               || java.nio.file.Files.getOwner(dir, asItIs).equals(java.nio.file.Files.getOwner(self)));\n",
+    "\x20   }\n",
+    "\x20   /** Remove this file, or this directory with all there is in it. */\n",
+    "\x20   private static void bhfRemove(java.io.File file) {\n",
+    "\x20       java.io.File[] inner = java.nio.file.Files.isSymbolicLink(file.toPath())\n",
+    "\x20               ? null : file.listFiles();\n",
+    "\x20       if (inner != null) {\n",
+    "\x20           for (java.io.File one : inner) bhfRemove(one);\n",
+    "\x20       }\n",
+    "\x20       file.delete();\n",
     "\x20   }\n",
     "\x20   /** The lock on this file until the process ends, or null where another has it. */\n",
     "\x20   private static java.nio.channels.FileLock bhfLock(java.io.File file) throws java.io.IOException {\n",
@@ -904,7 +933,7 @@ mod tests {
             !harness.contains("createTempFile"),
             "no SecureRandom-named temp file: {harness}"
         );
-        assert!(harness.contains("deleteOnExit"), "{harness}");
+        assert!(harness.contains("addShutdownHook"), "{harness}");
         assert!(
             harness.contains("if (bhfTempLock == null)"),
             "the file must be created once, not per input: {harness}"
@@ -920,7 +949,8 @@ mod tests {
     }
 
     /// A process that is killed leaves its file, and the next one writes to that
-    /// again; two that run at the same time have a file each. Skips without a JDK.
+    /// again; two that run at the same time have a file each. What the target writes
+    /// beside it is gone when it has the next input. Skips without a JDK.
     #[test]
     fn a_file_left_by_a_killed_process_is_used_again() {
         use std::io::{BufRead, BufReader, Write};
@@ -942,7 +972,12 @@ mod tests {
             (
                 "Target.java".to_owned(),
                 format!(
-                    "class Target {{ static void parse(java.io.File file) throws Exception {{ System.out.println(file + \" \" + java.nio.file.Files.readString(file.toPath())); }}
+                    "class Target {{ static void parse(java.io.File file) throws Exception {{
+                       String held = java.nio.file.Files.readString(file.toPath());
+                       var inner = java.nio.file.Files.createDirectories(java.nio.file.Path.of(file + \".d\", \"inner\"));
+                       java.nio.file.Files.writeString(inner.resolve(held), held);
+                       java.nio.file.Files.writeString(file.toPath().resolveSibling(held), held);
+                       System.out.println(file + \" \" + held); }}
                      public static void main(String[] args) throws Throwable {{ var in = new java.util.Scanner(System.in); while (in.hasNextLine()) {HARNESS_CLASS}.bhfRunOne(in.nextLine().getBytes()); }} }}"
                 ),
             ),
@@ -991,6 +1026,11 @@ mod tests {
             run(&mut one, "second"),
             (first.clone(), "second".to_owned())
         );
+        let place = std::path::Path::new(&first).parent().unwrap();
+        let unpacked = std::path::PathBuf::from(format!("{first}.d/inner"));
+        let beside = |held: &str| (place.join(held).exists(), unpacked.join(held).exists());
+        assert_eq!(beside("second"), (true, true));
+        assert_eq!(beside("a long first input"), (false, false));
         let (beside, held) = run(&mut other, "beside");
         assert_eq!(held, "beside");
         assert_ne!(beside, first);
@@ -1012,7 +1052,7 @@ mod tests {
             drop(process.stdin.take());
             assert!(process.wait().unwrap().success());
         }
-        assert!(!std::path::Path::new(&first).exists(), "it ended by itself");
+        assert!(!place.exists(), "it ended by itself");
     }
 
     #[test]

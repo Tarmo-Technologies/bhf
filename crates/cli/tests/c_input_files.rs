@@ -16,14 +16,33 @@ mod test_support;
 use test_support::TestDir;
 
 /// Writes the path of its file and what the file holds to `paths`, and `beside` it
-/// writes one more. An input that begins with `!` ends the process before the file
-/// is removed.
+/// writes one more. An input that begins with `d` is unpacked there as well: into
+/// directories that are 300 deep, with a file in each, and one that nobody may write
+/// to. One that begins with `!` ends the process before the file is removed.
 const HARNESS: &str = r#"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "bhf_decode.h"
+static void unpack(const char *path) {
+    char place[4096], member[4200];
+    int depth, at = snprintf(place, sizeof place, "%s.d", path);
+    for (depth = 0; depth < 300; depth++) {
+        FILE *file;
+        if (mkdir(place, 0700) != 0) abort();
+        snprintf(member, sizeof member, "%s/member", place);
+        file = fopen(member, "w");
+        if (!file) abort();
+        fclose(file);
+        at += snprintf(place + at, sizeof place - at, "/%d", depth % 10);
+    }
+    snprintf(place, sizeof place, "%s.d/0/1", path);
+    chmod(place, 0500);
+    snprintf(place, sizeof place, "%s.d/0", path);
+    chmod(place, 0);
+}
 int bhf_run_one(const uint8_t *Data, size_t Size) {
     char path[bhf_tempfile_path_len], beside[bhf_tempfile_path_len + 4], read[64] = {0};
     const char *made = bhf_make_tempfile(Data, Size, path);
@@ -37,6 +56,7 @@ int bhf_run_one(const uint8_t *Data, size_t Size) {
     snprintf(beside, sizeof beside, "%s.out", path);
     file = fopen(beside, "w");
     if (file) fclose(file);
+    if (Size && (Data[0] == 'd' || Data[0] == '!')) unpack(path);
     if (Size && Data[0] == '!') raise(SIGKILL);
     unlink(path);
     return 0;
@@ -142,28 +162,31 @@ fn a_file_left_by_a_process_that_died_goes_with_the_next() {
     let mut left = Vec::new();
     for _ in 0..40 {
         let (path, _) = Driver::start(&harness, dir.join("paths")).run("!");
-        left.push(path);
+        left.extend([path.with_extension("d"), path]);
     }
     let mut next = Driver::start(&harness, dir.join("paths"));
     next.run("next");
     // Another harness at work on this host has taken some of the directories, and
     // may since have left them.
     left.retain(|path| path.exists());
-    assert!(left.len() < 10, "{left:?}");
+    assert!(left.len() < 20, "{left:?}");
 }
 
-/// A target that writes a file beside its input's for each of them does not fill
-/// the memory.
+/// What a target writes beside its input goes when the input is done, so that it
+/// does not fill the memory.
 #[test]
-fn the_files_a_target_writes_beside_its_input_do_not_pile_up() {
+fn what_a_target_writes_beside_its_input_goes_with_the_input() {
     let dir = TestDir::new("c-input-files-beside");
     let Some(harness) = build(&dir) else { return };
     let mut driver = Driver::start(&harness, dir.join("paths"));
-    let mut place = PathBuf::new();
-    for _ in 0..3000 {
-        let (path, _) = driver.run("x");
-        place = path.parent().unwrap().to_owned();
+    for input in ["x", "deep", "x", "deep", "x"] {
+        let (path, _) = driver.run(input);
+        let place = path.parent().unwrap();
+        assert_eq!(entries(place), Vec::<PathBuf>::new(), "after `{input}`");
     }
-    let beside = std::fs::read_dir(&place).unwrap().count();
-    assert!((1..=1040).contains(&beside), "{beside} files in {place:?}");
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
 }
