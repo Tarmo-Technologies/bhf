@@ -43,6 +43,7 @@ fn write_project(src: &Path, parsers: &[&str]) {
 }
 
 /// `bhf auto src` with a clang that writes each of its command lines to `log`.
+/// A pass of one second can end on a busy host before the target has run.
 fn sweep(root: &Path, src: &Path, log: &Path, args: &[&str]) -> String {
     let tools = root.join("tools");
     fs::create_dir_all(&tools).unwrap();
@@ -61,7 +62,7 @@ fn sweep(root: &Path, src: &Path, log: &Path, args: &[&str]) -> String {
         .env("PATH", format!("{}:{path}", tools.display()))
         .args(["auto", "--work-dir"])
         .arg(root.join("work"))
-        .args(["--per-target-time", "1"])
+        .args(["--per-target-time", "5"])
         .args(args)
         .arg(src)
         .output()
@@ -69,10 +70,22 @@ fn sweep(root: &Path, src: &Path, log: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn targets(work: &Path) -> Vec<serde_json::Value> {
+/// The targets called `names` of the run in `work`, all of which were fuzzed.
+fn fuzzed(work: &Path, names: &[&str], stderr: &str) -> Vec<serde_json::Value> {
     let run = fs::read_to_string(work.join("auto/run.json")).expect("run.json exists");
     let run: serde_json::Value = serde_json::from_str(&run).expect("run.json parses");
-    run["targets"].as_array().expect("targets").clone()
+    let targets = run["targets"].as_array().expect("targets");
+    let fuzzed = names.iter().map(|name| {
+        let target = targets.iter().find(|target| target["name"] == *name);
+        let outcome = target.map(|target| &target["outcome"]["outcome"]);
+        assert_eq!(
+            outcome.and_then(serde_json::Value::as_str),
+            Some("built_and_fuzzed"),
+            "{name}; stderr=\n{stderr}"
+        );
+        target.unwrap().clone()
+    });
+    fuzzed.collect()
 }
 
 #[test]
@@ -91,16 +104,7 @@ fn a_sweep_compiles_a_source_once_for_all_of_its_targets() {
     symlink(root.join("gone/bhf"), links.join("clang")).unwrap();
     let stderr = sweep(&root, &src, &log, &["--jobs", "2"]);
 
-    let targets = targets(&work);
-    for parser in parsers {
-        let target = targets.iter().find(|target| target["name"] == parser);
-        let outcome = target.map(|target| &target["outcome"]["outcome"]);
-        assert_eq!(
-            outcome.and_then(serde_json::Value::as_str),
-            Some("built_and_fuzzed"),
-            "{parser}; stderr=\n{stderr}"
-        );
-    }
+    let targets = fuzzed(&work, &parsers, &stderr);
     let calls = fs::read_to_string(&log).unwrap();
     let compiles = |source: &str, lane: &str| {
         let of_source = |call: &&str| {
@@ -158,11 +162,7 @@ fn a_standard_that_does_not_help_generates_no_code() {
     )
     .unwrap();
     let stderr = sweep(&root, &src, &log, &[]);
-    assert_eq!(
-        targets(&work)[0]["outcome"]["outcome"],
-        "built_and_fuzzed",
-        "stderr=\n{stderr}"
-    );
+    fuzzed(&work, &["parse_limited"], &stderr);
     let calls = fs::read_to_string(&log).unwrap();
     let (checks, builds): (Vec<&str>, Vec<&str>) = calls
         .lines()
@@ -184,7 +184,7 @@ fn a_replay_build_links_what_the_repairs_found() {
     let (src, work, log) = (root.join("src"), root.join("work"), root.join("calls"));
     write_project(&src, &["parse_header"]);
     let stderr = sweep(&root, &src, &log, &["--target", "parse_header"]);
-    let targets = targets(&work);
+    let targets = fuzzed(&work, &["parse_header"], &stderr);
     let lanes = &targets[0]["lanes"];
     for lane in ["msan", "tsan", "cov"] {
         assert_eq!(
