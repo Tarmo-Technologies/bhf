@@ -13,10 +13,10 @@ Each of bhf's sixteen fuzzing lanes gets coverage feedback from a mechanism suit
 | Go | `go build -cover -covermode=atomic` block sets, with a black-box fallback |
 | COBOL, Fortran | the C fork-server path with compiler edge and compare coverage |
 | C# | SharpFuzz IL instrumentation bridged into bhf's map |
-| JavaScript, TypeScript | V8 precise block coverage from a warm Node process |
+| JavaScript, TypeScript | counters put into the source as Node loads it, with V8 precise block coverage as the fallback |
 | PHP | `pcov` line coverage when available, with a black-box fallback |
 
-Only the Ada lane rewrites the target source for bhf probe events. Every available coverage channel feeds the built-in engine's corpus decisions. A lane whose instrumenter is unavailable uses the fallback described in its section below, and reports no coverage it did not measure.
+Only the Ada lane rewrites the target source for bhf probe events, and only the JavaScript lane for coverage, in memory. Every available coverage channel feeds the built-in engine's corpus decisions. A lane whose instrumenter is unavailable uses the fallback described in its section below, and reports no coverage it did not measure.
 
 ## Ada source instrumentation
 
@@ -82,11 +82,11 @@ Java harnesses are instrumented by bhf's own JVM bytecode coverage agent, which 
 
 ## Python instrumentation (interpreter tracer)
 
-The Python lane instruments the CPython interpreter at run time, not the source or a compiler. The generated driver runs under a persistent CPython held open by the framed fork-server protocol. Coverage is collected by `sys.monitoring` (Python 3.12 and later) or a `sys.settrace` fallback, whose edge counters are written into the same file-backed `BHF_COV_SHM` map the engine reads for every other lane. The LD_PRELOAD runtrace shim is loaded into the interpreter and records from target entry on, so the lane reports the shim's sink findings (an input-controlled path reaching `open`, a command reaching a shell) beside exceptions. Python uses this single edge map.
+The Python lane instruments the CPython interpreter at run time, not the source or a compiler. The generated driver runs under a persistent CPython held open by the framed fork-server protocol. Coverage is collected by `sys.monitoring` (Python 3.12 and later) or a `sys.settrace` fallback, and written into the same file-backed `BHF_COV_SHM` map the engine reads for every other lane. With `sys.monitoring` that is each line that ran and each way a branch went, also those within a line; the interpreter stops reporting each of them once it has, so code that ran before runs at its own speed (some 12 µs an input for a small parser, against 85 µs with an event for every line). `sys.settrace` reports every line, and what is written is the edge from the line before it. The LD_PRELOAD runtrace shim is loaded into the interpreter and records from target entry on, so the lane reports the shim's sink findings (an input-controlled path reaching `open`, a command reaching a shell) beside exceptions. Python uses this single edge map.
 
 ## Perl instrumentation (interpreter tracer)
 
-Perl harnesses are also instrumented at the interpreter level. The harness runs under `perl -d:BhfCov`, whose `DB::DB` hook records per-statement edge coverage into the shared `BHF_COV_SHM` map. The `perl -d` debugger path makes this the slowest of the tracer lanes. As with Python, the runtrace shim is loaded into `perl` from target entry on, so the lane has the shim's sink oracles. Perl uses this single edge map.
+Perl harnesses are also instrumented at the interpreter level. The harness runs under `perl -d:BhfCov`, whose `DB::DB` hook records per-statement edge coverage into the shared `BHF_COV_SHM` map. The `perl -d` debugger path makes this one of the slowest of the tracer lanes, beside Lua's debug hook. As with Python, the runtrace shim is loaded into `perl` from target entry on, so the lane has the shim's sink oracles. Perl uses this single edge map.
 
 ## Go instrumentation
 
@@ -96,6 +96,6 @@ Go harnesses are compiled. The generated `main` imports the target package throu
 
 COBOL is translated by GnuCOBOL to C on the C driver path and gets edge coverage, CmpLog/RedQueen, and sanitizer and libcob runtime checks. Fortran compiles with gfortran ASan plus `trace-pc`/`trace-cmp` into the C fork-server path. See the [COBOL](cobol.md) and [Fortran](fortran.md) lane guides.
 
-C# uses SharpFuzz to rewrite the target's IL, then bridges its 64 KiB edge bitmap into `BHF_COV_SHM` while one warm CLR serves framed inputs. JavaScript and TypeScript use the Node inspector's V8 precise block coverage in one warm Node process. See the [C#](csharp.md) and [JavaScript/TypeScript](javascript.md) guides.
+C# uses SharpFuzz to rewrite the target's IL, then bridges its 64 KiB edge bitmap into `BHF_COV_SHM` while one warm CLR serves framed inputs. In JavaScript and TypeScript the driver puts a counter into the target's source for each function and each way a branch goes, as Node loads it, and runs it in one warm Node process ([how](javascript.md#coverage)). See the [C#](csharp.md) and [JavaScript/TypeScript](javascript.md) guides.
 
 Ruby uses `TracePoint`, Lua uses `debug.sethook`, and PHP uses `pcov` when the extension is available; each feeds per-line or edge ids into the shared map from a persistent interpreter. PHP falls back to black-box execution when `pcov` is not available. These interpreter lanes do not use compiler SanitizerCoverage. As with Python and Perl, the runtrace shim is loaded into the interpreter from target entry on, so they have the shim's sink oracles.

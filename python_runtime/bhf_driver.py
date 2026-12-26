@@ -207,7 +207,7 @@ def _write_input_file(data):
 
 
 def _run_input(run_one, data):
-    bhf_cov.reset_prev()
+    bhf_cov.begin_input()
     _publish_input(data)
     try:
         run_one(data)

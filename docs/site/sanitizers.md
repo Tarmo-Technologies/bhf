@@ -20,7 +20,7 @@ A native C or C++ harness is built with `-fsanitize=address,undefined` (AddressS
 | Java | bhf's bytecode coverage agent in the JVM |
 | Python, Perl, Ruby, Lua, PHP | interpreter coverage, exception and error oracles |
 | C# | SharpFuzz IL coverage |
-| JavaScript, TypeScript | V8 block coverage |
+| JavaScript, TypeScript | branch counters in the source, exception and error oracles |
 | Go | atomic compiler coverage and recovered panics, with a black-box fallback |
 | COBOL, Fortran | lane-owned ASan and coverage builds |
 

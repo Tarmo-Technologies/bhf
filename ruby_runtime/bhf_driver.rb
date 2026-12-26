@@ -38,26 +38,32 @@ end
 $cov_files = {}
 
 # One line event: the edge from the line before it. In the block itself: a
-# method call for every line is a twentieth of an execution.
+# method call for every line is a twentieth of an execution. The file is most
+# often that of the event before, whose path is the same object then.
+cov_path = cov_lines = nil
 COV_TP = TracePoint.new(:line) do |tp|
   path = tp.path
-  lines = $cov_files[path]
-  if lines.nil?
-    next if !$cov_prefix.empty? && !path.start_with?($cov_prefix)
-
-    lines = $cov_files[path] = {}
+  unless path.equal?(cov_path)
+    cov_path = path
+    cov_lines = $cov_files[path]
+    if cov_lines.nil? && ($cov_prefix.empty? || path.start_with?($cov_prefix))
+      cov_lines = $cov_files[path] = {}
+    end
   end
+  next if cov_lines.nil?
+
   lineno = tp.lineno
-  block = lines[lineno]
+  block = cov_lines[lineno]
   if block.nil?
-    block = lines[lineno] = bhf_fnv(path, lineno)
+    block = cov_lines[lineno] = bhf_fnv(path, lineno)
     $covered["#{path}:#{lineno}"] = true
   end
-  idx = ($cov_prev ^ block) & COV_MASK
-  v = $cov_map.getbyte(idx)
-  $cov_new << idx if v.zero?
-  $cov_map.setbyte(idx, v + 1) if v < 0xFF
+  idx = $cov_prev ^ block
   $cov_prev = block >> 1
+  next if $cov_map.getbyte(idx) != 0
+
+  $cov_map.setbyte(idx, 1)
+  $cov_new << idx
 end
 
 # The map's file, opened once: the engine reads the one file for as long as

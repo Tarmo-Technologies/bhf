@@ -242,6 +242,7 @@ def block_id(filename, lineno):
 
 # The reference: every line of a traced file, in order, for each input.
 expected = bytearray(1 << 16)
+blocks_run = set()
 lines_run = set()
 prev = [0]
 
@@ -255,6 +256,7 @@ def reference(frame, event, arg):
             if expected[index] != 0xFF:
                 expected[index] += 1
             prev[0] = block >> 1
+            blocks_run.add(block)
             lines_run.add("{0}:{1}".format(filename, frame.f_lineno))
     return reference
 
@@ -273,7 +275,7 @@ if backend == "settrace":
 else:
     assert bhf_cov.install(traced)
 for data in INPUTS:
-    bhf_cov.reset_prev()
+    bhf_cov.begin_input()
     tgt.work(data)
 # Code compiled from strings, each under a file name of its own: none is the
 # target's, and the agent keeps nothing of them.
@@ -294,7 +296,14 @@ edges = sum(1 for count in expected if count)
 assert edges >= 8, edges
 assert max(expected) == 0xFF, max(expected)
 assert any(name.endswith("tgt.py:{0}".format(tgt.CALLED_BACK_LINE)) for name in lines_run), lines_run
-wrong = [i for i in range(1 << 16) if recorded[i] != expected[i]]
+if backend == "settrace":
+    wrong = [i for i in range(1 << 16) if recorded[i] != expected[i]]
+else:
+    # The byte of each line, and one for each way of its three branches: the
+    # `if`, the `elif` and the loop, which ends or goes on.
+    wrong = [i for i in blocks_run if recorded[i] != 1]
+    ways = sum(1 for count in recorded if count) - len(blocks_run)
+    assert ways == 6, ways
 assert not wrong, "map differs at {0}".format(wrong[:8])
 # The process runs inputs of its own accord, not a campaign's (no BHF_FRAMED):
 # its lines join the list that was there.
@@ -302,12 +311,13 @@ assert covered == lines_run | {"/elsewhere/earlier.py:7"}, (sorted(covered), sor
 print("edges={0} lines={1}".format(edges, len(lines_run)))
 "#;
 
-/// The agent's map and its covered-line list are those of the lines that ran:
-/// each traced line an edge from the line before it by the documented hash, a
-/// count that stays at 255, nothing from a file outside the traced prefix, and
-/// a traced function still recorded when a file outside the prefix calls it.
-/// Under the line tracer every interpreter has, and under `sys.monitoring`
-/// where the interpreter has it.
+/// The agent's map and its covered-line list are those of the lines that ran,
+/// with nothing from a file outside the traced prefix, and a traced function
+/// still recorded when a file outside the prefix calls it. Under the line tracer
+/// every interpreter has, each traced line is an edge from the line before it by
+/// the documented hash, with a count that stays at 255. Under `sys.monitoring`,
+/// where the interpreter has it, it is a byte of its own, and so is each way of a
+/// branch.
 #[test]
 fn the_coverage_agent_records_the_documented_edges_of_the_lines_that_ran() {
     if !have_python() {

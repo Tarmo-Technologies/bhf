@@ -6,10 +6,11 @@
 //! framed fork-server protocol driving a warm Node process. An **exported** function
 //! taking at least one argument is the fuzzable unit. The generated launcher execs
 //! `node js_runtime/bhf_driver.js`, which `require`s the target module, calls the
-//! function with the fuzz bytes decoded to a `Buffer` (or a UTF-8 `string`), records
-//! real per-input V8 block coverage via the inspector Profiler folded into the shared
-//! `BHF_COV_SHM` edge bitmap, and reports an uncaught non-rejection exception as a
-//! finding (exit 86) — no Jazzer.js, no jsfuzz, no libFuzzer.
+//! function with the fuzz bytes decoded to a `Buffer` (or a UTF-8 `string`), folds the
+//! functions and branches each input ran, from counters `js_runtime/bhf_cov.js` puts
+//! into the target's source as it loads, into the shared `BHF_COV_SHM` edge bitmap, and
+//! reports an uncaught non-rejection exception as a finding (exit 86) — no Jazzer.js,
+//! no jsfuzz, no libFuzzer.
 //!
 //! This module is the discovery/parser half; the build + launch half is
 //! [`crate::auto::js_build`].

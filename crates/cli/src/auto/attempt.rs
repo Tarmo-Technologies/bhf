@@ -3018,7 +3018,7 @@ fn run_attempt(
     // Step 0: JavaScript / Node.js lane (M3.7). Resolve the target module, `node -c`
     // syntax-check it, copy the framed driver, and emit a launcher `main` that execs
     // `node` on the driver. No native binary: the driver drives the framed protocol +
-    // V8 coverage (like Python/Perl). A missing node, or a target that no longer
+    // coverage (like Python/Perl). A missing node, or a target that no longer
     // parses, skips cleanly.
     if matches!(candidate.lang, crate::auto::candidate::Lang::Js) {
         progress.update(&ProgressUpdate::phase(Phase::Generate));

@@ -17,7 +17,7 @@ local TARGET_MODULE = os.getenv("BHF_TARGET_MODULE") or ""
 local COV_BITS = 1 << 16
 local COV_MASK = COV_BITS - 1
 local LINE_IDS = 1 << 24                         -- covered key: chunk id * LINE_IDS + line
-local cov = {}                                   -- sparse byte map: idx -> count
+local cov = {}                                   -- the edges hit: idx -> true
 local new_edges = {}                             -- those that are not in the map's file yet
 local written = nil                              -- one that this process put there
 local cov_prev = 0
@@ -45,8 +45,8 @@ end
 -- chunk_id[source] is the id of the target chunk from that file, or false for
 -- any other file. The source of a chunk made from a string is the string: a
 -- target that loads text of its input makes a new one for each, so none of them
--- is kept.
-local chunk_id, chunk_path, chunk_hash = {}, {}, {}
+-- is kept. chunk_blocks[id][line] is the block of a line that has run.
+local chunk_id, chunk_path, chunk_hash, chunk_blocks = {}, {}, {}, {}
 local own_sources = {}                           -- this driver and the harness
 
 local function chunk_of(source)
@@ -60,6 +60,7 @@ local function chunk_of(source)
     id = #chunk_path + 1
     chunk_path[id] = path
     chunk_hash[id] = fnv_prefix(path)
+    chunk_blocks[id] = {}
   end
   chunk_id[source] = id
   return id
@@ -71,46 +72,58 @@ end
 local fn_chunk = setmetatable({}, { __mode = "k" })
 local C_FUNCTION = 0                             -- chunk ids start at 1
 
-local cur_id, cur_hash, cur_fn, mask = false, 0, nil, ""
+local cur_id, cur_fn, cur_blocks, mask = false, nil, nil, ""
 local hook
+
+-- The functions that run, and their ids: depth counts them from the first one
+-- called with the hook on. An error that a function catches (`pcall`) ends the
+-- ones it called without an event for any: once a C function was called that
+-- might, the caller is asked for at each return instead (`stack_holds`). These
+-- of the language's own catch none.
+local fns, ids, depth, stack_holds = {}, {}, 0, true
+local catches_none = {}
+for _, library in ipairs({ string, table, math, utf8, os, io, debug }) do
+  for _, fn in pairs(library) do catches_none[fn] = true end
+end
+for _, fn in ipairs({
+  assert, error, getmetatable, ipairs, next, pairs, print, rawequal, rawget, rawlen, rawset, select,
+  setmetatable, tonumber, tostring, type,
+}) do
+  catches_none[fn] = true
+end
 
 -- A long loop over edges the map already holds teaches nothing, and each line
 -- event costs a hook call: after QUIET_LIMIT line events in a row with no new
 -- edge, the function they ran in pauses (its line events stop, re-entering it
 -- keeps them stopped), and a count hook resumes them every COUNT_WINDOW
 -- instructions, so a loop that reaches new code is still traced. Calling a
--- different target function resumes them too. (lua_sethook walks the whole
--- call stack, so the mask is changed only when it has to be.)
-local QUIET_LIMIT, COUNT_WINDOW = 256, 100000
+-- different target function resumes them too. The lines before and after a pause
+-- make edges that are none of the target's, so most inputs should end before
+-- the limit. (lua_sethook walks the whole call stack, so the mask is changed only
+-- when it has to be.)
+local QUIET_LIMIT, COUNT_WINDOW = 1024, 100000
 local quiet, paused_fn = 0, nil
 
-local function line_event(line)
+local function pause()
+  paused_fn = cur_fn
+  mask = "cr"
+  sethook(hook, mask, COUNT_WINDOW)
+end
+
+-- The block of a line of the chunk that runs, at its first line event.
+local function new_block(line)
   covered[cur_id * LINE_IDS + line] = true
-  local h = ((cur_hash ~ (line & 0xFF)) * 0x01000193) & 0xFFFFFFFF
+  local h = ((chunk_hash[cur_id] ~ (line & 0xFF)) * 0x01000193) & 0xFFFFFFFF
   h = ((h ~ ((line >> 8) & 0xFF)) * 0x01000193) & 0xFFFFFFFF
   local block = h & COV_MASK
-  local idx = (cov_prev ~ block) & COV_MASK
-  local v = cov[idx] or 0
-  if v == 0 then new_edges[#new_edges + 1] = idx end
-  if v < 0xFF then cov[idx] = v + 1 end
-  cov_prev = (block >> 1) & COV_MASK
-  if v == 0 then
-    quiet = 0
-  else
-    quiet = quiet + 1
-    if quiet >= QUIET_LIMIT then
-      paused_fn = cur_fn
-      mask = "cr"
-      sethook(hook, mask, COUNT_WINDOW)
-    end
-  end
+  cur_blocks[line] = block
+  return block
 end
 
 -- Line events while function `fn` of target chunk `id` runs, unless it is
 -- paused; only calls and returns elsewhere.
 local function switch_to(id, fn)
-  cur_id, cur_fn = id, fn
-  if id then cur_hash = chunk_hash[id] end
+  cur_id, cur_fn, cur_blocks = id, fn, chunk_blocks[id]
   local want = (id and fn ~= paused_fn) and "crl" or "cr"
   if want ~= mask then
     mask = want
@@ -119,9 +132,30 @@ local function switch_to(id, fn)
   end
 end
 
+-- An event comes for every line of the target, and for every call and return,
+-- those of the C functions that a target calls for each byte of its input among
+-- them (`string.byte`): what is done here is most of what an input costs.
 hook = function(event, line)
   if event == "line" then
-    if cur_id then line_event(line) end
+    -- These come only while a target chunk runs.
+    local block = cur_blocks[line] or new_block(line)
+    local idx = cov_prev ~ block
+    cov_prev = block >> 1
+    if cov[idx] then
+      quiet = quiet + 1
+      if quiet == QUIET_LIMIT then pause() end
+    else
+      cov[idx] = true
+      new_edges[#new_edges + 1] = idx
+      quiet = 0
+    end
+    return
+  end
+  if event == "return" and stack_holds then
+    if depth == 0 then return end
+    depth = depth - 1
+    local fn = fns[depth]
+    if fn ~= cur_fn and ids[depth] ~= C_FUNCTION then switch_to(ids[depth], fn) end
     return
   end
   if event == "count" then
@@ -132,13 +166,9 @@ hook = function(event, line)
     end
     return
   end
-  -- On a return, the function that runs next is the caller (level 3). A C
-  -- function has no lines: calling one changes nothing.
-  --
-  -- A call or return event comes for every function, the C ones a target
-  -- calls for each byte of its input among them (`string.byte`), so only the
-  -- function is asked for here: what the function is ("S", which builds its
-  -- source and short source strings each time) is asked once a function.
+  -- On a return, the function that runs next is the caller (level 3). Only the
+  -- function is asked for: what it is ("S", which builds its source and short
+  -- source strings each time) is asked once a function.
   local info = getinfo(event == "return" and 3 or 2, "f")
   if not info then return end
   local fn = info.func
@@ -148,15 +178,36 @@ hook = function(event, line)
     id = what.what == "C" and C_FUNCTION or chunk_of(what.source)
     fn_chunk[fn] = id
   end
+  if stack_holds then
+    if event == "call" then depth = depth + 1 end
+    fns[depth], ids[depth] = fn, id
+  end
   if id == C_FUNCTION then
-    if event ~= "return" then return end
+    -- A C function has no lines: calling one changes nothing.
+    if event ~= "return" then
+      stack_holds = stack_holds and catches_none[fn]
+      return
+    end
     id = false
   end
   switch_to(id, fn)
 end
 
+-- Lua looks up the line of each instruction of the hook as well, to find that
+-- it has no event for it: most of the hook's time, unless it has no lines.
+do
+  local with_lines = hook
+  hook = load(string.dump(with_lines, true))
+  local upvalue = 1
+  while debug.getupvalue(with_lines, upvalue) do
+    debug.upvaluejoin(hook, upvalue, with_lines, upvalue)
+    upvalue = upvalue + 1
+  end
+end
+
 local function hook_on()
   mask, quiet, paused_fn = "", 0, nil
+  fns, ids, depth, stack_holds = {}, {}, 0, true
   switch_to(false, nil)
 end
 local function hook_off() sethook(); mask = "" end
@@ -194,7 +245,7 @@ local function flush_cov()
   if not cov_file then return end
   for _, idx in ipairs(new_edges) do
     cov_file:seek("set", idx)
-    cov_file:write(string.char(cov[idx]))
+    cov_file:write("\1")
     written = idx
   end
   new_edges = {}
@@ -402,15 +453,18 @@ local function remove_published_input()
   if shim_input_file then os.remove(shim_input_file) end
 end
 
+-- The hook starts inside of the call that catches the target's errors, which it
+-- would take for one of the target's own.
+local function run_covered(data)
+  hook_on()
+  run_one(data)
+end
+
 local function run_input(data)
   begin_cov()
   publish_input(data)
-  if hang_after then
-    sethook(hang_watchdog, "", HANG_WATCH_COUNT)
-  else
-    hook_on()
-  end
-  local ok, err = xpcall(run_one, capture_frames, data)
+  if hang_after then sethook(hang_watchdog, "", HANG_WATCH_COUNT) end
+  local ok, err = xpcall(hang_after and run_one or run_covered, capture_frames, data)
   -- Formatting the error runs no target code worth tracing.
   hook_off()
   if stats_runs < STATS_WINDOW then

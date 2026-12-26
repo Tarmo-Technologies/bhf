@@ -119,9 +119,8 @@ fn has_cwe(doc: &serde_json::Value, cwe: u64) -> bool {
     })
 }
 
-/// The coverage agent given line events itself, in place of the debugger hook
-/// that gives it a statement's: what it writes to its map and to the
-/// covered-line list.
+/// The coverage agent as perl's debugger, for a script with a statement for each
+/// of `events`: what it writes to its map and to the covered-line list.
 fn run_agent_on_lines(
     events: &[(&str, u32)],
     prefix: &str,
@@ -129,30 +128,28 @@ fn run_agent_on_lines(
     framed: bool,
 ) -> (Vec<u8>, std::collections::BTreeSet<String>) {
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../perl_runtime");
-    let sequence = dir.join("lines.txt");
-    let listed: String = events
+    let statements: String = events
         .iter()
-        .map(|(file, line)| format!("{file}\t{line}\n"))
+        .map(|(file, line)| format!("#line {line} \"{file}\"\n$x = 1;\n"))
         .collect();
-    std::fs::write(&sequence, listed).unwrap();
+    let script = dir.join("lines.pl");
+    std::fs::write(
+        &script,
+        format!(
+            "my $x;\nDevel::BhfCov::begin_input();\n{statements}\
+             #line 1 \"lines.pl\"\n\
+             Devel::BhfCov::flush(); Devel::BhfCov::dump_covered_lines();\n\
+             print Devel::BhfCov::files_kept(), qq{{\\n}};\n"
+        ),
+    )
+    .unwrap();
     let map = dir.join("coverage.shm");
     let covered = dir.join("covered-lines.txt");
     let mut command = Command::new("perl");
     command
-        .arg("-I")
-        .arg(&runtime)
-        .arg("-MDevel::BhfCov")
-        .arg("-e")
-        .arg(
-            "Devel::BhfCov::begin_input(); \
-             open(my $in, '<', $ARGV[0]) or die; \
-             while (my $event = <$in>) { chomp $event; \
-               my ($file, $line) = split /\\t/, $event; \
-               Devel::BhfCov::record($file, $line); } \
-             Devel::BhfCov::flush(); Devel::BhfCov::dump_covered_lines(); \
-             print Devel::BhfCov::files_kept(), qq{\n};",
-        )
-        .arg(&sequence)
+        .env("PERL5LIB", &runtime)
+        .arg("-d:BhfCov")
+        .arg(&script)
         .env("BHF_TRACE_PREFIX", prefix)
         .env("BHF_COV_SHM", &map)
         .env("BHF_COVERED_LINES", &covered)
@@ -184,10 +181,9 @@ fn run_agent_on_lines(
     )
 }
 
-/// The agent's map is the edges of the lines it is given, by the hash its
-/// lanes share: a line an edge from the line before it, a count that stays at
-/// 255, nothing for a file outside the traced prefix, and each line listed as
-/// covered once however often it runs.
+/// The agent's map is the edges of the lines that run, by the hash its lanes
+/// share: a line an edge from the line before it, nothing for a file outside the
+/// traced prefix, and each line listed as covered once however often it runs.
 #[test]
 fn the_coverage_agent_records_the_edges_of_the_lines_it_is_given() {
     if !have_perl() {
@@ -203,7 +199,7 @@ fn the_coverage_agent_records_the_edges_of_the_lines_it_is_given() {
         (other, 300),
         (target, 4),
     ];
-    // A loop of two lines, long enough that its edges pass 255.
+    // A loop of two lines.
     for _ in 0..300 {
         events.extend([(target, 7), (vendor, 2), (target, 8)]);
     }
@@ -215,12 +211,14 @@ fn the_coverage_agent_records_the_edges_of_the_lines_it_is_given() {
     let (map, covered) = run_agent_on_lines(&events, "/t/in", dir.path(), false);
 
     let traced = events.iter().filter(|(file, _)| file.starts_with("/t/in"));
-    let expected = support::edge_map_of_lines(
+    let mut expected = support::edge_map_of_lines(
         traced
             .clone()
             .map(|(file, line)| support::line_block_fnv32(file, *line)),
     );
-    assert_eq!(expected.iter().copied().max(), Some(255));
+    for hits in &mut expected {
+        *hits = (*hits).min(1);
+    }
     assert_eq!(support::map_differences(&map, &expected), Vec::new());
     let expected_covered: std::collections::BTreeSet<String> = traced
         .map(|(file, line)| format!("{file}:{line}"))

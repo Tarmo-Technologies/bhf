@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Fuzzing JavaScript / Node.js with bhf
 
-bhf fuzzes JavaScript with **no harness to write**. Point it at a Node source tree: it discovers exported functions, generates the harness and fuzzes each function with coverage guidance from **V8's own block coverage**, in a warm Node process.
+bhf fuzzes JavaScript with **no harness to write**. Point it at a Node source tree: it discovers exported functions, generates the harness and fuzzes each function with **branch coverage** guidance, in a warm Node process.
 
 ```sh
 bhf auto path/to/js-src --languages javascript
@@ -13,7 +13,13 @@ The fuzzable unit is an **exported** function that takes at least one argument. 
 
 1. **Discovers** each exported function in both module systems, CommonJS (`module.exports = { parse }`, `exports.parse = …`, `module.exports = fn`) and ESM (`export function parse`, `export const parse = …`, `export default`), plus the **public instance methods of exported classes** (`class Parser { parse(x) }`; the driver constructs a class that takes no constructor arguments and calls the method). It infers the first argument from its name: `buf`, `data` or `bytes` get a `Buffer`; `str`, `text`, `source` or `html` get a UTF-8 `string`; a path-like name (`filePath`, `filename`) gets a temporary file holding the input. A TypeScript annotation takes precedence (see below).
 2. **Checks** the module with `node -c` (a syntax check; there is no native binary to build) and writes a launcher.
-3. **Fuzzes** it with bhf's built-in fork-server engine, which drives **one warm Node process** over the framed protocol, so the interpreter and `require` start once. For each input the driver records **V8 precise block coverage** through the inspector Profiler and folds it, keyed on `(script, block span, taken/not-taken)`, into bhf's cumulative `BHF_COV_SHM` edge bitmap. The engine gets branch feedback from the code that ran.
+3. **Fuzzes** it with bhf's built-in fork-server engine, which drives **one warm Node process** over the framed protocol, so the interpreter and `require` start once. For each input the driver folds the functions and branches that ran into bhf's cumulative `BHF_COV_SHM` edge bitmap.
+
+### Coverage
+
+As Node loads a file of the target or of a package it uses, the driver puts a counter into its source in memory: one for each function, and one for each way a branch goes (`if` and a missing `else`, `?:`, `&&`, `||`, `??`, the cases of a `switch` and none of them, the body of a loop, `catch`). It uses the parser that Node itself brings along, so nothing is installed. The file on disk stays as it is, the lines stay where they are, and what a finding prints has the columns and names of the original source; with a source map, those of the source that the map names. Code that a target makes from text at run time (`eval`, `new Function`) is not counted.
+
+The driver asks V8 for its precise block coverage where it cannot do that itself: for ES modules, and for a file that the parser does not read. V8 tells it only for all functions of the process at once, so every input then takes longer, the more code is loaded. In a small parser that was 570 µs of CPU time for each input, against 35 with counters.
 
 ### Browser globals
 
@@ -70,7 +76,7 @@ ESLint, SonarJS and CodeQL flag candidate issues statically; they do not run the
 | | Jazzer.js / jsfuzz | **bhf `auto --languages javascript`** |
 |---|---|---|
 | Fuzz entry to write | one per target | **none; discovered** |
-| Coverage | Babel or Istanbul instrumentation | **V8 precise block coverage, no source rewrite** |
+| Coverage | Babel or Istanbul instrumentation | **branch counters put in as Node loads the target, nothing to install** |
 | Multi-target sweep | scripted by hand | **one command over the whole tree** |
 | Warm process reuse | per runner | **framed fork-server (one warm V8)** |
 | Findings to CWE, SARIF, CSV | n/a | built in |
@@ -82,7 +88,7 @@ ESLint, SonarJS and CodeQL flag candidate issues statically; they do not run the
 
 The first parameter's annotation decides what it receives, whatever the parameter is called: `string` gets a string, and `Buffer`, `Uint8Array`, `ArrayBuffer`, `DataView` or a union holding one gets a `Buffer` (so `decode(data: string)` gets a string). A path-like name (`filePath`, `filename`) still gets a temporary file, and an unannotated parameter or another type falls back to the name rules above.
 
-bhf then transpiles the target to CommonJS with [esbuild](https://esbuild.github.io/), bundling local imports and leaving `node_modules` external, and drives it with the same warm-Node framed driver: the same V8 block coverage, dictionary, exception oracle and detectors as the JavaScript lane. esbuild writes a source map next to the transpiled module, and the harness runs node with `--enable-source-maps`, so a finding's stack, `finding.json` and SARIF name the `.ts` file and line (`src/codec.ts:7`) rather than the transpiled `target.js`. A plain JavaScript harness runs node without that flag.
+bhf then transpiles the target to CommonJS with [esbuild](https://esbuild.github.io/), bundling local imports and leaving `node_modules` external, and drives it with the same warm-Node framed driver: the same branch coverage, dictionary, exception oracle and detectors as the JavaScript lane. esbuild writes a source map next to the transpiled module, and the harness runs node with `--enable-source-maps`, so a finding's stack, `finding.json` and SARIF name the `.ts` file and line (`src/codec.ts:7`) rather than the transpiled `target.js`. A plain JavaScript harness runs node without that flag.
 
 ```sh
 bhf auto path/to/ts-src --languages typescript   # needs node and esbuild
@@ -97,12 +103,12 @@ When node or esbuild is missing, the lane skips the target with outcome `missing
 A 30-project campaign ran over widely depended-on npm libraries, including express, lodash, axios, moment, validator.js, node-semver, marked, joi, qs and node-fetch:
 
 - **2,018 JavaScript files scanned, 531 fuzzable functions discovered, 0 bhf panics.** The corpus held CommonJS and ESM, minified and hand-written code (validator.js alone gave 111 targets, moment 162). The first-argument name filter keeps internal array and options helpers (`multilineRegexp(parts)`) out of the fuzz set.
-- **End to end** on a parser, V8 branch coverage drove the engine to an uncontrolled-recursion crash (`RangeError: Maximum call stack size exceeded`, BHF-207, CWE-674) with the V8 stack, from **no hand-written harness**. With the `TypeError` rejection policy, the campaign's built and fuzzed validators gave **0 false positives**.
+- **End to end** on a parser, branch coverage drove the engine to an uncontrolled-recursion crash (`RangeError: Maximum call stack size exceeded`, BHF-207, CWE-674) with the V8 stack, from **no hand-written harness**. With the `TypeError` rejection policy, the campaign's built and fuzzed validators gave **0 false positives**.
 
 ## Requirements and licensing
 
 - **Node.js** on the host. The lane installs no npm packages; the target is `require`d as it is. Without `node`, the lane skips the target with a reason.
-- The driver uses only Node built-ins (`inspector`, `fs`); it has no third-party fuzzing dependency and nothing is linked into bhf.
+- The driver uses only what Node has built in; it has no third-party fuzzing dependency and nothing is linked into bhf.
 
 ## Scope
 

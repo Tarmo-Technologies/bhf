@@ -64,8 +64,8 @@ pub enum Lang {
     CSharp,
     /// JavaScript / Node.js lane (M3.7). An exported function taking ≥1 argument is
     /// discovered, then fuzzed by the builtin engine driving a persistent Node
-    /// process that speaks the framed fork-server protocol and records real V8
-    /// precise block coverage (inspector Profiler) into the shared coverage map — no
+    /// process that speaks the framed fork-server protocol, counts the functions and
+    /// branches of the target's source and records them in the shared coverage map — no
     /// Jazzer.js, no jsfuzz, no libFuzzer. Interpreted: the launcher execs `node` on
     /// the generated driver. An uncaught non-rejection exception is a finding (exit
     /// 86). See [`crate::auto::js`].

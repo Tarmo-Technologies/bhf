@@ -3,11 +3,15 @@
 """bhf Python coverage agent — the Python analog of java_runtime Coverage.java.
 
 Joins bhf's file-backed edge map (path in BHF_COV_SHM, mmap MAP_SHARED,
-BHF_COV_BITS = 1<<16) and records AFL-style edge hits into it from the
-interpreter, using sys.monitoring (PEP 669, 3.12+) where available, else
-sys.settrace. Pure stdlib — no coverage.py, no Atheris, no native helper.
+BHF_COV_BITS = 1<<16) and records what the target runs in it. Pure stdlib — no
+coverage.py, no Atheris, no native helper.
 
-Edge hash MUST match the C driver / Coverage.java:
+Where the interpreter has sys.monitoring (PEP 669, 3.12+), a byte of the map is a
+line that ran or a way that a branch went. Python stops reporting each of them
+once it has, so code that has run before runs at its own speed.
+
+Else sys.settrace reports every line, and a byte is an edge from one line to the
+next. The edge hash MUST match the C driver / Coverage.java:
     idx = (prev ^ block) & MASK ; map[idx]++ (saturating 0xff) ; prev = block >> 1
 prev is reset to 0 at the start of each input so identical inputs hash to
 identical edges (deterministic coverage).
@@ -94,9 +98,20 @@ def enabled():
     return _map is not None
 
 
-def reset_prev():
-    global _prev
+# A byte that this process has set since the monitoring events were started, and
+# what starts them again.
+_set_byte = None
+_start_events = None
+
+
+def begin_input():
+    """An input is about to run. When the engine has cleared the map, to see what
+    this input hits, all that ran before is to be reported again."""
+    global _prev, _set_byte
     _prev = 0
+    if _set_byte is not None and not _map[_set_byte]:
+        _set_byte = None
+        _start_events()
 
 
 def _record(block):
@@ -178,35 +193,75 @@ def _first_run(lines, filename, lineno):
 
 # ---- sys.monitoring backend (3.12+) ----
 
+
+def _way_block(code, offset, destination):
+    """The byte of a branch, at `offset` in `code`, that goes to `destination`."""
+    place = (code.co_firstlineno << 40) ^ (offset << 20) ^ destination
+    h = (_name_hash(code.co_filename) ^ place) * 0x9E3779B97F4A7C15
+    return (h & 0xFFFFFFFFFFFFFFFF) >> 48
+
+
+# How many branches may have gone one way only before they are forgotten, and
+# reported anew: a target can compile the same code again for each input.
+_MOST_BRANCHES = 1 << 16
+
+
 def _install_monitoring(prefix):
+    global _start_events
     mon = sys.monitoring
     mon.use_tool_id(_tool_id, "bhf")
     E = mon.events
     disable = mon.DISABLE
     m = _map
     blocks = _file_blocks
+    # The way that each branch went first, and the code objects these are of: an
+    # id is good for as long as the object is there.
+    first_way = {}
+    codes = {}
 
     def on_line(code, line_number):
-        global _prev
+        global _set_byte
         fn = code.co_filename
         lines = blocks.get(fn)
         if lines is None:
             lines = _file_lines(fn, prefix)
             if lines is None:
-                # Not the target's: this line reports no more.
                 return disable
         block = lines.get(line_number)
         if block is None:
             block = _first_run(lines, fn, line_number)
-        # `_record`, in place: a call for every line is a large part of it.
-        idx = (_prev ^ block) & COV_MASK
-        v = m[idx]
-        if v != 0xFF:
-            m[idx] = v + 1
-        _prev = block >> 1
+        m[block] = 1
+        _set_byte = block
+        return disable
 
+    def on_branch(code, offset, destination):
+        # Python stops reporting both ways of a branch or none.
+        branch = (id(code), offset)
+        first = first_way.get(branch)
+        if first == destination:
+            return None
+        fn = code.co_filename
+        if blocks.get(fn) is None and _file_lines(fn, prefix) is None:
+            return disable
+        m[_way_block(code, offset, destination)] = 1
+        if first is not None:
+            return disable
+        if len(first_way) >= _MOST_BRANCHES:
+            first_way.clear()
+            codes.clear()
+        first_way[branch] = destination
+        codes[id(code)] = code
+        return None
+
+    def start_events():
+        first_way.clear()
+        codes.clear()
+        mon.restart_events()
+
+    _start_events = start_events
     mon.register_callback(_tool_id, E.LINE, on_line)
-    mon.set_events(_tool_id, E.LINE)
+    mon.register_callback(_tool_id, E.BRANCH, on_branch)
+    mon.set_events(_tool_id, E.LINE | E.BRANCH)
 
 
 # ---- settrace backend (fallback) ----

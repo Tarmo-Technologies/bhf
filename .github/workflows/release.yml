@@ -442,6 +442,7 @@ jobs:
             bhf-bug-report.sh \
             csharp_runtime/Driver.cs \
             java_runtime/build-agent.sh \
+            js_runtime/bhf_cov.js \
             js_runtime/bhf_driver.js \
             lua_runtime/bhf_driver.lua \
             perl_runtime/Devel/BhfCov.pm \
@@ -512,6 +513,7 @@ jobs:
               "bhf-bug-report.sh",
               "csharp_runtime/Driver.cs",
               "java_runtime/build-agent.sh",
+              "js_runtime/bhf_cov.js",
               "js_runtime/bhf_driver.js",
               "lua_runtime/bhf_driver.lua",
               "perl_runtime/Devel/BhfCov.pm",

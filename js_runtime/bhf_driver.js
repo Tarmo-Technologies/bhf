@@ -6,13 +6,8 @@
 // interpreter + require startup), exactly like a C/Rust fork-server binary — no
 // Jazzer.js, no jsfuzz, no libFuzzer.
 //
-// Coverage: V8 precise block coverage via the inspector Profiler. With
-// callCount:false the coverage is cumulative (each `takePreciseCoverage` returns
-// every block executed since start), which matches bhf's cumulative AFL-style
-// edge bitmap: per input we fold the covered blocks of the target's own scripts
-// into the 64 KB map (BHF_COV_BITS) in the file BHF_COV_SHM, which the engine
-// maps too. node internals and the driver are excluded so the signal is the code
-// under test.
+// Coverage: bhf_cov.js, beside this file, folds the edges an input reached into
+// the map in the file BHF_COV_SHM, which the engine maps too.
 //
 // Protocol (must match the C driver):
 //   1. Save the engine's control pipe (fd 1) to a private fd, then redirect fd 1
@@ -30,124 +25,10 @@
 
 'use strict';
 const fs = require('fs');
-const inspector = require('inspector');
+const path = require('path');
+const cov = require(path.join(__dirname, 'bhf_cov.js'));
 
 const FINDING_HALT_CODE = 86;
-const COV_BITS = 1 << 16; // matches BHF_COV_BITS and the AFL map
-
-// --- coverage state ---------------------------------------------------------
-// The edges this process has hit, those of them that are not in the map's file
-// yet, and one that this process put there. The processes of a run share the
-// file, so each writes only the edges it hit, and each of them once.
-const covMap = new Uint8Array(COV_BITS);
-let covNew = [];
-let covWritten = -1;
-let covFd = -1;
-let session = null;
-const targetHint = process.env.BHF_JS_MODULE || '';
-
-function covInit() {
-  const path = process.env.BHF_COV_SHM;
-  if (path) {
-    try {
-      covFd = fs.openSync(path, 'r+');
-    } catch (_) {
-      try {
-        covFd = fs.openSync(path, 'w+');
-      } catch (_) {
-        covFd = -1;
-      }
-    }
-  }
-  try {
-    session = new inspector.Session();
-    session.connect();
-    session.post('Profiler.enable');
-    // callCount:true + detailed:true => per-block execution counts (branch-level).
-    // Each takePreciseCoverage returns the delta since the last take and resets the
-    // counters, so folding count>0 blocks into the never-cleared covMap accumulates
-    // cumulative edge coverage (with callCount:false V8 only reports function-level
-    // coverage, which gives no branch feedback).
-    session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
-  } catch (_) {
-    session = null;
-  }
-}
-
-// Fold the target's covered blocks into the cumulative map (async: the inspector
-// reply arrives on the event loop, which runs while we await).
-function covFold() {
-  if (!session) return Promise.resolve();
-  return new Promise((resolve) => {
-    session.post('Profiler.takePreciseCoverage', (err, res) => {
-      if (!err && res && res.result) {
-        for (const script of res.result) {
-          const url = script.url || '';
-          // Skip node internals, the driver, and anonymous eval scripts — keep
-          // only the code under test so the map is meaningful.
-          if (!url || url.startsWith('node:') || url.includes('bhf_driver')) continue;
-          // Hash the URL (stable across takes; scriptId is not guaranteed to be)
-          // into the block key so two scripts' identical offsets don't alias.
-          let uh = 0;
-          for (let k = 0; k < url.length; k++) uh = (Math.imul(uh, 31) + url.charCodeAt(k)) | 0;
-          for (const fn of script.functions) {
-            for (const r of fn.ranges) {
-              // V8 detailed block coverage collapses *taken* contiguous blocks into
-              // the parent range, so the branch-discriminating signal lives in the
-              // *not-taken* (count==0) ranges. Fold EVERY range keyed on its span
-              // plus a taken/not-taken bit: the set of (block, taken?) pairs is a
-              // path signature that changes as different branches are exercised, so
-              // the never-cleared covMap grows exactly when a new branch is reached.
-              let h =
-                Math.imul(uh, 0x9e3779b1) ^
-                Math.imul(r.startOffset | 0, 0x85ebca6b) ^
-                Math.imul(r.endOffset | 0, 0x27d4eb2f);
-              if (r.count === 0) h ^= 0x5bd1e995;
-              h = (h ^ (h >>> 15)) >>> 0;
-              covHit(h % COV_BITS);
-            }
-          }
-        }
-      }
-      covFlush();
-      resolve();
-    });
-  });
-}
-
-function covHit(edge) {
-  if (covMap[edge] !== 0) return;
-  covMap[edge] = 1;
-  covNew.push(edge);
-}
-
-// Before an input: when the engine has cleared the file, to see what this input
-// hits, no edge is in it any more.
-function covBegin() {
-  if (covWritten < 0) return;
-  const byte = Buffer.alloc(1);
-  try {
-    fs.readSync(covFd, byte, 0, 1, covWritten);
-  } catch (_) {
-    return;
-  }
-  if (byte[0] !== 0) return;
-  covMap.fill(0);
-  covNew = [];
-}
-
-function covFlush() {
-  if (covFd < 0 || covNew.length === 0) return;
-  try {
-    for (const edge of covNew) {
-      fs.writeSync(covFd, covMap, edge, 1, edge);
-      covWritten = edge;
-    }
-  } catch (_) {
-    /* ignore */
-  }
-  covNew = [];
-}
 
 // --- exception classification ----------------------------------------------
 // Errors that are input *rejection* or our-fault, never a target bug — mirrors the
@@ -233,11 +114,12 @@ function classify(err) {
 
 function reportFinding(err, rule) {
   const name = err && err.name ? String(err.name) : 'Error';
-  const msg = (err && err.message ? String(err.message) : String(err)).replace(/[\r\n]+/g, ' ');
+  const said = cov.restore(err && err.message ? String(err.message) : String(err));
+  const msg = said.replace(/[\r\n]+/g, ' ');
   // Marker mirrors the JVM/Python drivers; the engine's `parse_js_finding` reads
   // the pre-resolved BHF rule token and maps it to a CWE.
   process.stderr.write(`== bhf js finding: ${rule}: ${name}: ${msg}\n`);
-  if (err && err.stack) process.stderr.write(String(err.stack) + '\n');
+  if (err && err.stack) process.stderr.write(cov.restore(String(err.stack)) + '\n');
 }
 
 // --- browser globals (#288) -------------------------------------------------
@@ -754,7 +636,6 @@ function loadRunOne() {
       // arbitrary bytes as a filename. Create the resource before the entry
       // checkpoint so setup failure can never masquerade as target execution.
       const os = require('os');
-      const path = require('path');
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bhf-js-'));
       const inputPath = path.join(dir, 'input');
       try {
@@ -805,9 +686,10 @@ async function framedLoop() {
     if (n < 0) break;
     const data = n > 0 ? readExact(0, n) : Buffer.alloc(0);
     if (data === null) break;
-    covBegin();
+    cov.begin();
     await runInput(data);
-    await covFold();
+    const folding = cov.fold();
+    if (folding !== undefined) await folding;
     fs.writeSync(ctrl, one, 0, 1, null); // sync byte
   }
 }
@@ -893,11 +775,13 @@ function armHangReport() {
 }
 
 function main() {
-  // The probe only asks where inputs stop; it needs no coverage.
+  // The probe only asks where inputs stop, and the load gate runs none.
   const probe = process.env.BHF_JS_PROBE;
-  if (probe === undefined) covInit();
+  const counts = probe === undefined && process.env.BHF_JS_LOAD_ONLY === undefined;
+  if (counts) cov.install();
   installSinkGuards();
   runOne = loadRunOne();
+  if (counts) cov.loaded(require.resolve(process.env.BHF_JS_MODULE));
   // BHF_JS_LOAD_ONLY: prove the target can be PREPARED, then stop. The build
   // gate uses this to tell "the export resolves and any receiver constructs"
   // apart from "the target crashed on an input", which running one input cannot
@@ -928,7 +812,7 @@ function main() {
   }
   armHangReport()
     .then(() => runInput(input))
-    .then(() => covFold())
+    .then(() => cov.fold())
     .then(() => process.exit(0));
 }
 
