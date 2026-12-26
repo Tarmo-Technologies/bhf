@@ -240,12 +240,16 @@ struct Driver(Child);
 impl Driver {
     /// Run `input`, and come back when the driver has.
     fn run(&mut self, input: &[u8]) {
+        self.give(input);
+        let answer = self.0.stdout.as_mut().unwrap().read_exact(&mut [0]);
+        answer.expect("the driver answers");
+    }
+
+    fn give(&mut self, input: &[u8]) {
         let frames = self.0.stdin.as_mut().unwrap();
         let length = u32::try_from(input.len()).unwrap();
         frames.write_all(&length.to_le_bytes()).unwrap();
         frames.write_all(input).unwrap();
-        let answer = self.0.stdout.as_mut().unwrap().read_exact(&mut [0]);
-        answer.expect("the driver answers");
     }
 
     /// Its resident size, in KiB.
@@ -1170,6 +1174,7 @@ const fs = require('fs');
 exports.run = (file) => {
   fs.writeFileSync(`${file}.out`, 'beside');
   fs.appendFileSync(__dirname + '/seen', `${file} ${fs.readFileSync(file)}\\n`);
+  if (fs.readFileSync(file, 'utf8') === 'the last') process.exit(1);
 };
 ";
     let mut child = JAVASCRIPT
@@ -1184,12 +1189,18 @@ exports.run = (file) => {
     let mut driver = Driver(child);
     driver.run(b"first");
     driver.run(b"second");
+    // The target can end the process, and so can a finding, before its call returns.
+    driver.give(b"the last");
+    driver.0.wait().unwrap();
     let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
     let files: Vec<(&str, &str)> = seen
         .lines()
         .map(|line| line.split_once(' ').unwrap())
         .collect();
-    assert_eq!((files[0].1, files[1].1), ("first", "second"));
+    assert_eq!(
+        (files[0].1, files[1].1, files[2].1),
+        ("first", "second", "the last")
+    );
     assert_ne!(files[0].0, files[1].0);
     let memory = Path::new("/dev/shm/bhf-test-js-can-write");
     let in_memory = std::fs::write(memory, "").is_ok() && std::fs::remove_file(memory).is_ok();
