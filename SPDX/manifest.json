@@ -2223,6 +2223,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/generate_harness/source_tree.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/git_diff.rs",
       "license": "Apache-2.0"
     },
