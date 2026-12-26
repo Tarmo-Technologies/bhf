@@ -633,10 +633,29 @@ fn collect_dictionary_tokens(
         return;
     }
     let kind = node.kind();
+    // A package the source imports says nothing of its input.
+    if kind == "import_declaration" {
+        return;
+    }
     if dict_kind_is_string_like(kind) {
         if let Ok(text) = node.utf8_text(src) {
-            if let Some(tok) = clean_dict_string(text) {
-                push_unique_token(out, tok, node_line(node));
+            // `Name string `json:"name,omitempty"``: what a document calls it.
+            if node.parent().is_some_and(|parent| {
+                parent.kind() == "field_declaration"
+                    && parent.child_by_field_name("tag") == Some(node)
+            }) {
+                for tok in struct_tag_names(text) {
+                    push_unique_token(out, tok, node_line(node));
+                }
+            } else if let Some(tok) = clean_dict_string(text) {
+                let tok = if text.starts_with('`') {
+                    Some(tok)
+                } else {
+                    unescaped(&tok)
+                };
+                if let Some(tok) = tok {
+                    push_unique_token(out, tok, node_line(node));
+                }
             }
         }
         return; // a string is a leaf value — never recurse into its content
@@ -653,6 +672,104 @@ fn collect_dictionary_tokens(
     for child in node.children(&mut cursor) {
         collect_dictionary_tokens(child, src, depth + 1, out);
     }
+}
+
+/// The names that a struct field's tag gives it (`json:"name,omitempty"
+/// yaml:"name"`), each once, and as a key of a JSON object too.
+fn struct_tag_names(tag: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let Some(mut rest) = clean_dict_tag(tag) else {
+        return names;
+    };
+    while let Some((key, after)) = rest.split_once(":\"") {
+        let Some((value, next)) = after.split_once('"') else {
+            break;
+        };
+        let name = value.split([',', ';']).next().unwrap_or_default().trim();
+        // XML has its namespace before it, or the elements around it.
+        let name = name.rsplit([' ', '>']).next().unwrap_or(name);
+        // `-` leaves the field out, and a rule (`validate:"required,max=3"`), a
+        // piece of help or a number is no name.
+        let format = key.trim();
+        if !name.is_empty()
+            && name != "-"
+            && name.len() <= 64
+            && !matches!(
+                format,
+                "validate" | "binding" | "help" | "usage" | "gorm" | "description"
+            )
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-.:$@/".contains(c))
+        {
+            add(name.to_owned());
+            if format == "json" {
+                add(format!("\"{name}\":"));
+            }
+        }
+        rest = next;
+    }
+    names
+}
+
+/// A struct tag without its quotes; one in double quotes has those inside escaped.
+fn clean_dict_tag(tag: &str) -> Option<&str> {
+    tag.trim().strip_prefix('`')?.strip_suffix('`')
+}
+
+/// The text of the inside of an interpreted string or a rune literal: `\r\n` is two
+/// bytes. `None` when it is no text (`"\xff"`), which a token here has to be.
+fn unescaped(inside: &str) -> Option<String> {
+    if !inside.contains('\\') {
+        return Some(inside.to_owned());
+    }
+    let mut out = Vec::with_capacity(inside.len());
+    let bytes = inside.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            out.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let digits = |from: usize, len: usize, radix: u32| {
+            let text = inside.get(from..from + len)?;
+            u32::from_str_radix(text, radix).ok()
+        };
+        let (value, len) = match *bytes.get(at + 1)? {
+            b'a' => (7, 2),
+            b'b' => (8, 2),
+            b'f' => (12, 2),
+            b'n' => (10, 2),
+            b'r' => (13, 2),
+            b't' => (9, 2),
+            b'v' => (11, 2),
+            quoted @ (b'\\' | b'"' | b'\'') => (u32::from(quoted), 2),
+            b'x' => (digits(at + 2, 2, 16)?, 4),
+            b'0'..=b'7' => (digits(at + 1, 3, 8)?, 4),
+            b'u' => {
+                let c = char::from_u32(digits(at + 2, 4, 16)?)?;
+                out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+                at += 6;
+                continue;
+            }
+            b'U' => {
+                let c = char::from_u32(digits(at + 2, 8, 16)?)?;
+                out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+                at += 10;
+                continue;
+            }
+            _ => return None,
+        };
+        out.push(u8::try_from(value).ok()?);
+        at += len;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn dict_kind_is_string_like(kind: &str) -> bool {
@@ -757,6 +874,36 @@ mod tests {
             .find(|(token, _)| token == "WGT1")
             .unwrap_or_else(|| panic!("WGT1 not mined: {toks:?}"));
         assert_eq!(found.1, vec![3, 5], "{toks:?}");
+    }
+
+    /// What the target calls the fields of a document is in its struct tags, and what
+    /// it imports is no part of one.
+    #[test]
+    fn dictionary_tokens_are_the_names_in_struct_tags_and_no_imports() {
+        let toks = extract_go_dictionary_tokens(concat!(
+            "package p\nimport (\n\t\"encoding/json\"\n)\nimport \"errors\"\n",
+            "type Rule struct {\n",
+            "\tName string `json:\"name,omitempty\" yaml:\"name\" validate:\"required\"`\n",
+            "\tKey string `xml:\"urn:x key,attr\" toml:\"rule_key\"`\n",
+            "\tHidden string `json:\"-\"`\n",
+            "}\n",
+            "const Sep = \"\\r\\n\"\nconst Raw = `a\\r`\nconst Mark = \"\\xff\\xfe\"\n",
+            "const Pi = \"\\u03c0\\x41\\101\"\nvar q = '\\''\n",
+        ))
+        .expect("parse");
+        assert_eq!(
+            toks,
+            [
+                "name",
+                "\"name\":",
+                "key",
+                "rule_key",
+                "\r\n",
+                "a\\r",
+                "\u{3c0}AA",
+                "'"
+            ],
+        );
     }
 
     #[test]

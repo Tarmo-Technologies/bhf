@@ -1642,7 +1642,7 @@ pub(crate) fn executions_per_sec(executions: usize, elapsed_secs: f64) -> f64 {
 /// generated `-fsanitize=fuzzer` wrappers) or when BHF_COV_SHM was unset.
 /// `source` names the instrumentation that fed the map, read from the harness
 /// binary ([`crate::coverage_kind`]): `sancov-trace-pc-guard` (clang),
-/// `sancov-trace-pc` (GCC), `go-cover`, `edge-bitmap` when the binary does not
+/// `sancov-trace-pc` (GCC), `go-counters`, `go-cover`, `edge-bitmap` when the binary does not
 /// say, or `none` without a map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CoverageRunSummary {

@@ -105,11 +105,9 @@ fn auto_builds_fuzzes_and_finds_index_oob_cwe125() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// The Go lane advertises "real edge coverage" of the TARGET. `go build -cover`
-/// instruments only the packages being built, which is just the generated
-/// harness `main` — the target module arrives as a dependency through the
-/// module `replace`, so without `-coverpkg` the lane measures the harness
-/// fuzzing itself and reports it as target coverage.
+/// The Go lane advertises "real edge coverage" of the TARGET: the target's module,
+/// which arrives as a dependency through the module `replace`, is what has the
+/// counters, and the generated harness has none of its own.
 #[test]
 fn go_coverage_instruments_the_target_module_not_just_the_harness() {
     if !have_go() {
@@ -142,52 +140,80 @@ fn go_coverage_instruments_the_target_module_not_just_the_harness() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Go embeds one coverage-meta entry per instrumented source file. The
-    // fixture module's own files must be there; if only the harness were
-    // instrumented, none would be.
-    let mut binaries = Vec::new();
-    for entry in std::fs::read_dir(work.join("harnesses")).expect("harnesses dir") {
-        let bin = entry.expect("harness entry").path().join("main");
-        if bin.is_file() {
-            binaries.push(std::fs::read(&bin).expect("read harness binary"));
-        }
-    }
-    assert!(
-        !binaries.is_empty(),
-        "no built Go harness binary to inspect"
-    );
-    // The coverage metadata spells each instrumented file as a STANDALONE
-    // NUL-delimited string `<import path>/<file>.go`. The bare import path
-    // appears in any build (it is the package reference), so the file-suffixed
-    // form is what distinguishes instrumented from merely linked.
-    let instrumented = binaries.iter().any(|bytes| {
-        let needle = b"bhf.example/recordlib/recordparser/parser.go";
-        bytes.windows(needle.len()).any(|window| window == needle)
-    });
-    assert!(
-        instrumented,
-        "the target module's files are absent from the coverage metadata, so \
-         -coverpkg did not reach it and the lane is measuring only the harness"
-    );
     let run: serde_json::Value = serde_json::from_slice(
         &std::fs::read(work.join("auto/run.json")).expect("read Go auto run summary"),
     )
     .expect("parse Go auto run summary");
-    let edges = run["targets"]
+    let passes: Vec<_> = run["targets"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|target| target["outcome"]["passes"].as_array().into_iter().flatten())
-        .filter_map(|pass| pass["coverage_edges"].as_u64())
-        .max()
-        .unwrap_or(0);
-    assert!(
-        edges > 0,
-        "instrumented Go run produced no edge feedback: {run}"
-    );
+        .collect();
+    assert!(!passes.is_empty(), "{run}");
+    for pass in passes {
+        assert_eq!(pass["coverage_instrumentation"], "go-counters", "{pass}");
+        let edges = pass["coverage_edges"].as_u64().unwrap_or(0);
+        assert!(
+            (3..60).contains(&edges),
+            "the edges of a function of a few lines, not of a harness: {pass}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// What a target compares its input with is found, and so is what is behind it: a
+/// string of eight bytes and an integer in the byte order of the network, in the data
+/// of a function whose data is not its last parameter and longer than a byte can say.
+#[test]
+fn go_comparisons_are_solved_in_data_behind_an_out_parameter() {
+    if !have_go() {
+        eprintln!("skipping: no go toolchain on PATH (GNAT-less rule)");
+        return;
+    }
+    let guard = TestDir::new("golane_cmp");
+    let src = guard.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("go.mod"), "module gopkg.in/packet.v3\n\ngo 1.18\n").unwrap();
+    std::fs::write(
+        src.join("packet.go"),
+        "package packet\n\nimport (\n\t\"encoding/binary\"\n\t\"errors\"\n)\n\n\
+         // Unmarshal reads a packet into v.\n\
+         func Unmarshal(data []byte, v any) error {\n\
+         \tif len(data) < 300 {\n\t\treturn errors.New(\"short\")\n\t}\n\
+         \tif string(data[:8]) != \"PKT-v3.1\" {\n\t\treturn errors.New(\"magic\")\n\t}\n\
+         \tif binary.BigEndian.Uint32(data[8:]) != 0x1badf00d {\n\
+         \t\treturn errors.New(\"checksum\")\n\t}\n\
+         \tsizes := data[12:16]\n\
+         \t_ = sizes[int(data[16])%5]\n\
+         \treturn nil\n}\n",
+    )
+    .unwrap();
+    let seeds = guard.join("seeds");
+    std::fs::create_dir_all(&seeds).unwrap();
+    std::fs::write(seeds.join("packet.bin"), [b'.'; 320]).unwrap();
+    let work = guard.join("work");
+    let out = Command::new(bhf_bin())
+        .args(["auto", "--per-target-time", "15", "--single-pass"])
+        .arg("--corpus")
+        .arg(&seeds)
+        .arg("--work-dir")
+        .arg(&work)
+        .arg(&src)
+        .output()
+        .expect("run bhf auto");
+    assert!(
+        out.status.success(),
+        "bhf auto exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = results_doc(&work);
+    assert!(
+        has_cwe(&doc, 125),
+        "the index past the four sizes was not reached:\n{doc:#}"
+    );
 }
 
 #[test]

@@ -56,12 +56,11 @@ The user-facing current behavior is documented under `docs/site/`. In brief:
   `_test.go`) is the compiled, fastest lane: the generated `main` imports the
   target package via a module `replace`, is built with `go build` to a native
   framed fork-server binary, and recovers panics into findings. Go now has real
-  edge coverage (not black-box): it is built with `go build -cover
-  -covermode=atomic`, and per input the harness clears Go's atomic counters, runs
-  the target, then folds the SET of executed blocks (via
-  `runtime/coverage.WriteCounters`, ignoring the count value so a single
-  execution maps to one edge set) into the shared `BHF_COV_SHM` edge map —
-  the same coverage-guided feedback the other lanes get. All three map outcomes to CWE
+  edge coverage (not black-box): it is built with the counters and comparison
+  calls that the compiler adds for a fuzzer (`-gcflags=-d=libfuzzer`), or, when a
+  module does not build so, with `go build -cover -covermode=atomic`, whose SET
+  of executed blocks is read after each input; both fill the shared
+  `BHF_COV_SHM` edge map — the same coverage-guided feedback the other lanes get. All three map outcomes to CWE
   and suppress input-rejection exceptions to avoid untyped-lane false positives.
   The behavioral/taint runtrace oracles ARE armed for these lanes (the
   LD_PRELOAD shim interposes the CPython and Perl interpreter processes and the

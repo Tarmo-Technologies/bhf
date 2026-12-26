@@ -1387,9 +1387,20 @@ fn write_source_dictionary(
     let Some(source) = source else {
         return;
     };
+    let label =
+        |file: &Path| crate::generate_harness::dictionary_source_label(file, source_path.parent());
+    if lang == Lang::Go {
+        let mut tokens = Vec::new();
+        for (file, located) in super::go_build::package_dictionary_tokens(source_path) {
+            crate::generate_harness::push_located_tokens(&mut tokens, &label(&file), located);
+        }
+        if !tokens.is_empty() && !harness_dir.join("dictionary.txt").exists() {
+            let _ = crate::generate_harness::write_harness_dictionary(harness_dir, &tokens);
+        }
+        return;
+    }
     let located: Option<Vec<(String, Vec<u32>)>> = match lang {
         Lang::Rust => rust_parser::extract_rust_dictionary_tokens_located(source).ok(),
-        Lang::Go => go_parser::extract_go_dictionary_tokens_located(source).ok(),
         Lang::Java => java_parser::extract_java_dictionary_tokens_located(source).ok(),
         Lang::Python => python_parser::extract_python_dictionary_tokens_located(source).ok(),
         Lang::Perl => perl_parser::extract_perl_dictionary_tokens_located(source).ok(),
@@ -1433,7 +1444,7 @@ fn write_source_dictionary(
             source,
         )),
         // COBOL/Fortran are fuzzed through the generated C; the dictionary comes from that C.
-        Lang::Ada | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Fortran => None,
+        Lang::Ada | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Fortran | Lang::Go => None,
     };
     let Some(located) = located else {
         return;
@@ -1441,9 +1452,8 @@ fn write_source_dictionary(
     if located.is_empty() || harness_dir.join("dictionary.txt").exists() {
         return;
     }
-    let file = crate::generate_harness::dictionary_source_label(source_path, source_path.parent());
     let mut tokens = Vec::new();
-    crate::generate_harness::push_located_tokens(&mut tokens, &file, located);
+    crate::generate_harness::push_located_tokens(&mut tokens, &label(source_path), located);
     let _ = crate::generate_harness::write_harness_dictionary(harness_dir, &tokens);
 }
 
@@ -13373,6 +13383,33 @@ mod source_dictionary_tests {
             dictionary.contains("\n\"__proto__\"\n") && !dictionary.contains(":0\n"),
             "built-in tokens have no source line:\n{dictionary}"
         );
+
+        // A Go target's types are often in another file of its package.
+        let package = root.join("policy");
+        std::fs::create_dir_all(&package).unwrap();
+        let go_source = "package policy\n\nfunc Load(d []byte) bool { return d[0] == 'P' }\n";
+        for (name, text) in [
+            ("load.go", go_source),
+            (
+                "a_rule.go",
+                "package policy\n\ntype Rule struct {\n\tName string `json:\"title\"`\n}\n",
+            ),
+            (
+                "load_test.go",
+                "package policy\n\nconst inTest = \"TEST\"\n",
+            ),
+        ] {
+            std::fs::write(package.join(name), text).unwrap();
+        }
+        let go_dir = root.join("H-GO");
+        std::fs::create_dir_all(&go_dir).unwrap();
+        write_source_dictionary(&go_dir, Some(go_source), &package.join("load.go"), Lang::Go);
+        let dictionary = std::fs::read_to_string(go_dir.join("dictionary.txt")).unwrap();
+        let own = dictionary.find("# from load.go:3\n").expect(&dictionary);
+        let types = dictionary
+            .find("# from a_rule.go:4\n\"title\"\n")
+            .expect(&dictionary);
+        assert!(own < types && !dictionary.contains("TEST"), "{dictionary}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
