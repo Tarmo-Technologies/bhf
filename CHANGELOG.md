@@ -48,6 +48,7 @@
 - A sweep scans a directory once for all its targets that are only analyzed, and no longer walks the source tree and the work directory after every target. 120 such targets beside 40,000 other files took 1.8 s in place of 10.6 to 16.0 s.
 - A compile database is parsed once and indexed by source and by included header, instead of once for every file that discovery looks up. Listing the targets of 1,000 sources and 1,000 headers went from 121.9 s to 4.7 s (unoptimized build).
 - A later pass of `bhf auto` starts from the whole queue of the passes before it, and AFL++ and WinAFL get up to 1,024 of its inputs; it was 256, the first by file name.
+- `bhf minimize`, and the minimization after a sweep, are many times as fast with a sanitizer's crash. The sanitizer names the frames of its report, which takes far longer than the run of a small target, once for each place that the reductions crash at, and no longer for every reduction. Three crashes of cJSON took 47 to 64 s and take 3 to 4 s for the same result; the minimization of a sweep gave up on them after 30 s each.
 - A crashing harness dumps no core: where the kernel hands cores to a collector, as most distributions have it, a dump held each crashed process for a tenth of a second. `BHF_CORE_DUMPS=1` brings them back.
 
 ### Fixed

@@ -5,6 +5,7 @@ use crate::runner::{detect_harness_engine_in, harness_runner_for, HarnessEngine,
 use anyhow::{anyhow, Context};
 use clap::ValueEnum;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -328,7 +329,7 @@ fn minimize_c_engine_until(
     // The memory cap the finding's input ran past: a reduction that runs past
     // it reproduces an out-of-memory finding, and none may take the host's.
     let rss_limit = crate::replay::recorded_rss_limit_mb(&raw);
-    let run_once = |bytes: &[u8]| -> anyhow::Result<CEngineRun> {
+    let run_in = |env: &[(String, String)], bytes: &[u8]| -> anyhow::Result<CEngineRun> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -345,7 +346,7 @@ fn minimize_c_engine_until(
             input,
             &path,
             Duration::from_secs(10),
-            &env,
+            env,
             rss_limit,
         );
         let _ = fs::remove_file(&path);
@@ -368,8 +369,16 @@ fn minimize_c_engine_until(
             // Attributed the way the finding was (a COBOL harness's libcob error).
             run.report_for(&raw)
         };
-        Ok(CEngineRun { report, observed })
+        let unnamed = report
+            .as_ref()
+            .and_then(|report| unnamed_crash(report, &String::from_utf8_lossy(&run.stderr)));
+        Ok(CEngineRun {
+            report,
+            observed,
+            unnamed,
+        })
     };
+    let run_once = |bytes: &[u8]| run_in(&env, bytes);
 
     let baseline_run = run_once(&original_input)?;
     let oracle_reproduced = baseline_run
@@ -435,10 +444,7 @@ fn minimize_c_engine_until(
         )?;
     }
 
-    let holds = |candidate: &[u8]| -> anyhow::Result<bool> {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Ok(false); // budget spent: reject further reductions, keep best-so-far
-        }
+    let shows_it = |candidate: &[u8]| -> anyhow::Result<bool> {
         let run = run_once(candidate)?;
         Ok(match &held {
             Held::Crash(baseline) => run
@@ -447,38 +453,76 @@ fn minimize_c_engine_until(
             Held::Oracle => run.observed.is_some_and(|observed| observed.reproduced()),
         })
     };
+    // Naming the frames of a report takes many times as long as the run of a small
+    // target, and the reductions crash in the same few places again and again: what
+    // each place comes to is asked once.
+    let quick_env = match &held {
+        Held::Crash(_) => unnamed_env(&env),
+        Held::Oracle => None,
+    };
+    let quick_env = match quick_env {
+        Some(env) if run_in(&env, &original_input)?.unnamed.is_some() => Some(env),
+        _ => None,
+    };
+    let mut places: HashMap<String, bool> = HashMap::new();
     let mut typed_record = None;
     let mut grammar_record = None;
-    let result = match (&typed_spans, tree) {
-        (None, Some((grammar, tree))) => {
-            let reduced = grammar.minimize(&tree, MAX_GRAMMAR_RUNS, holds)?;
-            grammar_record = Some(json!({
-                "nodes_before": tree.node_count(),
-                "nodes_after": reduced.tree.node_count(),
-                "candidates_tried": reduced.tried,
-                "candidates_kept": reduced.kept,
-            }));
-            replay_min::ByteMinimization {
-                original_len: original_input.len(),
-                minimized: grammar.sentence(&reduced.tree),
-                predicate_runs: reduced.tried,
+    let mut reduce = |quick_env: Option<&[(String, String)]>| -> anyhow::Result<_> {
+        let holds = |candidate: &[u8]| -> anyhow::Result<bool> {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(false); // budget spent: reject further reductions, keep best-so-far
             }
-        }
-        (None, None) => replay_min::ddmin_bytes(&original_input, holds)?,
-        (Some(spans), _) => {
-            let typed = minimize_decoded_values(&original_input, spans, holds)?;
-            typed_record = Some(json!({
-                "spans": spans.len(),
-                "values_tried": typed.tried,
-                "values_kept": typed.kept,
-            }));
-            replay_min::ByteMinimization {
-                original_len: original_input.len(),
-                minimized: typed.minimized,
-                predicate_runs: typed.tried,
+            let Some(quick_env) = quick_env else {
+                return shows_it(candidate);
+            };
+            let run = run_in(quick_env, candidate)?;
+            let (Some(_), place) = (run.report, run.unnamed) else {
+                return Ok(false);
+            };
+            if let Some(same) = place.as_ref().and_then(|place| places.get(place)) {
+                return Ok(*same);
             }
-        }
+            let same = shows_it(candidate)?;
+            places.extend(place.map(|place| (place, same)));
+            Ok(same)
+        };
+        Ok(match (&typed_spans, &tree) {
+            (None, Some((grammar, tree))) => {
+                let reduced = grammar.minimize(tree, MAX_GRAMMAR_RUNS, holds)?;
+                grammar_record = Some(json!({
+                    "nodes_before": tree.node_count(),
+                    "nodes_after": reduced.tree.node_count(),
+                    "candidates_tried": reduced.tried,
+                    "candidates_kept": reduced.kept,
+                }));
+                replay_min::ByteMinimization {
+                    original_len: original_input.len(),
+                    minimized: grammar.sentence(&reduced.tree),
+                    predicate_runs: reduced.tried,
+                }
+            }
+            (None, None) => replay_min::ddmin_bytes(&original_input, holds)?,
+            (Some(spans), _) => {
+                let typed = minimize_decoded_values(&original_input, spans, holds)?;
+                typed_record = Some(json!({
+                    "spans": spans.len(),
+                    "values_tried": typed.tried,
+                    "values_kept": typed.kept,
+                }));
+                replay_min::ByteMinimization {
+                    original_len: original_input.len(),
+                    minimized: typed.minimized,
+                    predicate_runs: typed.tried,
+                }
+            }
+        })
     };
+    let mut result = reduce(quick_env.as_deref())?;
+    // A place is taken for what it was the first time. A target that does not
+    // crash the same way each time can have named another one then.
+    if quick_env.is_some() && result.minimized != original_input && !shows_it(&result.minimized)? {
+        result = reduce(None)?;
+    }
     drop(scratch);
     drop(runtrace_log);
 
@@ -631,6 +675,45 @@ fn minimize_decoded_values(
 struct CEngineRun {
     report: Option<corpus::SanitizerReport>,
     observed: Option<crate::replay_oracle::Observed>,
+    /// [`unnamed_crash`] of its report.
+    unnamed: Option<String>,
+}
+
+/// What tells the crash of `report` from others where the sanitizer did not name the
+/// frames of its report in `stderr` ([`unnamed_env`]): its kind, and where each frame is
+/// in its module. Two runs of one build that have it in common crash in the same place by
+/// the same way. The address and the size of the access are another for each input.
+/// `None` where the frames are named, or there are none.
+fn unnamed_crash(report: &corpus::SanitizerReport, stderr: &str) -> Option<String> {
+    let frames = corpus::sanitizer::unsymbolized_frames(stderr);
+    if frames.is_empty() || !report.stack.is_empty() {
+        return None;
+    }
+    let direction = report.access.as_ref().map(|access| access.direction);
+    Some(format!(
+        "{:?} {} {} {:?} {direction:?} {}",
+        report.sanitizer,
+        report.rule_id,
+        report.kind,
+        report.check,
+        frames.join(" ")
+    ))
+}
+
+/// `env` for a run whose sanitizer does not name the frames of its report. `None`
+/// where suppressions go by the names.
+fn unnamed_env(env: &[(String, String)]) -> Option<Vec<(String, String)>> {
+    let mut env = env.to_vec();
+    for (key, value) in env.iter_mut() {
+        if !key.ends_with("SAN_OPTIONS") {
+            continue;
+        }
+        if value.contains("suppressions=") {
+            return None;
+        }
+        *value = corpus::sanitizer_options::merge(Some(value), "symbolize=0:abort_on_error=0");
+    }
+    Some(env)
 }
 
 /// What every reduction of a C/C++ testcase must still do.
@@ -1463,6 +1546,124 @@ mod silent_abort_tests {
             b"CRASH"
         );
         assert!(!finding.join("minimize_tmp").exists());
+    }
+
+    /// A script that crashes as a build with ASan does: in `parse` on an input with
+    /// `CRASH`, in `other` on one with `ASH` alone. It names the frames of its report
+    /// unless it is told not to, and writes into `runs` whether it did.
+    fn write_asan_like_harness(dir: &Path, place_of_other: &str) -> PathBuf {
+        let harness = dir.join("asan-like.sh");
+        fs::write(
+            &harness,
+            format!(
+                r#"#!/bin/sh
+named=yes
+case "$ASAN_OPTIONS" in *symbolize=0*) named=no;; esac
+case "$(cat "$1")" in
+  *CRASH*) place=0x101 site='parse /src/w.c:12:5';;
+  *ASH*) place={place_of_other} site='other /src/w.c:40:5';;
+  *) echo $named clean >> '{runs}'; exit 0;;
+esac
+echo $named crash >> '{runs}'
+exec >&2
+echo "==$$==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000$$ at pc 0x1 bp 0x2 sp 0x3"
+echo "WRITE of size $(($(wc -c < "$1"))) at 0x6020000$$ thread T0"
+if [ $named = yes ]; then
+  echo "    #0 0x1 in $site"
+  echo '    #1 0x2 in main /src/main.c:3:1'
+else
+  echo "    #0 0x$$  (/w/main+$place)"
+  echo '    #1 0x2  (/w/main+0x900)'
+fi
+echo
+echo 'SUMMARY: AddressSanitizer: heap-buffer-overflow'
+exit 1
+"#,
+                runs = dir.join("runs").display()
+            ),
+        )
+        .expect("harness");
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).expect("chmod");
+        harness
+    }
+
+    /// Minimize `testcase` with [`write_asan_like_harness`]'s script: what is left of
+    /// it, and the runs that crashed, by whether they named their frames.
+    fn minimized_with_asan_like_harness(
+        testcase: &[u8],
+        place_of_other: &str,
+    ) -> (Vec<u8>, usize, usize) {
+        let root = tempdir().expect("tempdir");
+        let finding = root.path().join("finding");
+        fs::create_dir(&finding).expect("finding dir");
+        fs::write(
+            finding.join("finding.json"),
+            r#"{"rule_id":"BHF-201","paths":{}}"#,
+        )
+        .expect("finding");
+        fs::write(finding.join("testcase.bin"), testcase).expect("testcase");
+        let harness = write_asan_like_harness(root.path(), place_of_other);
+        minimize_c_engine(
+            &finding,
+            &replay_min::HarnessRunner::direct(&harness),
+            MinimizeStrategy::Bytes,
+            CEngineIo::ArgvFile,
+            false,
+            None,
+        )
+        .expect("minimize");
+        let runs = fs::read_to_string(root.path().join("runs")).unwrap();
+        let count = |kind: &str| runs.lines().filter(|line| *line == kind).count();
+        (
+            fs::read(finding.join("min_testcase.bin")).unwrap(),
+            count("yes crash"),
+            count("no crash"),
+        )
+    }
+
+    /// A sanitizer takes many times as long to name the frames of a report as a small
+    /// target takes to crash. That is asked once for each place that reductions crash
+    /// at, and an input that crashes at another place is still none.
+    #[test]
+    fn the_frames_of_a_crash_are_named_once_for_each_place() {
+        let testcase = [
+            b"some text before ".as_slice(),
+            b"CRASH and more".as_slice(),
+        ]
+        .concat();
+        let (minimized, named, unnamed) = minimized_with_asan_like_harness(&testcase, "0x202");
+        assert_eq!(minimized, b"CRASH");
+        // The testcase, the first at either place, and what came of it.
+        assert!(named <= 4, "{named} named, {unnamed} not");
+        assert!(unnamed > named, "{named} named, {unnamed} not");
+    }
+
+    /// Two crashes that look alike without names, as those of a target that does not
+    /// crash the same way each time may: what is left is held to the crash itself.
+    #[test]
+    fn a_minimized_input_shows_the_crash_with_its_frames_named() {
+        let (minimized, ..) = minimized_with_asan_like_harness(b"some CRASH and more", "0x101");
+        assert_eq!(minimized, b"CRASH");
+    }
+
+    /// Suppressions go by the names of functions and files.
+    #[test]
+    fn with_suppressions_every_report_has_its_frames_named() {
+        let env = |ubsan: &str| {
+            [
+                ("ASAN_OPTIONS".to_owned(), "abort_on_error=1".to_owned()),
+                ("UBSAN_OPTIONS".to_owned(), ubsan.to_owned()),
+                ("BHF_RUNTRACE_MODE".to_owned(), "audit".to_owned()),
+            ]
+        };
+        assert_eq!(super::unnamed_env(&env("suppressions=/w/ub.supp")), None);
+        let quick = super::unnamed_env(&env("print_stacktrace=1")).expect("no suppressions");
+        assert_eq!(quick[0].1, "abort_on_error=1:symbolize=0:abort_on_error=0");
+        assert_eq!(
+            quick[1].1,
+            "print_stacktrace=1:symbolize=0:abort_on_error=0"
+        );
+        assert_eq!(quick[2].1, "audit");
     }
 
     /// A testcase that no longer crashes the harness is not minimized, and the
