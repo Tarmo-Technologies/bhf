@@ -17,6 +17,7 @@ const fs = require('fs');
 const Module = require('module');
 const { fileURLToPath, pathToFileURL } = require('url');
 const vm = require('vm');
+const comparisons = require('./bhf_cmp.js');
 
 const COV_BITS = 1 << 16; // matches BHF_COV_BITS and the AFL map
 
@@ -51,6 +52,7 @@ function openMap(path) {
 // hits, no edge is in it any more.
 const covByte = Buffer.alloc(1);
 function begin() {
+  comparisons.begin();
   if (covWritten < 0) return;
   try {
     fs.readSync(covFd, covByte, 0, 1, covWritten);
@@ -93,6 +95,8 @@ let sites = 0;
 let functions = []; // the first site of each, and then the end of the last
 
 let parser = null;
+// Whether the engine asks for what is compared.
+let compares = false;
 // By path: its source, the source with counters, and what was put in where.
 const files = new Map();
 
@@ -138,6 +142,8 @@ function instrument(source, path) {
   let imports = false;
   // What to put in: [offset, text] or [offset, text, site, text].
   const cuts = [];
+  // Where a name ends that has become a call, and a property follows.
+  const named = new Set();
   const own = []; // the sites of each function, its entry first
   let current = null;
 
@@ -147,7 +153,10 @@ function instrument(source, path) {
     return one;
   };
   const count = (offset, before, one, after) => cuts.push([offset, before, one, after]);
-  const put = (offset, text) => cuts.push([offset, text]);
+  const put = (offset, text, isName) => {
+    cuts.push([offset, text]);
+    if (isName) named.add(offset);
+  };
 
   // A statement that runs when a branch goes this way.
   const branch = (node, one) => {
@@ -220,9 +229,11 @@ function instrument(source, path) {
       else visit(node.right);
     },
     SwitchStatement(node) {
-      visit(node.discriminant);
+      let test = visit;
+      if (compares) test = comparisons.discriminant(node, visit, put);
+      else visit(node.discriminant);
       for (const one of node.cases) {
-        if (one.test) visit(one.test);
+        if (one.test) test(one.test);
         // One without statements goes on with the next, which has its own.
         const [first] = one.consequent;
         count(first ? first.start : one.end, '', site(!first), ';');
@@ -266,6 +277,7 @@ function instrument(source, path) {
       branching[type](node);
       return;
     }
+    if (current !== null && compares && comparisons.compare(node, visit, put)) return;
     for (const key in node) {
       const child = node[key];
       if (child === null || typeof child !== 'object') continue;
@@ -294,10 +306,10 @@ function instrument(source, path) {
   functions.push(sites);
   // What it imports is compiled out of reach.
   if (imports) askV8();
-  return assemble(source, path, cuts);
+  return assemble(source, path, cuts, named);
 }
 
-function assemble(source, path, cuts) {
+function assemble(source, path, cuts, named) {
   // Sorting keeps the order of those at one offset.
   cuts.sort((one, other) => one[0] - other[0]);
   const parts = [];
@@ -310,13 +322,13 @@ function assemble(source, path, cuts) {
     from = offset;
   }
   parts.push(source.slice(from));
-  const file = { source, code: parts.join(''), put, lines: null };
+  const file = { source, code: parts.join(''), put, named, lines: null };
   if (process.execArgv.includes('--enable-source-maps')) moveSourceMap(file, path);
   return file;
 }
 
 // The columns that the counters moved, by line: [column, length] of what was put
-// in, in the source as it was.
+// in, in the source as it was, and whether that follows a name.
 function movedColumns(file) {
   if (file.lines !== null) return file.lines;
   file.lines = new Map();
@@ -331,7 +343,7 @@ function movedColumns(file) {
       start = end + 1;
     }
     if (!file.lines.has(line)) file.lines.set(line, []);
-    file.lines.get(line).push([offset - start, file.put[i + 1]]);
+    file.lines.get(line).push([offset - start, file.put[i + 1], file.named.has(offset)]);
   }
   return file.lines;
 }
@@ -339,9 +351,12 @@ function movedColumns(file) {
 // The column, from 0, that the source has where the one with counters has `column`.
 function columnBefore(file, line, column) {
   let moved = 0;
-  for (const [at, length] of movedColumns(file).get(line) || []) {
-    if (at + moved + length > column) break;
+  for (const [at, length, isName] of movedColumns(file).get(line) || []) {
+    // In what was put in there, or before it.
+    if (at + moved + length > column) return Math.min(column - moved, at);
     moved += length;
+    // V8 has a property's place at its name, but after a call at the period.
+    if (isName && at + moved === column) return at + 1;
   }
   return column - moved;
 }
@@ -407,7 +422,7 @@ function moveSegments(line, moves) {
 
 // What an error says and its stack, as they are without the counters.
 function restore(text) {
-  return restorePlaces(restoreNames(restoreSource(text)));
+  return restorePlaces(restoreNames(comparisons.restore(restoreSource(text))));
 }
 
 // V8 shows what it could not call or go through as the source has it.
@@ -429,10 +444,16 @@ function restoreSource(text) {
 // that come after it there, and adds what it was called as if that is no part.
 function restoreNames(text) {
   const counter = `${HITS}.<computed>`;
-  const named = new RegExp(`(\\S*${HITS}\\.<computed>\\S*)( \\[as (\\S+)\\])?`, 'g');
-  return text.replace(named, (all, name, as = '', method) => {
+  const named = new RegExp(
+    `(\\S*${HITS}\\.<computed>\\S*)( \\[as (\\S+)\\])?(?: \\((.*:\\d+:\\d+)\\))?`,
+    'g',
+  );
+  return text.replace(named, (all, name, as = '', method, place) => {
     const own = name.split(counter).join('').split('.').filter(Boolean).join('.');
-    return own + (own === method || own.endsWith(`.${method}`) ? '' : as);
+    const whole = own + (own === method || own.endsWith(`.${method}`) ? '' : as);
+    if (place === undefined) return whole;
+    // The place of a function without a name stands alone.
+    return whole === '' ? place : `${whole} (${place})`;
   });
 }
 
@@ -482,9 +503,7 @@ function askV8() {
 }
 
 function isCounted(url) {
-  if (!url || url.startsWith('node:') || url.includes('bhf_driver') || url.includes('bhf_cov')) {
-    return true;
-  }
+  if (!url || url.startsWith('node:') || /bhf_(driver|cov|cmp)/.test(url)) return true;
   if (!url.startsWith('file://')) return files.has(url);
   try {
     return files.has(fileURLToPath(url));
@@ -532,6 +551,7 @@ function install() {
   try {
     parser = loadParser();
     hits = vm.runInThisContext(`const ${HITS} = new Uint8Array(${MOST_SITES}); ${HITS}`);
+    compares = comparisons.install();
   } catch (_) {
     askV8();
     return;
@@ -555,6 +575,7 @@ function loaded(path) {
 
 // After an input.
 function fold() {
+  comparisons.end();
   if (hits !== null) foldSites();
   if (session === null) {
     flushMap();

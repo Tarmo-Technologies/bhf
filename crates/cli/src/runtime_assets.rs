@@ -145,6 +145,10 @@ const EMBEDDED_FILES: &[EmbeddedFile] = &[
         include_bytes!("../../../java_runtime/src/com/bhf/Sink.java"),
     ),
     (
+        "js_runtime/bhf_cmp.js",
+        include_bytes!("../../../js_runtime/bhf_cmp.js"),
+    ),
+    (
         "js_runtime/bhf_cov.js",
         include_bytes!("../../../js_runtime/bhf_cov.js"),
     ),
@@ -362,6 +366,7 @@ mod tests {
             "java_runtime/build-agent.sh",
             "java_runtime/build-agent.ps1",
             "java_runtime/src/com/bhf/CoverageAgent.java",
+            "js_runtime/bhf_cmp.js",
             "js_runtime/bhf_cov.js",
             "js_runtime/bhf_driver.js",
             "lua_runtime/bhf_driver.lua",

@@ -362,7 +362,8 @@ end
 }
 
 /// What the JavaScript driver says of a target that ends in an error, run on one
-/// input with `map` as its edge map, or with none, and what the target prints.
+/// input with `map` as its edge map, and a ring for what it compares, or with
+/// neither, and what the target prints.
 fn javascript_error(
     dir: &Path,
     target: &str,
@@ -384,6 +385,7 @@ fn javascript_error(
     command.arg(&input).env_remove("BHF_COV_SHM");
     if let Some(map) = map {
         command.env("BHF_COV_SHM", map);
+        command.env("BHF_CMP_SHM", comparison_ring(dir));
     }
     let output = command.output().unwrap();
     let said = String::from_utf8(output.stderr).unwrap();
@@ -391,9 +393,9 @@ fn javascript_error(
     (said, String::from_utf8(output.stdout).unwrap())
 }
 
-/// A JavaScript target has counters put into its source. It does with them what it
-/// does without, and what it throws says the same: the message, the names of the
-/// functions, the lines and the columns.
+/// A JavaScript target has counters put into its source, and calls around what it
+/// compares. It does with them what it does without, and what it throws says the
+/// same: the message, the names of the functions, the lines and the columns.
 #[test]
 fn a_javascript_target_does_the_same_with_counters() {
     if !JAVASCRIPT.is_there() {
@@ -453,7 +455,13 @@ function chained(x) { return x?.y?.(1) ?? x?.[0] ?? 'nothing' }
 function call(x) { return (0, x ? o.none : o.other)?.call(1) ?? (x && o.toString)() }
 function assign(x) { let y = null, z = { n: 0 }; y ??= x && 1; z.n ||= x ? 5 : 6; z.n &&= z.n + 1; let f; f ??= () => 1; return [y, z, f.name] }
 function deep(x) { return x ? deep(x - 1) + (x % 2 ? 1 : 2) : 0 }
-const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep };
+const KEY = 'keyword'; const map = new Map([['alpha', 1], [300, 2]])
+function compares(x) { const s = x ? KEY : 'other'
+  s === 'keyword' && names.push('is')
+  map.has(s) === false && names.push('has')
+  return[s]=='keyword', [s == KEY, KEY !== s, x * 1000 < 4500, -300 === x, s.startsWith('keyw'), s?.endsWith('word'), map.get(x * 100), typeof s === 'string', (x > 4 ? null : map).get('alpha')] }
+const owners = [(x) => map.none.get('alpha'), (x) => o.n.includes('abc'), (x) => o.a(0).includes(x), (x) => (x ? null : undefined).has('alpha'), (x) => o['n'].get('alpha'), (x) => o[x].get('alpha'), (x) => map.none?.a.get(x) === undefined && map.none?.a === KEY, (x) => o.missing() === 'keyword', (x) => names[x ? 'no' : 'none'](x === KEY)];
+const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep, compares };
 exports.run = async function run(data) {
   const log = [];
   const note = (name, f) => {
@@ -464,6 +472,7 @@ exports.run = async function run(data) {
   assignAll(data.length);
   for (const x of [0, 1, 2, 3, 4, 5]) {
     for (const [name, f] of Object.entries(table)) note(`${name} ${x}`, () => f(x, x - 1));
+    for (const f of owners) note(`owner ${x}`, () => f(x));
     for (const f of arrows) note(`arrow ${x}`, () => { const r = f(x); return typeof r === 'function' ? [r(x), r(0)] : r; });
     log.push('awaits ' + await awaits(x));
     note(`A ${x}`, () => new A(x).u(x)); note(`B ${x}`, () => new B().w()); note(`s ${x}`, () => A.s(x)); note('v', () => A.v());
@@ -709,12 +718,16 @@ fn python_records() -> bool {
             .success()
 }
 
-/// Start the Python driver with a ring for the comparisons in `dir`. The driver
-/// makes its file: `bhf auto` starts the harness first, and makes a file that is not
-/// there later.
-fn start_recording(dir: &Path, target: &str) -> (Driver, PathBuf) {
-    let ring = dir.join("comparisons.shm");
-    let mut child = PYTHON
+/// The ring for what a target compares in `dir`. The driver makes its file: `bhf
+/// auto` starts the harness first, and makes a file that is not there later.
+fn comparison_ring(dir: &Path) -> PathBuf {
+    dir.join("comparisons.shm")
+}
+
+/// Start the driver of `lane` with a ring for the comparisons in `dir`.
+fn start_recording(lane: &Lane, dir: &Path, target: &str) -> (Driver, PathBuf) {
+    let ring = comparison_ring(dir);
+    let mut child = lane
         .command(dir, target)
         .env("BHF_FRAMED", "1")
         .env("BHF_COV_SHM", edge_map(dir))
@@ -844,7 +857,7 @@ def bhf_run_one(data):
 ",
         bodies.concat()
     );
-    let (mut driver, ring) = start_recording(&dir, &target);
+    let (mut driver, ring) = start_recording(&PYTHON, &dir, &target);
     for ((shape, a, b), letter) in shapes.iter().zip(b'A'..) {
         let input = [&[letter], &b"move \x01\x02 7"[..]].concat();
         assert!(compared(&mut driver, &ring, &input, false).is_empty());
@@ -864,7 +877,7 @@ fn a_python_target_does_the_same_when_its_comparisons_are_recorded() {
         return;
     }
     let dir = TestDir::new("driver-python-recorded");
-    let (mut driver, ring) = start_recording(&dir, EVERY_COMPARISON);
+    let (mut driver, ring) = start_recording(&PYTHON, &dir, EVERY_COMPARISON);
     let pairs = compared(&mut driver, &ring, b"x", true);
     assert!(
         pairs.contains(&(b"x".to_vec(), b"last".to_vec())),
@@ -1003,6 +1016,137 @@ def bhf_run_one(data):
     with open(os.path.join(os.path.dirname(__file__), 'results'), 'a') as out:
         out.write(repr(results) + '\n')
 "#;
+
+/// So does a JavaScript target.
+#[test]
+fn a_javascript_target_tells_what_it_compares() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-comparisons");
+    let shapes: [(&str, &[u8], &[u8]); 25] = [
+        ("return head.equals(MAGIC)", b"\x89FRM", b"move"),
+        ("return word === 'snapshot'", b"move", b"snapshot"),
+        ("return KIND.HELLO != word", b"hello", b"move"),
+        ("return `snapshot` == word", b"move", b"snapshot"),
+        (
+            "return size === 0x1CEB00DA",
+            b"\x02\x01\0\0",
+            b"\xda\0\xeb\x1c",
+        ),
+        ("return size > 5000", b"\x02\x01", b"\x88\x13"),
+        ("return -300 <= size", b"\x02\x01", b"\xd4\xfe"),
+        ("return BigInt(size) === 5000n", b"\x02\x01", b"\x88\x13"),
+        ("return digit === 700", b"7", b"700"),
+        ("return text.startsWith('BEGIN')", b"BEGIN", b"move "),
+        ("return text.endsWith('END')", b"END", b"\x02 7"),
+        ("return text.includes('needle')", b"needle", b""),
+        ("return text.indexOf('needle')", b"needle", b"move \x01"),
+        ("return text.split(', ')", b", ", b""),
+        ("return head.indexOf('mag')", b"mag", b""),
+        ("return LIST.includes(word)", b"move", b"POST"),
+        ("return TABLE.get(word)", b"move", b"alpha"),
+        ("return TABLE?.has(word)", b"move", b"beta"),
+        ("return new Set(LIST).has(word)", b"move", b"GET"),
+        ("return new Box(word).isIt()", b"move", b"inner"),
+        (
+            "for (let n = 0; n < 50000; n++) if (n === 70000) return; return word === 'after'",
+            b"move",
+            b"after",
+        ),
+        (
+            "switch (word) { case 'quit': case 'exit': return 1; }",
+            b"move",
+            b"exit",
+        ),
+        (
+            "switch (word) { case KIND.HELLO: return 1; }",
+            b"move",
+            b"hello",
+        ),
+        (
+            "switch (size) { case 1: return 1; case 0x4142: return 2; }",
+            b"\x02\x01",
+            b"BA",
+        ),
+        (
+            "return [word].map((one) => one === 'four')",
+            b"move",
+            b"four",
+        ),
+    ];
+    let bodies: Vec<String> = shapes
+        .iter()
+        .map(|(shape, _, _)| format!("(data, head, text, word, size, digit) => {{ {shape} }},\n"))
+        .collect();
+    let target = format!(
+        "\
+const KIND = {{ HELLO: 'hello' }}; const LIST = ['GET', 'POST'];
+const TABLE = new Map([['alpha', 1], ['beta', 2]]); const MAGIC = Buffer.from('\\x89FRM', 'latin1');
+class Box {{ #inner = 'inner'; constructor(word) {{ this.word = word; }} isIt() {{ return this.word === this.#inner; }} }}
+const shapes = [
+{}];
+exports.run = (input) => {{
+  const data = Buffer.from(input.slice(1), 'latin1'); const text = data.toString('latin1');
+  shapes[input.charCodeAt(0) - 65](data, data.subarray(0, 4), text, text.split(' ')[0], data.readUInt16BE(5), Number(text[8]));
+}};
+",
+        bodies.concat()
+    );
+    let (mut driver, ring) = start_recording(&JAVASCRIPT, &dir, &target);
+    for ((shape, a, b), letter) in shapes.iter().zip(b'A'..) {
+        let input = [&[letter], &b"move \x01\x02 7"[..]].concat();
+        assert!(compared(&mut driver, &ring, &input, false).is_empty());
+        let pairs = compared(&mut driver, &ring, &input, true);
+        assert!(
+            pairs.contains(&(a.to_vec(), b.to_vec())),
+            "{shape}: {pairs:?}"
+        );
+    }
+}
+
+/// What a JavaScript target compares is not touched when it is recorded: nothing
+/// is asked twice, and none of the target's code runs for it.
+#[test]
+fn a_javascript_target_does_the_same_when_its_comparisons_are_recorded() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-recorded");
+    let target = "\
+const log = []; const told = (name, value) => { log.push(name); return value; };
+const odd = { toString() { log.push('toString'); return 'keyword'; }, valueOf() { log.push('valueOf'); return 70000; } };
+const holder = { get word() { log.push('get'); return 'keyword'; }, has(x) { return this === holder && x; } };
+const trap = new Proxy([], { get(_, name) { log.push(String(name)); }, getPrototypeOf() { log.push('prototype'); return null; } });
+const nested = (x) => (x > 0 ? nested(x - 1) === told(x, `is ${x}`) : 'done');
+exports.run = (data) => {
+  log.length = 0;
+  const map = new Map([['alpha', trap]]);
+  const results = [
+    told('a', data) === told('b', 'word'), told('c', 300) > told('d', 70000), told('e', map).get(told('f', 'alpha')) === trap,
+    odd == 'keyword', odd < 70001, odd === 'keyword', holder.word === 'keyword', holder.word.startsWith('key'), holder.has('something'),
+    trap === 'keyword', trap == holder, map.has(trap), [trap].includes(odd), 'abc'.startsWith(odd), nested(3), 0 / 0 === NaN,
+  ];
+  switch (told('of', data)) { case told('one', data + data): case told('two', data): log.push('found'); case 'other': log.push('through'); }
+  let many = 0;
+  for (let n = 0; n < 30000; n++) if (n * 7 === 70000 || data === `${n}`) many++;
+  require('fs').appendFileSync(__dirname + '/results', JSON.stringify([results.map(String), log, many]) + '\\n');
+};
+";
+    let mut plain = JAVASCRIPT.start(&dir, target, &edge_map(&dir));
+    plain.run(b"wo");
+    let (mut driver, ring) = start_recording(&JAVASCRIPT, &dir, target);
+    assert!(compared(&mut driver, &ring, b"wo", false).is_empty());
+    let pairs = compared(&mut driver, &ring, b"wo", true);
+    let last = (b"wo".to_vec(), b"wowo".to_vec());
+    assert!(pairs.contains(&last), "{pairs:?}");
+    let results = std::fs::read_to_string(dir.join("results")).unwrap();
+    let runs: Vec<&str> = results.lines().collect();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[0].contains("\"through\""), "{results}");
+    assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0], runs[2]);
+}
 
 /// A JavaScript target that takes a path has each input in a file of its own, in
 /// memory where the host has a place for that, and none of them stays.

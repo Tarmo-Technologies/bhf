@@ -780,7 +780,8 @@ function armHangReport() {
     return Promise.resolve();
   }
   const deadline = Date.now() + after - process.uptime() * 1000;
-  const workerData = { deadline, own: [__filename], prefix: process.env.BHF_TRACE_PREFIX || '' };
+  const own = [__filename, path.join(__dirname, 'bhf_cmp.js')];
+  const workerData = { deadline, own, prefix: process.env.BHF_TRACE_PREFIX || '' };
   return new Promise((resolve) => {
     const watchdog = new Worker(HANG_WATCHDOG, { eval: true, workerData });
     watchdog.unref();

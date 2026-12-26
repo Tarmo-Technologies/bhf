@@ -232,7 +232,7 @@ fn emit_js_harness(
         return JsBuildResult::Failed(format!("create {}: {e}", hdir.display()));
     }
     let driver = hdir.join("bhf_driver.js");
-    for file in ["bhf_driver.js", "bhf_cov.js"] {
+    for file in ["bhf_driver.js", "bhf_cov.js", "bhf_cmp.js"] {
         if let Err(e) = std::fs::copy(runtime.join(file), hdir.join(file)) {
             return JsBuildResult::Failed(format!("copy {file}: {e}"));
         }

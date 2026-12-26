@@ -5348,7 +5348,7 @@ fn is_interpreter_launcher(harness: &Path) -> bool {
 /// Whether `harness` is the launcher of a driver that itself records what the
 /// target compares, for the engine to put into the inputs.
 fn is_recording_launcher(harness: &Path) -> bool {
-    has_launcher_marker(harness, &["PY", "JVM"])
+    has_launcher_marker(harness, &["PY", "JS", "JVM"])
 }
 
 fn has_launcher_marker(harness: &Path, languages: &[&str]) -> bool {

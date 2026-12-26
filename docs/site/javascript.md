@@ -21,6 +21,10 @@ As Node loads a file of the target or of a package it uses, the driver puts a co
 
 The driver asks V8 for its precise block coverage where it cannot do that itself: for ES modules, and for a file that the parser does not read. V8 tells it only for all functions of the process at once, so every input then takes longer, the more code is loaded. In a small parser that was 570 µs of CPU time for each input, against 35 with counters.
 
+### Comparisons
+
+With the counters the driver puts a call around the operands of comparisons, which passes them on as they are. Once for each input that joined the queue the engine asks what was compared, and puts the other side of each comparison into the input where it finds this one (RedQueen). A magic value, a keyword or a number that a target compares with its input is so found in seconds, also one that the source computes and no literal spells. It covers `===`, `!==`, `==`, `!=`, `<`, `<=`, `>`, `>=`, the cases of a `switch`, `startsWith`, `endsWith`, `includes`, `indexOf`, `lastIndexOf` and `split`, the `equals` of a `Buffer`, and `get` and `has` of a `Map` or `Set`. A comparison with a constant of one character, or with a number of one byte, is left out, as inputs pass it by chance, and so is `<` or `>` between two variables. A look-up in a plain object (`table[word]`, `word in table`) is not covered, and neither is an ES module. In all other runs this costs next to nothing; `BHF_DISABLE_REDQUEEN=1` turns it off.
+
 ### Browser globals
 
 A module written for a browser can reference `window`, `document` or `navigator`, which Node does not define. It then fails to load (`ReferenceError: window is not defined`) or throws on its first input. When that happens, the driver installs inert stand-ins for the browser globals Node lacks and loads or runs the module again:
