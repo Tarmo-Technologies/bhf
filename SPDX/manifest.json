@@ -2099,6 +2099,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/stateful_crash.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/typed_spans.rs",
       "license": "Apache-2.0"
     },
@@ -3768,6 +3772,10 @@
     },
     {
       "path": "crates/cli/tests/state_between_inputs.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/stateful_crash.rs",
       "license": "Apache-2.0"
     },
     {

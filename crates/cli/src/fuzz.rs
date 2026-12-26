@@ -44,6 +44,7 @@ mod resident;
 mod saved_queue;
 pub(crate) mod shared_map;
 mod state_watch;
+mod stateful_crash;
 pub(crate) mod typed_spans;
 mod winafl;
 mod zygote;
@@ -1698,6 +1699,9 @@ pub(crate) struct ExecutionRunSummary {
     /// How many inputs ended it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) process_ends: Option<fork_server::ProcessEnds>,
+    /// The crashes of it that their input alone did not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stateful_crashes: Option<stateful_crash::StatefulCrashes>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -2829,6 +2833,8 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         .collect();
     carry_back_worker_maps(&work_dir, &args.extra_env, &worker_dirs);
     carry_back_symcc_imports(&work_dir, &worker_dirs);
+    let stateful_crashes =
+        stateful_crash::of_workers(&work_dir, &args.harness, worker_dirs.iter().copied());
     let worker_summaries: Vec<Option<serde_json::Value>> = campaign
         .per_worker
         .iter()
@@ -2947,6 +2953,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             persistent_iterations: None,
             persistent_runs: None,
             process_ends: None,
+            stateful_crashes,
         },
         cmplog: CmpLogRunSummary {
             enabled: flag("/cmplog/enabled"),
@@ -3759,6 +3766,14 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
                 merged_findings: merge.map(|merge| merge.merged).unwrap_or_default(),
                 duplicates_of_existing,
                 duplicate_crashes_of_existing,
+                stateful_crashes: stateful_crash::of_workers(
+                    &config.work_dir,
+                    &summary.harness_id,
+                    summary
+                        .per_worker
+                        .iter()
+                        .map(|worker| worker.work_dir.as_path()),
+                ),
             };
             match serde_json::to_string_pretty(&printed) {
                 Ok(json) => println!("{json}"),
@@ -3859,6 +3874,10 @@ struct MulticoreRunSummary<'a> {
     duplicates_of_existing: Vec<String>,
     /// How many crashes matched one of `duplicates_of_existing`.
     duplicate_crashes_of_existing: usize,
+    /// The crashes of the workers' persistent processes that their input alone
+    /// did not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stateful_crashes: Option<stateful_crash::StatefulCrashes>,
 }
 
 /// The parent findings recorded before this campaign that its crashes matched,
@@ -6507,6 +6526,7 @@ fn run_builtin_with_progress(
     let mut corpus_new = 0_usize;
     let mut corpus_duplicates = 0_usize;
     let mut non_reproducible = 0_usize;
+    let mut stateful_crashes = stateful_crash::Crashes::default();
     let mut calibration = Calibration::default();
     // Whether a run recorded its comparisons since the dictionary took in what
     // the harness logs of them.
@@ -7515,6 +7535,8 @@ fn run_builtin_with_progress(
         // the input reached was read, since a harness that starts writes to
         // the same maps.
         let mut server_ended = false;
+        // What it left, where that is worth a run of the input on its own.
+        let mut crash_of_server = None;
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
@@ -7549,6 +7571,9 @@ fn run_builtin_with_progress(
                         }
                         _ => None,
                     };
+                    if let (None, ForkOutcome::Crashed(output)) = (&counted, &ended) {
+                        crash_of_server = Some(output.clone());
+                    }
                     match (counted, ended) {
                         (Some(run), _) => run,
                         // Whether it hangs on its own is asked below, with twice
@@ -7710,6 +7735,26 @@ fn run_builtin_with_progress(
             .as_mut()
             .filter(|_| own_novelty.made_progress())
             .and_then(CoverageTracker::edges_of_run);
+        // A crash that its input alone does not repeat: which of those before it
+        // does it take?
+        if let (Some(crash), Some(server), true, None) = (
+            &crash_of_server,
+            fork_server.as_mut(),
+            run.sanitizer.is_none() && run.hung.is_none(),
+            &differential,
+        ) {
+            if let Some(cov) = cov_tracker.as_ref() {
+                cov.begin_run();
+            }
+            let kept = pool.iter().map(|entry| &entry.bytes[..]);
+            if let Some(crash) = stateful_crashes.look_into(server, crash, kept, pass_deadline) {
+                stateful_crashes.save(&prepared, crash);
+            }
+            if let Some(cov) = cov_tracker.as_mut() {
+                cov.discard_run();
+            }
+            drop(runtrace_cursor.read_new_events());
+        }
         if server_ended {
             fork_server = restart_fork_server(
                 &prepared,
@@ -8342,6 +8387,9 @@ fn run_builtin_with_progress(
              process (global-state artifacts) and were not emitted"
         );
     }
+    if let Some(note) = stateful_crashes.summary.note_of_none_saved() {
+        bhfeprintln!("bhf fuzz: {note}");
+    }
     let skipped_unreproduced = sanitizer_dedup.skipped_unreproduced_hits();
     if skipped_unreproduced > 0 {
         bhfeprintln!(
@@ -8508,6 +8556,7 @@ fn run_builtin_with_progress(
                 persistent_runs.renewed = watched.renewed;
                 (persistent_runs, prepared.process_ends.so_far())
             }),
+            stateful_crashes.summary,
         ),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
@@ -10363,6 +10412,8 @@ struct SpawnTweaks<'a> {
     /// with the stack it was interrupted at, then up to this long for it to
     /// finish printing before the process group is killed.
     stack_on_timeout: Option<Duration>,
+    /// The inputs that the same process is to run after the first.
+    then: &'a [PathBuf],
 }
 
 /// How much lower than bhf's own a background re-run's process runs on Unix.
@@ -10640,6 +10691,7 @@ fn run_with_timeout_once(
     timeout_cmd
         .current_dir(scratch)
         .arg(input_path)
+        .args(tweaks.then)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -10986,6 +11038,7 @@ fn load_cmplog_for_run(
 fn builtin_execution_summary(
     protocol: HarnessProtocol,
     persistent: Option<(PersistentRuns, fork_server::ProcessEnds)>,
+    stateful_crashes: stateful_crash::StatefulCrashes,
 ) -> ExecutionRunSummary {
     let (persistent_runs, process_ends) = persistent.unzip();
     let harness_protocol = match protocol {
@@ -11000,6 +11053,7 @@ fn builtin_execution_summary(
         persistent_iterations: None,
         persistent_runs,
         process_ends,
+        stateful_crashes: (stateful_crashes.seen > 0).then_some(stateful_crashes),
     }
 }
 
@@ -11011,6 +11065,7 @@ fn afl_execution_summary() -> ExecutionRunSummary {
         persistent_iterations: Some(10_000),
         persistent_runs: None,
         process_ends: None,
+        stateful_crashes: None,
     }
 }
 
@@ -22393,7 +22448,12 @@ exit 0
             HarnessProtocol::BhfFramed
         );
         assert_eq!(
-            builtin_execution_summary(HarnessProtocol::BhfFramed, None).harness_protocol,
+            builtin_execution_summary(
+                HarnessProtocol::BhfFramed,
+                None,
+                super::stateful_crash::StatefulCrashes::default()
+            )
+            .harness_protocol,
             "bhf_framed"
         );
     }

@@ -83,6 +83,7 @@
 #define BHF_EXPORT __declspec(dllexport)
 #define BHF_RARE(condition) (condition)
 #define BHF_COLD __declspec(noinline)
+#define BHF_NOINLINE __declspec(noinline)
 #else
 #define BHF_RA __builtin_return_address(0)
 #define BHF_FA __builtin_frame_address(0)
@@ -90,6 +91,7 @@
 #define BHF_EXPORT
 #define BHF_RARE(condition) __builtin_expect(!!(condition), 0)
 #define BHF_COLD __attribute__((noinline, cold))
+#define BHF_NOINLINE __attribute__((noinline))
 #endif
 
 /* The Rust staticlib defines this; the driver only calls it. */
@@ -2373,11 +2375,6 @@ static int bhf_run_file(const char *path) {
  * (`make winafl`, -DBHF_WINAFL) exports it so WinAFL finds it without symbols;
  * every other Windows build has the same function, unexported, as its argv
  * path. */
-#if defined(BHF_MSVC)
-#define BHF_NOINLINE __declspec(noinline)
-#else
-#define BHF_NOINLINE __attribute__((noinline))
-#endif
 #if defined(BHF_WINAFL)
 #define BHF_WINAFL_EXPORT __declspec(dllexport)
 /* The WinAFL build has no AddressSanitizer, so a heap overflow only corrupts
@@ -2690,8 +2687,10 @@ BHF_NOCOV static int bhf_is_a_fork(void) {
 #endif
 }
 /* Run `input`, a framed one that is freed after it, from `now` on: what to answer
- * it with. */
-BHF_NOCOV static unsigned char bhf_run_answered(uint8_t *input, uint32_t size, uint32_t now) {
+ * it with. A call for every input, so that a crash in the target's own entry has the
+ * same caller each time: that is how the engine tells it from others. */
+BHF_NOCOV BHF_NOINLINE static unsigned char bhf_run_answered(uint8_t *input, uint32_t size,
+                                                             uint32_t now) {
     unsigned char ran;
     BHF_WATCH_BEGIN(now);
     bhf_heap_begin();
@@ -3164,18 +3163,21 @@ BHF_NOCOV int main(int argc, char **argv) {
 #endif
         return 0;
     }
-    /* A replay of an input that is not there ran nothing: say so, and fail,
-     * instead of exiting 0 as if the input ran clean. */
-    FILE *probe = fopen(argv[1], "rb");
-    if (!probe) {
-        fprintf(stderr, "bhf: cannot open input '%s'\n", argv[1]);
-        return 2;
-    }
-    fclose(probe);
+    /* Of several inputs, each runs in what the ones before it left. */
+    for (int i = 1; i < argc; i++) {
+        /* A replay of an input that is not there ran nothing: say so, and fail,
+         * instead of exiting 0 as if the input ran clean. */
+        FILE *probe = fopen(argv[i], "rb");
+        if (!probe) {
+            fprintf(stderr, "bhf: cannot open input '%s'\n", argv[i]);
+            return 2;
+        }
+        fclose(probe);
 #ifdef _WIN32
-    bhf_winafl_fuzz(argv[1]);
+        bhf_winafl_fuzz(argv[i]);
 #else
-    (void)bhf_run_file(argv[1]);
+        (void)bhf_run_file(argv[i]);
 #endif
+    }
     return 0;
 }

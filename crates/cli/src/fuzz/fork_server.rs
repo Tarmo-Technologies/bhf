@@ -13,6 +13,7 @@
 //! Any other harness is started for the loop ([`StartedHarness`]), and again
 //! each time it ends.
 
+use super::stateful_crash::Recent;
 use super::{leak_check_asked_for, zygote, HarnessRun, StartedHarness};
 use serde::Serialize;
 use std::path::Path;
@@ -118,6 +119,8 @@ pub(super) struct ForkServer {
     /// (`bhf fuzz --differential-harness`, [`Self::followed`]); `None`
     /// otherwise.
     sent: Option<Vec<Vec<u8>>>,
+    /// What it ran, for a crash that the last of them alone does not repeat.
+    recent: Recent,
     ends: Arc<Ends>,
 }
 
@@ -175,6 +178,7 @@ impl ForkServer {
             lifetime: LIFETIME.max(start * STARTS_PER_LIFETIME),
             in_step: plan.in_step,
             sent: None,
+            recent: Recent::default(),
             ends: Arc::clone(plan.ends),
         })
     }
@@ -215,6 +219,7 @@ impl ForkServer {
     fn process_is_new(&mut self) {
         self.serial = next_serial();
         self.began = Instant::now();
+        self.recent.clear();
     }
 
     /// Whether this process has gone on for as long as one does.
@@ -226,6 +231,7 @@ impl ForkServer {
         if let Some(sent) = self.sent.as_mut() {
             sent.push(input.to_vec());
         }
+        self.recent.push(input);
         match &mut self.process {
             Process::Started(harness) => {
                 let outcome = harness.run_one(input);
@@ -249,18 +255,52 @@ impl ForkServer {
     }
 
     /// Run those, `count` at most, up to the first that shows something: what
-    /// became of that one, or of the last.
-    pub(super) fn run_ahead(&mut self, count: usize) -> ForkOutcome {
+    /// became of that one, or of the last. `ran` is asked after it which have run.
+    pub(super) fn run_ahead<'i, Inputs: Iterator<Item = &'i [u8]>>(
+        &mut self,
+        count: usize,
+        ran: impl FnOnce() -> Inputs,
+    ) -> ForkOutcome {
         match &mut self.process {
             Process::Started(harness) => {
                 let outcome = harness.run_ahead();
+                ran().for_each(|input| self.recent.push(input));
                 self.counted(outcome)
             }
             Process::Forked(process) => {
                 let fed = process.feed_ahead(count);
+                ran().for_each(|input| self.recent.push(input));
                 self.outcome_of(fed)
             }
         }
+    }
+
+    /// The last inputs of the process there is, or of the one that has ended.
+    pub(super) fn recent(&self) -> impl Iterator<Item = &[u8]> {
+        self.recent.iter()
+    }
+
+    /// Have a process that has run nothing run `inputs`, one after another: which
+    /// of them it crashed on, and its report. `None` when it did not, when it ended
+    /// in another way, and when such a process takes a start of the harness.
+    pub(super) fn crashes_on<'i>(
+        &mut self,
+        inputs: impl Iterator<Item = &'i [u8]>,
+    ) -> Option<(usize, std::process::Output)> {
+        let Process::Forked(process) = &mut self.process else {
+            return None;
+        };
+        if !process.start_over() {
+            return None;
+        }
+        for (at, input) in inputs.enumerate() {
+            match process.feed(input) {
+                zygote::Fed::Ran { .. } => {}
+                zygote::Fed::Crashed(output) => return Some((at, output)),
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn outcome_of(&mut self, fed: zygote::Fed) -> ForkOutcome {

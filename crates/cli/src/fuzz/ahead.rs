@@ -165,11 +165,14 @@ impl Ahead {
         let area = cov.area_for_inputs()?;
         area.lay_out(self.made.iter().take(count).map(|made| &made.bytes[..]));
         cov.begin_run();
-        let outcome = server.run_ahead(count);
-        // The target can write there too: where that is no input's place, all
-        // that is known is that the first one ran.
-        let last = Some(area.ran_last()).filter(|last| *last < count);
-        let quiet: Vec<Made> = self.made.drain(..last.unwrap_or(0)).collect();
+        let mut last = 0;
+        let outcome = server.run_ahead(count, || {
+            // The target can write there too: where that is no input's place, all
+            // that is known is that the first one ran.
+            last = Some(area.ran_last()).filter(|at| *at < count).unwrap_or(0);
+            self.made.iter().take(last + 1).map(|made| &made.bytes[..])
+        });
+        let quiet: Vec<Made> = self.made.drain(..last).collect();
         self.bytes -= quiet.iter().map(|made| made.bytes.len()).sum::<usize>();
         self.quiet = self.quiet.saturating_add(quiet.len());
         Some((quiet, outcome))

@@ -352,6 +352,7 @@ fn run_with(prepared: PreparedFuzzRun, honggfuzz: &Path) -> Result<FuzzRunSummar
             persistent_iterations: None,
             persistent_runs: None,
             process_ends: None,
+            stateful_crashes: None,
         },
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),

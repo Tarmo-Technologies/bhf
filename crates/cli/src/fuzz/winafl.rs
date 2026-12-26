@@ -2425,6 +2425,7 @@ pub(crate) fn run_on_host(
             persistent_iterations: Some(fuzz_iterations),
             persistent_runs: None,
             process_ends: None,
+            stateful_crashes: None,
         },
         cmplog: load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds).1,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),

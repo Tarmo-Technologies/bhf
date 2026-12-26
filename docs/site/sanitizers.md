@@ -202,6 +202,18 @@ A target whose start-up leaves a second thread running cannot be forked, a harne
 
 bhf reads the report of a crash, never its core, so its driver has the kernel dump none: where `kernel.core_pattern` pipes cores to a collector, as Ubuntu's apport and systemd-coredump have it, a dump holds the crashed process for a tenth of a second or more, whatever `ulimit -c` says. Set `BHF_CORE_DUMPS=1` for harnesses that dump core as the system is set up to.
 
+### Crashes that take more than one input
+
+An input can crash the process because of what inputs before it left there: one that closed a session which this one uses, one that overran a buffer without a word. Run on its own it does nothing, and since a finding is one input and what it does, there is none. On Linux bhf looks for the others then. It has a new process run the last thousand or two of the inputs that the one that crashed had run, and, if that does not crash the same way, the queue before those, since an input that changes what the target keeps has usually shown something new. Then it leaves out as many as it can: first those before the last one it takes, then those between. That takes up to 2 s for each crash, told apart by the rule, the kind and the place, and at most eight in a pass.
+
+What is left is in `fuzz_runs/<harness>-stateful/<id>/`: the inputs in their order, `1.bin` and on, and the report in `report.txt`. bhf prints the command that repeats the crash. A harness with bhf's C/C++ driver takes any number of inputs, and runs them one after another in one process, under a debugger too:
+
+```text
+bhf fuzz: note: heap-use-after-free (BHF-202) takes 3 inputs in one process, so it is no finding: work/harnesses/H-1/main work/fuzz_runs/H-1-stateful/8f1c0a63d2b7e954/*.bin runs them
+```
+
+`execution.stateful_crashes` in `fuzz_runs/<harness>-latest.json` counts the crashes that their input alone did not repeat (`seen`) and lists the ones that were `saved`. The report shows where the defect is: in the target, when a program could make the same calls, or in a harness that does not reset what the target keeps.
+
 ### Fresh-process re-runs of kept inputs
 
 State the persistent process keeps from earlier inputs can hide a crash, so the fork-server runs every input it keeps in its corpus once more in a fresh process. When the fresh-process re-run catches a crash the fork-server missed, that run's stderr is the finding's `sanitizer.log`.
