@@ -572,8 +572,7 @@ fn recursion_frames(input: &[InputFrame]) -> Vec<String> {
 /// (its location is the check that failed), otherwise only when no
 /// informative frame survived normalization.
 pub fn sanitizer_site(report: &SanitizerReport, normalized_frames: &[String]) -> Option<String> {
-    let ubsan = report.sanitizer == Some(Sanitizer::UndefinedBehaviorSanitizer);
-    if ubsan || normalized_frames.is_empty() {
+    if report.is_ubsan_check() || normalized_frames.is_empty() {
         report.site()
     } else {
         None

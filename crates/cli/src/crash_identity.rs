@@ -481,7 +481,7 @@ fn replayed_identity(report: &SanitizerReport) -> Identity {
         kind: Some(normalize_kind(&report.kind)),
         sink: actionability::sink_for_finding(&report_record(report)).and_then(SinkSite::from_sink),
         site,
-        ubsan: report.sanitizer == Some(corpus::sanitizer::Sanitizer::UndefinedBehaviorSanitizer),
+        ubsan: report.is_ubsan_check(),
         signal: fatal
             .then(|| {
                 report
@@ -502,7 +502,7 @@ fn replayed_identity(report: &SanitizerReport) -> Identity {
 /// kind is the first word of its `ERROR:` line
 /// ([`corpus::sanitizer::legacy_kind`]).
 fn legacy_kind(report: &SanitizerReport) -> Option<String> {
-    if report.sanitizer != Some(corpus::sanitizer::Sanitizer::UndefinedBehaviorSanitizer) {
+    if !report.is_ubsan_check() {
         return corpus::sanitizer::legacy_kind(report).map(|kind| normalize_kind(&kind));
     }
     let after = report

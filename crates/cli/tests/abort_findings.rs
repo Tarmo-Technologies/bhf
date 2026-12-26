@@ -2,7 +2,8 @@
 
 //! What a run makes of a target that ends itself with `abort()`: a finding for each
 //! place that calls it, with the stack that led there. A failed assertion, which
-//! aborts too, is the target's word on its input, and no finding.
+//! aborts too, is the target's word on its input, and no finding. A target that
+//! another signal ends has crashed, whichever runtime says so.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -47,11 +48,12 @@ int bhf_run_one(const uint8_t *data, size_t size) {
 
 const COVERAGE: &str = "-fsanitize-coverage=trace-pc-guard,trace-cmp";
 
-/// The harness `H-ABORT` in `work`, built with the `-fsanitize` options `flags`.
-fn build(work: &Path, flags: &[&str]) {
+/// The harness `H-ABORT` of `target` in `work`, built with the `-fsanitize` options
+/// `flags`.
+fn build(work: &Path, target: &str, flags: &[&str]) {
     let dir = work.join("harnesses/H-ABORT");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("target.c"), TARGET).unwrap();
+    fs::write(dir.join("target.c"), target).unwrap();
     let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
     let built = Command::new("clang")
         .current_dir(&dir)
@@ -105,6 +107,27 @@ fn record(finding: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(finding.join("finding.json")).unwrap()).unwrap()
 }
 
+/// The functions that `findings` of the rule `rule` are in. Each has its stack and
+/// the report, and replays.
+fn places(findings: &[PathBuf], rule: &str) -> Vec<String> {
+    let place_of = |finding: &PathBuf| {
+        let record = record(finding);
+        assert_eq!(record["rule_id"], rule, "{record:#}");
+        let place = record["exception"]["stack"][0]["function"].clone();
+        let place = place.as_str().unwrap().to_owned();
+        assert_eq!(record["actionability"]["sink"]["function"], place);
+        let log = fs::read_to_string(finding.join("sanitizer.log")).unwrap();
+        assert!(log.contains(&format!("in {place} ")), "{log}");
+        let replay = bhf(&["replay"], finding);
+        let said = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert_eq!(replay.status.code(), Some(0), "{said}");
+        place
+    };
+    let mut places: Vec<_> = findings.iter().map(place_of).collect();
+    places.sort();
+    places
+}
+
 fn clang_runs() -> bool {
     let present = Command::new("clang")
         .arg("--version")
@@ -123,28 +146,37 @@ fn each_place_that_aborts_is_a_finding_with_its_stack() {
     for sanitizer in ["-fsanitize=address", "-fsanitize=undefined", COVERAGE] {
         let root = TestDir::new("aborts");
         let work = root.join("work");
-        build(&work, &[sanitizer, COVERAGE]);
+        build(&work, TARGET, &[sanitizer, COVERAGE]);
         let (summary, findings, stderr) = fuzz(&work);
-        let mut places = Vec::new();
-        for finding in &findings {
-            let record = record(finding);
-            assert_eq!(record["rule_id"], "BHF-210", "{sanitizer}: {record:#}");
-            assert_eq!(record["exception"]["signal"], "SIGABRT");
-            let place = record["exception"]["stack"][0]["function"].clone();
-            let place = place.as_str().unwrap().to_owned();
-            assert_eq!(record["actionability"]["sink"]["function"], place);
-            let log = fs::read_to_string(finding.join("sanitizer.log")).unwrap();
-            assert!(log.contains(&format!("in {place} ")), "{log}");
-            let replay = bhf(&["replay"], finding);
-            let said = String::from_utf8_lossy(&replay.stdout).into_owned();
-            assert_eq!(replay.status.code(), Some(0), "{sanitizer}: {said}");
-            places.push(place);
-        }
-        places.sort();
+        let places = places(&findings, "BHF-210");
         assert_eq!(places, ["read_blob", "read_name"], "{sanitizer}: {stderr}");
+        for finding in &findings {
+            assert_eq!(record(finding)["exception"]["signal"], "SIGABRT");
+        }
         let stateful = &summary["execution"]["stateful_crashes"];
         assert!(stateful.is_null(), "{sanitizer}: {stateful}");
         assert!(!stderr.contains("did not repeat"), "{sanitizer}: {stderr}");
+    }
+}
+
+/// Without ASan that runtime answers any other fatal signal, too, and ends the
+/// process with an exit code.
+#[test]
+fn a_fault_in_a_build_with_ubsans_runtime_is_a_finding() {
+    if !clang_runs() {
+        return;
+    }
+    let target = TARGET.replace("abort();", "*(volatile int *)(size_t)(data[3] & 1) = 1;");
+    for sanitizer in ["-fsanitize=undefined", COVERAGE] {
+        let root = TestDir::new("faults");
+        let work = root.join("work");
+        build(&work, &target, &[sanitizer, "-fno-sanitize=null", COVERAGE]);
+        let (_, findings, stderr) = fuzz(&work);
+        let places = places(&findings, "BHF-206");
+        assert_eq!(places, ["read_blob", "read_name"], "{sanitizer}: {stderr}");
+        for finding in &findings {
+            assert_eq!(record(finding)["exception"]["name"], "UBSAN_SEGV");
+        }
     }
 }
 
@@ -157,7 +189,7 @@ fn without_a_sanitizers_runtime_the_aborts_are_one_finding() {
     }
     let root = TestDir::new("aborts-plain");
     let work = root.join("work");
-    build(&work, &[]);
+    build(&work, TARGET, &[]);
     let (summary, findings, stderr) = fuzz(&work);
     assert_eq!(findings.len(), 1, "{stderr}");
     let record = record(&findings[0]);

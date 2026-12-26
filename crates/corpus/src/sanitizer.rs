@@ -122,6 +122,13 @@ impl SanitizerReport {
         self.site()
             .or_else(|| self.pc_offset.map(|offset| format!("exe+{offset:#x}")))
     }
+
+    /// Whether a check of UBSan failed, which the place it names tells from another
+    /// one. A signal that UBSan's runtime reports is told by its stack, as with ASan.
+    pub fn is_ubsan_check(&self) -> bool {
+        self.sanitizer == Some(Sanitizer::UndefinedBehaviorSanitizer)
+            && !self.message.starts_with(UBSAN_ERROR_MARKER)
+    }
 }
 
 /// The direction of a faulting memory access, read as a token from the report.
@@ -263,6 +270,7 @@ pub(crate) fn parse_runtime_report(stderr: &str) -> Option<SanitizerReport> {
     parse_asan(stderr)
         .or_else(|| parse_hwasan(stderr))
         .or_else(|| parse_ubsan(stderr))
+        .or_else(|| parse_ubsan_signal(stderr))
         .or_else(|| parse_lsan(stderr))
         .or_else(|| parse_msan(stderr))
         .or_else(|| parse_rtsan(stderr))
@@ -1184,10 +1192,26 @@ fn parse_rust_panic(stderr: &str) -> Option<SanitizerReport> {
 }
 
 fn parse_asan(stderr: &str) -> Option<SanitizerReport> {
-    let pos = stderr.find(ASAN_ERROR_MARKER)?;
+    parse_error_report(stderr, Sanitizer::AddressSanitizer, ASAN_ERROR_MARKER)
+}
+
+/// A fatal signal that UBSan's runtime reports, in ASan's words. It does in a build
+/// without ASan, and so in any with clang's coverage instrumentation, which brings
+/// that runtime with it.
+fn parse_ubsan_signal(stderr: &str) -> Option<SanitizerReport> {
+    parse_error_report(
+        stderr,
+        Sanitizer::UndefinedBehaviorSanitizer,
+        UBSAN_ERROR_MARKER,
+    )
+}
+
+/// The report of `sanitizer` in `stderr`, whose `ERROR:` line opens with `marker`.
+fn parse_error_report(stderr: &str, sanitizer: Sanitizer, marker: &str) -> Option<SanitizerReport> {
+    let pos = stderr.find(marker)?;
     let rest = &stderr[pos..];
     let line = rest.lines().next()?;
-    let kind = asan_kind(&line[ASAN_ERROR_MARKER.len()..])?;
+    let kind = asan_kind(&line[marker.len()..])?;
     let rule_id = asan_rule(&kind);
     // Enrich the message with the access kind — an OOB READ (info disclosure /
     // DoS) vs WRITE (memory corruption / potential RCE) drives severity and is on
@@ -1217,12 +1241,12 @@ fn parse_asan(stderr: &str) -> Option<SanitizerReport> {
             rule_id
         };
     Some(SanitizerReport {
-        sanitizer: Some(Sanitizer::AddressSanitizer),
+        sanitizer: Some(sanitizer),
         kind,
         rule_id,
         stack: stacks.crash,
         message,
-        location: summary_location(rest, "AddressSanitizer:"),
+        location: summary_location(rest, marker.trim_start_matches("ERROR: ")),
         check: None,
         access,
         pc_offset: None,
@@ -1253,6 +1277,9 @@ fn reported_access(report: &str) -> Option<String> {
 
 /// The text that opens the `ERROR:` line of an AddressSanitizer report.
 const ASAN_ERROR_MARKER: &str = "ERROR: AddressSanitizer:";
+
+/// The text that opens the `ERROR:` line of a signal that UBSan's runtime reports.
+const UBSAN_ERROR_MARKER: &str = "ERROR: UndefinedBehaviorSanitizer:";
 
 /// The text that opens the `ERROR:` line of a HWAddressSanitizer report.
 const HWASAN_ERROR_MARKER: &str = "ERROR: HWAddressSanitizer:";
@@ -1918,7 +1945,7 @@ fn faults_in_null_page(access: &MemoryAccess) -> bool {
 pub fn legacy_rule_id(report: &SanitizerReport) -> Option<&'static str> {
     let legacy = match report.sanitizer {
         None if abort::is_abort(report) => "BHF-201",
-        Some(Sanitizer::UndefinedBehaviorSanitizer) => {
+        Some(Sanitizer::UndefinedBehaviorSanitizer) if report.is_ubsan_check() => {
             let after = report
                 .message
                 .split_once("runtime error:")
