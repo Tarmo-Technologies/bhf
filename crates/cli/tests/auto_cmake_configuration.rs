@@ -70,7 +70,10 @@ impl Run {
             .arg(&tree)
             .arg("--work-dir")
             .arg(&work)
-            .args(["--languages", "c", "--jobs", "1", "--per-target-time", "1"])
+            .args(["--languages", "c", "--jobs", "1"])
+            // A busy machine checks no new input within a second, and without one
+            // there is no line coverage to build for.
+            .args(["--per-target-time", "5"])
             .args(["--target", "read_block"])
             .args(extra)
             .output()
@@ -136,6 +139,15 @@ fn a_cmake_project_is_read_with_the_variables_of_its_preset() {
     );
 }
 
+/// The builds of a project that bhf runs: the one to fuzz and the one to measure
+/// the line coverage of. A harness on Windows compiles the sources of a library
+/// itself, for the coverage too, and does not link the `.lib` of either.
+const BUILDS: &[&str] = if cfg!(windows) {
+    &[".bhf-build"]
+} else {
+    &[".bhf-build", ".bhf-build-cov"]
+};
+
 /// The settings also say which of two projects is the one to build.
 #[test]
 fn a_cmake_build_is_run_with_the_variables_of_the_editor() {
@@ -163,8 +175,7 @@ fn a_cmake_build_is_run_with_the_variables_of_the_editor() {
         "{}",
         run.makefile
     );
-    // The build that is measured is the one that was fuzzed.
-    for build in [".bhf-build", ".bhf-build-cov"] {
+    for build in BUILDS {
         let database = run.database(build);
         assert!(
             database.contains("-DCODEC_LIMIT=16"),
@@ -201,7 +212,7 @@ fn a_cmake_build_has_the_environment_of_its_preset_and_its_assertions() {
     let run = Run::new(fill, &["--probe-build"]);
     assert_eq!(run.fuzzed, 1, "{}", run.log);
     assert!(!run.makefile.contains("NDEBUG"), "{}", run.makefile);
-    for build in [".bhf-build", ".bhf-build-cov"] {
+    for build in BUILDS {
         assert_eq!(run.built(build, "unit.h"), "unit of 32");
         let database = run.database(build);
         assert!(!database.contains("NDEBUG"), "{build}: {database}");

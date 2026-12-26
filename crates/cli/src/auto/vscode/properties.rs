@@ -753,7 +753,14 @@ mod tests {
         assert_eq!(properties.compiler_args, ["-fshort-enums", "-m32"]);
         assert!(properties.origin.ends_with("(configuration Linux)"));
         assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(notes.iter().any(|note| note.ends_with("here: gone")));
+        // Another system has no `/usr/include`.
+        let missing = ["gone", "/usr/include"].into_iter();
+        let missing: Vec<&str> = missing.filter(|dir| !Path::new(dir).is_dir()).collect();
+        let missing = format!("here: {}", missing.join(", "));
+        assert!(
+            notes.iter().any(|note| note.ends_with(&missing)),
+            "{notes:?}"
+        );
         assert!(notes.iter().any(|note| note.contains("BAD=$(id), @args")));
         assert!(notes.iter().any(|note| note.contains("${env:NO_SUCH}")));
     }

@@ -4176,7 +4176,7 @@ mod tests {
         .unwrap();
         fs::write(
             harness.join("Makefile"),
-            "-include build_context_objects.mk\n.PHONY: all\nall: main\nmain: main.c\n\ttouch main\n",
+            "-include build_context_objects.mk\n.PHONY: all\nall: main\nmain: main.c\n\techo built > main\n",
         )
         .unwrap();
 
@@ -4914,7 +4914,7 @@ mod tests {
     fn write_trivial_cpp_harness(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("main.cpp"), "int main() { return 0; }\n").unwrap();
-        fs::write(dir.join("Makefile"), "main:\n\tprintf built > main\n").unwrap();
+        fs::write(dir.join("Makefile"), "main:\n\techo built > main\n").unwrap();
     }
 
     /// The C/C++ make path with no toolchain configured.
@@ -5099,12 +5099,12 @@ mod tests {
         let main = crate::auto::layout::harness_exe_name("main");
         fs::write(
             harness.join("Makefile"),
-            format!("main:\n\tprintf built > {main}\n"),
+            format!("main:\n\techo built > {main}\n"),
         )
         .unwrap();
         assert_eq!(c_make_build(&c_build_args(&harness, None)), Some(0));
         let staged = work.join("build").join("H-ONE").join(&main);
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "built");
+        assert_eq!(fs::read_to_string(&staged).unwrap().trim(), "built");
         fs::remove_file(&staged).unwrap();
         assert_eq!(
             c_make_build(&c_build_args(&work.join("harnesses"), Some("H-ONE"))),
@@ -5138,7 +5138,7 @@ mod tests {
         fs::write(
             harness.join("Makefile"),
             format!(
-                "main:\n\tprintf main > {}\nwinafl:\n\tprintf winafl > {}\n",
+                "main:\n\techo main > {}\nwinafl:\n\techo winafl > {}\n",
                 exe("main"),
                 exe("main_winafl")
             ),
@@ -5150,7 +5150,7 @@ mod tests {
         let build_dir = work.join("build").join("H-ONE");
         let staged = crate::auto::layout::harness_exe(&build_dir, crate::fuzz::WINAFL_BINARY);
         assert_eq!(staged, build_dir.join(exe("main_winafl")));
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "winafl");
+        assert_eq!(fs::read_to_string(&staged).unwrap().trim(), "winafl");
         assert!(
             !build_dir.join(exe("main")).exists() && !harness.join(exe("main")).exists(),
             "only `make winafl` ran"

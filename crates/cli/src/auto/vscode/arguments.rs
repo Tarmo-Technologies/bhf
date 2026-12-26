@@ -321,10 +321,14 @@ mod tests {
                 "-D",
             ],
         );
+        // On Windows it is on the drive of the tree.
+        let rooted = slash_text(&resolve_path(temp.path(), "/sys"));
         assert_eq!(
             options(temp.path(), &found),
-            "-c -Wall -DA=1 -DB -IROOT/inc/sub -IROOT/lib -isystem ROOT/sys -isystem /sys \
-             -include ROOT/own.h -include iostream -std=c11"
+            format!(
+                "-c -Wall -DA=1 -DB -IROOT/inc/sub -IROOT/lib -isystem ROOT/sys -isystem {rooted} \
+                 -include ROOT/own.h -include iostream -std=c11"
+            )
         );
         assert_eq!(found.files, ["a.c", "libd.a"]);
         assert_eq!(found.libraries, ["z.lib", "m.lib"]);

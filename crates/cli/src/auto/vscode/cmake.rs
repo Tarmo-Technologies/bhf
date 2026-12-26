@@ -579,7 +579,7 @@ mod tests {
                 "CMAKE_C_COMPILER": "gcc-99", "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
                 "CMAKE_CXX_CLANG_TIDY": "clang-tidy", "CMAKE_COMPILE_WARNING_AS_ERROR": true,
                 "BUILD_SHARED_LIBS": true, "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=mold",
-                "CMAKE_C_FLAGS": "-Wall -Werror -DNAME='a b' -D X=1 -fsanitize=thread",
+                "CMAKE_C_FLAGS": "-Wall -Werror -DNAME=\"a b\" -D X=1 -fsanitize=thread",
                 "CMAKE_CXX_FLAGS": "-fno-exceptions"
              }},
             {"name": "last", "cacheVariables": of("last")},

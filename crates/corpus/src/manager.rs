@@ -304,9 +304,11 @@ fn metadata_allocated_bytes(metadata: &fs::Metadata) -> u64 {
     metadata.blocks().saturating_mul(512)
 }
 
+/// Windows gives a file's length only. What a pass counted for an input it saved
+/// is what the next pass has to count for it, or the queue outgrows its limit.
 #[cfg(not(unix))]
 fn metadata_allocated_bytes(metadata: &fs::Metadata) -> u64 {
-    metadata.len()
+    estimated_allocated_bytes(usize::try_from(metadata.len()).unwrap_or(usize::MAX))
 }
 
 /// Conservative pre-write allocation estimate for the common 4 KiB filesystem

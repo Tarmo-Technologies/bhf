@@ -33,6 +33,13 @@ pub fn require_tool_with(available: bool, what: &str, required: bool) -> bool {
     available
 }
 
+/// Whether a capsule can be rebuilt here with its `build.sh`. A Windows without
+/// Git's `usr\bin`, MSYS2 or w64devkit on `PATH` has no `sh`, and rebuilds
+/// only what has a `build.ps1`.
+pub fn have_posix_shell() -> bool {
+    require_tool(which::which("sh").is_ok(), "sh")
+}
+
 /// rustup's `cargo` proxy (`$CARGO_HOME/bin/cargo`), which takes a
 /// `+toolchain` argument, else `cargo` from PATH. Under `cargo test` on
 /// Windows, rustup puts the running toolchain's own `bin` first on PATH, and

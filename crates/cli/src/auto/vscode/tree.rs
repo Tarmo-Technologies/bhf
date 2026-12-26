@@ -106,7 +106,7 @@ impl Tree {
     /// `*` and `?`, or be `**` for any number of directories. `fold_case`
     /// matches names as Windows does.
     pub(super) fn glob(&self, pattern: &Path, fold_case: bool) -> Vec<PathBuf> {
-        let text = pattern.to_string_lossy();
+        let text = slash_text(pattern);
         let mut parts: Vec<&str> = text.split('/').collect();
         parts.dedup_by(|a, b| *a == "**" && *b == "**");
         let fixed = parts

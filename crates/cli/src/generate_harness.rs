@@ -8648,11 +8648,20 @@ fn write_per_tu_context(
         ensure_all_compile_flags_safe(context.flags.iter().map(String::as_str))?;
     }
 
-    let mut fragment = String::from(
+    // Make calls its shell `sh.exe` where it found none, and has cmd run the
+    // recipes: `mkdir -p` makes a directory called `-p` there, once, and is an
+    // error from then on.
+    let mut fragment = format!(
         "# Generated from exact compile_commands.json rows; do not edit.\n\
          BUILD_CONTEXT_TU_MODE = per_translation_unit_compile_database\n\
          .PHONY: FORCE_CONTEXT_OBJECTS\n\
-         FORCE_CONTEXT_OBJECTS:\n",
+         FORCE_CONTEXT_OBJECTS:\n\
+         {object_dir}:\n\
+         ifeq ($(SHELL),sh.exe)\n\
+         \tif not exist {object_dir} mkdir {object_dir}\n\
+         else\n\
+         \tmkdir -p {object_dir}\n\
+         endif\n",
     );
     for (variant, _, _, _, _) in variants {
         let objects = (0..contexts.len())
@@ -8732,7 +8741,7 @@ fn write_per_tu_context(
                 ""
             };
             fragment.push_str(&format!(
-                "{object}: FORCE_CONTEXT_OBJECTS\n\t@mkdir -p {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{driver_define} -c {} -o {object}\n\n",
+                "{object}: FORCE_CONTEXT_OBJECTS | {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{driver_define} -c {} -o {object}\n\n",
                 sources[index]
             ));
         }
@@ -20692,6 +20701,42 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Without a POSIX shell make has cmd run the recipes, which takes the `-p`
+    /// of `mkdir -p` for the name of a directory to make.
+    #[test]
+    fn the_directory_of_the_objects_is_made_with_what_makes_shell_knows() {
+        if !have_tool("make") {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let dir = temp_dir("per-tu-object-directory");
+        let row = |source: &str| PerTuCompileContext {
+            source: PathBuf::from(source),
+            compiler: None,
+            flags: Vec::new(),
+        };
+        write_c_per_tu_context(&dir, &[row("/proj/a.c"), row("/proj/b.c")]).unwrap();
+        fs::write(dir.join("Makefile"), "include build_context_objects.mk\n").unwrap();
+        for (shell, expected) in [
+            ("sh.exe", "if not exist context_objs mkdir context_objs"),
+            ("/bin/sh", "mkdir -p context_objs"),
+        ] {
+            let output = std::process::Command::new("make")
+                .args(["-n", "context_objs/main_0.o", "context_objs/main_1.o"])
+                .arg(format!("SHELL={shell}"))
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let recipes = String::from_utf8_lossy(&output.stdout);
+            let made: Vec<&str> = recipes
+                .lines()
+                .filter(|line| line.contains("mkdir"))
+                .collect();
+            assert_eq!(made, [expected], "{}", output_text(&output));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The compiler a compile-database row names is never written into its
     /// object rule: the rule uses `$(CC)`/`$(CXX)`, so an operator toolchain, a
     /// gcc retry or a cross build compiles every translation unit with the same
@@ -21657,6 +21702,50 @@ int parse_record(const unsigned char *data, size_t size) {
             assert!(!copy.exists() && !marker.exists(), "{}", dir.display());
             assert!(unmarked.exists() && handmade.exists(), "{}", dir.display());
         }
+    }
+
+    /// A stock Windows installation gives make no POSIX shell. A harness whose
+    /// units have flags of their own is built, built again and cleaned there.
+    #[cfg(windows)]
+    #[test]
+    fn a_harness_is_built_and_cleaned_without_a_posix_shell() {
+        let Ok(make) = which::which("make") else {
+            eprintln!("skip: make unavailable");
+            return;
+        };
+        let root = temp_dir("make-without-shell");
+        let source = root.join("widget.c");
+        fs::write(
+            &source,
+            "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+             { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+        )
+        .unwrap();
+        let unit = root.join("unit.c");
+        fs::write(&unit, "int unit(void) { return UNIT; }\n").unwrap();
+        let dir = generate_for_make_test(&source, "parse_record", "H-NO-SHELL", &root);
+        let context = PerTuCompileContext {
+            source: unit,
+            compiler: None,
+            flags: vec!["-DUNIT=1".to_owned()],
+        };
+        write_c_per_tu_context(&dir, &[context]).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::split_paths(&path).filter(|dir| !dir.join("sh.exe").is_file());
+        let path = std::env::join_paths(path).unwrap();
+        let run = |goal: &str| {
+            let mut command = std::process::Command::new(&make);
+            command.arg("-C").arg(&dir).arg(goal).env("PATH", &path);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{goal}: {}", output_text(&output));
+        };
+        for _ in 0..2 {
+            run("main");
+            assert!(dir.join("context_objs/main_0.o").is_file());
+        }
+        run("clean");
+        assert!(!dir.join("context_objs").exists() && !dir.join("main.exe").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The toolchain's preprocessor words and library operands reach every

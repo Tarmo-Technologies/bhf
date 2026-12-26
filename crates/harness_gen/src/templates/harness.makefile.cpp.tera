@@ -19,11 +19,17 @@ endif
 # clang++ gets its own, whatever compiler the build context named.
 # `bhf-cl` is bhf's front end for MSVC `cl.exe` (see the msvc family below),
 # recognised by name.
+# BHF_FAMILY_OF is `clang` or `gcc`, by the macros that the compiler $(1) defines
+# in the language $(2), else $(3). Make itself looks at them: on a stock Windows
+# installation it has only cmd to run commands with.
+BHF_NO_FILE := $(if $(filter Windows_NT,$(OS)),NUL,/dev/null)
+BHF_FAMILY_BY_MACROS = $(if $(findstring __clang__,$(1)),clang,$(if $(findstring __GNUC__,$(1)),gcc,$(2)))
+BHF_FAMILY_OF = $(call BHF_FAMILY_BY_MACROS,$(shell $(1) -dM -E -x $(2) $(BHF_NO_FILE) 2>$(BHF_NO_FILE)),$(3))
 ifndef BHF_CXX_FAMILY
 ifneq ($(filter bhf-cl bhf-cl.exe,$(notdir $(subst ",,$(CXX)))),)
 BHF_CXX_FAMILY := msvc
 else
-BHF_CXX_FAMILY := $(shell bhf_macros=$$(echo | $(CXX) -dM -E -x c++ - 2>/dev/null); case "$$bhf_macros" in (*__clang__*) echo clang;; (*__GNUC__*) echo gcc;; (*) echo {{ cxx_compiler_family }};; esac)
+BHF_CXX_FAMILY := $(call BHF_FAMILY_OF,$(CXX),c++,{{ cxx_compiler_family }})
 endif
 endif
 # Every bhf C++ direct harness ships its own `main` — the same persistent
@@ -121,7 +127,7 @@ ifndef BHF_CC_FAMILY
 ifneq ($(filter bhf-cl bhf-cl.exe,$(notdir $(subst ",,$(CC)))),)
 BHF_CC_FAMILY := msvc
 else
-BHF_CC_FAMILY = $(eval BHF_CC_FAMILY := $(shell bhf_macros=$$(echo | $(CC) -dM -E -x c - 2>/dev/null); case "$$bhf_macros" in (*__clang__*) echo clang;; (*__GNUC__*) echo gcc;; (*) echo {{ cxx_compiler_family }};; esac))$(BHF_CC_FAMILY)
+BHF_CC_FAMILY = $(eval BHF_CC_FAMILY := $(call BHF_FAMILY_OF,$(CC),c,{{ cxx_compiler_family }}))$(BHF_CC_FAMILY)
 endif
 endif
 BHF_CONTEXT_C_FLAGS_GCC = -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan $(BHF_FRAME_FLAGS) -fsanitize-coverage=trace-pc,trace-cmp
@@ -527,6 +533,16 @@ main_symcc$(EXEEXT): main.cpp $(BHF_SYMCC_DRIVER) bhf_lanes.stamp $(CONTEXT_SYMC
 # it ends, and the next run those a killed run left; `clean` removes any left.
 BHF_WINAFL_RUN_MARKERS = $(wildcard main_winafl-*.bhf-run)
 
+BHF_OUTPUTS = main$(EXEEXT) main_afl$(EXEEXT) main_afl_cmplog$(EXEEXT) main_winafl$(EXEEXT) main_libfuzzer$(EXEEXT) main_cfi$(EXEEXT) main_rtsan$(EXEEXT) main_msan$(EXEEXT) main_cov$(EXEEXT) main_diff$(EXEEXT) main_symcc$(EXEEXT) main main_afl main_afl_cmplog main_winafl main_winafl.lib main_winafl.exp main_winafl.pdb $(BHF_WINAFL_RUN_MARKERS:.bhf-run=) $(BHF_WINAFL_RUN_MARKERS) main_libfuzzer main_cfi main_rtsan main_msan main_cov main_diff main_symcc bhf_driver.o bhf_driver_cfi.o bhf_driver_rtsan.o bhf_driver_msan.o bhf_driver_cov.o bhf_driver_diff.o bhf_driver_symcc.o bhf_libfuzzer.o bhf_driver_winafl.o bhf_toolchain.stamp bhf_lanes.stamp bhf_driver.stamp
+
+# Where make found no POSIX shell it calls its shell `sh.exe` and has cmd run
+# the recipes, which knows no `rm`.
 clean:
-	rm -f main$(EXEEXT) main_afl$(EXEEXT) main_afl_cmplog$(EXEEXT) main_winafl$(EXEEXT) main_libfuzzer$(EXEEXT) main_cfi$(EXEEXT) main_rtsan$(EXEEXT) main_msan$(EXEEXT) main_cov$(EXEEXT) main_diff$(EXEEXT) main_symcc$(EXEEXT) main main_afl main_afl_cmplog main_winafl main_winafl.lib main_winafl.exp main_winafl.pdb $(BHF_WINAFL_RUN_MARKERS:.bhf-run=) $(BHF_WINAFL_RUN_MARKERS) main_libfuzzer main_cfi main_rtsan main_msan main_cov main_diff main_symcc bhf_driver.o bhf_driver_cfi.o bhf_driver_rtsan.o bhf_driver_msan.o bhf_driver_cov.o bhf_driver_diff.o bhf_driver_symcc.o bhf_libfuzzer.o bhf_driver_winafl.o bhf_toolchain.stamp bhf_lanes.stamp bhf_driver.stamp
+ifeq ($(SHELL),sh.exe)
+	del /f /q $(BHF_OUTPUTS) 2>nul
+	if exist context_objs rmdir /s /q context_objs
+	if exist repair_context_objs rmdir /s /q repair_context_objs
+else
+	rm -f $(BHF_OUTPUTS)
 	rm -rf context_objs repair_context_objs
+endif

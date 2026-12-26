@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use harness_gen::build_safety::make_path;
+
 use super::builds::Builds;
 use super::flags::FolderFlags;
 use super::headers::{HeaderSearch, NeededDirs};
@@ -197,7 +199,7 @@ impl Importer<'_> {
         }
         let mut arguments = vec!["clang".to_owned()];
         arguments.extend(flags);
-        arguments.extend(["-c".to_owned(), source.display().to_string()]);
+        arguments.extend(["-c".to_owned(), make_path(source)]);
         let directory = directory.unwrap_or(self.tree.root()).to_path_buf();
         let entry = ImportedEntry::new(directory, source.to_path_buf(), arguments, libraries)
             .adding_to(build.as_deref())
@@ -341,7 +343,6 @@ mod tests {
     use super::*;
     use crate::auto::build_probe::write_imported_entries;
     use crate::generate_harness::compile_database_flags_in;
-    use harness_gen::build_safety::make_path;
     use serde_json::json;
 
     #[test]
@@ -555,7 +556,7 @@ mod tests {
             root,
             "debug/cc.json",
             &format!(
-                r#"[{{"directory": "{directory}", "file": "a.c", "command": "cc -DREAL='1 2' -c a.c",
+                r#"[{{"directory": "{directory}", "file": "a.c", "command": "cc -DREAL=\"1 2\" -c a.c",
                      "bhf_link_libraries": ["evil.lib"]}},
                     {{"directory": "{directory}", "file": "../secret.c", "arguments": ["cc"]}}]"#
             ),

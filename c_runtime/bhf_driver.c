@@ -29,6 +29,16 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* The Windows headers call getenv, fopen and more like them unsafe, with a
+ * warning of ten lines at every use: they would be most of what a build says. */
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+/* They have functions in them too, fprintf for one, which are compiled with this
+ * file and are no more the target's than the driver's own (see BHF_NOCOV). */
+#if defined(_WIN32) && defined(__clang__)
+#pragma clang attribute push(__attribute__((no_sanitize("coverage"))), apply_to = function)
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -42,6 +52,10 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#include <signal.h>
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
 #define BHF_DEVNULL "NUL"
 #define bhf_read _read
 #define bhf_write _write
@@ -196,18 +210,22 @@ BHF_NOCOV void __asan_on_error(void) {
 #define BHF_UNCHECKED BHF_NOCOV
 #endif
 
-#ifndef _WIN32
 /* Whether to make a shared file that is not there. As a rule: a harness run by
  * hand has nobody else to, and a sweep names files it has not made. But not when
  * the engine, which has the other end of stdin, was killed while a sandbox was
  * still starting this process: a later run may have cleaned up behind it, and
  * what is made here would be left lying around. */
 BHF_NOCOV static int bhf_makes_files(void) {
+#ifdef _WIN32
+    if (!getenv("BHF_FRAMED")) return 1;
+    return PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), NULL, 0, NULL, NULL, NULL)
+        || GetLastError() != ERROR_BROKEN_PIPE;
+#else
     struct pollfd in = {0, POLLIN, 0};
     if (!getenv("BHF_FRAMED") && !getenv("BHF_ZYGOTE")) return 1;
     return poll(&in, 1, 0) <= 0 || (in.revents & (POLLIN | POLLHUP)) != POLLHUP;
-}
 #endif
+}
 
 /* Map a shared, file-backed region of `size` bytes at `path`, or 0 on failure.
  * Both platforms back the map with a real file so the engine (a separate
@@ -218,7 +236,8 @@ BHF_NOCOV static void *bhf_map_shared(const char *path, size_t size) {
 #ifdef _WIN32
     HANDLE fh = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                            bhf_makes_files() ? OPEN_ALWAYS : OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return NULL;
     HANDLE mh = CreateFileMappingA(fh, NULL, PAGE_READWRITE,
                                    (DWORD)(((uint64_t)size) >> 32),
@@ -252,11 +271,13 @@ BHF_NOCOV static void *bhf_map_shared(const char *path, size_t size) {
  * a distinctive exit instead of a debugger dialog for unsanitized builds. */
 #define BHF_WIN_CRASH_EXIT 0x39
 static LPTOP_LEVEL_EXCEPTION_FILTER bhf_win_previous_filter;
+static void bhf_at_end(void);
 BHF_NOCOV static LONG WINAPI bhf_win_unhandled(EXCEPTION_POINTERS *info) {
     if (bhf_win_previous_filter) {
         LONG handled = bhf_win_previous_filter(info);
         if (handled == EXCEPTION_CONTINUE_EXECUTION) return handled;
     }
+    bhf_at_end();
     DWORD code = info->ExceptionRecord->ExceptionCode;
     switch (code) {
     case EXCEPTION_ACCESS_VIOLATION:
@@ -1318,11 +1339,11 @@ BHF_NOCOV static int bhf_unloads_read(struct dl_phdr_info *info, size_t size, vo
 /* Forget the counters of the libraries that were unloaded: their memory is
  * gone, or something else's. */
 BHF_NOCOV static void bhf_modules_check(void) {
+    if (!bhf_counter_libraries) return;
 #if defined(__linux__)
     static unsigned long long known = 0;
     unsigned long long unloads = 0;
     unsigned i;
-    if (!bhf_counter_libraries) return;
     dl_iterate_phdr(bhf_unloads_read, &unloads);
     if (unloads == known) return;
     known = unloads;
@@ -1563,7 +1584,55 @@ BHF_NOCOV static void bhf_ends_install(void) {
 #define BHF_ENDS_INSTALL() bhf_ends_install()
 #else
 #define BHF_AT_END() ((void)0)
+#if defined(_WIN32)
+/* The process is ending: if that is in the middle of an input, what it reached
+ * so far is still only in the counters. */
+BHF_NOCOV static void bhf_at_end(void) {
+    static volatile int ended = 0;
+    unsigned i;
+    if (ended || !bhf_counter_modules || !bhf_cov_wanted() || (bhf_framed && !bhf_input_running))
+        return;
+    ended = 1;
+    for (i = 0; i < bhf_module_count; i++)
+        if (bhf_modules[i].counters) bhf_c8_fold(&bhf_modules[i], 0);
+}
+BHF_NOCOV static void __cdecl bhf_on_exit(void) { bhf_at_end(); }
+/* abort() ends the process when this returns. */
+BHF_NOCOV static void __cdecl bhf_on_abort(int sig) {
+    (void)sig;
+    bhf_at_end();
+}
+/* A function of the system library, by a type for it: some headers know it by
+ * another name, which needs another library to link. */
+#define BHF_KERNEL32(type, name) \
+    ((type)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"), name))
+typedef BOOL(WINAPI *bhf_list_modules)(HANDLE process, HMODULE *modules, DWORD size, DWORD *bytes);
+typedef void(__cdecl *bhf_set_callback)(void(__cdecl *callback)(void));
+/* See the ends a run of the target can come to that return nothing: a
+ * sanitizer's report, abort() and exit(). (bhf_win_unhandled sees an exception that
+ * nobody handles.) The sanitizer's runtime is a library, or part of the program,
+ * and is looked for by what it exports: a build without one must link too. */
+BHF_NOCOV static void bhf_ends_install(void) {
+    HMODULE modules[256];
+    DWORD bytes = 0, i;
+    void(__cdecl * previous)(int);
+    bhf_list_modules list;
+    if (!bhf_counter_modules) return;
+    atexit(bhf_on_exit);
+    previous = signal(SIGABRT, bhf_on_abort);
+    if (previous != SIG_DFL) signal(SIGABRT, previous);
+    list = BHF_KERNEL32(bhf_list_modules, "K32EnumProcessModules");
+    if (!list || !list(GetCurrentProcess(), modules, sizeof modules, &bytes)) return;
+    for (i = 0; i < bytes / sizeof modules[0] && i < sizeof modules / sizeof modules[0]; i++) {
+        bhf_set_callback set = (bhf_set_callback)(void (*)(void))GetProcAddress(
+            modules[i], "__sanitizer_set_death_callback");
+        if (set) set(bhf_on_exit);
+    }
+}
+#define BHF_ENDS_INSTALL() bhf_ends_install()
+#else
 #define BHF_ENDS_INSTALL() ((void)0)
+#endif
 /* No shim there. */
 #define bhf_pid getpid
 #define bhf_open_own bhf_open
@@ -2346,7 +2415,7 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
 } while (0)
 #endif
 /* Returns -1, having run nothing, when `path` cannot be opened. */
-static int bhf_run_file(const char *path) {
+BHF_NOCOV static int bhf_run_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
@@ -2384,7 +2453,7 @@ static int bhf_run_file(const char *path) {
  * malloc heap) after every input turns the corruption into
  * STATUS_HEAP_CORRUPTION, which WinAFL saves as a crash, on the input that
  * caused it. */
-static void bhf_winafl_check_heap(void) {
+BHF_NOCOV static void bhf_winafl_check_heap(void) {
     if (!HeapValidate(GetProcessHeap(), 0, NULL)) {
         fprintf(stderr, "BHF_CRASH heap corruption after this input\n");
         fflush(stderr);
@@ -2395,7 +2464,7 @@ static void bhf_winafl_check_heap(void) {
 #else
 #define BHF_WINAFL_EXPORT
 #endif
-BHF_WINAFL_EXPORT BHF_NOINLINE int bhf_winafl_fuzz(const char *path) {
+BHF_NOCOV BHF_WINAFL_EXPORT BHF_NOINLINE int bhf_winafl_fuzz(const char *path) {
     (void)bhf_run_file(path);
 #if defined(BHF_WINAFL)
     bhf_winafl_check_heap();
