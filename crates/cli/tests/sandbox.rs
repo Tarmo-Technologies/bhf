@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 mod support;
 use support::build_driver_harness;
@@ -487,4 +488,77 @@ fn the_start_of_a_sandbox_is_in_no_runs_time() {
     let starts = fs::read_to_string(tools.join("firejail.log")).unwrap();
     let (runs, starts) = (runs.lines().count(), starts.lines().count());
     assert!(runs >= 40 && starts <= 6, "{runs} runs, {starts} starts");
+}
+
+/// The process that holds a lock on `file`.
+fn holder(file: &Path) -> Option<i32> {
+    use std::os::unix::fs::MetadataExt;
+    let inode = fs::metadata(file).ok()?.ino().to_string();
+    let locks = fs::read_to_string("/proc/locks").unwrap();
+    locks.lines().find_map(|lock| {
+        let words: Vec<&str> = lock.split_whitespace().collect();
+        let of_file = words.get(5)?.rsplit(':').next() == Some(inode.as_str());
+        of_file.then(|| words[4].parse().ok())?
+    })
+}
+
+/// Wait at most half a minute until `is` gives something.
+fn wait_for<T>(mut is: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        if let Some(it) = is() {
+            return Some(it);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+/// A harness that does not come back from an input ends when bhf is killed, in a
+/// sandbox as well: a forked one, and one that was started for its inputs.
+#[test]
+fn a_harness_that_hangs_ends_with_bhf() {
+    let work = TestDir::new("killed-bhf");
+    let held = work.join("held");
+    let target = "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+         #include <sys/file.h>\n#include <unistd.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size != 4 || data[0] != 'h') return 0;\n\
+           flock(open(HELD, O_CREAT | O_RDWR, 0600), LOCK_EX);\n\
+           for (;;) pause();\n\
+         }\n"
+    .replace("HELD", &format!("{:?}", held.display().to_string()));
+    if !build_driver_harness(&work, HARNESS, &target) {
+        return;
+    }
+    for sandbox in ["none", "firejail", "bubblewrap"] {
+        if sandbox != "none" && !works(sandbox) {
+            continue;
+        }
+        for zygote in ["1", "0"] {
+            let mut bhf = bhf_fuzz(
+                &work,
+                &["--sandbox", sandbox],
+                &["--iterations", "20", "--timeout", "60s"],
+            )
+            .args(["--seed-input", "hang", "--no-saved-corpus"])
+            .env("BHF_ZYGOTE", zygote)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+            let harness = wait_for(|| holder(&held));
+            bhf.kill().unwrap();
+            bhf.wait().unwrap();
+            let harness = harness.unwrap_or_else(|| panic!("{sandbox}: the target did not hang"));
+            let ended = wait_for(|| holder(&held).is_none().then_some(()));
+            // SAFETY: the process of this test that still has the lock.
+            unsafe { libc::kill(harness, if ended.is_some() { 0 } else { libc::SIGKILL }) };
+            assert!(
+                ended.is_some(),
+                "{sandbox}, BHF_ZYGOTE={zygote}: it runs on"
+            );
+        }
+    }
 }

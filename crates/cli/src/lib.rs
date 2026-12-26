@@ -552,8 +552,10 @@ enum ListCommand {
 /// starts itself in a harness's sandbox to run it there.
 fn run_multicall(argv: &[std::ffi::OsString]) -> Option<i32> {
     #[cfg(unix)]
-    if argv.get(1).is_some_and(|arg| arg == fuzz::sandboxed::SERVE) {
-        return Some(fuzz::sandboxed::serve());
+    match argv.get(1).and_then(|arg| arg.to_str()) {
+        Some(fuzz::sandboxed::SERVE) => return Some(fuzz::sandboxed::serve()),
+        Some(fuzz::sandbox_keeper::KEEP) => return Some(fuzz::sandbox_keeper::keep()),
+        _ => {}
     }
     let stem = std::path::Path::new(argv.first()?)
         .file_stem()?

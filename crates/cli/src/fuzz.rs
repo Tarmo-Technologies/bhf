@@ -42,6 +42,8 @@ mod peer_sync;
 mod pool;
 mod resident;
 #[cfg(unix)]
+pub(crate) mod sandbox_keeper;
+#[cfg(unix)]
 pub(crate) mod sandboxed;
 mod saved_queue;
 pub(crate) mod shared_map;
@@ -14985,12 +14987,19 @@ impl StartedHarness {
         // from then on the server owns it.
         let unstarted = RemovedOnDrop(&events_path);
         let scratch = ensure_harness_scratch(work_dir)?;
-        let mut command = runner
+        let runner = runner
             .clone()
             .with_env(extra_env.iter().cloned())
-            .with_rw_binds([scratch.clone()])
-            .command_for_events(&events_path)
-            .map_err(|error| error.to_string())?;
+            .with_rw_binds([scratch.clone()]);
+        #[cfg(unix)]
+        let (mut command, begin) = sandbox_keeper::command(&runner, &events_path)?;
+        #[cfg(not(unix))]
+        let (mut command, begin) = (
+            runner
+                .command_for_events(&events_path)
+                .map_err(|error| error.to_string())?,
+            String::new(),
+        );
         command
             .current_dir(&scratch)
             .env("BHF_EVENTS_PATH", &events_path)
@@ -15004,10 +15013,12 @@ impl StartedHarness {
             .spawn()
             .map_err(|error| format!("spawn fork-server harness: {error}"))?;
         std::mem::forget(unstarted);
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "fork-server: no stdin".to_owned())?;
+        // A sandbox that did not start shows at the handshake.
+        let _ = stdin.write_all(begin.as_bytes());
         let mut stdout = child
             .stdout
             .take()
