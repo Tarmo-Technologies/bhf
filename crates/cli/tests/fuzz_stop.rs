@@ -237,13 +237,14 @@ fn a_run_that_is_told_to_stop_saves_what_it_found() {
 fn hanging_target(hangs: &Path) -> String {
     let hangs = hangs.to_str().unwrap().replace('\\', "/");
     format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\
              volatile int on = 1;\n\
              if (size < 4 || data[0] != 'p' || data[1] != 'a') return 0;\n\
              if (data[2] != 't' || data[3] != 'h') return 0;\n\
              FILE *log = fopen(\"{hangs}\", \"a\");\n\
              if (log) {{ fputc('h', log); fclose(log); }}\n\
+             if (getenv(\"BHF_TRACE_ARGS\")) fputs(\"BHF_ARG {{}}\\n\", stderr);\n\
              while (on) {{}}\n\
              return 1;\n\
          }}\n"
@@ -297,6 +298,53 @@ fn a_run_that_is_told_to_stop_while_an_input_hangs_saves_what_it_found() {
         wait_until("a finding", || !findings(&work).is_empty());
         tell_to_stop(&next);
         assert!(ended_as_told(next.wait_with_output().unwrap().status));
+    }
+}
+
+/// Nor does it wait for the runs that look further into an input that hung. Whether it
+/// does hang is for the next run to see, also of a run that starts a process for each
+/// input.
+#[test]
+fn a_run_that_is_told_to_stop_leaves_the_input_it_looks_into() {
+    // How many runs of the input have begun by then: with a finding, its third is for
+    // the arguments of the target.
+    for (name, more, runs, found) in [
+        ("confirmed", &["--timeout", "3s"][..], 2, false),
+        (
+            "alone",
+            &["--timeout", "60s", "--no-fork-server"][..],
+            1,
+            false,
+        ),
+        ("traced", &["--timeout", "6s"][..], 3, true),
+    ] {
+        let root = TestDir::new(&format!("fuzz-stop-look-{name}"));
+        let work = root.join("work");
+        let hangs = root.join("hangs.log");
+        if !build_driver_harness(&work, "H-LOOK", &hanging_target(&hangs)) {
+            return;
+        }
+        let child = start(&work, "H-LOOK", &[more, &["--seed-input", "path"]].concat());
+        wait_until("a look at an input that hangs", || {
+            fs::read(&hangs).is_ok_and(|log| log.len() >= runs)
+        });
+        let told = Instant::now();
+        tell_to_stop(&child);
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let took = told.elapsed();
+        assert!(took < Duration::from_secs(9), "{name}: {took:?} {stderr}");
+        assert!(stderr.contains("stopping"), "{name}: {stderr}");
+        assert!(work.join("fuzz_runs/H-LOOK-latest.json").is_file());
+        assert_eq!(
+            findings(&work).len(),
+            usize::from(found),
+            "{name}: {stderr}"
+        );
+        let unchecked = fs::read_dir(work.join("corpus/H-LOOK/unchecked"));
+        let mut left = unchecked.into_iter().flatten().flatten();
+        let is_left = left.any(|file| fs::read(file.path()).unwrap() == b"path");
+        assert_eq!(is_left, !found, "{name}: {stderr}");
     }
 }
 

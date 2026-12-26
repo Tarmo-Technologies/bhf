@@ -7338,11 +7338,17 @@ fn run_builtin_with_progress(
                 let key = crash_input_key(&input);
                 match &fresh.sanitizer {
                     None => {
-                        fresh_rerun_summary.checked += 1;
                         // One of an earlier pass has its turn in the loop, and
                         // is saved if it still shows something there.
-                        let runs_yet = carried_over_files.contains_key(&key)
-                            && earlier.cleared(&input);
+                        let left_over = carried_over_files.contains_key(&key);
+                        let runs_yet = left_over && earlier.cleared(&input);
+                        // The last pass was stopped at it, and it hangs: not one to
+                        // save, nor one that was looked into.
+                        if left_over && !runs_yet && fresh.hung.is_some() {
+                            unchecked_inputs.push(input);
+                            continue;
+                        }
+                        fresh_rerun_summary.checked += 1;
                         if saved_queue.checked(&input) && !runs_yet {
                             save!(&input);
                         }
@@ -8027,7 +8033,13 @@ fn run_builtin_with_progress(
                         duration_arg(prepared.per_input_timeout.saturating_mul(2))
                     );
                 }
-                HangConfirmation::NotRerun => hangs.not_rerun += 1,
+                HangConfirmation::NotRerun => {
+                    hangs.not_rerun += 1;
+                    // Whether it hangs is for the next run to see.
+                    if interrupt::requested() && !input.is_empty() {
+                        unchecked_inputs.push(input.clone());
+                    }
+                }
             }
             // Two builds in step are to have had the same time for an input, and
             // `--deadline` is about those that take long.
@@ -8108,15 +8120,22 @@ fn run_builtin_with_progress(
         let mut diverged = None;
         if let Some(peer) = differential.as_mut().filter(|_| !reused_empty_run) {
             if let Some(primary) = peer.primary(&run) {
-                let (observed, novelty) = peer.run(
+                let ran = peer.run(
                     &input,
                     fork_server.as_mut(),
                     from_fork_server,
                     &prepared,
                     handshake_within(pass_deadline, handshake_timeout),
-                )?;
+                );
+                let (observed, novelty) = match ran {
+                    Err(_) if interrupt::requested() => give_up!(),
+                    ran => ran?,
+                };
                 peer_novelty = novelty;
-                diverged = peer.worth_confirming(&primary, &observed);
+                // A run that was ended for bhf to stop says nothing of the build.
+                if !interrupt::requested() {
+                    diverged = peer.worth_confirming(&primary, &observed);
+                }
             }
         }
         let input_novelty = own_novelty.merged(peer_novelty);
@@ -8292,7 +8311,12 @@ fn run_builtin_with_progress(
         }
         if let (Some(peer), Some(kind)) = (differential.as_mut(), diverged.as_deref()) {
             ran_aside = true;
-            match peer.confirm_and_record(&input, kind, &prepared, protocol, &emitter)? {
+            let record = match peer.confirm_and_record(&input, kind, &prepared, protocol, &emitter)
+            {
+                Err(_) if interrupt::requested() => give_up!(),
+                record => record?,
+            };
+            match record {
                 DivergenceRecord::Finding(id) => {
                     let descent = lineage.of(&input, parents);
                     crate::fuzz_lineage::record(&prepared.work_dir, &id, &descent);
@@ -8615,30 +8639,29 @@ fn run_builtin_with_progress(
         fresh_rerun_summary.submitted = reruns.submitted();
         fresh_rerun_summary.forked = fresh_rerun_job.as_ref().map_or(0, |job| job.forked());
         fresh_rerun_summary.kept_memory = heap_watch.looked_into();
-        // Those of the last pass that this one did not come to are where they
-        // were.
-        fresh_rerun_summary.unchecked = unchecked_inputs.len() + carried_over.len();
-        match save_unchecked_inputs(&unchecked_dir, &unchecked_inputs) {
-            Ok(0) => {}
-            Ok(left_out) => bhfeprintln!(
-                "bhf fuzz: {left_out} unchecked input(s) did not fit in {} (at most \
-                 {MAX_SAVED_UNCHECKED_INPUTS}) and were left out of the corpus",
-                unchecked_dir.display()
-            ),
-            Err(error) => {
-                bhfeprintln!("bhf fuzz: warning: could not save unchecked inputs: {error}");
-            }
+    }
+    // Those of the last pass that this one did not come to are where they were.
+    fresh_rerun_summary.unchecked = unchecked_inputs.len() + carried_over.len();
+    match save_unchecked_inputs(&unchecked_dir, &unchecked_inputs) {
+        Ok(0) => {}
+        Ok(left_out) => bhfeprintln!(
+            "bhf fuzz: {left_out} unchecked input(s) did not fit in {} (at most \
+             {MAX_SAVED_UNCHECKED_INPUTS}) and were left out of the corpus",
+            unchecked_dir.display()
+        ),
+        Err(error) => {
+            bhfeprintln!("bhf fuzz: warning: could not save unchecked inputs: {error}");
         }
-        if fresh_rerun_summary.unchecked > 0 {
-            fresh_rerun_summary.unchecked_dir = Some(unchecked_dir.clone());
-            bhfeprintln!(
-                "bhf fuzz: {} new corpus input(s) were not re-run in a fresh process \
-                 before the pass ended; they are kept out of the corpus queue, in {}, \
-                 for the next pass to check first",
-                fresh_rerun_summary.unchecked,
-                unchecked_dir.display()
-            );
-        }
+    }
+    if fresh_rerun_summary.unchecked > 0 {
+        fresh_rerun_summary.unchecked_dir = Some(unchecked_dir.clone());
+        bhfeprintln!(
+            "bhf fuzz: {} new corpus input(s) were not re-run in a fresh process \
+             before the pass ended; they are kept out of the corpus queue, in {}, \
+             for the next pass to check first",
+            fresh_rerun_summary.unchecked,
+            unchecked_dir.display()
+        );
     }
     // An empty unchecked dir is gone.
     let _ = fs::remove_dir(&unchecked_dir);
@@ -13941,6 +13964,7 @@ fn run_traced(
         limits.rss_limit_mb,
         SpawnTweaks {
             on_stdin: matches!(mode, TraceInput::Stdin),
+            cancel: Some(interrupt::flag()),
             ..SpawnTweaks::default()
         },
     );
@@ -14282,7 +14306,10 @@ fn confirm_deadline(
             extra_env,
             &scratch,
             rss_limit_mb,
-            SpawnTweaks::default(),
+            SpawnTweaks {
+                cancel: Some(interrupt::flag()),
+                ..SpawnTweaks::default()
+            },
         );
         let _ = fs::remove_file(&input_path);
         let Ok((_, took)) = ran else {
@@ -16104,12 +16131,12 @@ impl DifferentialPeer {
         prepared: &PreparedFuzzRun,
     ) -> Result<HarnessRun, String> {
         let (timeout, rss_limit_mb) = (prepared.per_input_timeout, prepared.rss_limit_mb);
-        let forked = self
-            .fork
-            .as_mut()
-            .and_then(|server| server.run_alone(input, timeout, rss_limit_mb, None));
+        let forked = self.fork.as_mut().and_then(|server| {
+            server.run_alone(input, timeout, rss_limit_mb, Some(interrupt::flag()))
+        });
         let started = |env: &[(String, String)]| {
-            run_harness_with_protocol(
+            run_harness_unless(
+                Some(interrupt::flag()),
                 &self.plan.runner,
                 &prepared.work_dir,
                 input,
@@ -16179,7 +16206,8 @@ impl DifferentialPeer {
             )
         };
         clear_observation(record);
-        let run = run_harness_with_protocol(
+        let run = run_harness_unless(
+            Some(interrupt::flag()),
             runner,
             &prepared.work_dir,
             input,
