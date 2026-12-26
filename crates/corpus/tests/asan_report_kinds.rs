@@ -187,10 +187,10 @@ fn asan_kind_maps_to_its_rule() {
     }
 }
 
-/// In a build without ASan it is UBSan's runtime that reports a fatal signal. The
+/// In a build without ASan it is another runtime that reports a fatal signal. The
 /// finding is the one that ASan would have made of it.
 #[test]
-fn a_signal_that_ubsans_runtime_reports_is_a_crash() {
+fn a_signal_that_another_runtime_reports_is_a_crash() {
     let segv = "SEGV on unknown address 0x000000000002 (pc 0x58aa bp 0x4b sp 0x7ffe T0)\n\
                 ==546742==The signal is caused by a WRITE memory access.\n\
                 ==546742==Hint: address points to the zero page.";
@@ -202,25 +202,35 @@ fn a_signal_that_ubsans_runtime_reports_is_a_crash() {
     ] {
         let summary = format!("{kind} /src/widget/records.c:9:60 in copy_at");
         let by_asan = linux(error, "copy_at", &summary);
-        let by_ubsan = by_asan.replace("AddressSanitizer", "UndefinedBehaviorSanitizer");
         let expected = parse_sanitizer_report(&by_asan).unwrap();
-        let report = parse_sanitizer_report(&by_ubsan).expect(&by_ubsan);
-        assert_eq!((report.kind.as_str(), report.rule_id), (kind, rule));
-        assert_eq!(
-            report.sanitizer,
-            Some(Sanitizer::UndefinedBehaviorSanitizer)
-        );
-        assert_eq!(report.stack, expected.stack);
-        assert_eq!(report.access, expected.access);
-        assert_eq!(sanitizer_signature(&report), sanitizer_signature(&expected));
-        assert_eq!(
-            sanitizer_dedupe_key_scoped(&report, "H-1"),
-            sanitizer_dedupe_key_scoped(&expected, "H-1")
-        );
-        assert!(!rule_matches("BHF-205", &report));
-        let actionability = |report| record_of(report)["actionability"].clone();
-        assert_eq!(actionability(&report), actionability(&expected));
+        for (runtime, sanitizer) in [
+            (
+                "UndefinedBehaviorSanitizer",
+                Sanitizer::UndefinedBehaviorSanitizer,
+            ),
+            ("MemorySanitizer", Sanitizer::MemorySanitizer),
+            ("LeakSanitizer", Sanitizer::LeakSanitizer),
+        ] {
+            let stderr = by_asan.replace("AddressSanitizer", runtime);
+            let report = parse_sanitizer_report(&stderr).expect(&stderr);
+            assert_eq!((report.kind.as_str(), report.rule_id), (kind, rule));
+            assert_eq!(report.sanitizer, Some(sanitizer));
+            assert_eq!(report.stack, expected.stack);
+            assert_eq!(report.access, expected.access);
+            assert_eq!(sanitizer_signature(&report), sanitizer_signature(&expected));
+            assert_eq!(
+                sanitizer_dedupe_key_scoped(&report, "H-1"),
+                sanitizer_dedupe_key_scoped(&expected, "H-1")
+            );
+            assert!(!rule_matches("BHF-205", &report));
+            assert!(!report.is_leak() && !report.is_ubsan_check());
+            let actionability = |report| record_of(report)["actionability"].clone();
+            assert_eq!(actionability(&report), actionability(&expected));
+        }
     }
+    let leak = "==7==ERROR: LeakSanitizer: detected memory leaks\n";
+    let leak = parse_sanitizer_report(leak).unwrap();
+    assert!(leak.is_leak() && leak.rule_id == "BHF-208");
 }
 
 /// The stack of an unbounded recursion is the recursing function, and the

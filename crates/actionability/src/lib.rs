@@ -3273,7 +3273,9 @@ fn classify_bug(raw: &Value) -> BugClass {
     if has("global-buffer-overflow") {
         return BugClass::GlobalBufferOverflow;
     }
-    if sanitizer == "lsan" || has("memory-leak") || has("detected memory leaks") {
+    // LeakSanitizer's runtime also reports a fatal signal, as ASan's does.
+    let lost = sanitizer == "lsan" && !message.starts_with("ERROR: LeakSanitizer: ");
+    if lost || has("memory-leak") || has("detected memory leaks") {
         return BugClass::MemoryLeak;
     }
     // ASan's refused allocations: `calloc parameters overflow` and its

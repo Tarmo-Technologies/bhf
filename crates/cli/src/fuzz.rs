@@ -6201,7 +6201,7 @@ fn write_live_corpus_entry(dir: &Path, input: &[u8]) {
 /// is worth mutating from, and what it reaches counts. A target that leaks on
 /// every input would otherwise be left with nothing to mutate.
 fn stops_the_harness(report: &corpus::SanitizerReport) -> bool {
-    report.sanitizer != Some(corpus::Sanitizer::LeakSanitizer)
+    !report.is_leak()
 }
 
 /// The report an input that ran past `--rss-limit-mb` is recorded with

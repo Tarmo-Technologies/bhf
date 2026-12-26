@@ -159,15 +159,20 @@ fn each_place_that_aborts_is_a_finding_with_its_stack() {
     }
 }
 
-/// Without ASan that runtime answers any other fatal signal, too, and ends the
-/// process with an exit code.
+/// Without ASan that runtime, and that of any other sanitizer, answers the other
+/// fatal signals, too, and ends the process with an exit code.
 #[test]
-fn a_fault_in_a_build_with_ubsans_runtime_is_a_finding() {
+fn a_fault_in_a_build_without_asan_is_a_finding() {
     if !clang_runs() {
         return;
     }
     let target = TARGET.replace("abort();", "*(volatile int *)(size_t)(data[3] & 1) = 1;");
-    for sanitizer in ["-fsanitize=undefined", COVERAGE] {
+    for (sanitizer, name) in [
+        ("-fsanitize=undefined", "UBSAN_SEGV"),
+        ("-fsanitize=memory", "MSAN_SEGV"),
+        ("-fsanitize=leak", "LSAN_SEGV"),
+        (COVERAGE, "UBSAN_SEGV"),
+    ] {
         let root = TestDir::new("faults");
         let work = root.join("work");
         build(&work, &target, &[sanitizer, "-fno-sanitize=null", COVERAGE]);
@@ -175,7 +180,7 @@ fn a_fault_in_a_build_with_ubsans_runtime_is_a_finding() {
         let places = places(&findings, "BHF-206");
         assert_eq!(places, ["read_blob", "read_name"], "{sanitizer}: {stderr}");
         for finding in &findings {
-            assert_eq!(record(finding)["exception"]["name"], "UBSAN_SEGV");
+            assert_eq!(record(finding)["exception"]["name"], name);
         }
     }
 }

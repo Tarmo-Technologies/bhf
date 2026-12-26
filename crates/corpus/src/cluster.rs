@@ -356,7 +356,7 @@ fn is_rust_std_allocator_noise(lower_name: &str) -> bool {
 /// (bhf generated that function) or when it is in a glue file bhf writes
 /// ([`BHF_GLUE_FILES`]); otherwise it is the project's fuzz target.
 pub fn is_harness_scaffolding_leak(report: &SanitizerReport, bhf_entry: bool) -> bool {
-    if report.sanitizer != Some(Sanitizer::LeakSanitizer) {
+    if !report.is_leak() {
         return false;
     }
     let mut saw_harness = false;

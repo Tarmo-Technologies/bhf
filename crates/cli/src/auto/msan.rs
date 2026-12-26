@@ -131,7 +131,8 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
             }
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.contains("MemorySanitizer") {
+        // Its runtime also reports a fatal signal, as an `ERROR:`.
+        if !stderr.contains("WARNING: MemorySanitizer:") {
             continue;
         }
         if let Some(site) = first_target_frame(&stderr, hdir) {
@@ -400,7 +401,8 @@ mod tests {
 
     /// An MSan finding carries the lineage of the queue entry that showed the
     /// read, from that entry's record beside the queue, names the entry, and
-    /// saves it as its testcase with MSan's report and the MSan build.
+    /// saves it as its testcase with MSan's report and the MSan build. An entry that
+    /// crashes that build has shown no read.
     #[test]
     #[cfg(unix)]
     fn an_msan_finding_carries_the_lineage_of_the_queue_entry_that_showed_it() {
@@ -431,7 +433,9 @@ mod tests {
                  '    #0 0x55 in classify /proj/src/uninit.c:8:5' >&2\n\
                exit 86\n\
              fi\n\
-             exit 0\n",
+             printf '%s\\n' '==1==ERROR: MemorySanitizer: SEGV on unknown address 0x2' \
+               '    #0 0x55 in advance /proj/src/uninit.c:20:5' >&2\n\
+             exit 86\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();

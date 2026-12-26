@@ -123,6 +123,12 @@ impl SanitizerReport {
             .or_else(|| self.pc_offset.map(|offset| format!("exe+{offset:#x}")))
     }
 
+    /// Whether it is memory that was not freed. The input has run to its end then,
+    /// other than with a signal that LeakSanitizer's runtime reports.
+    pub fn is_leak(&self) -> bool {
+        self.sanitizer == Some(Sanitizer::LeakSanitizer) && self.rule_id == LEAK_RULE
+    }
+
     /// Whether a check of UBSan failed, which the place it names tells from another
     /// one. A signal that UBSan's runtime reports is told by its stack, as with ASan.
     pub fn is_ubsan_check(&self) -> bool {
@@ -270,7 +276,7 @@ pub(crate) fn parse_runtime_report(stderr: &str) -> Option<SanitizerReport> {
     parse_asan(stderr)
         .or_else(|| parse_hwasan(stderr))
         .or_else(|| parse_ubsan(stderr))
-        .or_else(|| parse_ubsan_signal(stderr))
+        .or_else(|| parse_signal(stderr))
         .or_else(|| parse_lsan(stderr))
         .or_else(|| parse_msan(stderr))
         .or_else(|| parse_rtsan(stderr))
@@ -1195,15 +1201,18 @@ fn parse_asan(stderr: &str) -> Option<SanitizerReport> {
     parse_error_report(stderr, Sanitizer::AddressSanitizer, ASAN_ERROR_MARKER)
 }
 
-/// A fatal signal that UBSan's runtime reports, in ASan's words. It does in a build
-/// without ASan, and so in any with clang's coverage instrumentation, which brings
-/// that runtime with it.
-fn parse_ubsan_signal(stderr: &str) -> Option<SanitizerReport> {
-    parse_error_report(
-        stderr,
-        Sanitizer::UndefinedBehaviorSanitizer,
-        UBSAN_ERROR_MARKER,
-    )
+/// A fatal signal that the runtime of another sanitizer reports, in ASan's words, as
+/// it does in a build without ASan. One with clang's coverage instrumentation has
+/// UBSan's runtime if it has no other.
+fn parse_signal(stderr: &str) -> Option<SanitizerReport> {
+    [
+        (Sanitizer::UndefinedBehaviorSanitizer, UBSAN_ERROR_MARKER),
+        (Sanitizer::MemorySanitizer, "ERROR: MemorySanitizer:"),
+        (Sanitizer::LeakSanitizer, "ERROR: LeakSanitizer:"),
+    ]
+    .into_iter()
+    .find_map(|(sanitizer, marker)| parse_error_report(stderr, sanitizer, marker))
+    .filter(|report| !report.message.contains(LEAKS_FOUND))
 }
 
 /// The report of `sanitizer` in `stderr`, whose `ERROR:` line opens with `marker`.
@@ -1616,15 +1625,18 @@ fn parse_location_token(token: &str) -> Option<SourceLocation> {
     Some(SourceLocation { file, line, column })
 }
 
+/// The rule of a leak.
+const LEAK_RULE: &str = "BHF-208";
+
+/// How LeakSanitizer says that there is one.
+const LEAKS_FOUND: &str = "LeakSanitizer: detected memory leaks";
+
 fn parse_lsan(stderr: &str) -> Option<SanitizerReport> {
-    let line = stderr.lines().find(|line| {
-        line.contains("ERROR: LeakSanitizer:")
-            || line.contains("LeakSanitizer: detected memory leaks")
-    })?;
+    let line = stderr.lines().find(|line| line.contains(LEAKS_FOUND))?;
     Some(SanitizerReport {
         sanitizer: Some(Sanitizer::LeakSanitizer),
         kind: "memory-leak".to_owned(),
-        rule_id: "BHF-208",
+        rule_id: LEAK_RULE,
         stack: parse_stack_frames(stderr),
         message: line.to_owned(),
         ..Default::default()
