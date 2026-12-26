@@ -7751,7 +7751,8 @@ fn run_builtin_with_progress(
             // `--deadline` is about those that take long.
             if hangs.are_known() && !followed && prepared.deadline.is_none() {
                 if let (Some(server), Some(longest)) = (fork_server.as_mut(), pool.longest_time()) {
-                    server.expect_hangs(prepared.per_input_timeout, longest);
+                    let (first, each) = (prepared.first_input_timeout, prepared.per_input_timeout);
+                    server.expect_hangs(first, each, longest);
                 }
             }
         }

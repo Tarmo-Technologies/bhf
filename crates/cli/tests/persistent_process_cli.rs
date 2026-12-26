@@ -387,6 +387,27 @@ fn a_target_that_hangs_often_is_not_waited_for_each_time() {
     assert!(waited < all_of_it + 5 * (observed - 4), "{waited} {hangs}");
 }
 
+/// The first input of a process can take longer than any that the queue knows of: a
+/// process that was stopped left a lock, and the next one waits for it.
+#[test]
+fn a_target_that_hangs_often_has_the_time_that_a_first_input_takes() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "static int held;\n\
+               if (!held && open(\"lock\", O_CREAT | O_EXCL, 0600) < 0) usleep(300000);\n\
+               held = 1;\n\
+               while (data[0] & 1) usleep(1000);\n\
+               say(\"ends\\n\");";
+    let args = ["--iterations", "60", "--timeout", "500ms"];
+    let pass = pass("lock", "", run, &["B2", "D4"], &args, With::Forks);
+    let hangs = &pass.summary["hangs"];
+    assert_eq!(hangs["confirmed"], 4, "{hangs}");
+    // About every sixth input hangs, and every process that follows waits.
+    assert!(hangs["observed"].as_u64() < Some(20), "{hangs}");
+}
+
 /// Nor does an input that takes too much memory take it twice, once some have.
 #[test]
 fn a_target_that_takes_much_memory_often_does_not_take_it_twice_each_time() {

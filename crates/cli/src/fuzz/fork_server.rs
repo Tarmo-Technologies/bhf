@@ -235,12 +235,15 @@ impl ForkServer {
         self.recent.clear();
     }
 
-    /// The target is known to hang, and an input it hangs on takes all of
-    /// `timeout`. Where processes are forked, the next ones are stopped after what
-    /// one that ends would hardly take, by the `longest` that takes.
-    pub(super) fn expect_hangs(&mut self, timeout: Duration, longest: Duration) {
+    /// The target is known to hang, and an input it hangs on takes all the time it
+    /// may: `first` as the first of a process, and `each` as another. Where processes
+    /// are forked, the next ones are stopped after what one that ends would hardly
+    /// take, by the `longest` that takes. The target can load something for its first
+    /// input, so what those took counts for the first of the next process.
+    pub(super) fn expect_hangs(&mut self, first: Duration, each: Duration, longest: Duration) {
         if let Process::Forked(process) = &mut self.process {
-            process.hold_to(patience(timeout, longest));
+            let to_load = process.slowest_first().max(longest);
+            process.hold_to(patience(first, to_load), patience(each, longest));
         }
     }
 
