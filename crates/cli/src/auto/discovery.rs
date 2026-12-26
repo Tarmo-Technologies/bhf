@@ -443,12 +443,14 @@ impl DirFilter {
         self
     }
 
-    /// Whether `path` is the run's work directory (compared by canonical path).
+    /// Whether `path` is the run's work directory (compared by canonical path), or one
+    /// that an earlier run left in the tree under another name.
     fn is_work_dir(&self, path: &Path) -> bool {
-        match &self.work_dir {
+        let is_the_runs = match &self.work_dir {
             Some(wd) => path.canonicalize().ok().as_deref() == Some(wd.as_path()),
             None => false,
-        }
+        };
+        is_the_runs || super::work_state::is_work_dir(path)
     }
 
     /// Whether a directory named `name` should be skipped (non-library code).
@@ -1810,7 +1812,7 @@ fn walk_guarded(
                     return Ok(Vec::new());
                 }
                 let mut local = Vec::new();
-                discover_file_guarded(path, &mut local, preprocess)?;
+                discover_file_guarded(path, dir, &mut local, preprocess)?;
                 Ok(local)
             })
             .collect()
@@ -1909,6 +1911,7 @@ fn discovery_lang_hint(path: &Path) -> &'static str {
 
 fn discover_file_guarded(
     path: &Path,
+    root: &Path,
     out: &mut Vec<Candidate>,
     preprocess: PreprocessMode,
 ) -> Result<()> {
@@ -1917,7 +1920,7 @@ fn discover_file_guarded(
         file: Some(path.display().to_string()),
         ..Default::default()
     };
-    match crate::auto::bug_report::catch(ctx, || discover_file(path, out, preprocess)) {
+    match crate::auto::bug_report::catch(ctx, || discover_file(path, root, out, preprocess)) {
         Ok(inner) => inner,
         Err(_reason) => Ok(()),
     }
@@ -1938,7 +1941,12 @@ pub(crate) fn bhfprof(label: &str, start: std::time::Instant) {
     }
 }
 
-fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMode) -> Result<()> {
+fn discover_file(
+    path: &Path,
+    root: &Path,
+    out: &mut Vec<Candidate>,
+    preprocess: PreprocessMode,
+) -> Result<()> {
     if !has_targetable_extension(path) {
         return Ok(());
     };
@@ -2004,8 +2012,8 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // ISA — but both are real attack surface on their own target, so they
             // are DISCOVERED and ranked, tagged with the platform so the build
             // cross-compiles + runs them under qemu-user instead of dropping them.
-            let foreign_guard =
-                foreign_platform_ada_guard(path).or_else(|| foreign_platform_path_guard(path));
+            let foreign_guard = foreign_platform_ada_guard(path)
+                .or_else(|| foreign_platform_path_guard(path, root));
             let is_spec_file = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -2154,7 +2162,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             let meta: HashMap<(&str, u32), &c_parser::CFunction> =
                 fns.iter().map(|f| ((f.name.as_str(), f.line), f)).collect();
             // Loop-invariant: depends only on the path. Same hoist as the C++ arm.
-            let path_guard = foreign_platform_path_guard(path);
+            let path_guard = foreign_platform_path_guard(path, root);
             // HDF-5: recognise non-buffer RTOS/radar entry points over the TU's
             // call graph — an ISR/task registered via intConnect/taskSpawn, or a
             // function whose body drains a message queue / pub-sub / MMIO channel.
@@ -2281,7 +2289,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // was 83 of the 99 seconds discovery spent walking that one file.
             // `.or_else` is lazy, so it only fired for targets with no parsed
             // guard of their own — which is nearly all of them.
-            let path_guard = foreign_platform_path_guard(path);
+            let path_guard = foreign_platform_path_guard(path, root);
             let windows_guard = cpp_windows_framework_guard(&source);
             let _t5 = std::time::Instant::now();
             for tgt in _ranked {
@@ -3731,9 +3739,15 @@ fn foreign_platform_ada_guard(path: &Path) -> Option<String> {
 /// on x86, a `neon`/`altivec` backend). Like the Ada platform unit, this is real
 /// attack surface on its own target, so it is DISCOVERED and ranked, then carried
 /// as a `foreign_guard` so the build cross-compiles + runs it under qemu-user
-/// rather than dropping it. Returns the foreign-arch path component, if any.
-fn foreign_platform_path_guard(path: &Path) -> Option<String> {
-    path.components().find_map(|comp| {
+/// rather than dropping it. Returns the foreign-arch path component, if any, of the
+/// scanned `root` and the directories in it: what is above it (`~/arm/project`) says
+/// nothing about the sources.
+fn foreign_platform_path_guard(path: &Path, root: &Path) -> Option<String> {
+    // Of a file that is scanned alone, the directory it is in.
+    let directory = if root == path { root.parent()? } else { root };
+    let above = directory.parent().unwrap_or(Path::new(""));
+    let from_root = path.strip_prefix(above).unwrap_or(path);
+    from_root.components().find_map(|comp| {
         let c = comp.as_os_str().to_str()?;
         is_foreign_arch_backend_dir(c).then(|| c.to_ascii_lowercase())
     })
@@ -6219,6 +6233,55 @@ mod tests {
             Some(Some("ppc64".to_owned())),
             "ppc64 backend discovered + tagged, not dropped: {cands:?}"
         );
+    }
+
+    /// What `bhf auto` wrote in an earlier run, scripts that replay a finding among it,
+    /// is no code of the project, whatever that work directory is called.
+    #[test]
+    fn an_earlier_work_directory_in_the_tree_is_left_out() {
+        let root = tmpdir();
+        let script = "def replay(data):\n    return data.decode()\n";
+        for file in ["lib.py", "out-1/results/findings/F-1/replay.py"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, script).unwrap();
+        }
+        assert_eq!(discover(&root).unwrap().len(), 2, "an ordinary directory");
+        fs::create_dir_all(root.join("out-1/auto")).unwrap();
+        fs::write(root.join("out-1/auto/work-state.json"), "{}").unwrap();
+        let found = discover(&root).unwrap();
+        let files: Vec<_> = found.iter().map(|c| c.source_path.clone()).collect();
+        assert_eq!(files, [root.join("lib.py")]);
+    }
+
+    /// Where a project is checked out says nothing about it, and what is scanned does,
+    /// down to a single file.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    fn a_directory_above_the_scanned_one_is_no_foreign_backend() {
+        let project = tmpdir().join("arm/checkout");
+        for (file, name) in [("src/parse.c", "parse_it"), ("src/neon/scan.c", "scan_it")] {
+            let path = project.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("int {name}(const unsigned char *d, unsigned long n) {{ return n ? d[0] : 0; }}\n"),
+            )
+            .unwrap();
+        }
+        let guards = |scanned: &str| -> Vec<(String, Option<String>)> {
+            let found = discover(&project.join(scanned)).unwrap();
+            let guard = |c: Candidate| (c.name, c.foreign_guard);
+            found.into_iter().map(guard).collect()
+        };
+        let neon = Some("neon".to_owned());
+        let mut whole = guards("");
+        whole.sort();
+        let scan = ("scan_it".to_owned(), neon);
+        assert_eq!(whole, [("parse_it".to_owned(), None), scan.clone()]);
+        assert_eq!(guards("src/neon"), [scan.clone()]);
+        assert_eq!(guards("src/neon/scan.c"), [scan]);
+        assert_eq!(guards("src/parse.c"), [("parse_it".to_owned(), None)]);
     }
 
     #[test]

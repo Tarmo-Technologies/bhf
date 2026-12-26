@@ -56,6 +56,11 @@ const REGENERABLE_FILES: &[&str] = &[
     "ada_dialect",
 ];
 
+/// Whether `bhf auto` has used `dir` as its work directory.
+pub(crate) fn is_work_dir(dir: &Path) -> bool {
+    dir.join(STATE_FILE).is_file()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkStateCheckpoint {
     schema_version: u32,
