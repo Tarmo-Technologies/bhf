@@ -4231,6 +4231,7 @@ fn run_attempt(
                                 &candidate.harness_id,
                                 &extra_sources,
                                 &extra_includes,
+                                built_standard.as_deref(),
                             )
                         };
                         if output.status.success() {
@@ -4270,6 +4271,7 @@ fn run_attempt(
                                 &candidate.harness_id,
                                 &extra_sources,
                                 &extra_includes,
+                                built_standard.as_deref(),
                             )
                             .status
                             .success();
@@ -4361,6 +4363,7 @@ fn run_attempt(
                         &candidate.harness_id,
                         &extra_sources,
                         &extra_includes,
+                        built_standard.as_deref(),
                     );
                     let winafl_built = winafl_build.status.success();
                     let winafl_lane = if winafl_built {

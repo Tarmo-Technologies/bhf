@@ -137,3 +137,25 @@ fn a_sweep_compiles_a_source_once_for_all_of_its_targets() {
         String::from_utf8_lossy(&by_hand.stderr)
     );
 }
+
+/// MemorySanitizer and ThreadSanitizer replay the corpus in builds of their
+/// own, which need the helper as much as the fuzzed build did.
+#[test]
+fn a_replay_build_links_what_the_repairs_found() {
+    if !support::libfuzzer_toolchain_available("lane parts") {
+        eprintln!("skipping: clang+libfuzzer unavailable");
+        return;
+    }
+    let root = TestDir::new("lane parts");
+    let (src, work, log) = (root.join("src"), root.join("work"), root.join("calls"));
+    write_project(&src, &["parse_header"]);
+    let stderr = sweep(&root, &src, &log, &["--target", "parse_header"]);
+    let targets = targets(&work);
+    let lanes = &targets[0]["lanes"];
+    for lane in ["msan", "tsan", "cov"] {
+        assert_eq!(
+            lanes[lane]["built"], true,
+            "{lane}: {lanes:#}; stderr=\n{stderr}"
+        );
+    }
+}

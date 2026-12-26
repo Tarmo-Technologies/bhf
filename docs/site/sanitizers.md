@@ -379,6 +379,12 @@ The lane marks each nonblocking target's harness, so the target runs between `__
 
 After the fuzz passes, each marked C/C++ harness is built with `-fsanitize=realtime` (`make rtsan`, `main_rtsan`) and replays its corpus. A real-time unsafe call becomes a BHF-232 finding at the target's frame that made it, with the RTSan build as the fixture `bhf replay` runs. The lane needs clang 20 or newer, which it finds as `clang-22`, `clang-21`, `clang-20` or `clang`. Without one, the run says so and skips the lane. A harness whose RTSan build fails is named in the run's output, and its corpus is counted as unmeasured for real-time safety. `--nonblocking` without the `realtime` lane is an error, and `bhf fuzz` refuses `--sanitizers realtime`, as it does `cfi`.
 
+## What the MSan, TSan, CFI and RealtimeSanitizer builds contain
+
+Each of these builds takes the sources, headers, include directories and language standard of the fuzzed build, with what the repairs of that build added: the project's other sources, defined macros and stubs. A library that the fuzzed build links is left out, because it was built without the lane's sanitizer: MSan would take what the library writes for uninitialized memory, and CFI its functions for wrong call targets. A harness that cannot link without the library has no such build, and `run.json` `targets[].lanes` names the library.
+
+A stub does nothing but return. A buffer that the real function would have filled stays unwritten, and a lock is not taken. A finding of the MSan, TSan or CFI replay in a harness with stubs therefore gets the verdict `lab_only`, and its `stub_provenance` lists the stubs.
+
 ## Bounds of the MSan, TSan, CFI and RealtimeSanitizer replays
 
 Each replayed input runs for at most `--timeout`, or 30 s, whichever is less. A run past it is a hang under that sanitizer: it is not run again, and the replay of the same harness that comes next (TSan, after MSan) skips that input. A harness's replay stops when it has taken the harness's `--per-target-time`. Up to `--jobs` harnesses are replayed at the same time, and a run that is stopped or out of time leaves out the rest and says so: see [Corpus replays after the sweep](auto.md#corpus-replays-after-the-sweep). Every run is a line of `auto/sanitizer-replay.jsonl`: the sanitizer, harness, input, `elapsed_ms`, `timeout_ms` and the outcome (`completed`, `timeout`, `spawn_failed` or `skipped_known_hang`). The lines an earlier run wrote about a harness stay until the harness is replayed again.

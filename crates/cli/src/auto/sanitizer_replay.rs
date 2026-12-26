@@ -14,10 +14,10 @@
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::auto::coverage_replay::{recorded_build, RecordedBuild};
 use crate::auto::lanes::{self, LaneStatus};
 use crate::auto::replay_log::ReplayLog;
 use crate::auto::replays::Target;
@@ -210,8 +210,13 @@ pub(crate) struct Sites {
 }
 
 /// The corpus of `target` and its build for the sanitizer `lane`, which `make
-/// <lane> <variables>` makes; what came of the replay when there is none to
-/// run. The harness's [`lanes`] record whether it built.
+/// <lane> <variables>` makes from the sources of the fuzzed build; what came of
+/// the replay when there is none to run. The harness's [`lanes`] record whether
+/// it built.
+///
+/// The libraries of the fuzzed build are not built with the lane's sanitizer.
+/// It would take what they write for uninitialized (MSan), or their functions
+/// for wrong call targets (CFI), so they are left out.
 pub(crate) fn build<T>(
     target: &Target,
     lane: &str,
@@ -222,11 +227,18 @@ pub(crate) fn build<T>(
         return Err(LaneReplay::Nothing);
     }
     let name = format!("main_{lane}");
-    let made = crate::command_output::output_with_timeout(
-        Command::new("make")
-            .arg(lane)
-            .args(variables)
-            .current_dir(&target.dir),
+    let mut recorded = recorded_build(&target.dir);
+    let libraries = recorded
+        .as_mut()
+        .map(RecordedBuild::leave_out_libraries)
+        .unwrap_or_default();
+    let args: Vec<String> = std::iter::once(lane.to_owned())
+        .chain(variables.iter().cloned())
+        .collect();
+    let made = crate::build::make_lane(
+        &target.dir,
+        recorded.as_ref(),
+        &args,
         Duration::from_secs(600),
     );
     let binary = crate::auto::layout::harness_exe(&target.dir, &name);
@@ -241,7 +253,7 @@ pub(crate) fn build<T>(
     };
     let status = match &failure {
         None => LaneStatus::built(),
-        Some(output) => LaneStatus::failed(&name, output),
+        Some(output) => LaneStatus::failed(&name, output).without(&libraries),
     };
     lanes::record(&target.dir, lane, status);
     match failure {
@@ -535,6 +547,57 @@ mod tests {
         // Its link flags do not reach the other builds.
         std::fs::write(target.dir.join(crate::build::LANE_LDFLAGS_FILE), "-lcob").unwrap();
         assert!(!has_build(&target.dir, "msan"));
+    }
+
+    /// The sources that repairs added to the fuzzed build are in the
+    /// sanitizer's build too. A library is not: it lacks the sanitizer.
+    #[test]
+    #[cfg(unix)]
+    fn a_sanitizer_build_has_the_sources_of_the_fuzzed_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(temp.path(), "H-1");
+        let queue = temp.path().join("corpus/H-1/queue");
+        let project = temp.path().join("my project");
+        for dir in [&target.dir, &queue, &project] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let helper = project.join("helper.c");
+        let library = project.join("libparts.a");
+        for file in [
+            &queue.join("seed"),
+            &helper,
+            &library,
+            &target.dir.join("main"),
+            &target.dir.join("main.c"),
+            &target.dir.join("main_msan"),
+        ] {
+            std::fs::write(file, "x").unwrap();
+        }
+        crate::auto::coverage_replay::record_test_build(
+            temp.path(),
+            &target.dir,
+            &[helper.clone(), library],
+        );
+        std::fs::write(
+            target.dir.join("Makefile"),
+            "msan:\n\
+             \tprintf '%s\\n' $(C_STD) $(AUTO_EXTRA_SOURCES) > parts\n\
+             \t@echo 'main.c: undefined reference to part' >&2; exit $(FAIL)\n",
+        )
+        .unwrap();
+
+        assert!(build::<Sites>(&target, "msan", &["FAIL=0".to_owned()]).is_ok());
+        let parts = std::fs::read_to_string(target.dir.join("parts")).unwrap();
+        assert_eq!(parts, format!("gnu89\n{}\n", helper.display()));
+
+        assert!(build::<Sites>(&target, "msan", &["FAIL=1".to_owned()]).is_err());
+        assert_eq!(
+            lanes::read(&target.dir)["msan"].reason.as_deref(),
+            Some(
+                "make main_msan failed: main.c: undefined reference to part \
+                 (left out, as not built with this sanitizer: libparts.a)"
+            )
+        );
     }
 
     #[test]
