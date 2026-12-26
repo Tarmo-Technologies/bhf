@@ -210,7 +210,7 @@ In either sandbox the harness has no network and sees no processes but its own. 
 
 | | firejail | bubblewrap |
 |---|---|---|
-| Reads | the user's files, but for those firejail's default profile hides | the host's files that the user can read. `/tmp`, `/var/tmp` and `/run` are empty, but for what the run needs of them, such as a project that lies in `/tmp` |
+| Reads | the user's files, but for those firejail's default profile hides. It hides `~/.cargo`, which is there, read-only, when bhf is installed in `~/.cargo/bin` | the host's files that the user can read. `/tmp`, `/var/tmp` and `/run` are empty, but for what the run needs of them, such as a project that lies in `/tmp` |
 | Writes | the user's files, but for those the profile protects | its scratch directory, the directories in the work directory that its coverage maps and logs go to, and a `/tmp` of its own; an interpreted lane's harness also its own directory |
 | Asks the kernel for | what firejail's default filter allows, and what the harness's sanitizer needs: `ptrace` for LeakSanitizer, `personality` for MemorySanitizer and ThreadSanitizer | anything the user may |
 
