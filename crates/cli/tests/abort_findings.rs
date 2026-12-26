@@ -265,6 +265,66 @@ fn each_exception_that_ends_the_target_in_one_place_is_a_finding() {
     }
 }
 
+/// A target that has its stderr no more when it crashes takes the report with it, and
+/// is known by how the process ends. One that ends itself with the exit code of a
+/// sanitizer's runtime did not crash.
+#[test]
+fn a_crash_of_a_target_that_put_its_stderr_away_is_a_finding() {
+    if !clang_runs() {
+        return;
+    }
+    let target = |put_away: &str, end: &str| {
+        format!(
+            "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n\
+             #include <stdlib.h>\n#include <unistd.h>\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+                 static int away;\n\
+                 if (!away) {{ away = 1; {put_away} }}\n\
+                 if (size >= 4 && data[0] % 4 == 0) {{ {end} }}\n\
+                 return 0;\n\
+             }}\n"
+        )
+    };
+    let quiet = "if (!freopen(\"/dev/null\", \"w\", stderr)) return 0;";
+    let closed = "close(2);";
+    let close_all = "for (int fd = 0; fd < 64; fd++) close(fd); abort();";
+    for (sanitizer, put_away, end) in [
+        ("-fsanitize=address", quiet, "abort();"),
+        (COVERAGE, quiet, "abort();"),
+        ("-fsanitize=address", closed, "abort();"),
+        ("-fsanitize=address", "", close_all),
+        (
+            "-fsanitize=address",
+            quiet,
+            "volatile char *block = malloc(size); block[size] = data[1]; free((void *)block);",
+        ),
+    ] {
+        let root = TestDir::new("put-away");
+        let work = root.join("work");
+        build(&work, &target(put_away, end), &[sanitizer, COVERAGE]);
+        let (summary, findings, stderr) = fuzz_from(&work, &["40000", "50000"], "200");
+        let what = format!("{sanitizer}, {put_away} {end}: {stderr}");
+        assert_eq!(findings.len(), 1, "{what}");
+        let record = record(&findings[0]);
+        assert_eq!(record["rule_id"], "BHF-210", "{what}");
+        assert_eq!(record["exception"]["signal"], "SIGABRT", "{what}");
+        let stateful = &summary["execution"]["stateful_crashes"];
+        assert!(stateful.is_null(), "{stateful}: {what}");
+        let replay = bhf(&["replay"], &findings[0]);
+        let said = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert_eq!(replay.status.code(), Some(0), "{what}: {said}");
+    }
+
+    // The empty input always runs alone.
+    let root = TestDir::new("exits-alike");
+    let work = root.join("work");
+    let quiet = format!("{quiet} if (size == 0) exit(88);");
+    let exits = target(&quiet, "_exit(88);");
+    build(&work, &exits, &["-fsanitize=address", COVERAGE]);
+    let (_, findings, stderr) = fuzz_from(&work, &["", "40000", "50000"], "200");
+    assert!(findings.is_empty(), "{stderr}");
+}
+
 /// Everything that this target has to say goes through one function, which is so deep
 /// that the calls that end in its `abort()` do not tell an assertion from a crash.
 const LOGS: &str = r#"

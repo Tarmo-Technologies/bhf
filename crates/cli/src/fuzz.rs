@@ -39,6 +39,7 @@ mod honggfuzz;
 mod input_length;
 mod libafl;
 mod libfuzzer;
+mod lost_report;
 mod outgrown;
 mod peer_sync;
 mod pool;
@@ -1864,6 +1865,9 @@ struct HarnessRun {
     /// It ran in the persistent process, and left more blocks on the heap than
     /// it found there ([`heap_watch`]).
     kept_memory: bool,
+    /// It ended as a sanitizer's runtime ends a process, without a report
+    /// ([`lost_report`]).
+    report_lost: bool,
 }
 
 impl HarnessRun {
@@ -7684,9 +7688,7 @@ fn run_builtin_with_progress(
                     prepared.deadline,
                 )?,
             };
-            if input.is_empty() {
-                empty_input_run = Some(run.clone());
-            } else if fork_wanted && speaks_framed {
+            if !input.is_empty() && fork_wanted && speaks_framed {
                 fresh_process_inputs.record();
             }
             if !forkserver_started {
@@ -7695,6 +7697,23 @@ fn run_builtin_with_progress(
             run
         };
         executions += 1;
+        if !reused_empty_run {
+            run = lost_report::settled(run, &prepared.loop_env, |env| {
+                run_harness_with_protocol(
+                    &prepared.runner,
+                    &prepared.work_dir,
+                    &input,
+                    env,
+                    prepared.per_input_timeout,
+                    prepared.rss_limit_mb,
+                    protocol,
+                    prepared.deadline,
+                )
+            })?;
+            if input.is_empty() {
+                empty_input_run = Some(run.clone());
+            }
+        }
         // The target rejects it whichever process runs it.
         crash_of_server.take_if(|crash| prepared.process_ends.assertions.heard(crash, &run));
         if server_died {
@@ -11009,7 +11028,10 @@ fn single_input_outcome(
         // like a timeout — a clean no-finding run flagged `rejected` so the pass
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
-            return Ok(HarnessRun::without_a_crash(&stderr));
+            return Ok(HarnessRun {
+                report_lost: lost_report::may_be_lost(output.status, &stderr),
+                ..HarnessRun::without_a_crash(&stderr)
+            });
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
         // report is still a reachable crash on THIS input — record it as a BHF-210
@@ -11383,8 +11405,9 @@ const IN_LOOP_ASAN_DEFAULTS: &str =
 /// sanitizer's options get `symbolize=0` (a report names `module+offset`
 /// frames, which [`InLoopSymbolization`] tells crashes apart by) and
 /// `abort_on_error=0` (the sanitizer exits non-zero after its report, which
-/// classifies it, instead of aborting through the core pattern). bhf's keys
-/// go last, so these win. ASan's options start with [`IN_LOOP_ASAN_DEFAULTS`],
+/// classifies it, instead of aborting through the core pattern), with an exit
+/// code that says so where the report is not to be had ([`lost_report`]). bhf's
+/// keys go last, so these win. ASan's options start with [`IN_LOOP_ASAN_DEFAULTS`],
 /// which the operator's own values replace.
 fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
     let mut env = quick_report_env(env, symbolize);
@@ -11399,6 +11422,15 @@ fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String
     env
 }
 
+/// The variables that sanitizers' runtimes take their options from.
+const SANITIZER_OPTIONS: &[&str] = &[
+    "ASAN_OPTIONS",
+    "HWASAN_OPTIONS",
+    "UBSAN_OPTIONS",
+    "MSAN_OPTIONS",
+    "TSAN_OPTIONS",
+];
+
 /// [`in_loop_env`] with a sanitizer's own settings otherwise, for a run in a
 /// process of its own: one input frees little, and a leak is told apart by the
 /// stack that allocated it.
@@ -11408,11 +11440,9 @@ fn quick_report_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, S
         return env;
     }
     for (key, value) in env.iter_mut() {
-        if matches!(
-            key.as_str(),
-            "ASAN_OPTIONS" | "HWASAN_OPTIONS" | "UBSAN_OPTIONS" | "MSAN_OPTIONS" | "TSAN_OPTIONS"
-        ) {
-            *value = corpus::sanitizer_options::merge(Some(value), "symbolize=0:abort_on_error=0");
+        if SANITIZER_OPTIONS.contains(&key.as_str()) {
+            let options = lost_report::options_of_the_loop();
+            *value = corpus::sanitizer_options::merge(Some(value), &options);
         }
     }
     env
@@ -11545,7 +11575,8 @@ impl InLoopSymbolization {
         };
         let is_alike = (report.rule_id, &report.kind) == (reported.rule_id, &reported.kind)
             && Self::same_place(&left, stderr.unwrap_or_default());
-        if !is_alike {
+        // Without their reports, all that end there come to the same.
+        if !is_alike && !alone.report_lost {
             return;
         }
         let key = match Self::signature(reported, stderr) {
@@ -14724,8 +14755,13 @@ impl FreshRerunJob {
         let started = Instant::now();
         let run = match self.run_forked(input, timeout, low_priority, context) {
             Some(run) => run,
-            None => self.run_alone(input, timeout, low_priority, context),
+            None => self.run_alone(input, &self.env, timeout, low_priority, context),
         };
+        let run = run.and_then(|run| {
+            lost_report::settled(run, &self.env, |env| {
+                self.run_alone(input, env, timeout, low_priority, context)
+            })
+        });
         if context.cancelled.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -14789,17 +14825,17 @@ impl FreshRerunJob {
         }
     }
 
-    /// The re-run in a process started for it.
+    /// The re-run in a process started for it, in `env`.
     fn run_alone(
         &self,
         input: &[u8],
+        env: &[(String, String)],
         timeout: Duration,
         low_priority: bool,
         context: &RerunContext<'_>,
     ) -> Result<HarnessRun, String> {
         let scratch = fresh_rerun_scratch(&self.work_dir)?;
-        let mut env: Vec<(String, String)> = self
-            .env
+        let mut env: Vec<(String, String)> = env
             .iter()
             .filter(|(key, _)| !SCRATCH_TEMP_VARS.contains(&key.as_str()))
             .cloned()
@@ -15722,21 +15758,25 @@ impl DifferentialPeer {
             .fork
             .as_mut()
             .and_then(|server| server.run_alone(input, timeout, rss_limit_mb));
-        match forked {
-            Some((output, elapsed)) => {
-                single_input_outcome(&self.plan.runner, &output, elapsed, timeout, None)
-            }
-            None => run_harness_with_protocol(
+        let started = |env: &[(String, String)]| {
+            run_harness_with_protocol(
                 &self.plan.runner,
                 &prepared.work_dir,
                 input,
-                &self.loop_env,
+                env,
                 timeout,
                 rss_limit_mb,
                 self.protocol,
                 None,
-            ),
-        }
+            )
+        };
+        let run = match forked {
+            Some((output, elapsed)) => {
+                single_input_outcome(&self.plan.runner, &output, elapsed, timeout, None)
+            }
+            None => started(&self.loop_env),
+        };
+        lost_report::settled(run?, &self.loop_env, started)
     }
 
     /// The kind of disagreement ([`in_loop::finding_key`]) of the builds'
@@ -19738,6 +19778,37 @@ mod auto_path_tests {
         }
     }
 
+    /// Of a target that has no stderr, all the crashes are one finding.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_whose_report_is_lost_is_counted_as_any_other_such() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let aborted = std::process::ExitStatus::from_raw(6);
+        let run = HarnessRun {
+            sanitizer: Some(fatal_signal_report(&aborted, "")),
+            stderr: Some(String::new()),
+            ..HarnessRun::default()
+        };
+        let report = run.sanitizer.as_ref().unwrap();
+        assert_eq!(
+            symbolization.classify(report, run.stderr.as_deref(), &mut dedup),
+            InLoopCrash::AsIs
+        );
+        dedup.consumed(dedup.key(report));
+        let left = left_with("heap-buffer-overflow", &["0x12b1b2", "0x13f001"]);
+        // The input alone aborts, and nothing says that a report is lost.
+        symbolization.crashed_as(&left, &run, &dedup);
+        assert!(symbolization.counted(&left, &dedup).is_none());
+        let lost = HarnessRun {
+            report_lost: true,
+            ..run
+        };
+        symbolization.crashed_as(&left, &lost, &dedup);
+        assert!(symbolization.counted(&left, &dedup).is_some());
+    }
+
     /// The read part of an event log is given back to the file system without
     /// the log changing for its reader or its writer: the same length, the
     /// unread bytes where they were, and an append lands at the end as before.
@@ -19849,13 +19920,14 @@ mod auto_path_tests {
         assert_eq!(
             loop_env[0].1,
             format!(
-                "{IN_LOOP_ASAN_DEFAULTS}:detect_leaks=1:symbolize=1:symbolize=0:abort_on_error=0"
+                "{IN_LOOP_ASAN_DEFAULTS}:detect_leaks=1:symbolize=1:\
+                 symbolize=0:abort_on_error=0:exitcode=88"
             ),
             "the operator's own values come after bhf's defaults, and win"
         );
         assert_eq!(
             loop_env[1].1,
-            "halt_on_error=1:symbolize=0:abort_on_error=0"
+            "halt_on_error=1:symbolize=0:abort_on_error=0:exitcode=88"
         );
         assert_eq!(loop_env[2], env[2]);
         // BHF_IN_LOOP_SYMBOLIZE=1 keeps the loop as it was.
