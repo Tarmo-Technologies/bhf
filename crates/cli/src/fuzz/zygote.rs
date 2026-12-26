@@ -212,7 +212,12 @@ pub(super) enum Fed {
         kept_memory: bool,
     },
     /// It ran, and the target ended the process, with `exit()` or `_exit()`.
-    Exited(ExitStatus),
+    Exited {
+        status: ExitStatus,
+        /// As for [`Fed::Ran`], known of `exit()` alone: `_exit()` is not where a
+        /// process is looked at for leaks.
+        kept_memory: bool,
+    },
     /// The process ended with a signal, or with an error: its status, and a
     /// sanitizer's report if it wrote one. Nothing else it printed is in it.
     Crashed(std::process::Output),
@@ -321,7 +326,7 @@ impl Persistent {
         let new = had.is_none().then_some(&self.limits);
         let first = (had != Some(HasRun::Something)).then(Instant::now);
         let fed = self.zygote.feed(new, frame, limit);
-        if let (Some(began), Fed::Ran { .. } | Fed::Exited(_)) = (first, &fed) {
+        if let (Some(began), Fed::Ran { .. } | Fed::Exited { .. }) = (first, &fed) {
             self.slowest_first = self.slowest_first.max(began.elapsed());
         }
         match fed {
@@ -535,6 +540,7 @@ mod linux {
     const TIMED_OUT: u32 = 2;
     const TOO_BIG: u32 = 3;
     const DISMISSED: u32 = 5;
+    const EXITED_KEPT: u32 = 7;
     /// In a frame, in place of its size: no more inputs for the process.
     const NO_MORE: u32 = u32::MAX;
     /// A persistent process's answer to an input: it ran. Any other byte but
@@ -807,12 +813,18 @@ mod linux {
             }
             match self.process_ended(limit) {
                 Ended::NotYet { kept_memory } => Fed::Ran { kept_memory },
-                Ended::As(EXITED, status, _) => Fed::Exited(ExitStatus::from_raw(status as i32)),
+                Ended::As(how @ (EXITED | EXITED_KEPT), status, _) => Fed::Exited {
+                    status: ExitStatus::from_raw(status as i32),
+                    kept_memory: how == EXITED_KEPT,
+                },
                 Ended::As(ENDED, status, stderr) => {
                     let status = ExitStatus::from_raw(status as i32);
                     // `_exit(0)`, in a harness linked without the driver's own.
                     if status.success() {
-                        return Fed::Exited(status);
+                        return Fed::Exited {
+                            status,
+                            kept_memory: false,
+                        };
                     }
                     Fed::Crashed(Output {
                         status,

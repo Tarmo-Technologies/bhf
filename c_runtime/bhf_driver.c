@@ -1748,6 +1748,7 @@ struct bhf_watch {
     volatile uint32_t exited;  /* the target called exit() or _exit() */
     volatile uint32_t renewed; /* it ended itself, for another one to go on */
     volatile uint32_t held;    /* it was seen to hold more than this, in MiB; or 0 */
+    volatile uint32_t kept;    /* the input that called exit() left blocks on the heap */
 };
 static struct bhf_watch *bhf_watched = 0;
 static pid_t bhf_watched_pid = 0;
@@ -1787,7 +1788,14 @@ BHF_NOCOV static void bhf_at_end(void) {
     bhf_watch_exit(1); \
     bhf_at_end(); \
 } while (0)
-__attribute__((destructor)) BHF_NOCOV static void bhf_at_exit(void) { BHF_AT_END(); }
+BHF_NOCOV static unsigned char bhf_heap_answer(void);
+/* exit(), which is where a process of its own would be looked at for leaks: one that
+ * runs input after input says instead whether this one may have lost a block. */
+__attribute__((destructor)) BHF_NOCOV static void bhf_at_exit(void) {
+    if (bhf_watched && bhf_watched->started && bhf_pid() == bhf_watched_pid)
+        bhf_watched->kept = bhf_heap_answer() != 1;
+    BHF_AT_END();
+}
 /* Whether a crash may dump core. Where the kernel hands a dump to a program
  * (Ubuntu's apport, systemd-coredump) one takes a tenth of a second or more,
  * whatever RLIMIT_CORE says: most of the time of a run that aborts, and bhf
@@ -3197,6 +3205,7 @@ BHF_NOCOV static unsigned char bhf_run_ahead(void) {
 #define BHF_ZYGOTE_NOT_RUN 4u    /* no directory, or no process, to run it in */
 #define BHF_ZYGOTE_DISMISSED 5u  /* persistent: the engine sent BHF_NO_MORE */
 #define BHF_ZYGOTE_IDLE_END 6u   /* persistent: ended between two inputs, and the zygote with it */
+#define BHF_ZYGOTE_EXITED_KEPT 7u /* BHF_ZYGOTE_EXITED, by exit(), with BHF_RAN_AND_KEPT */
 /* How often a process with a memory limit is held to it. */
 #define BHF_ZYGOTE_RSS_MS 20
 
@@ -3429,7 +3438,8 @@ BHF_NOCOV static int bhf_zygote_persist(const struct bhf_zygote *zygote, const u
         if (!bhf_watched->started)
             answer[0] = exited && WEXITSTATUS((int)answer[1]) == BHF_ZYGOTE_DISMISSED
                 ? BHF_ZYGOTE_DISMISSED : BHF_ZYGOTE_IDLE_END;
-        else if (bhf_watched->exited && exited) answer[0] = BHF_ZYGOTE_EXITED;
+        else if (bhf_watched->exited && exited)
+            answer[0] = bhf_watched->kept ? BHF_ZYGOTE_EXITED_KEPT : BHF_ZYGOTE_EXITED;
     }
     memcpy(end + 1, answer, sizeof answer);
     if (write(zygote->answers, end, sizeof end) != (ssize_t)sizeof end) return 0;

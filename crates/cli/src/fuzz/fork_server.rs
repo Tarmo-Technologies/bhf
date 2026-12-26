@@ -353,7 +353,10 @@ impl ForkServer {
                 kept_memory,
                 ..HarnessRun::default()
             })),
-            zygote::Fed::Exited(status) => return self.exited(status.success()),
+            zygote::Fed::Exited {
+                status,
+                kept_memory,
+            } => return self.exited(status.success(), kept_memory),
             zygote::Fed::TooBig if self.ends.outgrown.is_known() && !self.in_step => {
                 self.ends.died.fetch_add(1, Ordering::Relaxed);
                 return self.ended_as(HarnessRun {
@@ -362,7 +365,7 @@ impl ForkServer {
                 });
             }
             zygote::Fed::Crashed(output) if self.ends.assertions.left(&output) => {
-                return self.exited(false)
+                return self.exited(false, false)
             }
             // A sanitizer ends the process so, and its report is lost when
             // the target closed the descriptor it goes to.
@@ -387,13 +390,14 @@ impl ForkServer {
 
     /// The target ended the process: the input has run, and is rejected unless that
     /// was a `success`.
-    fn exited(&mut self, success: bool) -> ForkOutcome {
+    fn exited(&mut self, success: bool, kept_memory: bool) -> ForkOutcome {
         self.ends.exited.fetch_add(1, Ordering::Relaxed);
         if self.in_step {
             return ForkOutcome::Died;
         }
         self.ended_as(HarnessRun {
             rejected: !success,
+            kept_memory,
             ..HarnessRun::default()
         })
     }

@@ -37,6 +37,7 @@ const TIMED_OUT: u32 = 2;
 const TOO_BIG: u32 = 3;
 const NOT_RUN: u32 = 4;
 const DISMISSED: u32 = 5;
+const EXITED_KEPT: u32 = 7;
 
 fn compiler_runs(compiler: &str) -> bool {
     let present = Command::new(compiler)
@@ -1327,13 +1328,18 @@ fn a_target_that_exits_is_told_apart_from_one_that_crashes() {
     let (exits, before) = end(b"e");
     assert_eq!(
         (exits.how, exits.value),
-        (EXITED, 3 << 8),
+        (EXITED_KEPT, 3 << 8),
         "{}",
         exits.stderr
     );
     assert!(reached() > before, "what it reached was recorded");
     let (exits, _) = end(b"z");
-    assert_eq!((exits.how, exits.value), (EXITED, 0), "{}", exits.stderr);
+    assert_eq!(
+        (exits.how, exits.value),
+        (EXITED_KEPT, 0),
+        "{}",
+        exits.stderr
+    );
     let (exits, _) = end(b"E");
     assert_eq!(
         (exits.how, exits.value),
@@ -1459,6 +1465,44 @@ fn a_crash_in_the_free_of_an_input_is_that_inputs() {
         assert_eq!(crashed.code(), 1);
         assert!(crashed.stderr.contains("double-free"), "{}", crashed.stderr);
     }
+}
+
+/// `exit()` is where a process of its own would be looked at for leaks. One that runs
+/// input after input says whether the one that called it may have lost a block.
+#[test]
+fn an_input_that_exits_says_whether_it_kept_memory() {
+    if !clang_runs() {
+        return;
+    }
+    let ends = |flags: &[&str]| {
+        let harness = Harness::build(
+            flags,
+            "static char *volatile block;\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {\n\
+               if (size < 2) return 0;\n\
+               if (data[0] == 'k' || data[0] == 'f') block = malloc(64);\n\
+               if (data[0] == 'f') free(block);\n\
+               block = 0;\n\
+               if (data[1] == 'e') exit(3);\n\
+               if (data[1] == '_') _exit(3);\n\
+               return 0;\n\
+             }\n",
+        );
+        let mut zygote = harness.start();
+        [b"-e", b"ke", b"fe", b"k_"].map(|input| {
+            zygote.persist(WAIT, Limits::default());
+            assert!(zygote.feed(b"x").is_none());
+            let run = zygote.feed(input).expect("it ended");
+            assert_eq!(run.value, 3 << 8, "{}", run.stderr);
+            run.how
+        })
+    };
+    assert_eq!(
+        ends(&["-fsanitize=address", "-Wl,--wrap=_exit"]),
+        [EXITED, EXITED_KEPT, EXITED, EXITED]
+    );
+    // Nothing could tell a leak.
+    assert_eq!(ends(&["-Wl,--wrap=_exit"]), [EXITED; 4]);
 }
 
 /// The time limit holds for each input by itself, and the first may take

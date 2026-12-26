@@ -61,7 +61,8 @@ fn fuzz(
 }
 
 /// What one branch allocates another one forgets, and each of them is taken by
-/// a seed: the input that takes both reaches nothing new.
+/// a seed: the input that takes both reaches nothing new. So it does where the target
+/// refuses an input by ending the process.
 #[test]
 fn a_leak_that_takes_two_known_branches_is_found() {
     const TARGET: &str = "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
@@ -80,13 +81,16 @@ fn a_leak_that_takes_two_known_branches_is_found() {
            return 0;\n\
          }\n";
     let root = TestDir::new("fuzz-leaks-two-branches");
+    // What a function that is still running points to is not lost.
+    let exits = TARGET.replace("return 1;", "name = 0; exit(1);");
     // One process start for all, or one for each.
-    for (id, env) in [
-        ("H-FORKED", &[][..]),
-        ("H-STARTED", &[("BHF_ZYGOTE", "0")][..]),
+    for (id, env, target) in [
+        ("H-FORKED", &[][..], TARGET),
+        ("H-STARTED", &[("BHF_ZYGOTE", "0")][..], TARGET),
+        ("H-EXITS", &[][..], &exits),
     ] {
         let work = root.join(id);
-        if !build_driver_harness(&work, id, TARGET) {
+        if !build_driver_harness(&work, id, target) {
             return;
         }
         let (summary, findings) = fuzz(&work, id, &["N.", ".X"], env, &["--iterations", "20000"]);
