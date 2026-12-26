@@ -607,6 +607,9 @@ BHF_NOCOV static void bhf_ev_buf(unsigned kind, const void *pc, const void *s1, 
  * that reached something new. */
 #define BHF_CMPLOG_OPMAX 32u
 #define BHF_CMPLOG_MAX_BYTES (1u << 20)
+/* No process adds to a log of this size: the engine keeps no more of it, and a
+ * target that crashes a lot has thousands of processes. */
+#define BHF_CMPLOG_LOG_BYTES (8u << 20)
 static int bhf_cmplog_fd = -2;
 static uint32_t bhf_cmplog_written = 0;
 static uint64_t bhf_cmplog_seen[4096];
@@ -642,6 +645,14 @@ BHF_NOCOV static void bhf_cmplog_open(void) {
 #endif
 #endif
 }
+BHF_NOCOV static int bhf_cmplog_is_full(void) {
+#ifdef _WIN32
+    LARGE_INTEGER bytes;
+    return GetFileSizeEx(bhf_cmplog_handle, &bytes) && bytes.QuadPart >= BHF_CMPLOG_LOG_BYTES;
+#else
+    return lseek(bhf_cmplog_fd, 0, SEEK_END) >= (off_t)BHF_CMPLOG_LOG_BYTES;
+#endif
+}
 BHF_NOCOV static void bhf_cmplog_line(const char *kind, const void *pc, uint32_t site,
                                       const unsigned char *a, unsigned la,
                                       const unsigned char *b, unsigned lb,
@@ -664,6 +675,10 @@ BHF_NOCOV static void bhf_cmplog_line(const char *kind, const void *pc, uint32_t
            + 17u + 2u * (la + lb);
     for (p = kind; *p; p++) need++;
     if (*written + need > budget) return;
+    if (*written == 0 && bhf_cmplog_is_full()) {
+        bhf_cmplog_fd = -1;
+        return;
+    }
     for (p = kind; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ull; }
     for (i = 0; i < la; i++) { h ^= a[i]; h *= 1099511628211ull; }
     h ^= 0xffu; h *= 1099511628211ull;

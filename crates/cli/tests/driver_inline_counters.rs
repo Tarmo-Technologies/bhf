@@ -118,6 +118,8 @@ impl Harness {
             .env("BHF_COV_SHM", self.map("cov"))
             .env("BHF_COV_CNT_SHM", self.map("cnt"))
             .env("BHF_COV_EXTENT_SHM", self.map("extent"))
+            // A crash report asks no server for debug information, as in bhf.
+            .env("DEBUGINFOD_URLS", "")
             .env_remove("BHF_COV_MAP_BYTES");
         command
     }
@@ -1565,6 +1567,43 @@ fn the_token_log_has_each_token_once() {
     known.sort();
     known.dedup();
     assert_eq!(known.len(), 2 * CONSTANTS as usize);
+}
+
+/// The comparisons go to the log of a run until it holds 8 MiB. Each process
+/// may add a MiB, and a target that crashes a lot has thousands of them.
+#[test]
+fn a_full_log_gets_no_more_comparisons() {
+    if !have("clang") {
+        return;
+    }
+    const FULL: u64 = 8 << 20;
+    let harness = Harness::clang(
+        &[COUNTERS],
+        &[],
+        "#include <string.h>\nstatic volatile int sink;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           uint32_t word; if (size < 4) return 0; memcpy(&word, data, 4);\n\
+           if (word == 0x12345678u) sink++;\n\
+           return 0; }\n",
+    );
+    let input = harness.map("input.bin");
+    std::fs::write(&input, b"some").unwrap();
+    let grown_from = |bytes: u64| {
+        let log = harness.map("runtrace.jsonl");
+        let file = std::fs::File::create(&log).unwrap();
+        file.set_len(bytes).unwrap();
+        run_checked(
+            harness
+                .command()
+                .env("BHF_CMPLOG", "1")
+                .env("BHF_RUNTRACE_LOG", &log)
+                .arg(&input),
+        );
+        std::fs::metadata(&log).unwrap().len() - bytes
+    };
+    assert!(grown_from(0) > 0);
+    assert!(grown_from(FULL - 1) > 0);
+    assert_eq!(grown_from(FULL), 0);
 }
 
 const SEARCHES: &str = "#include <string.h>\n\
