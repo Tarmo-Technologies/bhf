@@ -159,6 +159,9 @@ pub struct HarnessRunner {
     extra_rw_binds: Vec<PathBuf>,
     /// What the harness has on top of bhf's own environment.
     env: Vec<(String, String)>,
+    /// Where the harness starts without a sandbox ([`Self::with_current_dir`]).
+    #[serde(default)]
+    current_dir: Option<PathBuf>,
     /// How long one run of the harness may take ([`HARNESS_TIMEOUT`]).
     timeout: Duration,
     /// The program a launched harness runs as, in place of the harness file
@@ -202,6 +205,7 @@ impl HarnessRunner {
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
             env: Vec::new(),
+            current_dir: None,
             timeout: HARNESS_TIMEOUT,
             launch: None,
         }
@@ -238,6 +242,7 @@ impl HarnessRunner {
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
             env: Vec::new(),
+            current_dir: None,
             timeout: HARNESS_TIMEOUT,
             launch: None,
         }
@@ -288,6 +293,22 @@ impl HarnessRunner {
     /// keep it from the harness.
     pub fn with_env(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
         self.env.extend(env);
+        self
+    }
+
+    /// Start the harness in `dir` instead of in bhf's own directory, which is the
+    /// user's: a target opens files by names out of its input. In a sandbox it
+    /// writes to no directory but its own, so it starts where it did. Nor does an
+    /// interpreter move, whose driver may be named by a relative path.
+    pub fn with_current_dir(mut self, dir: &Path) -> Self {
+        if let (None, Ok(dir), Ok(harness)) = (
+            &self.launch,
+            std::path::absolute(dir),
+            std::path::absolute(&self.harness_path),
+        ) {
+            self.harness_path = harness;
+            self.current_dir = Some(dir);
+        }
         self
     }
 
@@ -373,6 +394,9 @@ impl HarnessRunner {
             None => {
                 let mut command = Command::new(program);
                 command.envs(env.iter().chain(&self.env).map(|(key, value)| (key, value)));
+                if let Some(dir) = &self.current_dir {
+                    command.current_dir(dir);
+                }
                 command
             }
         };

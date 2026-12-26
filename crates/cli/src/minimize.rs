@@ -218,6 +218,8 @@ pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     pub(crate) fn create(path: PathBuf) -> anyhow::Result<Self> {
+        // A harness that starts in it is given its input by this path.
+        let path = std::path::absolute(path)?;
         fs::create_dir_all(&path)
             .with_context(|| format!("create scratch dir {}", path.display()))?;
         Ok(Self(path))
@@ -298,6 +300,8 @@ fn minimize_c_engine_until(
 
     let scratch = ScratchDir::create(finding_dir.join("minimize_tmp"))?;
     let tmp_dir = scratch.path();
+    // Files that the target writes go with it.
+    let runner = &runner.clone().with_current_dir(tmp_dir);
     let input = match io {
         CEngineIo::ArgvFile => crate::replay::CInput::ArgvFile,
         CEngineIo::Stdin => crate::replay::CInput::Stdin,
@@ -1024,11 +1028,14 @@ fn minimize(
     deadline: Option<std::time::Instant>,
     grammar: Option<&fuzz_engine_builtin::Grammar>,
 ) -> anyhow::Result<MinimizeOutput> {
+    // Files that the target writes go with it.
+    let scratch = ScratchDir::create(finding_dir.join("minimize_tmp"))?;
+    let runner = &runner.clone().with_current_dir(scratch.path());
     match strategy {
         MinimizeStrategy::Grammar => {
             let grammar =
                 grammar.ok_or_else(|| anyhow!("minimize --strategy grammar needs --grammar"))?;
-            minimize_event_log_on_grammar(finding_dir, runner, grammar, deadline)
+            minimize_event_log_on_grammar(finding_dir, runner, grammar, deadline, &scratch)
         }
         MinimizeStrategy::Bytes => {
             let result = replay_min::minimize_finding_bytes_with_runner_until(
@@ -1085,12 +1092,12 @@ fn minimize_event_log_on_grammar(
     runner: &replay_min::HarnessRunner,
     grammar: &fuzz_engine_builtin::Grammar,
     deadline: Option<std::time::Instant>,
+    scratch: &ScratchDir,
 ) -> anyhow::Result<MinimizeOutput> {
     let testcase_path = finding_dir.join("testcase.bin");
     let original =
         fs::read(&testcase_path).with_context(|| format!("read {}", testcase_path.display()))?;
     let tree = grammar_tree(grammar, &original, &testcase_path)?;
-    let scratch = ScratchDir::create(finding_dir.join("minimize_tmp"))?;
     let copy = scratch.path().join("finding.json");
     fs::copy(finding_dir.join("finding.json"), &copy)
         .with_context(|| format!("copy finding.json to {}", copy.display()))?;
@@ -1117,7 +1124,6 @@ fn minimize_event_log_on_grammar(
         }
         reproduces(candidate)
     })?;
-    drop(scratch);
     let minimized = grammar.sentence(&reduced.tree);
     let removed = original.len().saturating_sub(minimized.len());
     let reduced_any = removed > 0;
@@ -1287,6 +1293,50 @@ mod silent_abort_tests {
         .expect("finding");
         fs::write(finding.join("testcase.bin"), testcase).expect("testcase");
         finding
+    }
+
+    /// A target can write a file by a name out of its input, which each reduction
+    /// changes. They are not left where the user runs bhf, nor in the finding.
+    #[test]
+    fn what_the_target_writes_goes_with_the_minimization() {
+        let root = tempdir().expect("tempdir");
+        let finding = magic_finding(root.path(), b"some BHFMAGIC and more");
+        let harness = root.path().join("writes-a-file.sh");
+        let starts = root.path().join("starts");
+        fs::write(
+            &harness,
+            format!(
+                "#!/bin/sh\npwd -P >> '{}'\necho text > written-by-the-target\n\
+                 case \"$(cat \"$1\")\" in *BHFMAGIC*) kill -ABRT $$;; esac\n",
+                starts.display()
+            ),
+        )
+        .expect("harness");
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let runner = replay_min::HarnessRunner::direct(&harness);
+
+        minimize_c_engine(
+            &finding,
+            &runner,
+            MinimizeStrategy::Bytes,
+            CEngineIo::ArgvFile,
+            false,
+            None,
+        )
+        .expect("minimize");
+        assert_eq!(
+            fs::read(finding.join("min_testcase.bin")).unwrap(),
+            b"BHFMAGIC"
+        );
+        let scratch = finding.canonicalize().unwrap().join("minimize_tmp");
+        let starts = fs::read_to_string(starts).unwrap();
+        assert!(starts.lines().count() > 2, "{starts}");
+        assert!(
+            starts.lines().all(|dir| Path::new(dir) == scratch),
+            "{starts}"
+        );
+        assert!(!scratch.exists());
+        assert!(!Path::new("written-by-the-target").exists());
     }
 
     /// #369: a grammar finding of a C/C++ harness minimizes to a smaller
