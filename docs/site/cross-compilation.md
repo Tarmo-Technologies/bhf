@@ -204,6 +204,8 @@ bhf replay --finding F-0001 \
 
 `--sandbox` takes `none`, `auto` (the default), `firejail` or `bubblewrap`. A sandbox that is named has to work: when its tool is not on `PATH` (or where `--sandbox-tool` says), or cannot start a program on this host, bhf stops and says why. `auto` tries `bwrap` and then `firejail`, or only the tool `--sandbox-tool` gives. When none works, the harness runs without a sandbox: bhf says so once, with the reasons, and records `sandbox.mode = "none"` in fuzz summaries and findings. With `--sandbox-strict` that is an error too. An unprivileged `bwrap` on Ubuntu 24.04 gets no user namespace while `kernel.apparmor_restrict_unprivileged_userns` is `1`, so `auto` uses firejail there.
 
+Every run of the harness is in the sandbox: the forked ones of the fuzzing loop, and those that take a process of their own, such as the runs of `--no-fork-server` and the re-runs that confirm a hang. bhf starts these from inside of the sandbox, so the start of the sandbox itself is in no run's time and counts neither for `--timeout` nor for `--deadline`.
+
 In either sandbox the harness has no network and sees no processes but its own. The rest differs:
 
 | | firejail | bubblewrap |

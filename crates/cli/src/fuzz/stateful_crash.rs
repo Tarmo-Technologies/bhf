@@ -270,13 +270,12 @@ fn write_all(dir: &Path, inputs: &[Vec<u8>]) -> io::Result<Vec<PathBuf>> {
 fn run_all(run: &PreparedFuzzRun, files: &[PathBuf]) -> Option<Output> {
     let (first, then) = files.split_first()?;
     run_with_timeout(
-        run.runner.harness_path(),
+        &run.runner,
         first,
         run.per_input_timeout.max(REPORT_TIME),
         &run.extra_env,
         &ensure_harness_scratch(&run.work_dir).ok()?,
         run.rss_limit_mb,
-        run.runner.qemu_prefix(),
         SpawnTweaks {
             then,
             ..SpawnTweaks::default()

@@ -41,6 +41,8 @@ mod libfuzzer;
 mod peer_sync;
 mod pool;
 mod resident;
+#[cfg(unix)]
+pub(crate) mod sandboxed;
 mod saved_queue;
 pub(crate) mod shared_map;
 mod state_watch;
@@ -277,8 +279,11 @@ fn sink_subject_is_bhf_housekeeping(
 /// resource-leak oracle — it was simply never consulted on the sink path.
 const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf"];
 
+/// The directory of a work dir that its harnesses start in.
+const SCRATCH_DIR: &str = "fuzz_scratch";
+
 fn ensure_harness_scratch(work_dir: &Path) -> Result<PathBuf, String> {
-    let scratch = work_dir.join("fuzz_scratch");
+    let scratch = work_dir.join(SCRATCH_DIR);
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("create fuzz scratch dir {}: {error}", scratch.display()))?;
     Ok(scratch)
@@ -6981,7 +6986,7 @@ fn run_builtin_with_progress(
                         record_finding_arguments(
                             &prepared.work_dir,
                             &id.0,
-                            prepared.runner.harness_path(),
+                            &prepared.runner,
                             input,
                             TraceInput::ArgvFile,
                             &prepared.extra_env,
@@ -6990,7 +6995,6 @@ fn run_builtin_with_progress(
                                 prepared.per_input_timeout,
                                 prepared.rss_limit_mb,
                             ),
-                            prepared.runner.qemu_prefix(),
                         );
                         finding_ids.push(id.0);
                     } else {
@@ -9563,12 +9567,11 @@ impl<'a> ExternalIngest<'a> {
         record_finding_arguments(
             &prepared.work_dir,
             &id.0,
-            &prepared.harness_path,
+            &replay_min::HarnessRunner::direct(&prepared.harness_path),
             input,
             self.feed,
             &prepared.extra_env,
             TraceLimits::of(report, AFL_REPLAY_TRACE_TIMEOUT, prepared.rss_limit_mb),
-            None,
         );
         self.finding_ids.push(id.0);
         Ok(())
@@ -10458,6 +10461,24 @@ struct SpawnTweaks<'a> {
     then: &'a [PathBuf],
 }
 
+/// One run of a harness in a process of its own.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct OneRun {
+    runner: replay_min::HarnessRunner,
+    /// The files with its inputs, the harness's last arguments.
+    inputs: Vec<PathBuf>,
+    /// The directory it starts in.
+    scratch: PathBuf,
+    timeout: Duration,
+    rss_limit_mb: usize,
+    /// As in [`SpawnTweaks`].
+    low_priority: bool,
+    stack_on_timeout: Option<Duration>,
+}
+
+/// How a process ended, what it wrote to stderr, and how long it took.
+type Ran = (std::process::Output, Duration);
+
 /// How much lower than bhf's own a background re-run's process runs on Unix.
 #[cfg(unix)]
 const LOWER_PRIORITY_NICE: libc::c_int = 10;
@@ -10648,40 +10669,86 @@ fn signal_for_stack(child: &mut std::process::Child, grace: Duration) {
 #[cfg(not(unix))]
 fn signal_for_stack(_child: &mut std::process::Child, _grace: Duration) {}
 
-/// Run `harness_path <input_path>` with a wall-clock timeout. On
-/// timeout, kill the process and return a synthetic exit status plus
-/// a marker on stderr so the caller can distinguish hang-vs-crash. A run that
-/// ended before its harness started ([`crate::replay::never_started`]) says
-/// nothing of the input, and is made again.
-#[allow(clippy::too_many_arguments)]
+/// Run the harness of `runner` on `input_path` with a wall-clock timeout, in its
+/// sandbox if it has one. On timeout, kill the process and return a synthetic
+/// exit status plus a marker on stderr so the caller can distinguish
+/// hang-vs-crash.
 fn run_with_timeout(
-    harness_path: &Path,
+    runner: &replay_min::HarnessRunner,
     input_path: &Path,
     timeout: Duration,
     extra_env: &[(String, String)],
     scratch: &Path,
     rss_limit_mb: usize,
-    qemu_prefix: Option<(&Path, &[String])>,
     tweaks: SpawnTweaks<'_>,
 ) -> Result<std::process::Output, String> {
+    run_and_time(
+        runner,
+        input_path,
+        timeout,
+        extra_env,
+        scratch,
+        rss_limit_mb,
+        tweaks,
+    )
+    .map(|(output, _)| output)
+}
+
+/// [`run_with_timeout`], and how long the harness took. A run that ended before
+/// its harness started ([`crate::replay::never_started`]) says nothing of the
+/// input, and is made again.
+fn run_and_time(
+    runner: &replay_min::HarnessRunner,
+    input_path: &Path,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+    scratch: &Path,
+    rss_limit_mb: usize,
+    tweaks: SpawnTweaks<'_>,
+) -> Result<Ran, String> {
+    let run = OneRun {
+        runner: runner
+            .clone()
+            .with_env(extra_env.iter().cloned())
+            .with_rw_binds([shared_scratch(scratch).to_path_buf()]),
+        inputs: [&[input_path.to_path_buf()], tweaks.then].concat(),
+        scratch: scratch.to_path_buf(),
+        timeout,
+        rss_limit_mb,
+        low_priority: tweaks.low_priority,
+        stack_on_timeout: tweaks.stack_on_timeout,
+    };
     let mut attempt = 1;
     loop {
-        let output = run_with_timeout_once(
-            harness_path,
-            input_path,
-            timeout,
-            extra_env,
-            scratch,
-            rss_limit_mb,
-            qemu_prefix,
-            tweaks,
-        )?;
+        #[cfg(unix)]
+        let in_its_sandbox = sandboxed::run(&run, tweaks.cancel);
+        #[cfg(not(unix))]
+        let in_its_sandbox: Option<Result<Ran, String>> = None;
+        let ran = match in_its_sandbox {
+            Some(ran) => ran?,
+            None => {
+                let run = OneRun {
+                    runner: run.runner.clone().without_its_sandbox(),
+                    ..run.clone()
+                };
+                run_in_a_process(&run, tweaks.cancel, tweaks.restore_priority)?
+            }
+        };
         if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::replay::never_started(&output.stderr)
+            || !crate::replay::never_started(&ran.0.stderr)
         {
-            return Ok(output);
+            return Ok(ran);
         }
         attempt += 1;
+    }
+}
+
+/// The run's scratch directory when `scratch` is one in it for a single run:
+/// what a sandbox lets the harness write is then the same for all of them.
+fn shared_scratch(scratch: &Path) -> &Path {
+    match scratch.parent() {
+        Some(parent) if parent.ends_with(SCRATCH_DIR) => parent,
+        _ => scratch,
     }
 }
 
@@ -10696,56 +10763,34 @@ fn too_big_note(rss_limit_mb: usize, rss_mb: usize) -> String {
     format!("\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB (used {rss_mb} MB) - killed\n")
 }
 
-/// One run of [`run_with_timeout`].
-#[allow(clippy::too_many_arguments)]
-fn run_with_timeout_once(
-    harness_path: &Path,
-    input_path: &Path,
-    timeout: Duration,
-    extra_env: &[(String, String)],
-    scratch: &Path,
-    rss_limit_mb: usize,
-    qemu_prefix: Option<(&Path, &[String])>,
-    tweaks: SpawnTweaks<'_>,
-) -> Result<std::process::Output, String> {
-    // A foreign-arch harness runs under qemu-user (`qemu-aarch64 [args] harness
-    // input`); the host path keeps the exact direct `harness input` invocation.
-    let mut timeout_cmd = match qemu_prefix {
-        Some((program, args)) => {
-            let mut cmd = std::process::Command::new(program);
-            cmd.args(args).arg(harness_path);
-            // A crash under the emulator must not make it dump its own
-            // address space.
-            replay_min::process::disable_core_dumps(&mut cmd);
-            cmd
-        }
-        // An interpreted lane's harness where its launcher cannot run (#305).
-        None => match crate::launch_spec::launch_for(harness_path) {
-            Some(launch) => {
-                let mut cmd = std::process::Command::new(&launch.program);
-                cmd.args(&launch.args);
-                cmd.envs(launch.env.iter().map(|(key, value)| (key, value)));
-                cmd
-            }
-            None => {
-                let mut cmd = std::process::Command::new(harness_path);
-                replay_min::fixed_addresses::give_if_needed(&mut cmd, harness_path);
-                cmd
-            }
-        },
-    };
+/// Make `run`, without a sandbox of its own. It is killed, and an error, once
+/// `cancel` is set. Once `restore_priority` is, a lowered process is returned to
+/// normal priority where the platform allows it.
+fn run_in_a_process(
+    run: &OneRun,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    restore_priority: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Ran, String> {
+    let begun = Instant::now();
+    let OneRun {
+        runner,
+        timeout,
+        rss_limit_mb,
+        ..
+    } = run;
+    let (timeout, rss_limit_mb, harness_path) = (*timeout, *rss_limit_mb, runner.harness_path());
+    let ran = |output: std::process::Output| Ok((output, begun.elapsed()));
+    let mut timeout_cmd = runner
+        .command_wrapped(&run.inputs[0])
+        .map_err(|error| error.to_string())?;
     timeout_cmd
-        .current_dir(scratch)
-        .arg(input_path)
-        .args(tweaks.then)
+        .current_dir(&run.scratch)
+        .args(&run.inputs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        timeout_cmd.env(k, v);
-    }
     apply_runaway_rlimits(&mut timeout_cmd);
-    if tweaks.low_priority {
+    if run.low_priority {
         lower_spawn_priority(&mut timeout_cmd);
     }
     let mut child = timeout_cmd.spawn().map_err(|error| {
@@ -10755,7 +10800,7 @@ fn run_with_timeout_once(
         )
     })?;
     let stderr_reader = drain_child_stderr(child.stderr.take());
-    let mut lowered = tweaks.low_priority;
+    let mut lowered = run.low_priority;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -10766,24 +10811,20 @@ fn run_with_timeout_once(
         if rss_limit_mb > 0 {
             wait = wait.min(PER_SPAWN_RSS_SAMPLE_INTERVAL);
         }
-        if tweaks.cancel.is_some() || (lowered && tweaks.restore_priority.is_some()) {
+        if cancel.is_some() || (lowered && restore_priority.is_some()) {
             wait = wait.min(PER_SPAWN_CANCEL_CHECK_INTERVAL);
         }
         match replay_min::process::wait_exit_within(&mut child, wait) {
-            Ok(Some(status)) => return Ok(collected_child_output(status, stderr_reader)),
+            Ok(Some(status)) => return ran(collected_child_output(status, stderr_reader)),
             Ok(None) => {
                 if lowered
-                    && tweaks
-                        .restore_priority
+                    && restore_priority
                         .is_some_and(|restore| restore.load(std::sync::atomic::Ordering::SeqCst))
                 {
                     restore_spawn_priority(&child);
                     lowered = false;
                 }
-                if tweaks
-                    .cancel
-                    .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst))
-                {
+                if cancel.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst)) {
                     if lowered {
                         restore_spawn_priority(&child);
                     }
@@ -10799,7 +10840,7 @@ fn run_with_timeout_once(
                     if lowered {
                         restore_spawn_priority(&child);
                     }
-                    if let Some(grace) = tweaks.stack_on_timeout {
+                    if let Some(grace) = run.stack_on_timeout {
                         signal_for_stack(&mut child, grace);
                     }
                     kill_process_group(&mut child);
@@ -10813,7 +10854,7 @@ fn run_with_timeout_once(
                     output
                         .stderr
                         .extend_from_slice(timed_out_note(timeout).as_bytes());
-                    return Ok(output);
+                    return ran(output);
                 }
                 if rss_limit_mb > 0 {
                     if let Some(rss) = process_rss_mb(child.id()) {
@@ -10829,7 +10870,7 @@ fn run_with_timeout_once(
                             output
                                 .stderr
                                 .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
-                            return Ok(output);
+                            return ran(output);
                         }
                     }
                 }
@@ -10909,20 +10950,18 @@ fn run_c_libfuzzer_single_input_in(
     // `run_with_timeout` already enforces `per_input_timeout` as the hang-kill
     // backstop; the deadline oracle is a *finer* "must respond within D" budget
     // (D <= per_input_timeout) whose overrun is a finding rather than a discard.
-    let exec_start = Instant::now();
-    let output = run_with_timeout(
-        runner.harness_path(),
+    let ran = run_and_time(
+        runner,
         &input_path,
         per_input_timeout,
         extra_env,
         scratch,
         rss_limit_mb,
-        runner.qemu_prefix(),
         tweaks,
     );
-    let elapsed = exec_start.elapsed();
     let _ = fs::remove_file(&input_path);
-    single_input_outcome(runner, &output?, elapsed, per_input_timeout, deadline)
+    let (output, elapsed) = ran?;
+    single_input_outcome(runner, &output, elapsed, per_input_timeout, deadline)
 }
 
 /// What a run of `runner`'s harness on one input came to, from how its process
@@ -12982,13 +13021,12 @@ fn confirm_hang(
     };
     let input_path = write_fuzz_input(work_dir, input)?;
     let output = run_with_timeout(
-        runner.harness_path(),
+        runner,
         &input_path,
         limit,
         &hang_stack_env(extra_env, confirm),
         &ensure_harness_scratch(work_dir)?,
         rss_limit_mb,
-        runner.qemu_prefix(),
         SpawnTweaks {
             stack_on_timeout: Some(grace),
             ..SpawnTweaks::default()
@@ -13067,14 +13105,14 @@ fn dotnet_symbolized_report(
         return None;
     }
     let input_path = write_fuzz_input(work_dir, input).ok()?;
+    let launch = crate::launch_spec::launch_for(&launcher);
     let output = run_with_timeout(
-        &launcher,
+        &runner.of_harness(launcher, launch),
         &input_path,
         per_input_timeout,
         extra_env,
         &ensure_harness_scratch(work_dir).ok()?,
         rss_limit_mb,
-        None,
         SpawnTweaks::default(),
     );
     let _ = fs::remove_file(&input_path);
@@ -13375,20 +13413,19 @@ pub(crate) fn harness_has_arg_trace(harness: &Path) -> bool {
 /// the trace run's own sanitizer report, when it printed one: the traced
 /// pointers are addresses in that run, not in the finding's (see
 /// [`corpus::decoded_args::record_trace_of_run`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_arguments(
-    harness: &Path,
+    runner: &replay_min::HarnessRunner,
     work_dir: &Path,
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
     limits: TraceLimits,
-    qemu_prefix: Option<(&Path, &[String])>,
 ) -> (
     corpus::decoded_args::TraceOutcome,
     Option<corpus::sanitizer::SanitizerReport>,
 ) {
     use corpus::decoded_args::TraceOutcome;
+    let harness = runner.harness_path();
     // A harness that hands the input to the project's own
     // `LLVMFuzzerTestOneInput` has no parameters to decode.
     let mut source_dirs: Vec<PathBuf> = harness
@@ -13426,9 +13463,7 @@ pub(crate) fn trace_arguments(
         "1".to_owned(),
     ));
     let stderr = match mode {
-        TraceInput::ArgvFile => {
-            run_traced_argv(harness, work_dir, input, &env, limits, qemu_prefix)
-        }
+        TraceInput::ArgvFile => run_traced_argv(runner, work_dir, input, &env, limits),
         TraceInput::Stdin => run_traced_stdin(harness, work_dir, input, &env, limits),
     };
     match stderr {
@@ -13457,12 +13492,11 @@ pub(crate) fn trace_arguments(
 }
 
 fn run_traced_argv(
-    harness: &Path,
+    runner: &replay_min::HarnessRunner,
     work_dir: &Path,
     input: &[u8],
     env: &[(String, String)],
     limits: TraceLimits,
-    qemu_prefix: Option<(&Path, &[String])>,
 ) -> Result<Vec<u8>, String> {
     let dir = work_dir.join("fuzz_inputs");
     fs::create_dir_all(&dir)
@@ -13475,13 +13509,12 @@ fn run_traced_argv(
     fs::write(&path, input)
         .map_err(|error| format!("write trace input '{}': {error}", path.display()))?;
     let output = run_with_timeout(
-        harness,
+        runner,
         &path,
         limits.timeout,
         env,
         &ensure_harness_scratch(work_dir)?,
         limits.rss_limit_mb,
-        qemu_prefix,
         SpawnTweaks::default(),
     );
     let _ = fs::remove_file(&path);
@@ -13527,26 +13560,16 @@ fn run_traced_stdin(
 /// once with the argument trace on and write them to its `decoded.json` and
 /// `finding.json` (see [`corpus::decoded_args::record_trace`]). Called once per
 /// emitted finding, which is once per new crash cluster.
-#[allow(clippy::too_many_arguments)]
 fn record_finding_arguments(
     work_dir: &Path,
     finding_id: &str,
-    harness: &Path,
+    runner: &replay_min::HarnessRunner,
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
     limits: TraceLimits,
-    qemu_prefix: Option<(&Path, &[String])>,
 ) {
-    let (outcome, run_report) = trace_arguments(
-        harness,
-        work_dir,
-        input,
-        mode,
-        extra_env,
-        limits,
-        qemu_prefix,
-    );
+    let (outcome, run_report) = trace_arguments(runner, work_dir, input, mode, extra_env, limits);
     let finding_dir = corpus::layout::finding_dir(work_dir, finding_id);
     if let Err(error) = corpus::decoded_args::record_trace_of_run(
         &finding_dir,
@@ -13825,22 +13848,19 @@ fn confirm_deadline(
             let _ = fs::remove_file(&input_path);
             break;
         }
-        let started = Instant::now();
-        let output = run_with_timeout(
-            runner.harness_path(),
+        let ran = run_and_time(
+            runner,
             &input_path,
             timeout,
             extra_env,
             &scratch,
             rss_limit_mb,
-            runner.qemu_prefix(),
             SpawnTweaks::default(),
         );
-        let took = started.elapsed();
         let _ = fs::remove_file(&input_path);
-        if output.is_err() {
+        let Ok((_, took)) = ran else {
             break;
-        }
+        };
         check.runs.push(took);
     }
     check
@@ -15955,13 +15975,12 @@ mod exec_wait_tests {
              exit 1\nfi\nexit 7\n",
         );
         let output = run_with_timeout(
-            &harness,
+            &replay_min::HarnessRunner::direct(&harness),
             Path::new("/dev/null"),
             Duration::from_secs(10),
             &[],
             &work,
             0,
-            None,
             SpawnTweaks::default(),
         )
         .unwrap();
@@ -16149,13 +16168,12 @@ mod exec_wait_tests {
         let extra = extra_wakeups_for_a_longer_child(|secs| {
             fs::write(&input, format!("sleep {secs}\n")).unwrap();
             let output = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(10),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks::default(),
             )
             .unwrap();
@@ -16179,13 +16197,12 @@ mod exec_wait_tests {
         fs::write(&input, "nice >&2\n").unwrap();
         let niceness = |low_priority| {
             let output = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(10),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     low_priority,
                     ..SpawnTweaks::default()
@@ -16220,13 +16237,12 @@ mod exec_wait_tests {
             });
             let started = Instant::now();
             let result = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(60),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     cancel: Some(&cancel),
                     ..SpawnTweaks::default()
@@ -16325,13 +16341,12 @@ mod spawn_priority_windows_tests {
             )
             .unwrap();
             let output = run_with_timeout(
-                &powershell,
+                &replay_min::HarnessRunner::direct(&powershell),
                 &script,
                 Duration::from_secs(60),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     low_priority,
                     restore_priority: restore,
@@ -20578,7 +20593,7 @@ exit 0
              exit 0\n",
         );
         let (outcome, _) = trace_arguments(
-            &harness,
+            &replay_min::HarnessRunner::direct(&harness),
             &work_dir,
             &[42],
             TraceInput::Stdin,
@@ -20587,7 +20602,6 @@ exit 0
                 timeout: Duration::from_secs(10),
                 rss_limit_mb: 0,
             },
-            None,
         );
         let corpus::decoded_args::TraceOutcome::Traced(args) = outcome else {
             panic!("no trace: {outcome:?}");
@@ -20673,13 +20687,12 @@ exit 0
         let launch_cwd = std::env::current_dir().unwrap();
 
         let _ = run_with_timeout(
-            &fake,
+            &replay_min::HarnessRunner::direct(&fake),
             &input,
             Duration::from_secs(5),
             &[],
             &scratch,
             0,
-            None,
             SpawnTweaks::default(),
         );
 

@@ -339,7 +339,7 @@ fn names_in(dir: &Path) -> BTreeSet<String> {
 
 /// A campaign on [`TARGET`] in a new work dir in `parent`. What the target made
 /// outside of that is removed.
-fn campaign(parent: &Path, sandbox: &str) -> Option<(Campaign, Place)> {
+fn campaign(parent: &Path, sandbox: &str, more: &[&str]) -> Option<(Campaign, Place)> {
     let root = tempfile::Builder::new()
         .prefix("bhf-sandboxed-")
         .tempdir_in(parent)
@@ -361,6 +361,7 @@ fn campaign(parent: &Path, sandbox: &str) -> Option<(Campaign, Place)> {
     )
     .args(["--rss-limit-mb", "200"])
     .args(seeds)
+    .args(more)
     .output()
     .unwrap();
     let summary = summary(&output);
@@ -401,13 +402,16 @@ fn campaign(parent: &Path, sandbox: &str) -> Option<(Campaign, Place)> {
 /// Compare a campaign in each sandbox that works here with one outside of any:
 /// it reaches and finds the same, since the harness writes its coverage maps and
 /// its temporary files, and a crash, a leak, a hang with its stack and the use of
-/// too much memory are what they are. In bubblewrap it writes nowhere else.
-fn compare_with_one_outside(parent: &Path) {
-    let Some((outside, place)) = campaign(parent, "none") else {
+/// too much memory are what they are. Every run of the harness is in the
+/// sandbox, and in bubblewrap it writes nowhere else.
+fn compare_with_one_outside(parent: &Path, more: &[&str]) {
+    let Some((outside, place)) = campaign(parent, "none", more) else {
         return;
     };
     let found: Vec<&str> = outside.findings.keys().map(String::as_str).collect();
-    let expected = ["files", "hang", "leak", "memory", "overflow"];
+    let mut expected = vec!["files", "hang", "leak", "memory", "overflow"];
+    // A process of its own is not asked for its leaks.
+    expected.retain(|seed| *seed != "leak" || !more.contains(&"--no-fork-server"));
     assert_eq!(found, expected, "{outside:#?}");
     let hanging = &outside.findings["hang"].1;
     assert!(hanging.iter().any(|f| f == "bhf_run_one"), "{hanging:?}");
@@ -417,9 +421,9 @@ fn compare_with_one_outside(parent: &Path) {
         if !works(sandbox) {
             continue;
         }
-        let (inside, place) = campaign(parent, sandbox).unwrap();
+        let (inside, place) = campaign(parent, sandbox, more).unwrap();
         assert_eq!(inside, outside, "{sandbox} in {}", parent.display());
-        assert!(place.first.contains(tool), "{sandbox}: {:?}", place.first);
+        assert_eq!(place.first, BTreeSet::from([tool.to_owned()]), "{sandbox}");
         if sandbox == "bubblewrap" {
             assert_eq!(place.made, BTreeSet::new());
         }
@@ -428,11 +432,59 @@ fn compare_with_one_outside(parent: &Path) {
 
 #[test]
 fn a_campaign_in_a_sandbox_finds_what_one_outside_of_it_does() {
-    compare_with_one_outside(&std::env::temp_dir());
+    compare_with_one_outside(&std::env::temp_dir(), &[]);
 }
 
 /// `/tmp` is empty in bubblewrap, but for a project that is in it.
 #[test]
 fn a_campaign_in_a_sandbox_is_the_same_outside_of_tmp() {
-    compare_with_one_outside(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    compare_with_one_outside(Path::new(env!("CARGO_TARGET_TMPDIR")), &[]);
+}
+
+/// A run that takes a process of its own has the sandbox of the fork server.
+#[test]
+fn a_run_in_a_process_of_its_own_is_in_the_sandbox_too() {
+    compare_with_one_outside(&std::env::temp_dir(), &["--no-fork-server"]);
+}
+
+/// A sandbox that takes long to start is started a few times, not for each run,
+/// and no run is late because of it.
+#[test]
+fn the_start_of_a_sandbox_is_in_no_runs_time() {
+    let work = TestDir::new("slow-sandbox");
+    let runs = work.join("runs");
+    let target = "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+         #include <stdlib.h>\n#include <unistd.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           (void)data; (void)size;\n\
+           int runs = open(RUNS, O_CREAT | O_APPEND | O_WRONLY, 0600);\n\
+           if (write(runs, getenv(\"IN_THE_SANDBOX\") ? \"in\\n\" : \"no\\n\", 3) != 3) abort();\n\
+           return close(runs);\n\
+         }\n"
+    .replace("RUNS", &format!("{:?}", runs.display().to_string()));
+    if !build_driver_harness(&work, HARNESS, &target) {
+        return;
+    }
+    let tools = TestDir::new("slow-tools");
+    let slow = script(
+        &tools,
+        "firejail",
+        "echo start >> \"$0.log\"\nsleep 2\nexport IN_THE_SANDBOX=1\n\
+         while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"",
+    );
+    let output = bhf_fuzz(
+        &work,
+        &["--sandbox", "firejail", "--sandbox-tool"],
+        &[slow.to_str().unwrap()],
+    )
+    .args(["--no-fork-server", "--iterations", "40", "--deadline", "1s"])
+    .output()
+    .unwrap();
+    let summary = summary(&output);
+    assert_eq!(summary["findings"], serde_json::json!([]), "{summary:#}");
+    let runs = fs::read_to_string(&runs).unwrap();
+    assert!(runs.lines().all(|run| run == "in"), "{runs}");
+    let starts = fs::read_to_string(tools.join("firejail.log")).unwrap();
+    let (runs, starts) = (runs.lines().count(), starts.lines().count());
+    assert!(runs >= 40 && starts <= 6, "{runs} runs, {starts} starts");
 }

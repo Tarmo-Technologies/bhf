@@ -145,10 +145,11 @@ pub(crate) fn load_finding(finding_dir: &Path) -> Result<ReplayInput, ReplayErro
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct HarnessRunner {
     harness_path: PathBuf,
     qemu_user: Option<QemuUserRunner>,
+    #[serde(skip, default = "SandboxConfig::none")]
     sandbox: SandboxConfig,
     /// Files and directories the harness reads in its sandbox, besides its own
     /// directory (the LD_PRELOAD runtrace shim's, say, without which the
@@ -177,7 +178,7 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct QemuUserRunner {
     program: PathBuf,
     args: Vec<String>,
@@ -236,6 +237,27 @@ impl HarnessRunner {
     pub fn with_sandbox(mut self, sandbox: SandboxConfig) -> Self {
         self.sandbox = sandbox;
         self
+    }
+
+    /// The runner for a process that is in the harness's sandbox already.
+    pub fn without_its_sandbox(self) -> Self {
+        self.with_sandbox(SandboxConfig::none())
+    }
+
+    /// Whether the harness may run without the sandbox that it has.
+    pub fn may_go_without_its_sandbox(&self) -> bool {
+        self.sandbox.may_go_without()
+    }
+
+    /// The runner of another harness, on this host's own terms, with all else
+    /// that this one has.
+    pub fn of_harness(&self, harness_path: PathBuf, launch: Option<Launch>) -> Self {
+        Self {
+            harness_path,
+            launch,
+            qemu_user: None,
+            ..self.clone()
+        }
     }
 
     /// Files and directories for the harness to read in its sandbox.
@@ -332,17 +354,7 @@ impl HarnessRunner {
         let sandbox = self.its_sandbox()?;
         let (program, args, env) = self.program();
         let mut command = match &sandbox {
-            Some(sandbox) => {
-                let mut command = sandbox.command(&Needs {
-                    harness: &self.harness_path,
-                    io_file,
-                    read: &self.extra_ro_binds,
-                    written: self.written_dirs(),
-                    env: &[env, &self.env].concat(),
-                });
-                command.arg(program);
-                command
-            }
+            Some(sandbox) => self.sandboxed(sandbox, program, io_file, &[env, &self.env].concat()),
             None => {
                 let mut command = Command::new(program);
                 command.envs(env.iter().chain(&self.env).map(|(key, value)| (key, value)));
@@ -360,6 +372,40 @@ impl HarnessRunner {
         }
         crate::process::dump_no_core(&mut command);
         Ok(command)
+    }
+
+    /// The command that starts `program` in the harness's sandbox, with all that
+    /// the harness has there but its environment; `None` without a sandbox.
+    pub fn command_in_its_sandbox(
+        &self,
+        program: &Path,
+        io_file: &Path,
+    ) -> Result<Option<Command>, ReplayError> {
+        let sandbox = self.its_sandbox()?;
+        Ok(sandbox.map(|sandbox| {
+            let mut command = self.sandboxed(&sandbox, program, io_file, &[]);
+            crate::process::dump_no_core(&mut command);
+            command
+        }))
+    }
+
+    fn sandboxed(
+        &self,
+        sandbox: &Sandbox,
+        program: &Path,
+        io_file: &Path,
+        env: &[(String, String)],
+    ) -> Command {
+        let its_own = Some(program.to_path_buf()).filter(|program| program.is_absolute());
+        let mut command = sandbox.command(&Needs {
+            harness: &self.harness_path,
+            io_file,
+            read: &[&self.extra_ro_binds[..], its_own.as_slice()].concat(),
+            written: self.written_dirs(),
+            env,
+        });
+        command.arg(program);
+        command
     }
 
     /// The program that runs the harness, its arguments and its environment: an

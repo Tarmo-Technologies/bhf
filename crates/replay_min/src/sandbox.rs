@@ -121,6 +121,11 @@ impl SandboxConfig {
         }
     }
 
+    /// Whether it is no error that the harness runs without a sandbox.
+    pub(crate) fn may_go_without(&self) -> bool {
+        !self.strict && !matches!(self.wanted, Wanted::This(_))
+    }
+
     /// Why the harness runs without a sandbox although one that works was
     /// wanted.
     pub(crate) fn missing(&self, runtime: SanitizerRuntime) -> Option<String> {

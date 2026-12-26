@@ -208,7 +208,7 @@ fn with_its_sandbox(runner: HarnessRunner) -> Result<HarnessRunner, String> {
 
 /// Say, once, that harnesses run without a sandbox, and why. Only on Linux is
 /// there one to miss.
-fn say_there_is_no_sandbox(why: &str) {
+pub(crate) fn say_there_is_no_sandbox(why: &str) {
     static SAID: std::sync::Once = std::sync::Once::new();
     if cfg!(target_os = "linux") {
         SAID.call_once(|| bhfeprintln!("bhf: harnesses run without a sandbox: {why}"));
@@ -231,7 +231,11 @@ pub(crate) fn harness_runner_with_wrapper(
             HarnessRunner::qemu_user(exe, args, harness)
         }
         Some(HarnessWrapper::Wine { exe }) => HarnessRunner::qemu_user(exe, Vec::new(), harness),
-        None => HarnessRunner::direct(harness),
+        // An interpreted lane's harness where its launcher cannot run (#305).
+        None => match crate::launch_spec::launch_for(&harness) {
+            Some(launch) => HarnessRunner::launched(harness, launch),
+            None => HarnessRunner::direct(harness),
+        },
     };
     // The runtrace shim, for the executable oracles to fire in a sandbox too,
     // and what an interpreted lane's launcher runs.

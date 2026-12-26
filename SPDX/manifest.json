@@ -2159,6 +2159,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/sandboxed.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/saved_queue.rs",
       "license": "Apache-2.0"
     },
