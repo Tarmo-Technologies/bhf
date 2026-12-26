@@ -430,7 +430,7 @@ def _values_of(pattern, where):
     if kind == "MatchSequence":
         parts = enumerate(pattern.patterns)
     elif kind == "MatchMapping":
-        keys = [key.value if _constant(key) else None for key in pattern.keys]
+        keys = [ast.literal_eval(key) if _constant(key) else None for key in pattern.keys]
         parts = [(key, part) for key, part in zip(keys, pattern.patterns) if key is not None]
         # A mapping without the key is no match, whatever the pattern of its value.
         return [

@@ -818,7 +818,7 @@ fn a_python_target_tells_what_it_compares() {
         return;
     }
     let dir = TestDir::new("driver-python-comparisons");
-    let shapes: [(&str, &[u8], &[u8]); 27] = [
+    let shapes: [(&str, &[u8], &[u8]); 28] = [
         ("return data[:4] == b'\\x89FRM'", b"move", b"\x89FRM"),
         ("return b'\\x89FRM' != data[:4]", b"\x89FRM", b"move"),
         ("return word == 'snapshot'", b"move", b"snapshot"),
@@ -865,6 +865,11 @@ fn a_python_target_tells_what_it_compares() {
             "match {'kind': word}:\n        case {'kind': 'k'}: return 1",
             b"move",
             b"k",
+        ),
+        (
+            "match {-1: word}:\n        case {-1: 'minus'}: return 1",
+            b"move",
+            b"minus",
         ),
         (
             "match size:\n        case Kind.HELLO: return 1",
@@ -916,6 +921,35 @@ def bhf_run_one(data):
             "{shape}: {pairs:?}"
         );
     }
+}
+
+/// `bhf auto .` puts its work directory, and with it the driver, into the directory of
+/// the target. The driver is no part of the target there either.
+#[test]
+fn the_python_driver_is_no_part_of_the_target_that_it_is_in() {
+    if !python_records() {
+        return;
+    }
+    let dir = TestDir::new("driver-python-inside");
+    let place = dir.join("bhf_work");
+    std::fs::create_dir(&place).unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python_runtime");
+    for file in ["bhf_driver.py", "bhf_cov.py", "bhf_cmp.py"] {
+        std::fs::copy(runtime.join(file), place.join(file)).unwrap();
+    }
+    let inside = Lane {
+        driver: String::leak(place.join("bhf_driver.py").to_str().unwrap().to_owned()),
+        ..PYTHON
+    };
+    let mut seen = Vec::new();
+    for lane in [&PYTHON, &inside] {
+        let (mut driver, ring) = start_recording(lane, &dir, PYTHON.two_ways);
+        let pairs = compared(&mut driver, &ring, b"b", true);
+        driver.run(b"a");
+        seen.push((pairs, edges(&dir.join("coverage.shm"))));
+    }
+    assert_eq!(seen[0].0, [(b"b".to_vec(), b"a".to_vec())].into());
+    assert_eq!(seen[0], seen[1]);
 }
 
 /// A target does the same when its comparisons are recorded: what it compares in
