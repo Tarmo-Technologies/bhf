@@ -201,7 +201,7 @@ A pass with `--differential-harness` keeps its processes in these last three cas
 
 A target whose start-up leaves a second thread running cannot be forked, a harness built before bhf had the mode does not know it, and neither do harnesses run through an emulator or a launch specification. Those are started for the loop, again after each end, and for each run in a fresh process, and so is every harness when `BHF_ZYGOTE=0` is set.
 
-bhf reads the report of a crash, never its core, so its driver has the kernel dump none: where `kernel.core_pattern` pipes cores to a collector, as Ubuntu's apport and systemd-coredump have it, a dump holds the crashed process for a tenth of a second or more, whatever `ulimit -c` says. Set `BHF_CORE_DUMPS=1` for harnesses that dump core as the system is set up to.
+bhf reads the report of a crash, never its core, so its driver has the kernel dump none: where `kernel.core_pattern` pipes cores to a collector, as Ubuntu's apport and systemd-coredump have it, a dump holds the crashed process for a tenth of a second or more, whatever `ulimit -c` says. On Windows it tells the system to report none to Windows Error Reporting, which would hold it for a second. Set `BHF_CORE_DUMPS=1` for harnesses that dump core, or are reported, as the system is set up to.
 
 ### Crashes that take more than one input
 

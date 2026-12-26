@@ -686,35 +686,62 @@ fn stack_depth_is_measured_without_a_coverage_callback() {
     );
 }
 
+/// A target that loads its plug-in, calls it and unloads it again, with something
+/// else where it was after that, so that it moves.
+#[cfg(target_os = "linux")]
+const LOADS_A_PLUGIN: &str = "#include <dlfcn.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       if (size) mmap(0, 4096 * (size_t)(1 + data[0]), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
+       void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+       if (!library) abort();\n\
+       int (*parse)(const uint8_t *, size_t) = (int (*)(const uint8_t *, size_t))dlsym(library, \"parse\");\n\
+       int result = parse(data, size);\n\
+       dlclose(library);\n\
+       return result;\n\
+     }\n";
+#[cfg(windows)]
+const LOADS_A_PLUGIN: &str = "#include <stdlib.h>\n#include <windows.h>\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       HMODULE library = LoadLibraryA(\"plugin.dll\");\n\
+       if (!library) abort();\n\
+       int (*parse)(const uint8_t *, size_t) =\n\
+           (int (*)(const uint8_t *, size_t))(void (*)(void))GetProcAddress(library, \"parse\");\n\
+       int result = parse(data, size);\n\
+       FreeLibrary(library);\n\
+       if (!VirtualAlloc(library, 4096, MEM_RESERVE, PAGE_NOACCESS)) abort();\n\
+       return result;\n\
+     }\n";
+
 /// A library loaded and unloaded by every input: its counters go away with it,
 /// and come back somewhere else. Its edges are seen, numbered the same each
 /// time, and the driver never reads the memory that is gone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
     if !have("clang") {
         return;
     }
-    for coverage in [COUNTERS, "-fsanitize-coverage=trace-pc-guard,trace-cmp"] {
-        let harness = Harness::clang(
-            &[coverage],
-            &[WRAP_ENDS, "-rdynamic", "-ldl"],
-            "#include <dlfcn.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n\
-             int bhf_run_one(const uint8_t *data, size_t size) {\n\
-               /* Something else in the way, so the library moves. */\n\
-               if (size) mmap(0, 4096 * (size_t)(1 + data[0]), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
-               void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
-               if (!library) abort();\n\
-               int (*parse)(const uint8_t *, size_t) = (int (*)(const uint8_t *, size_t))dlsym(library, \"parse\");\n\
-               int result = parse(data, size);\n\
-               dlclose(library);\n\
-               return result;\n\
-             }\n",
-        );
+    // On Windows a DLL gets the driver's functions by way of AddressSanitizer's
+    // runtime, and those for the guards are not among them.
+    #[cfg(target_os = "linux")]
+    let (builds, link, library): (&[&[&str]], &[&str], _) = (
+        &[
+            &["-fPIC", COUNTERS],
+            &["-fPIC", "-fsanitize-coverage=trace-pc-guard,trace-cmp"],
+        ],
+        &[WRAP_ENDS, "-rdynamic", "-ldl"],
+        "plugin.so",
+    );
+    #[cfg(windows)]
+    let (builds, link, library): (&[&[&str]], &[&str], _) =
+        (&[&["-fsanitize=address", COUNTERS]], &[], "plugin.dll");
+    for flags in builds {
+        let harness = Harness::clang(flags, link, LOADS_A_PLUGIN);
         let plugin = harness.map("plugin.c");
         std::fs::write(
             &plugin,
             "#include <stddef.h>\n#include <stdint.h>\n\
+             #if defined(_WIN32)\n__declspec(dllexport)\n#endif\n\
              int parse(const uint8_t *data, size_t size) {\n\
                int n = 0;\n\
                for (size_t i = 0; i < size; i++) { if (data[i] == 'x') n += 2; else n--; }\n\
@@ -724,21 +751,23 @@ fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
         .unwrap();
         run_checked(
             Command::new("clang")
-                .args(["-O1", "-shared", "-fPIC", coverage, "-o"])
-                .arg(harness.map("plugin.so"))
+                .args(["-O1", "-shared"])
+                .args(*flags)
+                .arg("-o")
+                .arg(harness.map(library))
                 .arg(&plugin),
         );
         let mut looped = Loop::start(harness.command());
         harness.take_edges();
         let mut seen = Vec::new();
         for _ in 0..5 {
-            assert!(looped.run(b"xy"), "{coverage}: the harness lives on");
+            assert!(looped.run(b"xy"), "{flags:?}: the harness lives on");
             seen.push(harness.take_edges());
         }
-        assert!(seen[0].len() >= 4, "{coverage}: {:?}", seen[0]);
+        assert!(seen[0].len() >= 4, "{flags:?}: {:?}", seen[0]);
         assert!(
             seen.iter().all(|edges| *edges == seen[0]),
-            "{coverage}: the same input reaches the same edges: {seen:?}"
+            "{flags:?}: the same input reaches the same edges: {seen:?}"
         );
     }
 }
@@ -888,8 +917,8 @@ impl Seen<'_> {
         self.0.store("seen", Self::AHEAD as u64, &inputs.concat());
     }
 
-    /// Whether the driver said that it stops at an input that raised an event.
-    #[cfg(target_os = "linux")]
+    /// Whether the driver said that it stops at an input that raised an event, or
+    /// that none can.
     fn counts_events(&self) -> bool {
         word(&self.0.read("seen"), 28) == 1
     }
@@ -1124,8 +1153,8 @@ fn inputs_made_ahead_run_until_one_shows_something() {
 
 /// What the engine finds in the event log after a round is of the input that
 /// ended it. So one that left something there does, as the runtrace shim counts
-/// it, and the engine is told whether the harness can tell.
-#[cfg(target_os = "linux")]
+/// it, and the engine is told whether the harness can tell. Where there is no
+/// shim, no input leaves anything there, and that is what the engine is told.
 #[test]
 fn an_input_that_raised_an_event_ends_a_round() {
     if !have("clang") {
@@ -1136,11 +1165,6 @@ fn an_input_that_raised_an_event_ends_a_round() {
            if (size && data[0] == 'e') events++;\n\
            return 0;\n\
          }\n";
-    let stands_for_the_shim = |answer: &str| {
-        format!(
-            "{TARGET}const volatile uint64_t *bhf_shim_event_count(void) {{ return {answer}; }}\n"
-        )
-    };
     let run = |source: &str| {
         let harness = Harness::clang(&[COUNTERS], &[], source);
         let seen = Seen(&harness);
@@ -1158,9 +1182,17 @@ fn an_input_that_raised_an_event_ends_a_round() {
         assert_eq!(seen.said(), Seen::NOTHING_NEW);
         (counts_events, stopped_at)
     };
-    assert_eq!(run(&stands_for_the_shim("&events")), (true, 2));
-    assert_eq!(run(&stands_for_the_shim("0")), (false, 3));
-    assert_eq!(run(TARGET), (false, 3));
+    let has_a_shim = cfg!(target_os = "linux");
+    assert_eq!(run(TARGET), (!has_a_shim, 3));
+    if has_a_shim {
+        let stands_for_the_shim = |answer: &str| {
+            format!(
+                "{TARGET}const volatile uint64_t *bhf_shim_event_count(void) {{ return {answer}; }}\n"
+            )
+        };
+        assert_eq!(run(&stands_for_the_shim("&events")), (true, 2));
+        assert_eq!(run(&stands_for_the_shim("0")), (false, 3));
+    }
 }
 
 /// A deeper stack is news without a new edge, and so is a comparison that got

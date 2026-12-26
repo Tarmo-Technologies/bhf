@@ -3993,6 +3993,10 @@ mod tests {
                 "{goal}: {text}"
             );
         }
+        // The compiler was asked for its family by a POSIX shell, as Git's and MSYS2's
+        // are on Windows. To those cmd's NUL is a file like any other, which hardly
+        // anything there can delete.
+        assert!(!out.join("NUL").exists());
         for (goal, binary) in [("main", "main"), ("cov", "main_cov")] {
             let text = link(goal, false);
             assert!(

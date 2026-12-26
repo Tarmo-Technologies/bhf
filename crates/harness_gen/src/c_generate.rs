@@ -7221,6 +7221,9 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         assert!(cleaned("/bin/sh").starts_with("rm -f main.exe "));
+        // To this shell cmd's NUL is a file like any other. Git's and MSYS2's on
+        // Windows make one of that name too, which hardly anything there can delete.
+        assert!(!out.join("NUL").exists());
         // What make calls its shell where it found none, and has cmd run it all.
         assert!(cleaned("sh.exe").starts_with("del /f /q main.exe "));
         fs::remove_dir_all(&out).ok();

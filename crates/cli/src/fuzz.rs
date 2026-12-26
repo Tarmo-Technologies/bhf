@@ -5822,7 +5822,8 @@ impl CoverageTracker {
     }
 
     /// Whether the driver stops at an input that left something in the runtrace
-    /// log when it runs one after another ([`Self::area_for_inputs`]).
+    /// log when it runs one after another ([`Self::area_for_inputs`]), or runs on a
+    /// system that has no shim to leave anything there.
     fn rounds_end_at_events(&self) -> bool {
         // SAFETY: a valid mapping of more than a page, or null.
         !self.seen_map.is_null()

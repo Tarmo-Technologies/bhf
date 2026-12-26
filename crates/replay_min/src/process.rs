@@ -83,6 +83,27 @@ fn dump_no_core_unless(command: &mut Command, operator: Option<&std::ffi::OsStr>
     }
 }
 
+/// Have Windows end a process at once that dies of an exception nobody handles, of
+/// `abort()` or of a fast fail: this one and all that is started from now on. Its
+/// error reporting looks into each first, which takes a second, and bhf reads how a
+/// harness ended and what it said, never such a report. Nor is there a box then that
+/// waits for somebody to read which DLL a harness misses. The operator's environment
+/// can ask for what the system is set up to do, as elsewhere (`BHF_CORE_DUMPS`).
+#[cfg(windows)]
+pub fn die_unreported() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetErrorMode() -> u32;
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    const SEM_NOGPFAULTERRORBOX: u32 = 2;
+    if std::env::var_os("BHF_CORE_DUMPS").is_none_or(|dumps| dumps == "0") {
+        // SAFETY: they read and set a number of this process.
+        unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    }
+}
+
 /// A child with what it starts, killed together. On Unix they are its process
 /// group ([`isolate_process_group`]), and this does nothing. On Windows they are a
 /// job, whose processes are killed when this drops, and at the latest when bhf

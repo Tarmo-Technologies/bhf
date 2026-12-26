@@ -344,6 +344,20 @@ fn an_input_that_ends_the_process_is_found_out() {
     }
 }
 
+/// Windows looks into a process that dies of an exception nobody handles, or of
+/// `abort()`, before that is over, which takes a second. The harness is one that it
+/// leaves alone, and so are the programs that the harness starts.
+#[cfg(windows)]
+#[test]
+fn an_input_that_ends_the_process_is_not_reported_to_windows() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "if (!(GetErrorMode() & SEM_NOGPFAULTERRORBOX)) return past_the_end(data, size);";
+    let pass = pass("unreported", run, USUAL, &["--iterations", "200"]);
+    assert_eq!(pass.found(), BTreeSet::new());
+}
+
 /// An input that takes more memory than it may is the one that is reported: that
 /// takes it longer than a round may go on for, so none runs after it.
 #[test]
@@ -409,6 +423,56 @@ fn an_event_is_of_the_input_that_raised_it() {
             "{inputs:?}"
         );
     }
+}
+
+/// A pass of `bhf auto` writes what the target compares with into the log that the
+/// oracles' events are in, and runs its inputs in rounds all the same.
+#[test]
+fn a_sweep_runs_its_inputs_in_rounds() {
+    if !clang_runs() {
+        return;
+    }
+    let root = TestDir::new("run-ahead-sweep");
+    let (tree, work) = (root.join("tree"), root.join("work"));
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("words.c"),
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         int count_words(const uint8_t *data, size_t size) {\n\
+             int words = 0;\n\
+             for (size_t i = 0; i < size; i++)\n\
+                 if (data[i] != ' ' && (i == 0 || data[i - 1] == ' ')) words++;\n\
+             return words;\n\
+         }\n",
+    )
+    .unwrap();
+    let mut bhf = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    support::with_sanitizer_runtime(&mut bhf);
+    #[cfg(unix)]
+    support::configure_runtrace_shim(&mut bhf);
+    let output = bhf
+        .arg("auto")
+        .arg(&tree)
+        .arg("--work-dir")
+        .arg(&work)
+        .args(["--per-target-time", "4"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let passes: Vec<serde_json::Value> = fs::read_dir(work.join("fuzz_runs"))
+        .unwrap_or_else(|error| panic!("{error}: {said}"))
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-latest.json")
+        })
+        .map(|entry| serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(passes.len(), 1, "{said}");
+    let ahead = passes[0]["execution"]["run_ahead"].as_u64();
+    assert!(ahead.is_some_and(|runs| runs > 0), "{:#}", passes[0]);
 }
 
 /// A pass of so many executions is the same each time for the same `--rng-seed`,
