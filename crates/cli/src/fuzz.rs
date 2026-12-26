@@ -1811,13 +1811,34 @@ pub(crate) struct PersistentRuns {
     /// How many of the run's `executions` were in a round with others
     /// ([`ahead`]).
     run_ahead: usize,
-    /// The runs beside those, each of an input that had run before: to record its
-    /// comparisons, to see that it does the same each time, whether it keeps
-    /// memory each time, or whether the process is stuck.
+    /// The runs beside its `executions`, each of an input that had run before.
     run_again: usize,
+    /// What those were for.
+    run_again_for: RunAgainFor,
     /// How many times another process took over from one that had not ended: one
     /// that was stuck ([`state_watch`]), had grown, or had had its time.
     renewed: usize,
+}
+
+/// How many runs of inputs that had run before the persistent process made, by
+/// what they were to show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct RunAgainFor {
+    /// What an input compares that is used and had not been recorded yet.
+    comparisons: usize,
+    /// Whether an input about to be kept does the same each time
+    /// ([`calibration`]). The first of these records its comparisons too.
+    stability: usize,
+    /// Whether an input keeps memory each time ([`heap_watch`]).
+    memory: usize,
+    /// Whether the process still does what a new one does ([`state_watch`]).
+    state: usize,
+}
+
+impl RunAgainFor {
+    fn all(self) -> usize {
+        self.comparisons + self.stability + self.memory + self.state
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -7595,7 +7616,7 @@ fn run_builtin_with_progress(
                     matches!(entry.suggested, Suggested::Unknown) && !entry.bytes.is_empty(),
                 ) {
                     ran_a_base = true;
-                    persistent_runs.run_again += 1;
+                    persistent_runs.run_again_for.comparisons += 1;
                     if let Some(cov) = cov_tracker.as_ref() {
                         cov.begin_run();
                     }
@@ -8447,7 +8468,7 @@ fn run_builtin_with_progress(
         ) {
             if heap_watch.worth_another_run(executions, || cov.path_of_run()) {
                 cov.begin_run();
-                persistent_runs.run_again += 1;
+                persistent_runs.run_again_for.memory += 1;
                 let again = fork.run_one(&input);
                 // What it reached now and not before is no news of an input.
                 cov.discard_run();
@@ -8923,7 +8944,9 @@ fn run_builtin_with_progress(
         execution: builtin_execution_summary(
             protocol,
             forkserver_started.then(|| {
-                persistent_runs.run_again += calibration.reruns() + watched.looks;
+                persistent_runs.run_again_for.stability = calibration.reruns();
+                persistent_runs.run_again_for.state = watched.looks;
+                persistent_runs.run_again = persistent_runs.run_again_for.all();
                 persistent_runs.renewed = watched.renewed;
                 (persistent_runs, prepared.process_ends.so_far())
             }),

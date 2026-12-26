@@ -256,7 +256,17 @@ fn what_is_kept_is_what_showed_something() {
         let one_by_one = inputs == Inputs::ByThemselves;
         assert_eq!(pass.in_rounds < 20_000, one_by_one, "{}", pass.in_rounds);
         // Each that is kept runs again, and that is no execution of the pass.
-        assert!(pass.number("execution.run_again") >= pass.queue().len() as u64 - 1);
+        let queued = pass.queue().len() as u64;
+        assert!(pass.number("execution.run_again") >= queued - 1);
+        let what_for = |purpose| pass.number(&format!("execution.run_again_for.{purpose}"));
+        assert!(what_for("stability") >= queued - 1, "{:?}", pass.summary);
+        // This target allocates nothing.
+        assert_eq!(what_for("memory"), 0, "{:?}", pass.summary);
+        let all: u64 = ["comparisons", "stability", "memory", "state"]
+            .map(what_for)
+            .iter()
+            .sum();
+        assert_eq!(all, pass.number("execution.run_again"));
         let queue = pass.queue();
         let first: BTreeSet<char> = queue.values().map(|input| char::from(input[0])).collect();
         for digit in '0'..='9' {
