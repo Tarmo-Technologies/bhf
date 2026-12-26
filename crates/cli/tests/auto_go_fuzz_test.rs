@@ -156,14 +156,14 @@ fn auto_fuzzes_go_native_fuzz_tests_from_their_seeds_and_finds_their_bugs() {
     assert_eq!(field_len["provided_harness"]["origin"], "go-fuzz-test");
     assert_eq!(field_len["provided_harness"]["seeds"], 2);
     let field_len_id = field_len["harness_id"].as_str().unwrap();
-    // f.Add([]byte("WA"), 2): a length byte and the bytes, then 8 bytes of int.
+    // f.Add([]byte("WA"), 2): 8 bytes of int, then the bytes.
     let seed = std::fs::read(
         work.join("harnesses")
             .join(field_len_id)
             .join("provided-seeds/add-0000"),
     )
     .unwrap();
-    assert_eq!(seed, [&[2, b'W', b'A'][..], &2u64.to_le_bytes()].concat());
+    assert_eq!(seed, [&2u64.to_le_bytes()[..], b"WA"].concat());
     // The corpus file's two values, `[]byte("WX")` and `int(0)`, the same way.
     let regression = std::fs::read(
         work.join("harnesses")
@@ -171,10 +171,7 @@ fn auto_fuzzes_go_native_fuzz_tests_from_their_seeds_and_finds_their_bugs() {
             .join("provided-seeds/corpus-regression_wx"),
     )
     .unwrap();
-    assert_eq!(
-        regression,
-        [&[2, b'W', b'X'][..], &0u64.to_le_bytes()].concat()
-    );
+    assert_eq!(regression, [&0u64.to_le_bytes()[..], b"WX"].concat());
     let found = findings_of(&findings, field_len_id);
     assert!(
         found.iter().any(|finding| {

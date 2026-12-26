@@ -302,7 +302,7 @@ bhf discovers, ranks and recovers source with no external tools. To build and fu
 | Java | `javac`, `java` (JDK 8+), optionally `maven`/`gradle` (coverage from the bundled ASM bytecode agent) | harness build and fuzz |
 | Python | `python3` (3.12+ for `sys.monitoring` branch coverage; slower `sys.settrace` fallback) | harness build (`py_compile` and an import smoke test) and fuzz |
 | Perl | `perl` (per-statement edge coverage from the bundled `-d:BhfCov` debugger) | harness build (`perl -c` and a `require` smoke test) and fuzz |
-| Go | `go` (`-cover -covermode=atomic` block feedback; black-box fallback) | harness build and fuzz |
+| Go | `go` (`-gcflags=-d=libfuzzer` counters, `-cover` block feedback or black-box as fallbacks) | harness build and fuzz |
 | COBOL | `cobc`, `clang`, `make` | GnuCOBOL-to-C harness build and coverage-guided fuzz |
 | Fortran | `gfortran`, `clang`, `make` | ASan and `trace-pc`/`trace-cmp` harness build and fuzz |
 | C# | .NET SDK plus `SharpFuzz.CommandLine` | IL instrumentation, warm-CLR harness and fuzz |

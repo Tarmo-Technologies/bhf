@@ -47,6 +47,9 @@ pub struct GoScoreBreakdown {
     /// same receiver. An expert drives the feeder from fuzz bytes and then calls
     /// the terminal; scoring the terminal in isolation otherwise hides it.
     pub stateful_byte_feeder: i32,
+    /// Bonus for a method that reads on in what its receiver was made of
+    /// ([`find_data_constructor`]): `NewDecoder(r).Decode(&v)`.
+    pub data_constructor: i32,
     /// Penalty for a `MustX` wrapper whose `X` is beside it (#399). `MustX`
     /// panics on any input `X` rejects, by contract, so fuzzing `X` reaches
     /// the same code without that panic; the wrapper ranks below it.
@@ -71,7 +74,8 @@ pub fn rank_go_targets(functions: &[GoFunc]) -> Vec<GoTarget> {
         .iter()
         .map(|f| {
             let stateful = find_stateful_byte_feeder(f, functions).is_some();
-            let (breakdown, reach) = score(f, stateful);
+            let reads_on = reads_on(f) && find_data_constructor(f, functions).is_some();
+            let (breakdown, reach) = score(f, stateful, reads_on);
             GoTarget {
                 name: f.name.clone(),
                 line: f.line,
@@ -123,12 +127,93 @@ fn rank_must_wrappers_below_their_counterparts(exported: &[&GoFunc], targets: &m
 
 fn is_byte_channel(ty: &str) -> bool {
     let t = ty.trim();
-    t == "[]byte"
-        || t == "[]string"
-        || t == "string"
-        || t == "[]rune"
-        || t == "io.Reader"
-        || t == "io.ReadCloser"
+    matches!(t, "[]byte" | "[]string" | "string" | "[]rune") || is_byte_stream(t)
+}
+
+/// The types that a target reads its input from: those that a reader over bytes is,
+/// and the buffers around one.
+pub fn is_byte_stream(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "io.Reader"
+            | "io.ReadCloser"
+            | "io.ReadSeeker"
+            | "io.ReaderAt"
+            | "io.ByteReader"
+            | "io.ByteScanner"
+            | "io.RuneReader"
+            | "io.RuneScanner"
+            | "*bytes.Reader"
+            | "*bytes.Buffer"
+            | "*strings.Reader"
+            | "*bufio.Reader"
+            | "*bufio.Scanner"
+    )
+}
+
+/// The result types of `func`: none, one, or those of a list, without their names.
+pub fn result_types(func: &GoFunc) -> Vec<&str> {
+    let returns = func.returns.as_deref().unwrap_or_default().trim();
+    let list = match returns.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(list) => list,
+        None => {
+            return Some(returns)
+                .filter(|one| !one.is_empty())
+                .into_iter()
+                .collect()
+        }
+    };
+    list.split(',')
+        .filter_map(|result| result.split_whitespace().next_back())
+        .collect()
+}
+
+/// Whether `func` is an exported `New…` function that gives a `bare` or a `*bare`,
+/// alone or with an error.
+///
+/// Restricted to the naming convention on purpose. Any exported function that gives
+/// the type would compile, but only the convention says it is meant to CONSTRUCT one;
+/// `Open…`/`Connect…` shapes touch the world, and calling those for every input is not
+/// something to do on a guess.
+pub fn is_constructor_of(func: &GoFunc, bare: &str) -> bool {
+    !func.is_method
+        && func.is_exported
+        && func.name.starts_with("New")
+        && match result_types(func)[..] {
+            [made] | [made, "error"] => made.trim_start_matches('*') == bare,
+            _ => false,
+        }
+}
+
+/// Whether `target` has `io.Reader`'s signature: its bytes are where the data goes.
+pub fn is_read(target: &GoFunc) -> bool {
+    target.is_method
+        && target.name == "Read"
+        && matches!(&target.params[..], [into] if into.ty.trim() == "[]byte")
+        && result_types(target) == ["int", "error"]
+}
+
+/// The constructor that gives the receiver of the method `target` its data, where the
+/// method itself has no parameter for any: `NewDecoder(r io.Reader)` for
+/// `Decode(v any)`, `NewTokenizer(src string)` for `Next()`.
+pub fn find_data_constructor<'a>(target: &GoFunc, functions: &'a [GoFunc]) -> Option<&'a GoFunc> {
+    let own = target.params.iter().any(|p| is_byte_channel(&p.ty)) && !is_read(target);
+    if !target.is_method || own {
+        return None;
+    }
+    let receiver = receiver_base(target)?;
+    functions
+        .iter()
+        .find(|f| is_constructor_of(f, receiver) && f.params.iter().any(|p| is_byte_channel(&p.ty)))
+}
+
+/// Whether the name of the method `target` says that it takes the next piece of its
+/// receiver's input, and so is called until there is none.
+pub fn reads_on(target: &GoFunc) -> bool {
+    target.is_method
+        && (name_is_parser(&target.name)
+            || target.name.starts_with("Next")
+            || target.name.starts_with("Token"))
 }
 
 fn receiver_base(func: &GoFunc) -> Option<&str> {
@@ -213,7 +298,7 @@ fn is_opaque_or_callback(ty: &str) -> bool {
     t == "interface{}" || t == "any" || t.starts_with("func(") || t.starts_with("func (")
 }
 
-fn score(f: &GoFunc, stateful: bool) -> (GoScoreBreakdown, InputReachability) {
+fn score(f: &GoFunc, stateful: bool, reads_on: bool) -> (GoScoreBreakdown, InputReachability) {
     let mut b = GoScoreBreakdown::default();
     let lower = f.name.to_ascii_lowercase();
     let has_channel = f.params.iter().any(|p| is_byte_channel(&p.ty));
@@ -242,6 +327,9 @@ fn score(f: &GoFunc, stateful: bool) -> (GoScoreBreakdown, InputReachability) {
     if stateful {
         b.stateful_byte_feeder = 105;
     }
+    if reads_on && !has_channel {
+        b.data_constructor = 105;
+    }
     b.total = b.byte_channel_param
         + b.parser_name
         + b.arity_in_sweet_spot
@@ -250,8 +338,9 @@ fn score(f: &GoFunc, stateful: bool) -> (GoScoreBreakdown, InputReachability) {
         + b.getter_or_writer_name
         + b.registry_or_opaque_surface
         + b.no_byte_channel
-        + b.stateful_byte_feeder;
-    let reach = if has_channel || stateful {
+        + b.stateful_byte_feeder
+        + b.data_constructor;
+    let reach = if has_channel || stateful || reads_on {
         InputReachability::AttackerReachable
     } else {
         InputReachability::ReachabilityUnproven
@@ -293,6 +382,50 @@ mod tests {
             .find(|x| x.name == "Parse" && !x.is_static)
             .unwrap();
         assert!(free.score > method.score);
+    }
+
+    /// `NewDecoder(r).Decode(&v)` is how Go reads a stream: the method's own
+    /// parameters say nothing of it.
+    #[test]
+    fn a_method_that_reads_on_in_its_constructors_data_ranks_with_the_parsers() {
+        let source = "package p\n\
+             func NewDecoder(r io.Reader) *Decoder { return nil }\n\
+             func (d *Decoder) Decode(v any) error { return nil }\n\
+             func (d *Decoder) SetStrict(on bool) {}\n\
+             func NewScanner(src string, depth int) (s *Scanner, err error) { return }\n\
+             func (s *Scanner) Next() Token { return 0 }\n\
+             func (s *Scanner) Read(p []byte) (int, error) { return 0, nil }\n\
+             func NewEncoder(w io.Writer) *Encoder { return nil }\n\
+             func (e *Encoder) Next() error { return nil }\n\
+             func OpenReader(path string) (*Reader, error) { return nil, nil }\n\
+             func (r *Reader) Next() error { return nil }\n\
+             func Compute(n int) int { return n }\n";
+        let functions = parse_go_functions(source).unwrap();
+        let constructor = |name: &str, receiver: &str| {
+            let target = functions
+                .iter()
+                .find(|f| f.name == name && f.receiver_type.as_deref() == Some(receiver))
+                .unwrap();
+            find_data_constructor(target, &functions).map(|f| f.name.as_str())
+        };
+        assert_eq!(constructor("Decode", "*Decoder"), Some("NewDecoder"));
+        assert_eq!(constructor("Next", "*Scanner"), Some("NewScanner"));
+        assert_eq!(constructor("Read", "*Scanner"), Some("NewScanner"));
+        assert_eq!(
+            constructor("Next", "*Encoder"),
+            None,
+            "it is given a writer"
+        );
+        assert_eq!(constructor("Next", "*Reader"), None, "it opens a file");
+        let ranked = rank(source);
+        let score = |name: &str| ranked.iter().find(|t| t.name == name).unwrap();
+        assert!(score("Decode").score > score("NewDecoder").score);
+        assert!(score("Decode").score > score("Compute").score);
+        assert!(score("SetStrict").score < 0);
+        assert_eq!(
+            score("Decode").input_reachability,
+            InputReachability::AttackerReachable
+        );
     }
 
     #[test]

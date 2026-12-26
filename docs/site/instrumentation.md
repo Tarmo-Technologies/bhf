@@ -10,7 +10,7 @@ Each of bhf's sixteen fuzzing lanes gets coverage feedback from a mechanism suit
 | C, C++, Rust | compiler SanitizerCoverage edge and compare feedback |
 | Java | bhf's ASM bytecode agent |
 | Python, Perl, Ruby, Lua | interpreter tracing into the shared edge map |
-| Go | `go build -cover -covermode=atomic` block sets, with a black-box fallback |
+| Go | the Go compiler's counters and comparison calls for a fuzzer (`-gcflags=-d=libfuzzer`, as `go test -fuzz` builds), else `go build -cover` block sets, else black-box |
 | COBOL, Fortran | the C fork-server path with compiler edge and compare coverage |
 | C# | SharpFuzz IL instrumentation bridged into bhf's map |
 | JavaScript, TypeScript | counters put into the source as Node loads it, with V8 precise block coverage as the fallback |
@@ -92,7 +92,11 @@ Perl harnesses are also instrumented at the interpreter level. The harness runs 
 
 ## Go instrumentation
 
-Go harnesses are compiled. The generated `main` imports the target package through a module `replace`, decodes the input by Go type, and is built with `go build` into a native framed fork-server binary that turns panics into findings. The runtrace shim runs natively for this lane. Go coverage is normally collected with `go build -cover -covermode=atomic`. Before each input the driver clears the counters; afterwards it reads the executed-block set with `runtime/coverage.WriteCounters` and folds stable block ids into `BHF_COV_SHM`. Counter values are ignored, so one execution maps to one edge set. If the coverage build fails or the counter encoding is not recognized, bhf retries the target in black-box mode rather than dropping it or reading invalid data as coverage.
+Go harnesses are compiled. The generated `main` imports the target package through a module `replace`, decodes the input by Go type, and is built with `go build` into a native framed fork-server binary that turns panics into findings. The runtrace shim runs natively for this lane.
+
+The packages of the target's module, those of the modules it uses and the parsers of the standard library (`encoding/…`, for example) are compiled with `-gcflags=-d=libfuzzer`, which `go test -fuzz` uses too: the compiler gives each edge an 8-bit counter and calls the runtime before each comparison. The harness reads the counters from its own memory, needs neither cgo nor a C compiler, and speaks the protocol of the C driver: hit counts, several inputs in one round, no answer to read for an input that shows nothing new, and the operands of comparisons (integers, strings, `strings.EqualFold`) when the engine asks for them, which it then puts into inputs. The harness's own code has no counters. If that makes more than 262,144 edges, only the packages of the target's module have them.
+
+When a module does not build so, or has no counters then, the harness is built with `go build -cover -covermode=atomic`. After each input it reads the executed-block set with `runtime/coverage.WriteCounters` and folds stable block ids into `BHF_COV_SHM`. Counter values are ignored, so one execution maps to one edge set. If that build fails too or the counter encoding is not recognized, bhf fuzzes the target in black-box mode rather than dropping it or reading invalid data as coverage. `coverage_instrumentation` in `run.json` says which it was: `go-counters`, `go-cover` or `edge-bitmap`.
 
 ## COBOL, Fortran, C#, JavaScript, Ruby, Lua and PHP
 

@@ -185,7 +185,7 @@
             "build_id": { "type": ["string", "null"] },
             "coverage_instrumentation": {
               "description": "The instrumentation that fed the edge map, read from the binary; absent when the binary does not show one.",
-              "enum": ["sancov-trace-pc-guard", "sancov-trace-pc", "go-cover"]
+              "enum": ["sancov-inline-8bit-counters", "sancov-trace-pc-guard", "sancov-trace-pc", "go-counters", "go-cover"]
             }
           }
         }

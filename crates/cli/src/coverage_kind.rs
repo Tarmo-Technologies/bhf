@@ -9,15 +9,19 @@
 //! target's own memory, which the driver folds into the map after every input,
 //! and its `trace-pc-guard` numbers each edge through a guard array; GCC's
 //! `trace-pc` has no guards and calls the driver's guard-less
-//! `__sanitizer_cov_trace_pc` hook, and the Go lane folds its `-cover` counters
-//! into the map. The kind is told from what the linked binary was compiled
-//! with, so a label never names an instrumentation the build did not use:
+//! `__sanitizer_cov_trace_pc` hook, and the Go lane folds the counters into the
+//! map that the Go compiler adds for a fuzzer, or those of `-cover`. The kind is
+//! told from what the linked binary was compiled with, so a label never names an
+//! instrumentation the build did not use:
 //!
 //! * a `__sancov_cntrs` section (ELF, Mach-O) holds clang's counters:
 //!   `inline-8bit-counters`;
 //! * a `__sancov_guards` section (ELF, Mach-O) or a `.SCOVP` section (COFF)
 //!   holds clang's guards: `trace-pc-guard`;
-//! * a Go binary (`.gopclntab` / `.go.buildinfo`) uses Go's counters;
+//! * a `.go.fuzzcntrs` (ELF) or `__go_fuzzcntrs` (Mach-O) section holds the
+//!   counters of `go build -gcflags=-d=libfuzzer`;
+//! * any other Go binary (`.gopclntab` / `.go.buildinfo`) uses those of
+//!   `go build -cover`;
 //! * otherwise a translation unit whose recorded compiler command line (GCC's
 //!   `DW_AT_producer`, `GNU C17 13.3.0 ... -fsanitize-coverage=trace-pc,...`,
 //!   in `.debug_str` or inline in `.debug_info`) selects `trace-pc` was built
@@ -27,7 +31,7 @@
 //! Anything else (a launcher script, a stripped binary, compressed debug
 //! sections, a build without coverage) is not identified.
 //!
-//! The first two sections also say how many edges the binary has
+//! The sections with an entry for each edge also say how many the binary has
 //! ([`edge_count`]), which the edge map must have room for.
 
 use std::fs::File;
@@ -43,6 +47,8 @@ pub(crate) enum CoverageInstrumentation {
     TracePcGuard,
     /// GCC's (or clang's) guard-less `-fsanitize-coverage=trace-pc`.
     TracePc,
+    /// Go's counters for a fuzzer (`-d=libfuzzer`), a byte for each edge.
+    GoCounters,
     /// Go's `-cover` counters, folded into the map by the Go harness.
     GoCover,
 }
@@ -54,6 +60,7 @@ impl CoverageInstrumentation {
             Self::Inline8BitCounters => "sancov-inline-8bit-counters",
             Self::TracePcGuard => "sancov-trace-pc-guard",
             Self::TracePc => "sancov-trace-pc",
+            Self::GoCounters => "go-counters",
             Self::GoCover => "go-cover",
         }
     }
@@ -96,7 +103,12 @@ pub(crate) fn edge_count(path: &Path) -> Option<u64> {
         b"\x7fELF" => EdgeTables::of_elf(&elf_sections(&mut file)?),
         _ => macho_edges(&mut file, magic)?,
     };
-    Some(edges.guards.saturating_add(edges.counters))
+    Some(
+        edges
+            .guards
+            .saturating_add(edges.counters)
+            .saturating_add(edges.go_counters),
+    )
 }
 
 /// The edges a binary's own tables hold.
@@ -106,6 +118,8 @@ struct EdgeTables {
     guards: u64,
     /// `__sancov_cntrs`: an inline counter's byte for an edge.
     counters: u64,
+    /// `.go.fuzzcntrs`: the Go compiler's byte for an edge.
+    go_counters: u64,
 }
 
 impl EdgeTables {
@@ -113,6 +127,9 @@ impl EdgeTables {
         match section {
             b"__sancov_guards" => self.guards = self.guards.saturating_add(size / 4),
             b"__sancov_cntrs" => self.counters = self.counters.saturating_add(size),
+            b".go.fuzzcntrs" | b"__go_fuzzcntrs" => {
+                self.go_counters = self.go_counters.saturating_add(size);
+            }
             _ => {}
         }
     }
@@ -129,6 +146,7 @@ impl EdgeTables {
     /// a project's archive that was built with the other.
     fn kind(self) -> Option<CoverageInstrumentation> {
         match (self.guards, self.counters) {
+            (0, 0) if self.go_counters > 0 => Some(CoverageInstrumentation::GoCounters),
             (0, 0) => None,
             (guards, counters) if counters >= guards => {
                 Some(CoverageInstrumentation::Inline8BitCounters)
@@ -592,6 +610,73 @@ mod tests {
             of_binary(file.path()),
             Some(CoverageInstrumentation::Inline8BitCounters)
         );
+    }
+
+    /// A Go harness has a counter for each edge of the packages that were compiled
+    /// for a fuzzer, and else those of `-cover`, which no section counts.
+    #[test]
+    fn a_go_binary_built_for_a_fuzzer_is_told_from_any_other() {
+        if cfg!(windows) || !have("go") {
+            eprintln!("skip: needs go and an ELF or Mach-O binary");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/m\n").unwrap();
+        // No comparison, or it would call the fuzzer that is not there.
+        std::fs::write(
+            dir.path().join("main.go"),
+            "package main\n\nimport \"os\"\n\nfunc main() {\n\tif _, set := os.LookupEnv(\"A\"); set {\n\t\tos.Exit(1)\n\t}\n}\n",
+        )
+        .unwrap();
+        let build = |flags: &[&str]| {
+            let binary = dir.path().join("main");
+            let status = Command::new("go")
+                .arg("build")
+                .args(flags)
+                .args(["-o", "main", "."])
+                .current_dir(dir.path())
+                .env("GOTOOLCHAIN", "local")
+                .env("GOFLAGS", "")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{flags:?}");
+            (of_binary(&binary), edge_count(&binary))
+        };
+        let (kind, edges) = build(&["-gcflags=-d=libfuzzer"]);
+        assert_eq!(kind, Some(CoverageInstrumentation::GoCounters));
+        assert!((2..100).contains(&edges.unwrap()), "{edges:?}");
+        assert_eq!(
+            build(&["-cover"]),
+            (Some(CoverageInstrumentation::GoCover), Some(0))
+        );
+    }
+
+    /// What a finding says of its harness is a value of the published schema.
+    #[test]
+    fn every_label_is_in_the_schema_of_a_finding() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../schemas/bhf.finding.v1.schema.json"))
+                .unwrap();
+        fn labels(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .get("coverage_instrumentation")
+                    .and_then(|field| field.get("enum")?.as_array())
+                    .or_else(|| map.values().find_map(labels)),
+                serde_json::Value::Array(items) => items.iter().find_map(labels),
+                _ => None,
+            }
+        }
+        let known = labels(&schema).expect("the schema lists the labels");
+        for kind in [
+            CoverageInstrumentation::Inline8BitCounters,
+            CoverageInstrumentation::TracePcGuard,
+            CoverageInstrumentation::TracePc,
+            CoverageInstrumentation::GoCounters,
+            CoverageInstrumentation::GoCover,
+        ] {
+            assert!(known.iter().any(|label| label == kind.label()), "{kind:?}");
+        }
     }
 
     /// Foreign binaries are read too: a 64-bit and a 32-bit cross build.
