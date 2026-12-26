@@ -6819,6 +6819,8 @@ fn run_builtin_with_progress(
         timeout_ms: u64::try_from(prepared.per_input_timeout.as_millis()).unwrap_or(u64::MAX),
         ..HangRunSummary::default()
     };
+    // What the re-runs of those took that were slow, and did not hang.
+    let mut slow_reruns = Duration::ZERO;
     // Sanitizer crashes dropped as libFuzzer/sanitizer driver glue (#388).
     let mut driver_glue_drops = 0_usize;
     // LSan leaks suppressed as bhf decode/harness scaffolding (#49): the
@@ -7966,7 +7968,8 @@ fn run_builtin_with_progress(
         // a fresh process with twice the timeout hangs on it too (#207).
         if run.hung.is_some() && run.sanitizer.is_none() {
             hangs.observed += 1;
-            let confirmation = if hangs.confirmed + hangs.cleared >= MAX_HANG_CONFIRMATIONS {
+            let asked = Instant::now();
+            let confirmation = if !hangs.is_worth_a_rerun(slow_reruns, start.elapsed()) {
                 HangConfirmation::NotRerun
             } else {
                 confirm_hang(
@@ -7997,6 +8000,7 @@ fn run_builtin_with_progress(
                 }
                 HangConfirmation::Finished => {
                     hangs.cleared += 1;
+                    slow_reruns += asked.elapsed();
                     bhfeprintln!(
                         "bhf fuzz: note: an input ran past the {} per-input timeout but \
                          finished when re-run with {}: a slow execution, not a hang",
@@ -13305,7 +13309,8 @@ fn is_instrumentation_frame(function: &str) -> bool {
 
 /// How many hangs one pass re-runs to confirm. A re-run costs twice the
 /// per-input timeout, and an input that hangs a loop is usually one of many
-/// mutants that do: past this many, later hangs are counted, not re-run.
+/// mutants that do: past this many, later hangs are counted, not re-run
+/// ([`HangRunSummary::is_worth_a_rerun`]).
 const MAX_HANG_CONFIRMATIONS: usize = 4;
 
 /// The executions of one builtin pass that were killed at the per-input
@@ -13332,6 +13337,14 @@ impl HangRunSummary {
     /// next one tells nothing new.
     fn are_known(&self) -> bool {
         self.confirmed + self.cleared >= MAX_HANG_CONFIRMATIONS && self.confirmed > self.cleared
+    }
+
+    /// Whether to re-run the next one. Any input can be slow on a busy machine, and says
+    /// nothing about one that hangs: the re-runs of such inputs go on while they have
+    /// taken (`slow`) no more than a tenth of the `pass`.
+    fn is_worth_a_rerun(&self, slow: Duration, pass: Duration) -> bool {
+        self.confirmed < MAX_HANG_CONFIRMATIONS
+            && (self.confirmed + self.cleared < MAX_HANG_CONFIRMATIONS || slow * 10 < pass)
     }
 }
 
@@ -21989,6 +22002,23 @@ exit 0
     /// A confirmed hang's report starts at the looping frame, below the
     /// instrumentation callback the stop signal interrupted, and carries no
     /// sanitizer of its own: the signal's report is not the finding.
+    #[test]
+    fn slow_inputs_do_not_use_up_the_reruns_of_hangs() {
+        let seconds = Duration::from_secs;
+        let after = |confirmed, cleared| HangRunSummary {
+            confirmed,
+            cleared,
+            ..HangRunSummary::default()
+        };
+        assert!(after(3, 0).is_worth_a_rerun(seconds(0), seconds(1)));
+        assert!(!after(4, 0).is_worth_a_rerun(seconds(0), seconds(1000)));
+        assert!(after(0, 3).is_worth_a_rerun(seconds(6), seconds(7)));
+        assert!(!after(0, 4).is_worth_a_rerun(seconds(8), seconds(60)));
+        assert!(after(0, 4).is_worth_a_rerun(seconds(8), seconds(100)));
+        assert!(after(2, 9).is_worth_a_rerun(seconds(18), seconds(200)));
+        assert!(!after(4, 9).is_worth_a_rerun(seconds(18), seconds(200)));
+    }
+
     #[test]
     fn a_hang_report_starts_at_the_looping_frame() {
         let stderr = "AddressSanitizer:DEADLYSIGNAL\n\
