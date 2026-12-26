@@ -1551,6 +1551,44 @@ fn a_process_that_grows_with_every_input_is_renewed() {
     assert_eq!((ended.how, ended.value), (EXITED, 9 << 8));
 }
 
+/// Threads that go on after the input they were made for take time from all that
+/// come after it.
+#[test]
+fn a_process_that_keeps_a_thread_of_every_input_is_renewed() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &["-pthread"],
+        &format!(
+            "#include <pthread.h>\n{NOTE}\
+             static void *stay(void *none) {{ pause(); return none; }}\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+               static int pool;\n\
+               pthread_t thread;\n\
+               for (; pool < 40; pool++) pthread_create(&thread, NULL, stay, NULL);\n\
+               if (size && data[0] == 't') pthread_create(&thread, NULL, stay, NULL);\n\
+               if (size > 1) note(\"%d\\n\", (int)getpid());\n\
+               return 0;\n\
+             }}\n"
+        ),
+    );
+    let mut zygote = harness.start();
+    // Those of a pool stay, and there are no more of them after a while.
+    for (input, processes) in [(&b"x"[..], 1), (b"t", 3)] {
+        zygote.persist(WAIT, Limits::default());
+        for n in 0..641 {
+            let noted = [input, b"!"].concat();
+            let input = if n % 320 == 0 { &noted[..] } else { input };
+            assert!(zygote.feed(input).is_none(), "input {n}");
+        }
+        zygote.run_out();
+        let mut pids = harness.notes();
+        pids.dedup();
+        assert_eq!(pids.len(), processes, "{pids:?}");
+    }
+}
+
 /// None of its processes calls a hook for each comparison unless the comparisons
 /// are recorded, which they are for one input at a time.
 #[test]

@@ -2927,12 +2927,19 @@ BHF_NOCOV static pid_t bhf_zygote_fork(const struct bhf_zygote *zygote) {
 
 /* Whether this process holds so much more than it did at first that it had
  * better be renewed: a target that keeps memory or descriptors of every input
- * runs out of them. */
+ * runs out of them, and threads it leaves behind take turns with every other. */
 BHF_NOCOV static int bhf_has_grown(void) {
     static long first_kib = 0;
+    static unsigned long first_tasks = 0;
     struct rusage used;
     struct rlimit files;
+    struct stat tasks;
     int lowest;
+    /* A link for each thread, beside the directory's own two. */
+    if (stat("/proc/self/task", &tasks) == 0) {
+        if (!first_tasks) first_tasks = (unsigned long)tasks.st_nlink;
+        if ((unsigned long)tasks.st_nlink > 2 * first_tasks + 64) return 1;
+    }
     if (getrusage(RUSAGE_SELF, &used) == 0) {
         if (!first_kib) first_kib = used.ru_maxrss;
         if (used.ru_maxrss > 2 * first_kib + (512L << 10)) return 1;
