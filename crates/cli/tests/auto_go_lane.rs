@@ -159,6 +159,15 @@ fn go_coverage_instruments_the_target_module_not_just_the_harness() {
             "the edges of a function of a few lines, not of a harness: {pass}"
         );
     }
+    // The runtime log of a sweep does not keep the harness from running inputs in rounds.
+    let summaries = std::fs::read_dir(work.join("fuzz_runs")).unwrap();
+    let ran_ahead: u64 = summaries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with("-latest.json"))
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .filter_map(|summary: serde_json::Value| summary["execution"]["run_ahead"].as_u64())
+        .sum();
+    assert!(ran_ahead > 100, "{ran_ahead}");
 
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&work);

@@ -253,9 +253,17 @@ fn write_harness_go_mod(
         .expect("serializing a path string cannot fail"),
         others = other_modules(mod_root, module_path),
     );
-    // Nothing then has to ask the network for them.
-    let _ = std::fs::copy(mod_root.join("go.sum"), auto_dir.join("go.sum"));
+    copy_go_sum(mod_root, auto_dir);
     std::fs::write(auto_dir.join("go.mod"), go_mod)
+}
+
+/// The sums of what the module at `mod_root` needs, for the harness in `auto_dir`:
+/// nothing then has to ask the network for them. Go adds to the file, also where the
+/// project's is read-only.
+fn copy_go_sum(mod_root: &Path, auto_dir: &Path) {
+    if let Ok(sums) = std::fs::read(mod_root.join("go.sum")) {
+        let _ = std::fs::write(auto_dir.join("go.sum"), sums);
+    }
 }
 
 /// Resolve the dependencies of the harness in `auto_dir`, for the target's module at
@@ -296,6 +304,9 @@ fn resolve_and_build(
         if inside.as_ref().is_some_and(|out| out.status.success()) {
             return Ok(inside.expect("it was built"));
         }
+    }
+    if build.as_ref().is_ok_and(|out| out.status.success()) {
+        drop_unneeded_directories(auto_dir);
     }
     build
 }
@@ -750,7 +761,7 @@ fn harness_module_path(module_path: &str) -> String {
 /// workspace (`go.work`) that it is part of says. Not one for `module_path` itself.
 fn other_modules(mod_root: &Path, module_path: &str) -> String {
     let canonical = |dir: &Path| crate::workdir::plain_canonical(dir);
-    let in_dir = |dir: &Path, path: &str| dir.join(path).to_string_lossy().into_owned();
+    let in_dir = |dir: &Path, path: &str| canonical(&dir.join(path)).to_string_lossy().into_owned();
     let workspace = mod_root
         .ancestors()
         .find(|dir| dir.join("go.work").is_file())
@@ -802,6 +813,59 @@ fn other_modules(mod_root: &Path, module_path: &str) -> String {
         .filter(|(old, _)| old[0] != module_path)
         .map(|(old, new)| format!("\nreplace {} => {}\n", line(old), line(new)))
         .collect()
+}
+
+/// Take the `replace` directives out of the go.mod of the harness in `auto_dir`, which
+/// was built, that name a directory it has no use for. A capsule has to ship each of
+/// them, and cannot when one is outside the scanned tree. Go has written a `require`
+/// for every module in use. Of a module for a Go before 1.17 it reads all that this one
+/// requires, used or not.
+fn drop_unneeded_directories(auto_dir: &Path) {
+    let go_mod = auto_dir.join("go.mod");
+    let Ok(text) = std::fs::read_to_string(&go_mod) else {
+        return;
+    };
+    let directory_of = |words: &[String]| match words {
+        [.., arrow, new] if arrow == "=>" => Some(auto_dir.join(new)),
+        _ => None, // another module, with its version
+    };
+    let mut needed = std::collections::BTreeSet::new();
+    let mut to_read = vec![go_mod.clone()];
+    while let Some(file) = to_read.pop() {
+        for (directive, words) in go_mod_directives(&file) {
+            if directive != "require" || words.is_empty() || !needed.insert(words[0].clone()) {
+                continue;
+            }
+            let replaced = go_mod_directives(&go_mod)
+                .into_iter()
+                .find_map(|(what, line)| {
+                    (what == "replace" && line[0] == words[0]).then(|| directory_of(&line))?
+                });
+            let file = replaced.map(|dir| dir.join("go.mod"));
+            to_read.extend(file.filter(|file| go_directive_minor(file) < 17));
+        }
+    }
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        let words = go_mod_words(line);
+        let unneeded = matches!(&words[..], [replace, old, rest @ ..]
+            if replace == "replace" && !needed.contains(old) && directory_of(rest).is_some());
+        if !unneeded {
+            kept.push_str(line);
+        }
+    }
+    if kept != text {
+        let _ = std::fs::write(&go_mod, kept);
+    }
+}
+
+/// The N of `go 1.N` in a go.mod; one without it is for Go 1.16.
+fn go_directive_minor(go_mod: &Path) -> u32 {
+    let version = go_mod_directives(go_mod)
+        .into_iter()
+        .find(|(directive, _)| directive == "go");
+    let minor = version.and_then(|(_, words)| words.first()?.split('.').nth(1)?.parse().ok());
+    minor.unwrap_or(16)
 }
 
 /// The directives in a go.mod or go.work, each with its words, of a block too.
@@ -1128,7 +1192,11 @@ fn generate_call_with_data_types(
     } else {
         (0..params.len())
             .filter(|&at| go_param_reads(params[at].0, params[at].1) == Some(Reads::Data))
-            .max_by_key(|&at| (document_rank(&params[at].0.params[params[at].1].ty), at))
+            .max_by_key(|&at| {
+                let rank = document_rank(&params[at].0.params[params[at].1].ty);
+                // What a method takes itself goes before what names its receiver.
+                (at >= constructors && rank > 1, rank, at)
+            })
     };
     // One that has a place to write to and else no parameter gets nothing of the input.
     let reads_nothing =
@@ -1245,8 +1313,8 @@ fn generate_call_with_data_types(
                 let json_example = go_json_example(&p.ty, data_types, &mut Vec::new())
                     .ok_or_else(|| format!("cannot construct JSON seed for Go type `{}`", p.ty))?;
                 let paired_bytes = paired_json && i == 1;
-                let refused = if visible_type.starts_with('*') {
-                    // `null`, which is no nil pointer of the target's making.
+                let refused = if visible_type.starts_with('*') || visible_type.starts_with("map[") {
+                    // `null`, which is no nil pointer or map of the target's making.
                     format!("err != nil || a{i} == nil")
                 } else {
                     "err != nil".to_owned()
@@ -1387,13 +1455,13 @@ fn generate_call_with_data_types(
 /// option: `Parse(src []byte, filename string)`.
 fn document_rank(ty: &str) -> u8 {
     match ty.trim() {
-        "[]byte" => 3,
+        "[]byte" => 4,
         // As often where the function writes to: `Render(dst *bytes.Buffer, page string)`.
-        "*bytes.Buffer" => 1,
-        stream if target_rank::go_rank::is_byte_stream(stream) => 3,
-        "string" | "[]rune" => 2,
-        "[]string" => 1,
-        _ => 0,
+        "*bytes.Buffer" => 0,
+        stream if target_rank::go_rank::is_byte_stream(stream) => 4,
+        "string" | "[]rune" => 3,
+        "[]string" => 2,
+        _ => 1,
     }
 }
 
@@ -2113,7 +2181,7 @@ func bhfMapShared(path string, size int) []byte {
 	if err != nil {
 		return nil
 	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(view)), size)
+	return (*[1 << 30]byte)(unsafe.Pointer(view))[:size:size]
 }
 
 // bhfControlPipe keeps the control pipe (the stdout handle bhf gave the
@@ -2296,7 +2364,7 @@ const GO_CONTRACT_PANIC_RUNTIME: &str = r#"// bhfContractPanic reports whether t
 // function's documented contract rather than a fault: one template.Must
 // raised, or, when the fuzz target is a Must function, one a Must function
 // raised. A runtime fault never is.
-func bhfContractPanic(r any) bool {
+func bhfContractPanic(r interface{}) bool {
 	if _, fault := r.(runtime.Error); fault {
 		return false
 	}
@@ -2737,7 +2805,7 @@ fn stage_and_build_fuzz_test(
             .map(|(mod_root, module_path)| other_modules(&mod_root, &module_path))
             .unwrap_or_default(),
     );
-    let _ = std::fs::copy(copy_root.join("go.sum"), auto_dir.join("go.sum"));
+    copy_go_sum(&copy_root, auto_dir);
     std::fs::write(auto_dir.join("go.mod"), go_mod).map_err(|e| io("write go.mod", e))?;
 
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
@@ -2762,7 +2830,10 @@ fn stage_and_build_fuzz_test(
         }
     }
     match build {
-        Ok(out) if out.status.success() && bin.is_file() => Ok(()),
+        Ok(out) if out.status.success() && bin.is_file() => {
+            drop_unneeded_directories(auto_dir);
+            Ok(())
+        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let skip = is_unresolved(&out)
@@ -2870,13 +2941,7 @@ struct GoBuild {
 
 /// What a harness with counters outside the target's module may have: it looks at
 /// all of them after every input.
-/// On Windows bhf does not read out of the program how many there are, so its maps are
-/// of the size that is safe for any.
-const MOST_EDGES_EVERYWHERE: usize = if cfg!(windows) {
-    (1 << 16) - 1
-} else {
-    1 << 18
-};
+const MOST_EDGES_EVERYWHERE: usize = 1 << 18;
 
 /// The packages of the standard library that take a document apart. A target that
 /// leaves that to them (`json.Unmarshal`) is a few edges behind it, and a fuzzer that
@@ -4353,6 +4418,10 @@ mod tests {
                 "a0 := bytes.NewReader(c.rest())",
             ),
             ([("text", "string"), ("v", "any")], "a0 := string(c.rest())"),
+            (
+                [("v", "any"), ("to", "*bytes.Buffer")],
+                "a0 := append([]byte(nil), c.rest()...)",
+            ),
         ] {
             let call = plain(&func("Load", &params, false)).unwrap();
             assert!(
@@ -4389,7 +4458,9 @@ mod tests {
              func NewChecker(depth int) *Checker { return nil }\n\
              func (c *Checker) Check(doc []byte) error { return nil }\n\
              func NewDialer(d net.Dialer) *Dialer { return nil }\n\
-             func (d *Dialer) Next() error { return nil }\n";
+             func (d *Dialer) Next() error { return nil }\n\
+             func NewApp(name, help string) *App { return nil }\n\
+             func (a *App) Run(args []string) error { return nil }\n";
         let functions = go_parser::parse_go_functions(source).unwrap();
         let call = |name: &str| {
             let target = functions
@@ -4399,6 +4470,9 @@ mod tests {
             let receiver = receiver_synthesis(target, &functions, false).unwrap();
             generate_call(target, receiver.as_ref(), None, false).unwrap()
         };
+        let own = "\tr0 := string(c.bytesField())\n\tr1 := string(c.bytesField())\n\
+                   \ta0 := bhfArgs(c.rest())\n";
+        assert!(call("Run").body.contains(own), "{}", call("Run").body);
         let decode = call("Decode");
         assert_eq!(
             decode.body,
@@ -4600,7 +4674,9 @@ mod tests {
     #[test]
     fn plain_map_parameter_is_json_driven() {
         let call = plain(&func("F", &[("m", "map[string]int")], false)).unwrap();
-        assert!(call.body.contains("json.Unmarshal(data, &a0)"));
+        // `null` is no map that the target made.
+        let read = "json.Unmarshal(data, &a0); err != nil || a0 == nil { return }";
+        assert!(call.body.contains(read), "{}", call.body);
         assert_eq!(call.json_seed_tokens, vec![r#"{"k":1}"#]);
         assert_eq!(call.structured_seed_inputs, vec![r#"{"k":1}"#]);
     }
@@ -4701,7 +4777,7 @@ func ParseRequest(req *Request) {}
                  \tif err := doc.Decode(&a0); err != nil { return }\n\
                  \tc.p = int(doc.InputOffset())\n\
                  \tvar a1 map[string]string\n\
-                 \tif err := json.Unmarshal(data[:c.p], &a1); err != nil { return }\n\
+                 \tif err := json.Unmarshal(data[:c.p], &a1); err != nil || a1 == nil { return }\n\
                  \ta2 := c.u8()\n",
             ),
             (
@@ -5081,7 +5157,7 @@ func ParseRequest(req *Request) {}
         let contract = main_go.find("if bhfContractPanic(r) {").unwrap();
         let finding = main_go.find("== bhf go finding: ").unwrap();
         assert!(recover < contract && contract < finding, "{main_go}");
-        assert!(main_go.contains("func bhfContractPanic(r any) bool {"));
+        assert!(main_go.contains("func bhfContractPanic(r interface{}) bool {"));
         assert!(
             main_go.contains("\t\"runtime\"\n"),
             "imports runtime: {main_go}"
@@ -5765,7 +5841,8 @@ func Parse(args []string) int {
     /// Go takes the modules that a target needs from the main module, which is the
     /// harness: a target finds them as in its own build, whether its go.mod names a
     /// directory for one, a workspace has it, or its `vendor` directory does. The work
-    /// directory can be in the workspace.
+    /// directory can be in the workspace. The harness names no directory that it does
+    /// not need, and it is written in the Go of a module that vendors for an old one.
     #[cfg(unix)]
     #[test]
     fn a_target_has_the_modules_of_its_own_build() {
@@ -5797,10 +5874,13 @@ func Parse(args []string) int {
             let project = dir.path().join("project");
             let common = dir.path().join("a common one");
             if from == "vendor" {
-                write(project.join("go.mod"), &format!("{NEEDS}\n"));
+                write(
+                    project.join("go.mod"),
+                    &format!("{}\n", NEEDS.replace("1.18", "1.16")),
+                );
                 write(
                     project.join("vendor/modules.txt"),
-                    "# example.com/common v1.2.3\n## explicit; go 1.18\nexample.com/common/count\n",
+                    "# example.com/common v1.2.3\n## explicit\nexample.com/common/count\n",
                 );
                 write(
                     project.join("vendor/example.com/common/count/count.go"),
@@ -5822,16 +5902,72 @@ func Parse(args []string) int {
                 write(project.join("go.mod"), &format!("{NEEDS}\n"));
                 write(
                     dir.path().join("go.work"),
-                    "go 1.18\n\nuse (\n\t./project\n\t\"./a common one\"\n)\n",
+                    "go 1.18\n\nuse (\n\t./project\n\t\"./a common one\"\n\t./another\n)\n",
+                );
+                write(
+                    dir.path().join("another/go.mod"),
+                    "module example.com/another\n\ngo 1.18\n",
                 );
             }
+            let sums = project.join("go.sum");
+            write(sums.clone(), "");
+            std::fs::set_permissions(&sums, std::fs::Permissions::from_mode(0o444)).unwrap();
             let bin = build_parse_harness(dir.path(), &go, USES);
+            let own = dir.path().join("harness");
+            let go_mod = std::fs::read_to_string(own.join("go.mod")).unwrap();
+            assert!(!go_mod.contains("example.com/another"), "{go_mod}");
+            let sums = std::fs::metadata(own.join("go.sum")).unwrap();
+            assert!(!sums.permissions().readonly(), "{from}");
             assert!(!project.join(GO_HARNESS_DIR).exists());
             let mut served = Served::start(&bin, dir.path());
             served.run(b"abcdef");
             let edges = served.map("BHF_COV_SHM");
             assert!(edges.iter().any(|&edge| edge != 0), "{from}");
         }
+    }
+
+    /// Only what is used is needed, but Go reads the go.mod of every module that one
+    /// for an old Go requires, and of what those require.
+    #[test]
+    fn a_harness_names_the_directories_that_go_looks_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let dir = dir.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), text).unwrap();
+        };
+        let all = ["target", "used", "old", "older", "unused", "new"];
+        let replace = |name: &&str| format!("\nreplace \"m/{name}\" => \"{name}\"\n");
+        let fork = "\nreplace m/fork v1.0.0 => example.com/fork v1.0.1\n";
+        write(
+            "",
+            &format!(
+                "module h\n\ngo 1.21\n\nrequire m/target v0.0.0\n\n\
+                 require (\n\tm/used v0.0.0 // indirect\n\tm/old v0.0.0 // indirect\n)\n{}{fork}",
+                all.iter().map(replace).collect::<String>(),
+            ),
+        );
+        write(
+            "target",
+            "module m/target\n\ngo 1.17\n\nrequire m/unused v0.0.0\n",
+        );
+        write("used", "module m/used\n\ngo 1.21.0\n");
+        write("old", "module m/old\n\ngo 1.16\n\nrequire m/older v0.0.0\n");
+        write("older", "module m/older\n\nrequire (\n\tm/new v0.0.0\n)\n");
+        write(
+            "new",
+            "module m/new\n\ngo 1.20\n\nrequire m/unused v0.0.0\n",
+        );
+        drop_unneeded_directories(dir.path());
+        let left = std::fs::read_to_string(dir.path().join("go.mod")).unwrap();
+        for name in all {
+            assert_eq!(
+                left.contains(&replace(&name)),
+                name != "unused",
+                "{name}: {left}"
+            );
+        }
+        assert!(left.starts_with("module h\n\ngo 1.21\n") && left.ends_with(fork));
     }
 
     /// The directives of the target's go.mod that a harness needs, however they are
@@ -5841,6 +5977,7 @@ func Parse(args []string) int {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("m");
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(dir.path().join("one")).unwrap();
         std::fs::write(
             root.join("go.mod"),
             "module example.com/m // replace a => b\n\n\
@@ -5855,7 +5992,7 @@ func Parse(args []string) int {
             format!(
                 "\nreplace \"example.com/one\" => {}\n\
                  \nreplace \"example.com/two\" \"v1.0.0\" => \"example.com/three\" \"v1.2.0\"\n",
-                serde_json::json!(root.join("../one"))
+                serde_json::json!(crate::workdir::plain_canonical(&dir.path().join("one")))
             )
         );
         // A workspace that does not have the module says nothing of it.

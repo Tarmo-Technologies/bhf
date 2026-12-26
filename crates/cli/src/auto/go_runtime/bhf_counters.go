@@ -28,7 +28,7 @@ func bhfProgramCounters() []byte {
 	if edges > bhfMapMost {
 		return nil // no package has any, and the two names lie anywhere
 	}
-	return unsafe.Slice((*byte)(begin), int(edges))
+	return (*[bhfMapMost]byte)(begin)[:edges:edges]
 }
 
 // bhfEdgeCount is what the build looks at: none, and it is made again without.
@@ -58,7 +58,6 @@ var (
 	bhfClass    [256]byte
 	bhfTouched  []int
 
-	bhfGoroutines int  // that there are without an input
 	bhfOutlived   bool // the last input by some of its own, which count on
 )
 
@@ -115,7 +114,6 @@ func bhfCovInit() {
 	// What start-up reached is no input's.
 	bhfCounters = bhfProgramCounters()
 	bhfForget()
-	bhfGoroutines = runtime.NumGoroutine()
 }
 
 func bhfForget() {
@@ -134,7 +132,7 @@ func bhfCovClear() {
 // bhfCovRecord puts the counters of the input that ran into the maps and clears them.
 func bhfCovRecord() {
 	atomic.StoreUint32(&bhfCmpOn, 0)
-	bhfOutlived = runtime.NumGoroutine() > bhfGoroutines
+	bhfOutlived = runtime.NumGoroutine() > 1
 	if len(bhfCounters) == 0 || bhfNothingNew() {
 		return
 	}
@@ -258,7 +256,7 @@ const (
 	bhfRingHeader  = 8
 	bhfRingRecords = 0x80000000
 	bhfTokenBytes  = 1 << 16
-	bhfTokensMost  = 1024
+	bhfTokensMost  = 4096
 	bhfOperandMost = 32
 	bhfPairsMost   = 8
 

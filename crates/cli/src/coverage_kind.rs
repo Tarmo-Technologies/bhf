@@ -19,7 +19,8 @@
 //! * a `__sancov_guards` section (ELF, Mach-O) or a `.SCOVP` section (COFF)
 //!   holds clang's guards: `trace-pc-guard`;
 //! * a `.go.fuzzcntrs` (ELF) or `__go_fuzzcntrs` (Mach-O) section holds the
-//!   counters of `go build -gcflags=-d=libfuzzer`;
+//!   counters of `go build -gcflags=-d=libfuzzer`, and in a COFF binary two symbols
+//!   have their bounds;
 //! * any other Go binary (`.gopclntab` / `.go.buildinfo`) uses those of
 //!   `go build -cover`;
 //! * otherwise a translation unit whose recorded compiler command line (GCC's
@@ -92,15 +93,19 @@ pub(crate) fn of_binary(path: &Path) -> Option<CoverageInstrumentation> {
 }
 
 /// How many edges the instrumentation of the binary at `path` numbers: one for
-/// each guard and each inline counter it holds. `None` for a file that is not
-/// an ELF or Mach-O binary. The libraries it loads have edges of their own,
-/// which are not in the count.
+/// each guard and each inline counter it holds. `None` for a file that is neither
+/// an ELF or Mach-O binary nor one for Windows with Go's counters. The libraries it
+/// loads have edges of their own, which are not in the count.
 pub(crate) fn edge_count(path: &Path) -> Option<u64> {
     let mut file = File::open(path).ok()?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).ok()?;
     let edges = match &magic {
         b"\x7fELF" => EdgeTables::of_elf(&elf_sections(&mut file)?),
+        [b'M', b'Z', _, _] => EdgeTables {
+            go_counters: pe_go_counters(&mut file)?,
+            ..EdgeTables::default()
+        },
         _ => macho_edges(&mut file, magic)?,
     };
     Some(
@@ -154,6 +159,40 @@ impl EdgeTables {
             _ => Some(CoverageInstrumentation::TracePcGuard),
         }
     }
+}
+
+/// The bytes between the two symbols that Go's linker puts around the counters. A
+/// program for Windows has these in no section of their own, but is not stripped.
+fn pe_go_counters(file: &mut File) -> Option<u64> {
+    const SYMBOL: usize = 18;
+    let endian = Endian { big: false };
+    let dos = read_at(file, 0, 64)?;
+    let header = read_at(file, u64::from(endian.u32(&dos, 0x3c)?), 24)?;
+    let symbols_at = u64::from(endian.u32(&header, 12)?);
+    if &header[..4] != b"PE\0\0" || symbols_at == 0 {
+        return None;
+    }
+    let len = u64::from(endian.u32(&header, 16)?) * SYMBOL as u64;
+    let bounded = |len: u64| usize::try_from(len.min(MAX_SECTION)).ok();
+    let symbols = read_at(file, symbols_at, bounded(len)?)?;
+    // The names that are longer than eight bytes, behind the size of them all.
+    let names_at = symbols_at + len;
+    let size = u64::from(endian.u32(&read_at(file, names_at, 4)?, 0)?);
+    let names = read_at(file, names_at, bounded(size)?)?;
+    let value_of = |name: &[u8]| {
+        let (symbols, _) = symbols.as_chunks::<SYMBOL>();
+        let mut symbols = symbols.iter().map(<[u8; SYMBOL]>::as_slice);
+        let symbol = symbols.find(|symbol| {
+            let long = endian.u32(symbol, 0) == Some(0);
+            let at = endian.u32(symbol, 4).filter(|_| long);
+            at.and_then(|at| names.get(at as usize..))
+                .is_some_and(|rest| rest.starts_with(name))
+        })?;
+        endian.u32(symbol, 8)
+    };
+    let begin = value_of(b"internal/fuzz._counters\0")?;
+    let end = value_of(b"internal/fuzz._ecounters\0")?;
+    Some(u64::from(end.checked_sub(begin)?))
 }
 
 fn read_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -675,13 +714,25 @@ mod tests {
         );
         assert_eq!(build(&[]), (None, Some(0)));
 
-        for (tag, kind) in [
-            (GO_COUNTERS_TAG, Some(CoverageInstrumentation::GoCounters)),
-            (GO_BLOCKS_TAG, Some(CoverageInstrumentation::GoCover)),
-            ("other", None),
+        let counters = "-gcflags=-d=libfuzzer";
+        for (tag, flag, kind, counted) in [
+            (
+                GO_COUNTERS_TAG,
+                counters,
+                Some(CoverageInstrumentation::GoCounters),
+                edges,
+            ),
+            (
+                GO_BLOCKS_TAG,
+                "-cover",
+                Some(CoverageInstrumentation::GoCover),
+                None,
+            ),
+            ("other", "-trimpath", None, None),
         ] {
             let status = Command::new("go")
-                .args(["build", "-o", "main.exe", &format!("-tags={tag}"), "."])
+                .args(["build", "-o", "main.exe", flag, &format!("-tags={tag}")])
+                .arg(".")
                 .current_dir(dir.path())
                 .env("GOTOOLCHAIN", "local")
                 .env("GOFLAGS", "")
@@ -690,7 +741,11 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "{tag}");
-            assert_eq!(of_binary(&dir.path().join("main.exe")), kind, "{tag}");
+            let binary = dir.path().join("main.exe");
+            assert_eq!(of_binary(&binary), kind, "{tag}");
+            // `os` has more branches for one system than for another.
+            assert_eq!(edge_count(&binary).is_some(), counted.is_some(), "{tag}");
+            assert!(edge_count(&binary).is_none_or(|edges| edges >= 2), "{tag}");
         }
     }
 
