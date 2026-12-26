@@ -1934,6 +1934,15 @@ struct PreparedFuzzRun {
     differential: Option<DifferentialPlan>,
 }
 
+impl PreparedFuzzRun {
+    /// What a process that is started to repeat what an input did has for it: the time
+    /// of an input, and besides what the start may take. With the first alone, one that
+    /// did not get as far as the fault says that it does not repeat.
+    fn time_to_repeat(&self) -> Duration {
+        self.per_input_timeout.saturating_add(FORK_STARTUP_FLOOR)
+    }
+}
+
 #[derive(Clone, Default)]
 struct HarnessRun {
     events: Vec<Event>,
@@ -6990,7 +6999,7 @@ fn run_builtin_with_progress(
                                 &prepared.work_dir,
                                 input,
                                 &prepared.extra_env,
-                                prepared.per_input_timeout,
+                                prepared.time_to_repeat(),
                                 prepared.rss_limit_mb,
                                 protocol,
                                 prepared.deadline,
@@ -7062,7 +7071,7 @@ fn run_builtin_with_progress(
                                     input,
                                     report,
                                     &prepared.extra_env,
-                                    prepared.per_input_timeout,
+                                    prepared.time_to_repeat(),
                                     prepared.rss_limit_mb,
                                     prepared.deadline,
                                 )
@@ -7084,7 +7093,7 @@ fn run_builtin_with_progress(
                             &prepared.work_dir,
                             report,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
+                            prepared.time_to_repeat(),
                             pass_deadline,
                             |env, timeout| {
                                 // No response deadline: the re-run asks only what
@@ -7132,7 +7141,7 @@ fn run_builtin_with_progress(
                             input,
                             report,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
+                            prepared.time_to_repeat(),
                             prepared.rss_limit_mb,
                         );
                         let (report, stderr) = match &symbolized {
@@ -7918,6 +7927,11 @@ fn run_builtin_with_progress(
                     prepared.per_input_timeout,
                     prepared.rss_limit_mb,
                     pass_deadline,
+                    if forkserver_started {
+                        start_up
+                    } else {
+                        Duration::ZERO
+                    },
                 )?
             };
             match confirmation {
@@ -13298,6 +13312,10 @@ fn hang_report_slack(confirm: Duration) -> Duration {
 /// stack if it hangs again: it has up to [`HANG_STACK_GRACE`] to print it, or
 /// what is left of the pass after the re-run if that is less. Not re-run when
 /// the pass has less time left than the re-run itself.
+///
+/// The process is started for it: `start_up` is what that took the first time, and
+/// one that takes four times as long is not taken for a hang.
+#[allow(clippy::too_many_arguments)]
 fn confirm_hang(
     runner: &replay_min::HarnessRunner,
     work_dir: &Path,
@@ -13306,9 +13324,10 @@ fn confirm_hang(
     per_input_timeout: Duration,
     rss_limit_mb: usize,
     pass_deadline: Option<Instant>,
+    start_up: Duration,
 ) -> Result<HangConfirmation, String> {
     let confirm = per_input_timeout.saturating_mul(2);
-    let limit = confirm + hang_report_slack(confirm);
+    let limit = confirm + hang_report_slack(confirm).max(start_up.saturating_mul(4));
     let grace = match pass_deadline {
         Some(deadline) => {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -13895,7 +13914,7 @@ fn finding_reproduces_per_spawn(
         &prepared.work_dir,
         input,
         &prepared.extra_env,
-        prepared.per_input_timeout,
+        prepared.time_to_repeat(),
         prepared.rss_limit_mb,
         prepared.deadline,
     )?;
@@ -15285,7 +15304,8 @@ fn a_fork_server_started_mid_pass_waits_no_longer_than_the_pass_has_left() {
 
 /// Start the run's fork-server, or `None` to run a fresh process per input. A
 /// harness known to speak the protocol that still misses the handshake says
-/// so, since every later input then pays a full process start.
+/// so, since every later input then pays a full process start. One that ends at once is
+/// started again before that: a sandbox can fail to start now and then.
 fn start_fork_server(
     prepared: &PreparedFuzzRun,
     handshake_timeout: Duration,
@@ -15302,7 +15322,15 @@ fn start_fork_server(
         in_step: followed,
         ends: &prepared.process_ends,
     };
-    match ForkServer::start(&plan, handshake_timeout) {
+    let began = Instant::now();
+    let mut started = ForkServer::start(&plan, handshake_timeout);
+    for _ in 1..if speaks_framed { zygote::STARTS } else { 1 } {
+        if started.is_ok() || began.elapsed() >= zygote::STARTS_WITHIN {
+            break;
+        }
+        started = ForkServer::start(&plan, handshake_timeout);
+    }
+    match started {
         Ok(server) => Some(server.followed(followed)),
         Err(error) => {
             if speaks_framed {

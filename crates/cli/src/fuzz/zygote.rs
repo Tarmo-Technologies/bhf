@@ -145,22 +145,18 @@ impl Forks {
             if !self.standing.has_the_mode() {
                 return Forked::NotRun;
             }
-            let started = Place::of_its_own(&self.work_dir).map_or(Start::TurnedDown, |place| {
-                Zygote::start(
-                    &self.runner,
-                    place,
-                    &self.env,
-                    self.handshake_timeout,
-                    run.cancel,
-                )
+            let started = start_again_when_it_ends(|| {
+                let place = Place::of_its_own(&self.work_dir)?;
+                let (env, timeout) = (&self.env, self.handshake_timeout);
+                Ok::<_, String>(Zygote::start(&self.runner, place, env, timeout, run.cancel))
             });
-            match started {
+            match started.unwrap_or(Start::TurnedDown) {
                 Start::Ready(process) => {
                     self.process = Some(process);
                     self.runs = 0;
                 }
                 Start::Cancelled => return Forked::Cancelled,
-                Start::TurnedDown | Start::Silent => {
+                Start::TurnedDown | Start::Ended | Start::Silent => {
                     self.standing.turned_down();
                     return Forked::NotRun;
                 }
@@ -266,8 +262,11 @@ impl Persistent {
         if !standing.has_the_mode() {
             return Ok(None);
         }
-        let place = Place::of_the_loop(work_dir)?;
-        match Zygote::start(runner, place, env, handshake_timeout, None) {
+        let started = start_again_when_it_ends(|| {
+            let place = Place::of_the_loop(work_dir)?;
+            Ok(Zygote::start(runner, place, env, handshake_timeout, None))
+        })?;
+        match started {
             Start::Ready(zygote) => Ok(Some(Self {
                 zygote,
                 limits,
@@ -276,7 +275,7 @@ impl Persistent {
                 slowest_first: Duration::ZERO,
                 standing,
             })),
-            Start::TurnedDown | Start::Cancelled => {
+            Start::TurnedDown | Start::Ended | Start::Cancelled => {
                 standing.turned_down();
                 Ok(None)
             }
@@ -421,8 +420,30 @@ enum Start {
     Cancelled,
     /// The target cannot be run this way.
     TurnedDown,
+    /// The process ended before it was ready.
+    Ended,
     /// It said nothing for as long as it was given.
     Silent,
+}
+
+/// How often a harness is started that ends before it is ready, and within what time.
+/// A sandbox can fail to start now and then, and what is started once goes on for the
+/// whole run: without it, each input takes a process of its own from there on.
+pub(super) const STARTS: usize = 3;
+pub(super) const STARTS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What `start` makes, made again when it is a process that [`Start::Ended`].
+fn start_again_when_it_ends<Error>(
+    mut start: impl FnMut() -> Result<Start, Error>,
+) -> Result<Start, Error> {
+    let began = Instant::now();
+    for _ in 1..STARTS {
+        match start()? {
+            Start::Ended if began.elapsed() < STARTS_WITHIN => {}
+            started => return Ok(started),
+        }
+    }
+    start()
 }
 
 /// What the process said of a run.
@@ -561,13 +582,14 @@ mod linux {
                     process.read_diagnostics(&mut BoundedText::new(0));
                 }
                 if there.answer {
-                    let answered = process.answers.read_exact(&mut ready).is_ok();
-                    return if answered && ready[0] == READY {
-                        process.read_diagnostics(&mut BoundedText::new(0));
-                        Start::Ready(process)
-                    } else {
-                        Start::TurnedDown
-                    };
+                    if process.answers.read_exact(&mut ready).is_err() {
+                        return Start::Ended;
+                    }
+                    if ready[0] != READY {
+                        return Start::TurnedDown;
+                    }
+                    process.read_diagnostics(&mut BoundedText::new(0));
+                    return Start::Ready(process);
                 }
                 if left.is_zero() {
                     return Start::Silent;

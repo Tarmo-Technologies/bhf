@@ -437,6 +437,70 @@ fn a_target_that_hangs_often_is_still_seen_to_run_out_of_memory() {
     assert_eq!(rules, ["BHF-209", "BHF-230"], "{hangs}: {}", pass.stderr);
 }
 
+/// `--timeout` is for an input. What a process takes to start is no reason to drop a
+/// finding whose repetition takes one, nor to call an input that is slow a hang.
+#[test]
+fn a_target_that_is_slow_to_start_has_its_findings_and_no_hang() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let args = ["--iterations", "8", "--timeout", "300ms"];
+    let run = "if (data[0] == 'A') return past_the_end(data, size);\n\
+               if (data[0] == 'B') usleep(400000);";
+    let pass = pass(
+        "slow-start",
+        "usleep(700000);",
+        run,
+        &SEEDS,
+        &args,
+        With::Forks,
+    );
+    assert_eq!(
+        pass.found,
+        only("BHF-201", "past_the_end"),
+        "{}",
+        pass.stderr
+    );
+    let hangs = &pass.summary["hangs"];
+    assert_eq!(hangs["confirmed"], 0, "{hangs}: {}", pass.stderr);
+    assert_ne!(hangs["observed"], 0, "{hangs}: {}", pass.stderr);
+}
+
+/// A process that ends as it starts, once, is not how all of them go: the loop goes
+/// on in forks, as it would have.
+#[test]
+fn a_harness_that_ends_at_its_first_start_is_started_again() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let start_up = "if (as[0] != 'a' && open(\"began\", O_CREAT | O_EXCL, 0600) >= 0) _exit(1);";
+    let args = ["--iterations", "60"];
+    let run = "return on_a(size);";
+    for (with, started_as) in [(With::Forks, "forks"), (With::Starts, "loop")] {
+        let pass = pass("ends-first", start_up, run, &SEEDS, &args, with);
+        assert_eq!(
+            pass.starts[..2],
+            [started_as, started_as],
+            "{}",
+            pass.stderr
+        );
+        assert!(
+            !pass.stderr.contains("fresh process per input"),
+            "{}",
+            pass.stderr
+        );
+        assert!(pass.starts("alone") < 8, "{:?}", pass.starts);
+        assert_eq!(
+            pass.starts("loop") != 0,
+            with == With::Starts,
+            "{:?}",
+            pass.starts
+        );
+    }
+}
+
 /// Nor does an input that takes too much memory take it twice, once some have.
 #[test]
 fn a_target_that_takes_much_memory_often_does_not_take_it_twice_each_time() {
