@@ -10872,7 +10872,7 @@ fn run_c_libfuzzer_single_input(
     rss_limit_mb: usize,
     deadline: Option<Duration>,
 ) -> Result<HarnessRun, String> {
-    run_c_libfuzzer_single_input_in(
+    let run = run_c_libfuzzer_single_input_in(
         runner,
         work_dir,
         &ensure_harness_scratch(work_dir)?,
@@ -10882,7 +10882,9 @@ fn run_c_libfuzzer_single_input(
         rss_limit_mb,
         deadline,
         SpawnTweaks::default(),
-    )
+    )?;
+    announce_hang(&run);
+    Ok(run)
 }
 
 /// [`run_c_libfuzzer_single_input`] with the process started in `scratch`
@@ -10986,7 +10988,6 @@ fn single_input_outcome(
             });
         }
         if stderr.contains("exceeded per-input timeout") {
-            bhfeprintln!("bhf: input hung beyond {:?}", per_input_timeout);
             return Ok(HarnessRun {
                 hung: Some(per_input_timeout),
                 ..HarnessRun::default()
@@ -13887,6 +13888,13 @@ fn announce_deadline_finding(overrun: &str) {
     bhfeprintln!("bhf: input {overrun} - recording BHF-555 finding");
 }
 
+/// Say on stderr that a run did not end within the time an input has.
+fn announce_hang(run: &HarnessRun) {
+    if let Some(timeout) = run.hung {
+        bhfeprintln!("bhf: input hung beyond {timeout:?}");
+    }
+}
+
 /// How long the start of a [`ForkServer`] waits for the ready byte. A harness known to
 /// speak the framed protocol gets the `--timeout` asked for
 /// (`requested_timeout`, before the loop caps it at the pass), but at least
@@ -14677,6 +14685,7 @@ impl FreshRerunJob {
         if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
             return Ok(None);
         }
+        announce_hang(&run);
         Ok(Some(run))
     }
 
