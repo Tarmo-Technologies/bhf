@@ -24,7 +24,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, PASS_BOUNDS};
+use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, FORKED, PASS_BOUNDS};
 
 mod ahead;
 mod calibration;
@@ -7139,7 +7139,7 @@ fn run_builtin_with_progress(
     }
     // In this last part of the pass, the loop stops early enough for the
     // outstanding re-runs to finish inside `--time`.
-    let drain_window = prepared.time.map(fresh_rerun_drain_window);
+    let drain_window = (prepared.time).map(|budget| fresh_rerun_drain_window(budget, FORKED));
     // The empty input always runs in a fresh process (an empty frame ends the
     // framed loop in some drivers). Run it once per pass and reuse the result.
     let mut empty_input_run: Option<HarnessRun> = None;
@@ -13666,21 +13666,28 @@ const DRAIN_LOOK: Duration = Duration::from_millis(50);
 /// re-runs still out: [`FRESH_RERUN_DRAIN_SHARE`] of it, but at least
 /// [`FRESH_RERUN_DRAIN_FLOOR`], and all of a pass shorter than that. Within it
 /// the loop issues no inputs while their measured re-run time
-/// ([`FreshReruns::drain_estimate`]) needs what is left.
-fn fresh_rerun_drain_window(budget: Duration) -> Duration {
-    (budget / FRESH_RERUN_DRAIN_SHARE).max(budget.min(FRESH_RERUN_DRAIN_FLOOR))
+/// ([`FreshReruns::drain_estimate`]) needs what is left. Where they are not
+/// [`FORKED`] they always need it in a short pass, and get half of that.
+fn fresh_rerun_drain_window(budget: Duration, forked: bool) -> Duration {
+    let most = if forked { budget } else { budget / 2 };
+    (budget / FRESH_RERUN_DRAIN_SHARE).max(most.min(FRESH_RERUN_DRAIN_FLOOR))
 }
 
 #[cfg(test)]
 #[test]
 fn a_short_pass_may_give_all_its_time_to_its_fresh_reruns() {
-    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis));
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), true);
     // A pass of `bhf auto --per-target-time 2`, split three ways.
     assert_eq!(window(333), Duration::from_millis(333));
     assert_eq!(window(4_000), Duration::from_secs(4));
     assert_eq!(window(5_000), Duration::from_secs(5));
     assert_eq!(window(8_000), Duration::from_secs(5));
     // A longer pass keeps three quarters of its time for fuzzing.
+    assert_eq!(window(20_000), Duration::from_secs(5));
+    assert_eq!(window(60_000), Duration::from_secs(15));
+    // Process starts would take all of a short pass, and leave the loop nothing.
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), false);
+    assert_eq!(window(4_000), Duration::from_secs(2));
     assert_eq!(window(20_000), Duration::from_secs(5));
     assert_eq!(window(60_000), Duration::from_secs(15));
 }
@@ -14329,7 +14336,7 @@ fn start_fresh_reruns(
     handshake_timeout: Duration,
 ) -> (FreshReruns<FreshRerunResult>, Arc<FreshRerunJob>) {
     let env = quick_report_env(&fresh_rerun_env(&prepared.extra_env), in_loop_symbolize());
-    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some());
+    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some(), FORKED);
     let job = Arc::new(FreshRerunJob {
         runner: prepared.runner.clone(),
         work_dir: prepared.work_dir.clone(),
@@ -14340,7 +14347,7 @@ fn start_fresh_reruns(
             pass_deadline,
             lower_priority: placement.lower_priority,
             drain_from: pass_deadline.zip(prepared.time).map(|(end, budget)| {
-                end.checked_sub(fresh_rerun_drain_window(budget))
+                end.checked_sub(fresh_rerun_drain_window(budget, FORKED))
                     .unwrap_or(end)
             }),
         },
@@ -14428,7 +14435,8 @@ struct FreshRerunPlacement {
 /// - Two or more CPUs: one background worker, its processes at a lower
 ///   priority (nice +10; below-normal on Windows, back to normal once the
 ///   loop stops). On a busy machine they take a CPU only when the loop
-///   leaves one idle.
+///   leaves one idle. Where they are not `forked`, up to four workers, for half
+///   of the CPUs: a new input waits for a process start there.
 /// - One CPU with `--deadline`: inline, as the loop's own step. A re-run
 ///   sharing the only CPU with the loop takes longer than the input does.
 /// - One CPU without a deadline: one background worker at the loop's
@@ -14438,10 +14446,14 @@ struct FreshRerunPlacement {
 /// Whatever the placement, a deadline (BHF-555) report from a background
 /// re-run is re-checked inline, at the loop's priority, before it is a
 /// finding (see `adopt_fresh_reruns!`).
-fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlacement {
+fn fresh_rerun_placement(
+    cpus: usize,
+    response_deadline: bool,
+    forked: bool,
+) -> FreshRerunPlacement {
     match (cpus > 1, response_deadline) {
         (true, _) => FreshRerunPlacement {
-            workers: 1,
+            workers: if forked { 1 } else { (cpus / 2).min(4) },
             lower_priority: true,
         },
         (false, true) => FreshRerunPlacement {
@@ -14458,14 +14470,18 @@ fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlac
 #[cfg(test)]
 #[test]
 fn fresh_reruns_run_inline_only_on_one_cpu_with_a_response_deadline() {
-    let placement = |cpus, deadline| {
-        let placed = fresh_rerun_placement(cpus, deadline);
-        (placed.workers, placed.lower_priority)
-    };
-    assert_eq!(placement(1, true), (0, false));
-    assert_eq!(placement(1, false), (1, false));
-    assert_eq!(placement(2, false), (1, true));
-    assert_eq!(placement(8, true), (1, true));
+    for forked in [true, false] {
+        let placement = |cpus, deadline| {
+            let placed = fresh_rerun_placement(cpus, deadline, forked);
+            (placed.workers, placed.lower_priority)
+        };
+        assert_eq!(placement(1, true), (0, false));
+        assert_eq!(placement(1, false), (1, false));
+        assert_eq!(placement(2, false), (1, true));
+        let several = |workers| (if forked { 1 } else { workers }, true);
+        assert_eq!(placement(6, false), several(3));
+        assert_eq!(placement(16, true), several(4));
+    }
 }
 
 /// The CPUs this process may run on: its affinity and CPU quota (a cgroup's
