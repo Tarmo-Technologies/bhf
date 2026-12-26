@@ -105,4 +105,6 @@ Each finding that has a place in a source file has these actions above its line:
 - `Minimize` runs `bhf minimize --finding <findings-dir>/<id> --strategy <strategy>`.
 - `Open repro.adb` opens the finding's `generated_repro_ada` file, resolved under the findings directory unless the finding stores an absolute path. It appears only when the finding has that field.
 
+Both run the harness program of the run that found the finding. A run of `bhf auto` removes the programs of the runs before it in the same work directory, so after a run on another file or function there is none for the earlier findings. The actions say so then, and offer to fuzz the function again, which builds its program. Set `bhf.harnessPath` to use another program.
+
 Replay and minimize run as process tasks in a `BHF` task terminal that shows their exit status. The extension builds each command line from these settings and the finding's ID; it ignores any command text stored in the finding JSON.

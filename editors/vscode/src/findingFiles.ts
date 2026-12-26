@@ -2,7 +2,7 @@
 
 /** Reads findings from the files of a run, for when no daemon does it. */
 
-import { constants, lstatSync, readFileSync } from "node:fs";
+import { constants, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { access, lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -11,6 +11,9 @@ import type { FuzzedFunction } from "./places";
 
 /** What an answer of the daemon can hold, too. */
 const MAX_BYTES = 64 * 1024 * 1024;
+
+/** What a run writes about a harness, and leaves there when a later run removes the rest. */
+const HARNESS_RECORD = "result.json";
 
 const MAX_RECORD_BYTES = 1024 * 1024;
 
@@ -49,10 +52,10 @@ export function readFuzzedFunction(
   findingsDir: string,
   harness: string,
 ): FuzzedFunction | undefined {
-  if (!/^\w[\w.-]*$/.test(harness)) {
+  if (!isHarnessId(harness)) {
     return undefined;
   }
-  const file = path.resolve(findingsDir, "..", "..", "harnesses", harness, "result.json");
+  const file = path.join(harnessDirectory(findingsDir, harness), HARNESS_RECORD);
   try {
     const status = lstatSync(file);
     return status.isFile() && status.size <= MAX_RECORD_BYTES
@@ -61,6 +64,32 @@ export function readFuzzedFunction(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether a later run has removed the program that a finding is replayed with.
+ * `bhf auto` starts with new harness directories and leaves only the records of
+ * the ones before.
+ */
+export function isProgramRemoved(findingsDir: string, { harness_id }: BhfFinding): boolean {
+  if (!isHarnessId(harness_id)) {
+    return false;
+  }
+  try {
+    const left = readdirSync(harnessDirectory(findingsDir, harness_id));
+    return left.every((name) => name === HARNESS_RECORD);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a value from a record is a mere name, which leads to no other directory. */
+function isHarnessId(value: unknown): value is string {
+  return typeof value === "string" && /^\w[\w.-]*$/.test(value);
+}
+
+function harnessDirectory(findingsDir: string, harness: string): string {
+  return path.resolve(findingsDir, "..", "..", "harnesses", harness);
 }
 
 function parseObject(text: string): Record<string, unknown> | undefined {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
@@ -10,7 +10,11 @@ import { FakeBhf, project } from "./fakeBhf";
 import * as vscode from "vscode";
 import { activate } from "../extension";
 
-const FINDING = { id: "F-0000-aa", target: { source_path: "a.c", line: 1 } };
+const FINDING = {
+  id: "F-0000-aa",
+  harness_id: "H-C0001-5B40C859",
+  target: { source_path: "a.c", line: 1 },
+};
 
 let context: vscode.ExtensionContext;
 let root: string;
@@ -42,6 +46,53 @@ test("a finding is replayed and minimized by its directory", async () => {
     ["minimize", "--finding", directory, "--strategy", "bytes"],
     ["replay", "--finding", directory],
   ]);
+});
+
+/** Puts the harness of the finding in the work directory: the record of its run, and other files. */
+function addHarness(name: string, ...files: string[]): void {
+  const directory = path.join(root, "bhf_work/harnesses", FINDING.harness_id);
+  mkdirSync(directory, { recursive: true });
+  const record = { name, source_path: path.join(root, "a.c"), line: 1 };
+  writeFileSync(path.join(directory, "result.json"), JSON.stringify(record));
+  files.forEach((file) => writeFileSync(path.join(directory, file), ""));
+}
+
+test("a finding whose program a later run removed leads to a new run on its function", async () => {
+  const bhf = new FakeBhf({ exit: 0 });
+  editor.settings.cliPath = bhf.program;
+  addHarness("net::parse");
+  for (const [command, action] of [["replay", "Replay"], ["minimize", "Minimize"]]) {
+    await editor.commands.get(`bhf.${command}Finding`)?.("F-0000-aa");
+    const { text, actions } = await editor.message();
+    assert.match(text, new RegExp(`removed.* program of F-0000-aa.*Fuzz net::parse again.*${action}`));
+    assert.deepEqual(actions, ["Fuzz Again"]);
+  }
+  assert.deepEqual(editor.started, []);
+
+  editor.answer = () => "Fuzz Again";
+  await editor.commands.get("bhf.replayFinding")?.("F-0000-aa");
+  await until(() => bhf.calls().length === 1);
+  assert.deepEqual(bhf.calls()[0].args, [
+    "auto", ".", "--work-dir", "bhf_work", "--target-file", "a.c", "--target", "::net::parse",
+  ]);
+  assert.match((await editor.message()).text, /removed/);
+  assert.match((await editor.message()).text, /finished fuzzing net::parse:/);
+});
+
+test("a finding is replayed with the program of its run, or with the one in the settings", async () => {
+  const bhf = new FakeBhf({ exit: 0, report: false });
+  editor.settings.cliPath = bhf.program;
+  addHarness("parse", "main_afl");
+  await editor.commands.get("bhf.replayFinding")?.("F-0000-aa");
+  await until(() => bhf.calls().length === 1);
+
+  addHarness("parse");
+  rmSync(path.join(root, "bhf_work/harnesses", FINDING.harness_id, "main_afl"));
+  editor.settings.harnessPath = "build/fuzz_parse";
+  await editor.commands.get("bhf.replayFinding")?.("F-0000-aa");
+  await until(() => bhf.calls().length === 2);
+  assert.deepEqual(bhf.calls()[1].args.slice(-2), ["--harness", "build/fuzz_parse"]);
+  assert.deepEqual(editor.unread, []);
 });
 
 test("replay without bhf says what to do", async () => {

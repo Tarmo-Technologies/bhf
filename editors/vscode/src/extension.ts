@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import fs from "node:fs";
+import path from "node:path";
+
 import * as vscode from "vscode";
 
 import {
@@ -10,11 +13,14 @@ import {
   type ProcessCommand,
 } from "./commands";
 import { localFolders, readConfig } from "./configuration";
+import { isProgramRemoved, readFuzzedFunction } from "./findingFiles";
 import type { BhfFinding } from "./findings";
 import { FindingsView, type LoadedFinding } from "./findingsView";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "./fuzzCommands";
 import { FuzzRuns } from "./fuzzRuns";
-import { errorMessage } from "./messages";
+import { displayName } from "./listing";
+import { errorMessage, show } from "./messages";
+import { editorPath } from "./places";
 import { requireBhf, requireTrust, startTask } from "./processes";
 
 type Command = (...args: any[]) => Promise<void>;
@@ -33,12 +39,12 @@ export function activate(context: vscode.ExtensionContext): void {
     "bhf.refreshFindings": () => refreshFindings(view),
     "bhf.replayFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
-        runProcessAction(loaded, "Replay", buildReplayProcess),
+        runProcessAction(runs, loaded, "Replay", buildReplayProcess),
       ),
     ),
     "bhf.minimizeFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
-        runProcessAction(loaded, "Minimize", buildMinimizeProcess),
+        runProcessAction(runs, loaded, "Minimize", buildMinimizeProcess),
       ),
     ),
     "bhf.openReproducer": ifTrusted((findingId: string, folder?: string) =>
@@ -110,11 +116,16 @@ async function withFinding(
 }
 
 async function runProcessAction(
-  { folder, finding }: LoadedFinding,
+  runs: FuzzRuns,
+  loaded: LoadedFinding,
   action: string,
   buildCommand: (finding: BhfFinding, config: CommandConfig) => ProcessCommand,
 ): Promise<void> {
+  const { folder, finding } = loaded;
   const config = readConfig(folder);
+  if (!config.harnessPath.trim() && isProgramRemoved(config.findingsDir, finding)) {
+    return offerNewProgram(runs, loaded, action);
+  }
   const cliPath = await requireBhf(config);
   if (!cliPath) {
     return;
@@ -126,6 +137,31 @@ async function runProcessAction(
     command: buildCommand(finding, { ...config, cliPath }),
     presentation: { panel: vscode.TaskPanelKind.New },
   });
+}
+
+/** Offers the run that builds the program of a finding again. */
+async function offerNewProgram(
+  runs: FuzzRuns,
+  { folder, finding }: LoadedFinding,
+  action: string,
+): Promise<void> {
+  const { findingsDir, workspaceRoot: root } = readConfig(folder);
+  const fuzzed = readFuzzedFunction(findingsDir, String(finding.harness_id));
+  const name = String(fuzzed?.name);
+  const source = editorPath(String(fuzzed?.source_path), {
+    root,
+    realRoot: fs.realpathSync.native(root),
+  });
+  const file = path.relative(root, source);
+  const what = displayName({ name, line: 0 }, file);
+  const answer = await show({
+    level: "warning",
+    text: `A later run of BHF has removed the program of ${finding.id}. Fuzz ${what} again to build it, then choose ${action} again.`,
+    actions: ["Fuzz Again"],
+  });
+  if (answer) {
+    await runs.start(folder, { what, files: [file], targets: [`::${name}`] });
+  }
 }
 
 async function openReproducer({ folder, finding }: LoadedFinding): Promise<void> {

@@ -162,7 +162,11 @@ function columnFor({ file, line }: Location, locations: Location[]): number | un
  * The path by which the editor knows a file. bhf writes paths without symbolic
  * links, and on Windows some with `\\?\` in front.
  */
-function editorPath(file: string, { root, realRoot }: FindingFolder, paths: Paths): string {
+export function editorPath(
+  file: string,
+  { root, realRoot }: Pick<FindingFolder, "root" | "realRoot">,
+  paths: Paths = path,
+): string {
   const plain = file.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[a-z]:)/i, "");
   const absolute = paths.resolve(root, plain);
   const inside = pathWithin(root, absolute, paths) ?? pathWithin(realRoot, absolute, paths);

@@ -7,6 +7,7 @@ import * as vscode from "vscode";
 import { INSTALLATION_GUIDE } from "./programs";
 
 export type MessageAction =
+  | "Fuzz Again"
   | "Installation Guide"
   | "Manage Workspace Trust"
   | "Open Report"
