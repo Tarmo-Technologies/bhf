@@ -19,7 +19,8 @@ process.on("exit", () => rmSync(temporary, { recursive: true, force: true }));
 
 /** What the stand-in for `bhf auto` does: save findings, then end, or wait for a key. */
 export interface Scenario {
-  findings?: string[];
+  /** Records, or only their IDs. */
+  findings?: (string | { id: string; [key: string]: unknown })[];
   /** Ends at once with this code. */
   exit?: number;
   /** Whether a run that ends by itself has written its report. */
@@ -48,10 +49,11 @@ if (args[0] === "report") {
   report();
   process.exit(0);
 }
-for (const id of scenario.findings ?? []) {
-  const directory = path.join(results, "findings", id);
+for (const finding of scenario.findings ?? []) {
+  const record = typeof finding === "string" ? { id: finding } : finding;
+  const directory = path.join(results, "findings", record.id);
   fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(path.join(directory, "finding.json"), JSON.stringify({ id }));
+  fs.writeFileSync(path.join(directory, "finding.json"), JSON.stringify(record));
 }
 if (scenario.exit !== undefined) {
   if (scenario.report !== false) report();

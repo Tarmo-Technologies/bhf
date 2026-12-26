@@ -7,12 +7,17 @@
  */
 
 import { execFile } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import os from "node:os";
 import { promisify } from "node:util";
 
 import * as vscode from "vscode";
 
 import { literal, type ProcessCommand } from "./commands";
+import type { ExtensionConfig } from "./configuration";
 import { StdioJsonRpcClient } from "./jsonRpc";
+import { show } from "./messages";
+import { findProgram, isPath, missingProgram } from "./programs";
 
 export interface TaskRequest {
   definition: vscode.TaskDefinition;
@@ -50,24 +55,61 @@ export async function runToEnd(
   });
 }
 
+/** A client for the program, which is an absolute path. */
 export function startDaemon(program: string, directory: string): StdioJsonRpcClient {
   assertTrusted();
   return new StdioJsonRpcClient(program, [], directory);
 }
 
+/** The absolute path of `bhf`; undefined, with a message that says what to do, when there is none. */
+export async function requireBhf(config: ExtensionConfig): Promise<string | undefined> {
+  const program = locate(config.cliPath, config.workspaceRoot);
+  if (!program) {
+    await show(missingProgram("bhf.cliPath", config.cliPath, process.platform));
+  }
+  return program;
+}
+
+/**
+ * The absolute path of `bhf-daemon`, or undefined when there is none. The
+ * extension does without it, so there is a message only for a wrong path.
+ */
+export function findDaemon(config: ExtensionConfig): string | undefined {
+  const program = locate(config.daemonPath, config.workspaceRoot);
+  if (!program && isPath(config.daemonPath, process.platform)) {
+    void show(missingProgram("bhf.daemonPath", config.daemonPath, process.platform));
+  }
+  return program;
+}
+
+function locate(name: string, folder: string): string | undefined {
+  return findProgram(name, folder, {
+    platform: process.platform,
+    env: process.env,
+    home: os.homedir(),
+    isProgram,
+  });
+}
+
+function isProgram(file: string): boolean {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Whether the workspace is trusted; when it is not, tells the user what to do. */
 export async function requireTrust(): Promise<boolean> {
-  if (vscode.workspace.isTrusted) {
-    return true;
+  if (!vscode.workspace.isTrusted) {
+    await show({
+      level: "warning",
+      text: "BHF builds and runs the code of the workspace. Trust the workspace to use this command.",
+      actions: ["Manage Workspace Trust"],
+    });
   }
-  const action = await vscode.window.showWarningMessage(
-    "BHF builds and runs the code of the workspace. Trust the workspace to use this command.",
-    "Manage Workspace Trust",
-  );
-  if (action) {
-    await vscode.commands.executeCommand("workbench.trust.manage");
-  }
-  return false;
+  return vscode.workspace.isTrusted;
 }
 
 function assertTrusted(): void {

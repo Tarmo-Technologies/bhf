@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -8,6 +9,8 @@ import {
   diagnosticDescriptors,
   type BhfFinding,
 } from "../findings";
+
+const folder = { root: "/work/project", realRoot: "/work/project", exists: () => true };
 
 const finding: BhfFinding = {
   id: "F-0001-alpha",
@@ -33,7 +36,7 @@ const finding: BhfFinding = {
 };
 
 test("diagnosticDescriptors maps a finding to a workspace source diagnostic", () => {
-  const diagnostics = diagnosticDescriptors([finding], "/work/project");
+  const diagnostics = diagnosticDescriptors([finding], folder);
 
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].file, "/work/project/src/pkg.adb");
@@ -65,7 +68,7 @@ test("diagnosticDescriptors prefers actionability fix location", () => {
         },
       },
     ],
-    "/work/project",
+    folder,
   );
 
   assert.equal(diagnostics[0].file, "/work/project/src/fix.adb");
@@ -88,7 +91,7 @@ test("diagnosticDescriptors falls back to last breadcrumb when no handler exists
         },
       },
     ],
-    "/work/project",
+    folder,
   );
 
   assert.deepEqual(diagnostics[0].range, {
@@ -98,11 +101,9 @@ test("diagnosticDescriptors falls back to last breadcrumb when no handler exists
 });
 
 test("codeLensDescriptors creates replay minimize and repro actions", () => {
-  const lenses = codeLensDescriptors(
-    [finding],
-    "/work/project/src/pkg.adb",
-    "/work/project",
-  );
+  const diagnostics = diagnosticDescriptors([finding], folder);
+  assert.deepEqual(codeLensDescriptors(diagnostics, "/work/project/src/other.adb"), []);
+  const lenses = codeLensDescriptors(diagnostics, "/work/project/src/pkg.adb");
 
   assert.deepEqual(
     lenses.map((lens) => lens.title),
@@ -118,4 +119,37 @@ test("codeLensDescriptors creates replay minimize and repro actions", () => {
   );
   assert.deepEqual(lenses[0].range.start, { line: 4, character: 6 });
   assert.equal(lenses[0].findingId, "F-0001-alpha");
+});
+
+test("a finding has the severity that the reports of bhf give it", () => {
+  const cases: [impact: string | undefined, severity: string | undefined, expected: string][] = [
+    ["critical", undefined, "error"],
+    ["high", "low", "error"],
+    ["medium", "high", "warning"],
+    ["low", undefined, "information"],
+    ["unknown", "HIGH", "error"],
+    [undefined, "informational", "information"],
+    [undefined, "unknown", "warning"],
+    [undefined, undefined, "warning"],
+  ];
+  for (const [impact, severity, expected] of cases) {
+    const [diagnostic] = diagnosticDescriptors(
+      [{ ...finding, severity, actionability: impact ? { impact } : undefined }],
+      folder,
+    );
+    assert.equal(diagnostic.severity, expected, `impact ${impact}, severity ${severity}`);
+  }
+});
+
+test("on Windows the actions show in a file that the editor spells in another case", () => {
+  const diagnostics = diagnosticDescriptors(
+    [{ id: "F-0000-aa", target: { source_path: "C:/Lib/Src/a.c", line: 3 } }],
+    { root: "c:\\work", realRoot: "C:\\work", exists: () => false },
+    path.win32,
+  );
+  const lenses = codeLensDescriptors(diagnostics, "c:\\lib\\src\\a.c", path.win32);
+  assert.deepEqual(lenses.map(({ findingId, range }) => [findingId, range.start.line]), [
+    ["F-0000-aa", 2],
+    ["F-0000-aa", 2],
+  ]);
 });

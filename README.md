@@ -42,7 +42,7 @@ Then install the compiler or interpreter for each language you want to fuzz. C a
 | Run basic CLI workflows on Linux | `bhf-installer.sh`, or `bhf-x86_64-unknown-linux-gnu.tar.xz` (`bhf-aarch64-unknown-linux-gnu.tar.xz` on 64-bit ARM) plus its `.sha256` file |
 | Get the Linux runtime audit, sink oracles and fake resources | Add `bhf_runtrace_shim-installer.sh`, or the matching `bhf_runtrace_shim-*.tar.xz` archive |
 | Recover C/C++ builds with `--probe-build` or `--build-command` | Add `bhf_cc_intercept-installer.sh`, or the matching `bhf_cc_intercept-*.tar.xz` archive |
-| Use an IDE, JSON-RPC or the read-only MCP service | Add `bhf-daemon-installer.sh` / `.ps1`, or the matching daemon archive |
+| Use GNAT Studio, JSON-RPC or the read-only MCP service | Add `bhf-daemon-installer.sh` / `.ps1`, or the matching daemon archive |
 | Audit or rebuild the release source | `source.tar.gz` plus `source.tar.gz.sha256` |
 | Automate or verify downloads | Each archive's `.sha256` file, or `sha256.sum` for all of them; `dist-manifest.json` describes every component |
 

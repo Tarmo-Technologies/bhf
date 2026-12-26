@@ -57,6 +57,11 @@ class Uri {
     return new Uri(file);
   }
 
+  static parse(address: string): Uri {
+    const [scheme, rest] = address.split("://");
+    return new Uri(rest, scheme);
+  }
+
   toString(): string {
     return `${this.scheme}://${this.fsPath}`;
   }

@@ -52,6 +52,40 @@ const tests: Record<string, () => Promise<void>> = {
     ]);
   },
 
+  async "the findings of a run are problems at their lines, with a daemon and without one"() {
+    const finding = { id: "F-0000-aa", target: { source_path: parseC.fsPath, line: 2 } };
+    const bhf = new FakeBhf({ exit: 0, findings: [finding] });
+    const daemon = new FakeDaemon();
+    await vscode.workspace.openTextDocument(parseC);
+    for (const daemonPath of [daemon.program, "bhf-daemon-that-is-not-installed"]) {
+      await configure({ cliPath: bhf.program, daemonPath });
+      await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
+      await message(/finished fuzzing src\/parse\.c/);
+      const [problem, ...others] = vscode.languages.getDiagnostics(parseC);
+      assert.deepEqual(others, []);
+      assert.equal(problem.source, "bhf");
+      assert.equal(problem.code, "F-0000-aa");
+      assert.equal(problem.range.start.line, 1);
+      const actions = await vscode.commands.executeCommand<vscode.CodeLens[]>(
+        "vscode.executeCodeLensProvider",
+        parseC,
+      );
+      assert.deepEqual(
+        actions.map(({ command }) => command?.title),
+        ["Replay this finding", "Minimize"],
+      );
+    }
+    assert.ok(daemon.wasStarted());
+  },
+
+  async "without bhf the message says what to do, and no task starts"() {
+    await configure({ cliPath: "bhf-that-is-not-installed" });
+    await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
+    const { actions } = await message(/not on the PATH.*Install BHF/);
+    assert.deepEqual(actions, ["Installation Guide", "Open Settings"]);
+    assert.deepEqual(vscode.tasks.taskExecutions, []);
+  },
+
   async "the function at the cursor comes from the editor's symbols"() {
     const bhf = new FakeBhf({ exit: 0 });
     await configure({ cliPath: bhf.program });

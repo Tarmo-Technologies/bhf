@@ -16,10 +16,10 @@ import {
   wasCutOff,
   workDirProblem,
   type FuzzSelection,
-  type UserMessage,
 } from "./fuzz";
-import { errorMessage } from "./messages";
-import { runToEnd, startTask } from "./processes";
+import { errorMessage, show, type UserMessage } from "./messages";
+import { isSamePath, pathWithin } from "./paths";
+import { requireBhf, runToEnd, startTask } from "./processes";
 
 const FUZZ_TASK = { type: "bhf", action: "fuzz" };
 const TASK_NAME_PREFIX = "Fuzz ";
@@ -69,9 +69,13 @@ export class FuzzRuns implements vscode.Disposable {
     }
     const root = folder.uri.fsPath;
     const config = readConfig(folder);
+    const cliPath = await requireBhf(config);
+    if (!cliPath) {
+      return;
+    }
     const workDir = path.resolve(root, config.workDir);
     try {
-      const command = buildFuzzProcess(selection, config);
+      const command = buildFuzzProcess(selection, { ...config, cliPath });
       const problem = workDirProblem(root, workDir);
       if (problem) {
         throw new Error(problem);
@@ -87,13 +91,11 @@ export class FuzzRuns implements vscode.Disposable {
       });
     } catch (error) {
       this.before = undefined;
-      const action = await vscode.window.showErrorMessage(
-        `BHF could not start fuzzing: ${errorMessage(error)}`,
-        "Open Settings",
-      );
-      if (action) {
-        await openSettings();
-      }
+      await show({
+        level: "error",
+        text: `BHF could not start fuzzing: ${errorMessage(error)}`,
+        actions: ["Open Settings"],
+      });
     }
   }
 
@@ -112,10 +114,11 @@ export class FuzzRuns implements vscode.Disposable {
     terminal.show(true);
     terminal.sendText(key, false);
     if (key === "q") {
-      const action = await vscode.window.showInformationMessage(
-        "BHF finishes the targets it has started and writes its report, then it ends.",
-        "Stop Now",
-      );
+      const action = await show({
+        level: "information",
+        text: "BHF finishes the targets it has started and writes its report, then it ends.",
+        actions: ["Stop Now"],
+      });
       if (action && this.run === run) {
         await this.stop();
       }
@@ -123,11 +126,11 @@ export class FuzzRuns implements vscode.Disposable {
   }
 
   private async explainRunning(run: FuzzRun): Promise<void> {
-    const action = await vscode.window.showWarningMessage(
-      `BHF is already fuzzing ${run.what}. Stop that run, or let it end, before you start another.`,
-      "Show Terminal",
-      "Stop Fuzzing",
-    );
+    const action = await show({
+      level: "warning",
+      text: `BHF is already fuzzing ${run.what}. Stop that run, or let it end, before you start another.`,
+      actions: ["Show Terminal", "Stop Fuzzing"],
+    });
     if (action === "Show Terminal") {
       (await terminalOf(run))?.show();
     } else if (action && this.run === run) {
@@ -187,7 +190,7 @@ export class FuzzRuns implements vscode.Disposable {
         before: run.before.findings,
         after: snapshot(run.workDir).findings,
         hasReport: isReported(),
-        areShown: isSame(findingsOf(run.workDir), readConfig(run.folder).findingsDir),
+        areShown: isSamePath(findingsOf(run.workDir), readConfig(run.folder).findingsDir),
       }),
     );
   }
@@ -198,16 +201,11 @@ export class FuzzRuns implements vscode.Disposable {
  * source control does not list the hundreds of files that a run writes.
  */
 function makeWorkDir(root: string, workDir: string): void {
-  const inside = path.relative(root, workDir);
-  if (inside.startsWith("..") || path.isAbsolute(inside) || fs.existsSync(workDir)) {
+  if (pathWithin(root, workDir) === undefined || fs.existsSync(workDir)) {
     return;
   }
   fs.mkdirSync(workDir, { recursive: true });
   fs.writeFileSync(path.join(workDir, ".gitignore"), "*\n");
-}
-
-function isSame(one: string, other: string): boolean {
-  return path.relative(one, other) === "";
 }
 
 function snapshot(workDir: string): Snapshot {
@@ -229,32 +227,12 @@ async function writeReport(run: FuzzRun): Promise<void> {
 }
 
 async function present(run: FuzzRun, message: UserMessage): Promise<void> {
-  const show = {
-    information: vscode.window.showInformationMessage,
-    warning: vscode.window.showWarningMessage,
-    error: vscode.window.showErrorMessage,
-  }[message.level];
-  switch (await show(message.text, ...message.actions)) {
-    case "Open Report":
-      await openReport(vscode.Uri.file(reportOf(run.workDir)));
-      break;
-    case "Show Problems":
-      await vscode.commands.executeCommand("workbench.actions.view.problems");
-      break;
-    case "Show Terminal":
-      (await terminalOf(run))?.show();
-      break;
-    case "Open Settings":
-      await openSettings();
-      break;
+  const action = await show(message);
+  if (action === "Open Report") {
+    await openReport(vscode.Uri.file(reportOf(run.workDir)));
+  } else if (action === "Show Terminal") {
+    (await terminalOf(run))?.show();
   }
-}
-
-async function openSettings(): Promise<void> {
-  await vscode.commands.executeCommand(
-    "workbench.action.openSettings",
-    "@ext:tarmo-technologies.bhf-vscode",
-  );
 }
 
 async function openReport(report: vscode.Uri): Promise<void> {

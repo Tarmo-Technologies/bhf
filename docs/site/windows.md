@@ -62,7 +62,7 @@ Install another language's toolchain only for a lane you run. [Notes and limitat
 Download the `bhf-x86_64-pc-windows-msvc.zip` archive from the GitHub release and verify its `.sha256` sidecar, or use the release's PowerShell installer:
 
 - For normal terminal use, install only `bhf`. The installer downloads the CLI ZIP automatically, so you do not need both files.
-- Add `bhf-daemon-installer.ps1` (or the daemon ZIP and sidecar) only for IDE, JSON-RPC, or read-only MCP use. The CLI does not require the daemon.
+- Add `bhf-daemon-installer.ps1` (or the daemon ZIP and sidecar) only for GNAT Studio, JSON-RPC, or read-only MCP use. The CLI and the VS Code extension do not require the daemon.
 - Ignore `bhf_runtrace_shim-*` and `bhf_cc_intercept-*`: they are Linux-only `LD_PRELOAD` components with no Windows archives.
 - `source.tar.gz`, `dist-manifest.json` and the checksum files are for source audit, automation or manual verification; they are not programs to install.
 

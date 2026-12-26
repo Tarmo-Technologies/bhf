@@ -2,7 +2,7 @@
 
 # VS Code Thin Client
 
-The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project with `bhf auto` in a terminal of the editor. It loads the findings through the `findings` JSON-RPC method of `bhf-daemon`, which it starts over stdio (see [Daemon JSON-RPC](daemon-json-rpc.md)), and shows each finding as a diagnostic with CodeLens actions.
+The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project with `bhf auto` in a terminal of the editor, and shows each finding as a problem at its line, with CodeLens actions to replay and minimize it. It needs the `bhf` program ([Install](site/install.md)); `bhf-daemon` is optional.
 
 ## Fuzzing
 
@@ -17,9 +17,11 @@ The commands are in the command palette. The context menus of the editor and the
 
 **The run.** A run is a task in a terminal of its own, with no shell in between, so bhf shows its progress there and takes its keys as in any terminal. One run goes on at a time in a window; starting a second one says so, and offers to stop the first. VS Code saves the changed files first (its setting `task.saveBeforeRun`).
 
+**The program.** `bhf` is looked up on the `PATH` and in `~/.cargo/bin`, where the installers put it. For one elsewhere, set `bhf.cliPath` to its path. A `bhf` in the workspace folder is not taken unless the setting names its path. When there is no such program, no run starts, and the message has buttons for the installation guide and the settings.
+
 **The function.** It is the function around the cursor, as the symbols of the file's language extension have it (the Outline view shows them). Without such an extension it is the word at the cursor, so put the cursor on the function's name. For a function inside a function it is the outer one, which can be called from outside. In a C or C++ header, which may only declare the function, no `--target-file` is given and bhf finds the function where it is defined. The subprograms of an Ada body are looked for in its specification too, where bhf lists them.
 
-**The end.** When the run ends, its findings are loaded, and a message says how many there are and how many of them are new. The message has buttons for the report (`results/INDEX.md` in the work directory) and for the Problems panel. With `bhf.findingsDir` set to another directory, the panel does not show them, and the message says so. When bhf built nothing, or refused to start, the message says that instead and has a button for the terminal.
+**The end.** When the run ends, its findings are loaded, and a message says how many there are and how many of them are new. The message has buttons for the report (`results/INDEX.md` in the work directory) and for the Problems panel. With `bhf.findingsDir` set to another directory, the panel does not show them, and the message says so. When bhf built nothing (exit code 1), found no target or refused a setting (2), or its sanitizers do not run here (3), the message says that instead and has a button for the terminal, where bhf gives the reason.
 
 **Stopping.** On Linux and macOS, `BHF: Stop Fuzzing` types `q` in the terminal: bhf finishes the targets it has started and writes its report. The message that says so has a button to stop at once; running the command again does the same. It types Ctrl-C then. On Windows, where bhf takes no keys, the command types Ctrl-C right away. A run that ends by Ctrl-C, or because its terminal is closed, has saved its findings but not its report, so the extension runs `bhf report` for it.
 
@@ -54,8 +56,8 @@ The extension contributes Ada file associations for `.adb`, `.ads`, and `.ada` f
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `bhf.cliPath` | `bhf` | BHF CLI executable for fuzz runs and for the replay and minimize tasks. |
-| `bhf.daemonPath` | `bhf-daemon` | Daemon executable. |
+| `bhf.cliPath` | `bhf` | BHF CLI program for fuzz runs and for the replay and minimize tasks: a name to look up on the `PATH`, or a path, relative to the workspace folder unless absolute. |
+| `bhf.daemonPath` | `bhf-daemon` | Daemon program, a name or a path in the same way. It is optional: without it the extension reads the findings itself. |
 | `bhf.perTargetTime` | empty (60) | Seconds to fuzz each function: `--per-target-time`. |
 | `bhf.campaignTime` | empty (no limit) | Seconds that a whole run may take: `--campaign-time`. When they are over, no new target is started. |
 | `bhf.engine` | empty (`builtin`) | Fuzz engine: `--engine`. `builtin`, `afl++`, `builtin,afl++` or, on Windows, `winafl`. |
@@ -70,9 +72,19 @@ The extension contributes Ada file associations for `.adb`, `.ads`, and `.ada` f
 
 An empty setting passes nothing to `bhf auto`, which then takes the value from `.bhf.toml` in the folder ([Config file](site/auto.md#config-file)) or its own default, the one in parentheses. Each value is an argument of its own; nothing is put together to a command line. The settings can be different for each folder of a workspace.
 
+## Findings
+
+The extension loads the findings when it starts, when a run ends, and on `BHF: Refresh Findings`. With `bhf-daemon` installed, it starts the daemon over stdio and asks for them with the `findings` JSON-RPC method (see [Daemon JSON-RPC](daemon-json-rpc.md)). Without the daemon, or when it fails, the extension reads the `finding.json` of each finding itself, and shows the same.
+
+**The place.** A finding is shown at the line to fix, the `actionability.fix_location` of its record. Without one it is shown at the first of these that names a file: the handler, the last breadcrumb and the explicit raise of an Ada exception, the location in the report of the sanitizer, the sink, and last the function that was fuzzed.
+
+**The file.** A relative path starts at the workspace folder. The file name alone, as a Java stack trace has it, is looked for next to the source that was fuzzed. bhf writes absolute paths without symbolic links, on Windows in the case of the disk; the extension maps those in the folder back to the path that the folder is open under, so that the problem is in the editor that you have open.
+
+**The severity.** It is the one of the reports: critical and high are errors, medium is a warning, and low is information.
+
 ## Actions
 
-A finding gets a diagnostic and CodeLens actions at its location: the `actionability.fix_location` when the finding has one, otherwise the Ada exception's handler, last breadcrumb or explicit raise site. The actions are:
+Each finding that has a place in a source file has these actions above its line:
 
 - `Replay this finding` runs `bhf replay --finding <findings-dir>/<id>`.
 - `Minimize` runs `bhf minimize --finding <findings-dir>/<id> --strategy <strategy>`.

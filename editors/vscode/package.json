@@ -99,6 +99,20 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "bhf.replayFinding",
+          "when": "false"
+        },
+        {
+          "command": "bhf.minimizeFinding",
+          "when": "false"
+        },
+        {
+          "command": "bhf.openReproducer",
+          "when": "false"
+        }
+      ],
       "explorer/context": [
         {
           "command": "bhf.fuzzFile",
@@ -125,13 +139,13 @@
         "bhf.cliPath": {
           "type": "string",
           "default": "bhf",
-          "description": "Path to the BHF CLI executable.",
+          "description": "The BHF program: a name to look up on the PATH, or a path, relative to the workspace folder unless absolute.",
           "scope": "machine-overridable"
         },
         "bhf.daemonPath": {
           "type": "string",
           "default": "bhf-daemon",
-          "description": "Path to the BHF daemon executable.",
+          "description": "The BHF daemon, a name or a path like bhf.cliPath. Optional: without it the extension reads the findings itself.",
           "scope": "machine-overridable"
         },
         "bhf.perTargetTime": {

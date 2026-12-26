@@ -8,7 +8,7 @@ import path from "node:path";
 
 import * as vscode from "vscode";
 
-import { message, runTests } from "./harness";
+import { message, runTests, until } from "./harness";
 
 const root = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? "";
 const planted: Record<string, string> = JSON.parse(
@@ -35,6 +35,12 @@ const tests: Record<string, () => Promise<void>> = {
     assert.equal(config.get("workDir"), "bhf_work");
     assert.deepEqual(config.get("extraArgs"), []);
     assert.equal(config.get("perTargetTime"), 5);
+  },
+
+  async "the findings that are saved in the folder are shown"() {
+    const file = vscode.Uri.file(path.join(root, "a.c"));
+    await until("the problem", () => vscode.languages.getDiagnostics(file).length === 1);
+    assert.equal(vscode.languages.getDiagnostics(file)[0].code, "F-0000-aa");
   },
 
   async "no command runs a program"() {

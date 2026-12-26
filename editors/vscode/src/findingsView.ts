@@ -5,17 +5,19 @@ import fs from "node:fs";
 import * as vscode from "vscode";
 
 import { readConfig, localFolders, type ExtensionConfig } from "./configuration";
+import { readFindings } from "./findingFiles";
 import {
   codeLensDescriptors,
   diagnosticDescriptors,
   findingById,
   type BhfFinding,
+  type DiagnosticDescriptor,
   type DiagnosticSeverityName,
   type TextRange,
 } from "./findings";
 import type { StdioJsonRpcClient } from "./jsonRpc";
 import { errorMessage } from "./messages";
-import { startDaemon } from "./processes";
+import { findDaemon, startDaemon } from "./processes";
 
 /** A finding with the folder whose findings directory it is in. */
 export interface LoadedFinding {
@@ -26,6 +28,7 @@ export interface LoadedFinding {
 interface LoadedFolder {
   folder: vscode.WorkspaceFolder;
   findings: BhfFinding[];
+  problems: DiagnosticDescriptor[];
 }
 
 /** Shows the findings of the open folders as problems, with actions above their lines. */
@@ -79,8 +82,8 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
     if (!vscode.workspace.isTrusted) {
       return [];
     }
-    return [...this.loaded].flatMap(([key, { folder, findings }]) =>
-      codeLensDescriptors(findings, document.uri.fsPath, folder.uri.fsPath).map(
+    return [...this.loaded].flatMap(([key, { problems }]) =>
+      codeLensDescriptors(problems, document.uri.fsPath).map(
         ({ title, command, findingId, range }) =>
           new vscode.CodeLens(toRange(range), { title, command, arguments: [findingId, key] }),
       ),
@@ -94,45 +97,57 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
 
   private async load(folder: vscode.WorkspaceFolder): Promise<void> {
     const config = readConfig(folder);
-    if (!vscode.workspace.isTrusted || !fs.existsSync(config.findingsDir)) {
+    if (!fs.existsSync(config.findingsDir)) {
       this.loaded.delete(keyOf(folder));
       return;
     }
     try {
-      const { findings } = await this.clientFor(config).request<{ findings?: BhfFinding[] }>(
-        "findings",
-        { findings: config.findingsDir },
-      );
-      this.loaded.set(keyOf(folder), {
-        folder,
-        findings: Array.isArray(findings) ? findings : [],
+      const findings = (await this.askDaemon(config)) ?? (await readFindings(config.findingsDir));
+      const root = config.workspaceRoot;
+      const problems = diagnosticDescriptors(findings, {
+        root,
+        realRoot: fs.realpathSync.native(root),
+        exists: fs.existsSync,
       });
+      this.loaded.set(keyOf(folder), { folder, findings, problems });
     } catch (error) {
-      this.stopDaemons();
-      vscode.window.showErrorMessage(`BHF refresh failed: ${errorMessage(error)}`);
+      vscode.window.showErrorMessage(`BHF could not read the findings: ${errorMessage(error)}`);
     }
   }
 
-  private clientFor({ daemonPath, workspaceRoot }: ExtensionConfig): StdioJsonRpcClient {
-    const key = `${daemonPath}\0${workspaceRoot}`;
-    const client = this.clients.get(key) ?? startDaemon(daemonPath, workspaceRoot);
+  /** The findings by way of the daemon; undefined when it is not there, not allowed or fails. */
+  private async askDaemon(config: ExtensionConfig): Promise<BhfFinding[] | undefined> {
+    const program = vscode.workspace.isTrusted ? findDaemon(config) : undefined;
+    if (!program) {
+      return undefined;
+    }
+    const key = `${program}\0${config.workspaceRoot}`;
+    const client = this.clients.get(key) ?? startDaemon(program, config.workspaceRoot);
     this.clients.set(key, client);
-    return client;
+    try {
+      const { findings } = await client.request<{ findings?: BhfFinding[] }>("findings", {
+        findings: config.findingsDir,
+      });
+      return findings;
+    } catch (error) {
+      client.dispose();
+      this.clients.delete(key);
+      vscode.window.showWarningMessage(
+        `bhf-daemon failed, so the findings were read without it: ${errorMessage(error)}`,
+      );
+      return undefined;
+    }
   }
 
   private show(): void {
     const byFile = new Map<string, vscode.Diagnostic[]>();
-    for (const { folder, findings } of this.loaded.values()) {
-      for (const descriptor of diagnosticDescriptors(findings, folder.uri.fsPath)) {
-        const diagnostic = new vscode.Diagnostic(
-          toRange(descriptor.range),
-          descriptor.message,
-          toSeverity(descriptor.severity),
-        );
-        diagnostic.source = descriptor.source;
-        diagnostic.code = descriptor.code;
-        byFile.set(descriptor.file, [...(byFile.get(descriptor.file) ?? []), diagnostic]);
-      }
+    for (const { file, range, message, severity, source, code } of [
+      ...this.loaded.values(),
+    ].flatMap(({ problems }) => problems)) {
+      const diagnostic = new vscode.Diagnostic(toRange(range), message, toSeverity(severity));
+      diagnostic.source = source;
+      diagnostic.code = code;
+      byFile.set(file, [...(byFile.get(file) ?? []), diagnostic]);
     }
     this.diagnostics.clear();
     byFile.forEach((diagnostics, file) => {

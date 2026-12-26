@@ -69,15 +69,15 @@ test("a folder whose name holds a variable is refused, as the editor would repla
   assert.deepEqual(editor.started, []);
 });
 
-test("trust that is given later brings the findings and the commands", async () => {
+test("saved findings are shown without trust, and trust that is given later brings the rest", async () => {
   editor.isTrusted = false;
   activate(context);
   await editor.commands.get("bhf.refreshFindings")?.();
+  assert.equal(editor.diagnostics.size, 1);
   assert.ok(!daemon.wasStarted());
-  assert.equal(editor.diagnostics.size, 0);
 
   editor.trust();
-  await until(() => editor.diagnostics.size === 1);
+  await until(() => daemon.wasStarted());
   await editor.commands.get("bhf.replayFinding")?.("F-0000-aa");
   await until(() => bhf.calls().length === 1);
   assert.equal(bhf.calls()[0].args[0], "replay");

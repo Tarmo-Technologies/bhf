@@ -2,6 +2,9 @@
 
 import path from "node:path";
 
+import { isSamePath, type Paths } from "./paths";
+import { placeOf, type FindingFolder, type Place } from "./places";
+
 export interface BhfFinding {
   id: string;
   severity?: string;
@@ -9,6 +12,8 @@ export interface BhfFinding {
   signature?: string;
   exception?: FindingException;
   actionability?: FindingActionability;
+  /** The function that was fuzzed. */
+  target?: { source_path?: string; line?: number };
   generated_repro_ada?: string;
   replay?: {
     command?: string;
@@ -22,6 +27,8 @@ export interface FindingException {
   handler?: FindingLocation;
   last_breadcrumb?: FindingLocation;
   explicit_raise?: FindingLocation;
+  /** Where the report of a sanitizer says that it happened. */
+  location?: { file?: string; line?: number; column?: number };
 }
 
 export interface FindingLocation {
@@ -32,8 +39,10 @@ export interface FindingLocation {
 
 export interface FindingActionability {
   verdict?: string;
+  impact?: string;
   confidence?: string;
   fix_location?: FindingLocation & { path?: string; reason?: string };
+  sink?: FindingLocation;
 }
 
 export interface TextPosition {
@@ -65,72 +74,48 @@ export interface CodeLensDescriptor {
   range: TextRange;
 }
 
+/** The findings that have a place in a source file, as the editor shows them. */
 export function diagnosticDescriptors(
   findings: BhfFinding[],
-  workspaceRoot: string,
+  folder: FindingFolder,
+  paths: Paths = path,
 ): DiagnosticDescriptor[] {
-  const diagnostics: DiagnosticDescriptor[] = [];
-  for (const finding of findings) {
-    const location = primaryLocation(finding);
-    if (!location?.file) {
-      continue;
-    }
-    diagnostics.push({
-      file: resolveWorkspacePath(location.file, workspaceRoot),
-      range: rangeForLocation(location),
-      severity: severityForFinding(finding.severity),
-      message: messageForFinding(finding),
-      source: "bhf",
-      code: finding.id,
-      finding,
-    });
-  }
-  return diagnostics;
+  return findings.flatMap((finding) => {
+    const place = placeOf(finding, folder, paths);
+    return place
+      ? [
+          {
+            file: place.file,
+            range: rangeAt(place),
+            severity: severityOf(finding),
+            message: messageForFinding(finding),
+            source: "bhf" as const,
+            code: finding.id,
+            finding,
+          },
+        ]
+      : [];
+  });
 }
 
+/** The actions on the findings that are shown in a document. */
 export function codeLensDescriptors(
-  findings: BhfFinding[],
+  diagnostics: DiagnosticDescriptor[],
   documentPath: string,
-  workspaceRoot: string,
+  paths: Paths = path,
 ): CodeLensDescriptor[] {
-  const lenses: CodeLensDescriptor[] = [];
-  const normalizedDocumentPath = path.normalize(documentPath);
-
-  for (const finding of findings) {
-    const location = primaryLocation(finding);
-    if (!location?.file) {
-      continue;
-    }
-    if (resolveWorkspacePath(location.file, workspaceRoot) !== normalizedDocumentPath) {
-      continue;
-    }
-
-    const range = rangeForLocation(location);
-    lenses.push(
-      {
-        title: "Replay this finding",
-        command: "bhf.replayFinding",
-        findingId: finding.id,
-        range,
-      },
-      {
-        title: "Minimize",
-        command: "bhf.minimizeFinding",
-        findingId: finding.id,
-        range,
-      },
-    );
-    if (finding.generated_repro_ada) {
-      lenses.push({
-        title: "Open repro.adb",
-        command: "bhf.openReproducer",
-        findingId: finding.id,
-        range,
-      });
-    }
-  }
-
-  return lenses;
+  return diagnostics
+    .filter(({ file }) => isSamePath(file, documentPath, paths))
+    .flatMap(({ finding, range }) => {
+      const actions = [
+        { title: "Replay this finding", command: "bhf.replayFinding" },
+        { title: "Minimize", command: "bhf.minimizeFinding" },
+      ];
+      if (finding.generated_repro_ada) {
+        actions.push({ title: "Open repro.adb", command: "bhf.openReproducer" });
+      }
+      return actions.map((action) => ({ ...action, findingId: finding.id, range }));
+    });
 }
 
 export function findingById(
@@ -140,60 +125,28 @@ export function findingById(
   return findings.find((finding) => finding.id === findingId);
 }
 
-export function primaryLocation(finding: BhfFinding): FindingLocation | undefined {
-  const fix = finding.actionability?.fix_location;
-  if (fix) {
-    return usableLocation({
-      file: fix.file ?? fix.path,
-      line: fix.line,
-      col: fix.col,
-    });
-  }
-  const exception = finding.exception;
-  return (
-    usableLocation(exception?.handler) ??
-    usableLocation(exception?.last_breadcrumb) ??
-    usableLocation(exception?.explicit_raise)
-  );
-}
-
-export function resolveWorkspacePath(file: string, workspaceRoot: string): string {
-  if (path.isAbsolute(file)) {
-    return path.normalize(file);
-  }
-  return path.normalize(path.resolve(workspaceRoot, file));
-}
-
-function usableLocation(location: FindingLocation | undefined): FindingLocation | undefined {
-  if (!location?.file) {
-    return undefined;
-  }
-  return location;
-}
-
-function rangeForLocation(location: FindingLocation): TextRange {
-  const line = Math.max((location.line ?? 1) - 1, 0);
-  const character = Math.max((location.col ?? 1) - 1, 0);
+function rangeAt({ line, column }: Place): TextRange {
   return {
-    start: { line, character },
-    end: { line, character: character + 1 },
+    start: { line: line - 1, character: column - 1 },
+    end: { line: line - 1, character: column },
   };
 }
 
-function severityForFinding(severity: string | undefined): DiagnosticSeverityName {
-  switch (severity?.toLowerCase()) {
-    case "critical":
-    case "high":
-      return "error";
-    case "low":
-    case "info":
-    case "informational":
-      return "information";
-    case "medium":
-    case "unknown":
-    default:
-      return "warning";
-  }
+const SEVERITIES: Record<string, DiagnosticSeverityName | undefined> = {
+  critical: "error",
+  high: "error",
+  medium: "warning",
+  low: "information",
+  info: "information",
+  informational: "information",
+};
+
+/** The severity that the reports of bhf give: the impact when it is known, else the record's own. */
+function severityOf({ actionability, severity }: BhfFinding): DiagnosticSeverityName {
+  const [known] = [actionability?.impact, severity].flatMap(
+    (name) => SEVERITIES[String(name).toLowerCase()] ?? [],
+  );
+  return known ?? "warning";
 }
 
 function messageForFinding(finding: BhfFinding): string {

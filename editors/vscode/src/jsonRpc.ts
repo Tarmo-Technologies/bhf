@@ -97,6 +97,7 @@ export class StdioJsonRpcClient {
         this.fail(error instanceof Error ? error : new Error(String(error)));
       }
     });
+    this.child.stdin.on("error", (error) => this.fail(error));
     this.child.stderr.resume();
     this.child.on("error", (error) => this.fail(error));
     this.child.on("exit", (code, signal) => {

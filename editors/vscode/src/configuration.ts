@@ -23,7 +23,7 @@ export function readConfig(folder: vscode.WorkspaceFolder): ExtensionConfig {
   const workDir = config.get<string>("workDir") || DEFAULT_WORK_DIR;
   return {
     daemonPath: config.get<string>("daemonPath", "bhf-daemon"),
-    cliPath: config.get<string>("cliPath", "bhf"),
+    cliPath: config.get<string>("cliPath") || "bhf",
     workDir,
     perTargetTime: config.get<number | null>("perTargetTime", null),
     campaignTime: config.get<number | null>("campaignTime", null),

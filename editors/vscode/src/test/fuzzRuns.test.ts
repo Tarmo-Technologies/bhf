@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
@@ -218,6 +218,47 @@ test("a setting that cannot be used is named instead of starting a run", async (
   await runs.start(folder, WHOLE_FOLDER);
   assert.match((await editor.message()).text, /bhf\.workDir/);
   assert.deepEqual(bhf.calls(), []);
+});
+
+test("without bhf the message leads to the installation, and nothing is left in the folder", async () => {
+  const { root, folder } = setUp({ exit: 0 });
+  // A program of that name in the project is not the one that the setting means.
+  const planted = path.join(root, "bhf-that-is-not-installed");
+  writeFileSync(planted, "#!/bin/sh\n");
+  chmodSync(planted, 0o755);
+  editor.settings = { cliPath: path.basename(planted) };
+  editor.answer = () => "Installation Guide";
+  await runs.start(folder, WHOLE_FOLDER);
+
+  const { text, actions } = await editor.message();
+  assert.match(text, /"bhf-that-is-not-installed"/);
+  assert.deepEqual(actions, ["Installation Guide", "Open Settings"]);
+  const [[command, page]] = editor.executedCommands;
+  assert.equal(command, "vscode.open");
+  assert.match(String(page), /install\.md$/);
+  assert.deepEqual(editor.started, []);
+  assert.ok(!existsSync(path.join(root, "bhf_work")));
+});
+
+test("a wrong path of bhf leads to the setting", async () => {
+  const { root, folder } = setUp({ exit: 0 });
+  editor.answer = () => "Open Settings";
+  for (const cliPath of ["/nonexistent/bhf", "src/parse.c", root]) {
+    editor.settings = { cliPath };
+    await runs.start(folder, WHOLE_FOLDER);
+    assert.ok((await editor.message()).text.includes(`bhf.cliPath is set to "${cliPath}"`));
+  }
+  assert.equal(editor.executedCommands.length, 3);
+  assert.equal(editor.executedCommands[0][0], "workbench.action.openSettings");
+  assert.deepEqual(editor.started, []);
+});
+
+test("bhf in the project is run when the setting says where", async () => {
+  const { bhf, folder } = setUp({ exit: 0 });
+  editor.settings = { cliPath: path.relative(folder.uri.fsPath, bhf.program) };
+  await runs.start(folder, WHOLE_FOLDER);
+  await editor.message();
+  assert.equal(bhf.calls().length, 1);
 });
 
 test("findings that are not shown because of the settings are explained", async () => {

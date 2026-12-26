@@ -21,7 +21,7 @@ A release provides an all-in-one Linux bundle and separate components. Pick one 
 | Windows CLI | `bhf-installer.ps1`, or the Windows CLI ZIP and its checksum—not both |
 | Basic Linux CLI | `bhf-installer.sh`, or the Linux CLI archive and its checksum—not both |
 | Full Linux `bhf auto` | The CLI, runtrace shim, and compiler-interception shim; choose the three installers or the three archives/checksums |
-| IDE/JSON-RPC/MCP | Add the platform's `bhf-daemon` installer/archive; it is not required by the CLI |
+| GNAT Studio/JSON-RPC/MCP | Add the platform's `bhf-daemon` installer/archive; it is not required by the CLI |
 | Manual/offline install | Download only the matching platform archives and their `.sha256` sidecars; do not also download installers |
 | Source audit/rebuild | `source.tar.gz` and its checksum |
 | Release automation | `dist-manifest.json`, individual sidecars, and/or the aggregate `sha256.sum` |

@@ -174,7 +174,7 @@ On a connected destination, leave out `--no-system-packages` and `--no-rustup` i
 The release job (`dist`) attaches each app to the GitHub Release for its tag as a separate archive with a `.sha256` sidecar:
 
 - `bhf-*`: the CLI;
-- `bhf-daemon-*`: the JSON-RPC and read-only MCP daemon (only for IDE or MCP use);
+- `bhf-daemon-*`: the JSON-RPC and read-only MCP daemon (only for GNAT Studio or MCP use);
 - `bhf_runtrace_shim-*`: the `LD_PRELOAD` shim `bhf auto` uses for runtime virtualisation on Linux. It is loaded into native C/C++, Ada, Rust, Go, COBOL and Fortran harnesses and into the Python, Perl, Ruby, Lua and PHP interpreters; Java, C#, JavaScript, TypeScript and cross-compiled or emulated targets run without it;
 - `bhf_cc_intercept-*`: the `LD_PRELOAD` shim C/C++ build recovery uses to capture compiler invocations made by absolute path or through `posix_spawn`.
 

@@ -3,6 +3,8 @@
 import path from "node:path";
 
 import { literal, type ProcessCommand } from "./commands";
+import type { MessageAction, UserMessage } from "./messages";
+import { pathWithin, type Paths } from "./paths";
 
 /** The work directory of `bhf auto`, which it leaves out when it looks for targets. */
 export const DEFAULT_WORK_DIR = "bhf_work";
@@ -46,14 +48,6 @@ export interface RunEnd {
   areShown: boolean;
 }
 
-export type MessageAction = "Open Report" | "Show Problems" | "Show Terminal" | "Open Settings";
-
-export interface UserMessage {
-  level: "information" | "warning" | "error";
-  text: string;
-  actions: MessageAction[];
-}
-
 /** Runs `bhf auto` on the current directory; every setting is an argument of its own. */
 export function buildFuzzProcess(selection: FuzzSelection, config: FuzzConfig): ProcessCommand {
   const options = [
@@ -89,13 +83,11 @@ export function buildReportProcess(cliPath: string, workDir: string): ProcessCom
 export function workDirProblem(
   root: string,
   workDir: string,
-  paths: typeof path.posix = path,
+  paths: Paths = path,
 ): string | undefined {
-  const fromWorkDir = paths.relative(workDir, root);
-  const holdsRoot = fromWorkDir.split(paths.sep)[0] !== ".." && !paths.isAbsolute(fromWorkDir);
-  return holdsRoot
-    ? "bhf.workDir is the folder to fuzz or one above it. Set it to a directory in the folder, or to one elsewhere."
-    : undefined;
+  return pathWithin(workDir, root, paths) === undefined
+    ? undefined
+    : "bhf.workDir is the folder to fuzz or one above it. Set it to a directory in the folder, or to one elsewhere.";
 }
 
 /** A string here would be a command line, which nothing takes apart. */

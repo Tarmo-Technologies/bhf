@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { chmodSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
@@ -76,10 +76,68 @@ test("the findings of a closed folder or a deleted directory go away", async () 
   assert.equal(view.find("F-0000-aa"), undefined);
 });
 
-test("a folder without findings starts no daemon", async () => {
+test("a folder without findings needs no daemon", async () => {
   editor.settings = { daemonPath: "/nonexistent/bhf-daemon" };
   editor.open(project());
   await view.refresh();
   assert.deepEqual(editor.unread, []);
   assert.ok(!view.hasFindingsDirectory());
+});
+
+/** The findings that a user sees, as `file:line ID severity`. */
+function shown(): string[] {
+  return [...editor.diagnostics].flatMap(([file, problems]) =>
+    problems.map(({ code, range, severity }) => `${file}:${range.start.line + 1} ${code} ${severity}`),
+  );
+}
+
+test("without a daemon the same findings are read from their files", async () => {
+  const root = projectWithFinding("F-0000-aa", "src/one.c", 3);
+  editor.open(root);
+  await view.refresh();
+  const withDaemon = shown();
+  assert.deepEqual(withDaemon, [`${path.join(root, "src/one.c")}:3 F-0000-aa 1`]);
+
+  view.stopDaemons();
+  editor.settings = { daemonPath: "bhf-daemon-that-is-not-installed" };
+  await view.refresh();
+  assert.deepEqual(shown(), withDaemon);
+  assert.equal(lensesIn(path.join(root, "src/one.c")).length, 2);
+  assert.deepEqual(editor.unread, []);
+});
+
+test("a wrong path of the daemon is told, and the findings are shown all the same", async () => {
+  editor.settings = { daemonPath: "/nonexistent/bhf-daemon" };
+  editor.open(projectWithFinding("F-0000-aa", "a.c", 1));
+  await view.refresh();
+  assert.equal(shown().length, 1);
+  const { text, actions } = await editor.message();
+  assert.match(text, /bhf\.daemonPath is set to "\/nonexistent\/bhf-daemon"/);
+  assert.deepEqual(actions, ["Open Settings"]);
+});
+
+test("a daemon that fails is told, and the findings are shown all the same", async () => {
+  const program = path.join(project(), "bhf-daemon");
+  writeFileSync(program, "#!/bin/sh\nexit 7\n");
+  chmodSync(program, 0o755);
+  editor.settings = { daemonPath: program };
+  editor.open(projectWithFinding("F-0000-aa", "a.c", 1));
+  await view.refresh();
+  assert.equal(shown().length, 1);
+  assert.match((await editor.message()).text, /bhf-daemon.*(code=7|EPIPE)/);
+});
+
+test("a folder opened through a symbolic link shows findings in the files that it opens", async () => {
+  const link = path.join(project(), "link");
+  const real = project();
+  const finding = { id: "F-0000-aa", target: { source_path: path.join(real, "a.c"), line: 4 } };
+  symlinkSync(
+    project({ "bhf_work/results/findings/F-0000-aa/finding.json": JSON.stringify(finding) }),
+    path.join(real, "out"),
+  );
+  symlinkSync(real, link);
+  editor.settings = { workDir: "out/bhf_work", daemonPath: "none" };
+  editor.open(link);
+  await view.refresh();
+  assert.deepEqual(shown(), [`${path.join(link, "a.c")}:4 F-0000-aa 1`]);
 });

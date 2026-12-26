@@ -15,7 +15,7 @@ import { FindingsView, type LoadedFinding } from "./findingsView";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "./fuzzCommands";
 import { FuzzRuns } from "./fuzzRuns";
 import { errorMessage } from "./messages";
-import { requireTrust, startTask } from "./processes";
+import { requireBhf, requireTrust, startTask } from "./processes";
 
 type Command = (...args: any[]) => Promise<void>;
 
@@ -97,7 +97,9 @@ async function withFinding(
 ): Promise<void> {
   const loaded = view.find(findingId, folder);
   if (!loaded) {
-    vscode.window.showWarningMessage(`BHF finding not loaded: ${findingId}`);
+    vscode.window.showWarningMessage(
+      `BHF finding ${findingId} is not loaded. Run "BHF: Refresh Findings" to see those that there are now.`,
+    );
     return;
   }
   try {
@@ -112,11 +114,16 @@ async function runProcessAction(
   action: string,
   buildCommand: (finding: BhfFinding, config: CommandConfig) => ProcessCommand,
 ): Promise<void> {
+  const config = readConfig(folder);
+  const cliPath = await requireBhf(config);
+  if (!cliPath) {
+    return;
+  }
   await startTask({
     definition: { type: "bhf", action: action.toLowerCase(), findingId: finding.id },
     folder,
     name: `BHF ${action} ${finding.id}`,
-    command: buildCommand(finding, readConfig(folder)),
+    command: buildCommand(finding, { ...config, cliPath }),
     presentation: { panel: vscode.TaskPanelKind.New },
   });
 }
