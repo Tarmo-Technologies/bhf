@@ -127,6 +127,26 @@ test("a daemon that fails is told, and the findings are shown all the same", asy
   assert.match((await editor.message()).text, /bhf-daemon.*(code=7|EPIPE)/);
 });
 
+test("a daemon that does not answer is given up after 30 seconds", { timeout: 10_000 }, async (t) => {
+  const program = path.join(project(), "bhf-daemon");
+  writeFileSync(program, "#!/bin/sh\nexec sleep 60\n");
+  chmodSync(program, 0o755);
+  editor.settings = { daemonPath: program };
+  editor.open(projectWithFinding("F-0000-aa", "a.c", 1));
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refreshed = view.refresh();
+  t.mock.timers.tick(29_999);
+  await Promise.resolve();
+  assert.deepEqual(editor.unread, []);
+  t.mock.timers.tick(1);
+  await refreshed;
+  t.mock.timers.reset();
+
+  assert.equal(shown().length, 1);
+  assert.match((await editor.message()).text, /bhf-daemon.*did not answer in 30 seconds/);
+});
+
 test("a folder opened through a symbolic link shows findings in the files that it opens", async () => {
   const link = path.join(project(), "link");
   const real = project();

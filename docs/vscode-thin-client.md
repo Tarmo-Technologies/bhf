@@ -87,7 +87,7 @@ An empty setting passes nothing to `bhf auto`, which then takes the value from `
 
 ## Findings
 
-The extension loads the findings when it starts, when a run ends, and on `BHF: Refresh Findings`. With `bhf-daemon` installed, it starts the daemon over stdio and asks for them with the `findings` JSON-RPC method (see [Daemon JSON-RPC](daemon-json-rpc.md)). Without the daemon, or when it fails, the extension reads the `finding.json` of each finding itself, and shows the same.
+The extension loads the findings when it starts, when a run ends, and on `BHF: Refresh Findings`. With `bhf-daemon` installed, it starts the daemon over stdio and asks for them with the `findings` JSON-RPC method (see [Daemon JSON-RPC](daemon-json-rpc.md)). Without the daemon, or when it fails or gives no answer in 30 seconds, the extension reads the `finding.json` of each finding itself, and shows the same.
 
 **The place.** A finding is shown at the line to fix, the `actionability.fix_location` of its record. Without one it is shown at the first of these that names a file: the handler, the last breadcrumb and the explicit raise of an Ada exception, the location in the report of the sanitizer, the sink, and last the function that was fuzzed.
 
