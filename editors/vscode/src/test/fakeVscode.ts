@@ -148,9 +148,17 @@ class Terminal {
   }
 }
 
-interface Execution {
-  task: Task;
-  terminate(): void;
+class Execution {
+  child?: ChildProcess;
+  isClosed = false;
+
+  constructor(readonly task: Task) {}
+
+  /** Closes the terminal. */
+  terminate(): void {
+    this.isClosed = true;
+    this.child?.kill("SIGHUP");
+  }
 }
 
 export interface Message {
@@ -166,6 +174,12 @@ const never = new EventEmitter<unknown>();
 const grantTrust = new EventEmitter<void>();
 const waiting: ((message: Message) => void)[] = [];
 
+/**
+ * The tasks that have not ended, by their definition. The editor tells tasks
+ * apart by it alone, so it hands out one that never started for the next one.
+ */
+const executions = new Map<string, Execution>();
+
 /** What a test sets up and looks at. */
 export const editor = {
   settings: {} as Record<string, unknown>,
@@ -179,7 +193,11 @@ export const editor = {
   unread: [] as Message[],
   /** Tells of the start of a task only when its process has ended, as a busy editor may. */
   tellsLate: false,
-  executions: [] as Execution[],
+  /** What the editor waits for before it starts the process of a task. */
+  readiness: Promise.resolve() as Promise<unknown>,
+  get executions(): Execution[] {
+    return [...executions.values()];
+  },
   started: [] as Task[],
   terminals: [] as Terminal[],
   commands: new Map<string, (...args: any[]) => unknown>(),
@@ -226,12 +244,14 @@ export const editor = {
       symbols: undefined,
       answer: () => undefined,
       tellsLate: false,
+      readiness: Promise.resolve(),
       unread: [],
       started: [],
       terminals: [],
       executedCommands: [],
     });
     editor.diagnostics.clear();
+    executions.clear();
   },
 };
 
@@ -260,18 +280,32 @@ function show(level: string) {
 }
 
 async function executeTask(task: Task): Promise<Execution> {
+  const key = JSON.stringify(task.definition);
+  const execution = executions.get(key) ?? new Execution(task);
+  executions.set(key, execution);
+  editor.started.push(task);
+  const args = task.execution.args.join();
+  if (args.includes("${config:")) {
+    // The editor tells the user that it cannot replace the variable, and the extension nothing.
+    return execution;
+  }
+  void editor.readiness.then(() => {
+    if (args.includes("${input:")) {
+      // The user has closed the question for the value.
+      executions.delete(key);
+      endTask.fire({ execution });
+    } else {
+      launch(task, execution, key);
+    }
+  });
+  return execution;
+}
+
+function launch(task: Task, execution: Execution, key: string): void {
   const { process: program, args, options } = task.execution;
   const child = spawn(program, args, { cwd: options.cwd, stdio: ["pipe", "ignore", "ignore"] });
-  let closed = false;
-  const execution = {
-    task,
-    terminate: () => {
-      closed = true;
-      child.kill("SIGHUP");
-    },
-  };
+  execution.child = child;
   const begin = () => {
-    editor.executions.push(execution);
     editor.terminals.push(new Terminal(child));
     startProcess.fire({ execution, processId: child.pid ?? 0 });
   };
@@ -283,14 +317,12 @@ async function executeTask(task: Task): Promise<Execution> {
     if (tellsLate) {
       begin();
     }
-    editor.executions.splice(editor.executions.indexOf(execution), 1);
+    executions.delete(key);
     // The editor reports a process that a signal ended with exit code 0.
-    endProcess.fire({ execution, exitCode: closed ? undefined : (code ?? 0) });
+    endProcess.fire({ execution, exitCode: execution.isClosed ? undefined : (code ?? 0) });
     endTask.fire({ execution });
   });
   child.on("error", () => undefined);
-  editor.started.push(task);
-  return execution;
 }
 
 const vscode = {

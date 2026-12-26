@@ -10,7 +10,9 @@ import * as vscode from "vscode";
 import { FakeBhf, FakeDaemon } from "../fakeBhf";
 import { message, press, runTests, until } from "./harness";
 
-const root = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? "";
+const [root = "", otherRoot = ""] = (vscode.workspace.workspaceFolders ?? []).map(
+  ({ uri }) => uri.fsPath,
+);
 const parseC = vscode.Uri.file(path.join(root, "src/parse.c"));
 
 async function configure(settings: Record<string, unknown>): Promise<void> {
@@ -150,6 +152,51 @@ const tests: Record<string, () => Promise<void>> = {
     assert.equal(bhf.calls().length, 1);
     await vscode.commands.executeCommand("bhf.stopFuzzing");
     await message(/was stopped while fuzzing/);
+  },
+
+  async "of two runs that start at once in two folders one goes on"() {
+    const bhf = new FakeBhf({});
+    await configure({ cliPath: bhf.program });
+    const other = vscode.Uri.file(path.join(otherRoot, "other.c"));
+    await Promise.all(
+      [parseC, other].map((file) => vscode.commands.executeCommand("bhf.fuzzFile", file)),
+    );
+    await message(/already fuzzing src\/parse\.c/);
+    await until("the run", () => bhf.isWaiting());
+    await vscode.commands.executeCommand("bhf.stopFuzzing");
+    await message(/was stopped while fuzzing src\/parse\.c/);
+    assert.equal(bhf.calls().length, 1);
+  },
+
+  async "a run after one that VS Code could not start is told as what it is"() {
+    const bhf = new FakeBhf({ exit: 0, findings: ["F-0000-aa"] });
+    const extraArgs = ["--seed-dir", "${config:bhf.no.such.setting}"];
+    await configure({ cliPath: bhf.program, workDir: "old_work", extraArgs });
+    await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
+    await configure({ workDir: "new_work", extraArgs: undefined });
+    const codec = vscode.Uri.file(path.join(root, "src/codec.js"));
+    await vscode.commands.executeCommand("bhf.fuzzFile", codec);
+    await message(/already fuzzing src\/parse\.c/);
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    await vscode.commands.executeCommand("bhf.fuzzFile", codec);
+    await message(/finished fuzzing src\/codec\.js: 1 finding\./);
+    await configure({ workDir: undefined });
+    assert.deepEqual(bhf.calls().map(({ args }) => args.slice(0, 4)), [
+      ["auto", ".", "--work-dir", "new_work"],
+    ]);
+  },
+
+  async "a run that is cancelled at a question does not hold up the next one"() {
+    const bhf = new FakeBhf({ exit: 0 });
+    const question = vscode.commands.registerCommand("bhf-test.nothing", () => undefined);
+    await configure({ cliPath: bhf.program, extraArgs: ["${command:bhf-test.nothing}"] });
+    await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
+    await until("the end of the task", () => vscode.tasks.taskExecutions.length === 0);
+    await configure({ extraArgs: undefined });
+    await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
+    await message(/finished fuzzing src\/parse\.c/);
+    question.dispose();
+    assert.equal(bhf.calls().length, 1);
   },
 
   async "a run that the editor starts again is followed too"() {

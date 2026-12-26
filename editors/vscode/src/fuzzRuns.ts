@@ -24,6 +24,12 @@ import { requireBhf, runToEnd, startTask } from "./processes";
 const FUZZ_TASK = { type: "bhf", action: "fuzz" };
 const TASK_NAME_PREFIX = "Fuzz ";
 
+/**
+ * How long a run that has no process yet keeps others from starting. The editor
+ * does not tell of a task that it could not start.
+ */
+const START_TIMEOUT_MS = 10_000;
+
 /** What is in a work directory before a run, to tell what the run adds. */
 interface Snapshot {
   findings: string[];
@@ -31,13 +37,15 @@ interface Snapshot {
 }
 
 interface FuzzRun {
-  execution: vscode.TaskExecution;
-  processId: number;
   folder: vscode.WorkspaceFolder;
   what: string;
   cliPath: string;
   workDir: string;
+  /** Taken before the task starts, as a short run can end before the editor tells of its start. */
   before: Snapshot;
+  orderedAt: number;
+  /** Missing until the editor tells that the process has started. */
+  started?: { execution: vscode.TaskExecution; processId: number };
   stopRequests: number;
 }
 
@@ -47,15 +55,16 @@ interface FuzzRun {
  */
 export class FuzzRuns implements vscode.Disposable {
   private run: FuzzRun | undefined;
-  /** Taken before the task starts, as a short run can end before the editor tells of its start. */
-  private before: Snapshot | undefined;
   private readonly subscriptions: vscode.Disposable[];
 
   constructor(private readonly loadFindings: (folder: vscode.WorkspaceFolder) => Promise<void>) {
     this.subscriptions = [
       vscode.tasks.onDidStartTaskProcess((event) => this.began(event)),
       vscode.tasks.onDidEndTaskProcess((event) => void this.ended(event.execution, event.exitCode)),
-      vscode.tasks.onDidEndTask((event) => void this.ended(event.execution, undefined)),
+      vscode.tasks.onDidEndTask((event) => {
+        this.cancelled(event.execution);
+        void this.ended(event.execution, undefined);
+      }),
     ];
   }
 
@@ -64,14 +73,15 @@ export class FuzzRuns implements vscode.Disposable {
   }
 
   async start(folder: vscode.WorkspaceFolder, selection: FuzzSelection): Promise<void> {
-    if (this.run) {
-      return this.explainRunning(this.run);
-    }
     const root = folder.uri.fsPath;
     const config = readConfig(folder);
     const cliPath = await requireBhf(config);
     if (!cliPath) {
       return;
+    }
+    // Nothing waits between here and the order below, so the second of two starts sees the first.
+    if (this.run && goesOn(this.run)) {
+      return this.explainRunning(this.run);
     }
     const workDir = path.resolve(root, config.workDir);
     try {
@@ -81,7 +91,15 @@ export class FuzzRuns implements vscode.Disposable {
         throw new Error(problem);
       }
       makeWorkDir(root, workDir);
-      this.before = snapshot(workDir);
+      this.run = {
+        folder,
+        what: selection.what,
+        cliPath,
+        workDir,
+        before: snapshot(workDir),
+        orderedAt: Date.now(),
+        stopRequests: 0,
+      };
       await startTask({
         definition: FUZZ_TASK,
         folder,
@@ -90,7 +108,7 @@ export class FuzzRuns implements vscode.Disposable {
         presentation: { panel: vscode.TaskPanelKind.Dedicated, clear: true },
       });
     } catch (error) {
-      this.before = undefined;
+      this.run = undefined;
       await show({
         level: "error",
         text: `BHF could not start fuzzing: ${errorMessage(error)}`,
@@ -101,14 +119,14 @@ export class FuzzRuns implements vscode.Disposable {
 
   async stop(): Promise<void> {
     const run = this.run;
-    if (!run) {
+    if (!run?.started) {
       vscode.window.showInformationMessage("BHF is not fuzzing in this window.");
       return;
     }
     const key = stopKey(process.platform, run.stopRequests++);
     const terminal = key && (await terminalOf(run));
     if (!key || !terminal) {
-      run.execution.terminate();
+      run.started.execution.terminate();
       return;
     }
     terminal.show(true);
@@ -139,30 +157,23 @@ export class FuzzRuns implements vscode.Disposable {
   }
 
   private began({ execution, processId }: vscode.TaskProcessStartEvent): void {
-    const { definition, execution: command, name, scope } = execution.task;
-    if (
-      definition.type !== FUZZ_TASK.type ||
-      definition.action !== FUZZ_TASK.action ||
-      !(command instanceof vscode.ProcessExecution) ||
-      typeof scope !== "object"
-    ) {
+    if (!isFuzzTask(execution.task)) {
       return;
     }
-    const workDir = path.resolve(
-      scope.uri.fsPath,
-      command.args[command.args.indexOf("--work-dir") + 1],
-    );
-    this.run = {
-      execution,
-      processId,
-      folder: scope,
-      what: name.slice(TASK_NAME_PREFIX.length),
-      cliPath: command.process,
-      workDir,
-      before: this.before ?? snapshot(workDir),
-      stopRequests: 0,
-    };
-    this.before = undefined;
+    // After a task that did not start, the editor gives that one for the next, so its own task
+    // is read only for a run that the editor starts again.
+    const run = this.run && !this.run.started ? this.run : runOf(execution.task);
+    if (run) {
+      run.started = { execution, processId };
+      this.run = run;
+    }
+  }
+
+  /** Forgets a run that ended before it had a process: the user closed a question of the editor. */
+  private cancelled({ task }: vscode.TaskExecution): void {
+    if (isFuzzTask(task) && !this.run?.started) {
+      this.run = undefined;
+    }
   }
 
   private async ended(
@@ -170,7 +181,7 @@ export class FuzzRuns implements vscode.Disposable {
     exitCode: number | undefined,
   ): Promise<void> {
     const run = this.run;
-    if (!run || run.execution !== execution) {
+    if (!run?.started || run.started.execution !== execution) {
       return;
     }
     this.run = undefined;
@@ -194,6 +205,35 @@ export class FuzzRuns implements vscode.Disposable {
       }),
     );
   }
+}
+
+function isFuzzTask({ definition }: vscode.Task): boolean {
+  return definition.type === FUZZ_TASK.type && definition.action === FUZZ_TASK.action;
+}
+
+/** Whether the run has a process, or may still get one. */
+function goesOn({ started, orderedAt }: FuzzRun): boolean {
+  return started !== undefined || Date.now() - orderedAt < START_TIMEOUT_MS;
+}
+
+/** The run that a task of an earlier one starts again. */
+function runOf({ execution: command, name, scope }: vscode.Task): FuzzRun | undefined {
+  if (!(command instanceof vscode.ProcessExecution) || typeof scope !== "object") {
+    return undefined;
+  }
+  const workDir = path.resolve(
+    scope.uri.fsPath,
+    command.args[command.args.indexOf("--work-dir") + 1],
+  );
+  return {
+    folder: scope,
+    what: name.slice(TASK_NAME_PREFIX.length),
+    cliPath: command.process,
+    workDir,
+    before: snapshot(workDir),
+    orderedAt: Date.now(),
+    stopRequests: 0,
+  };
 }
 
 /**
@@ -244,9 +284,12 @@ async function openReport(report: vscode.Uri): Promise<void> {
 }
 
 /** The terminal that the run shows its progress in, if it is still open. */
-async function terminalOf(run: FuzzRun): Promise<vscode.Terminal | undefined> {
+async function terminalOf({ started }: FuzzRun): Promise<vscode.Terminal | undefined> {
+  if (!started) {
+    return undefined;
+  }
   const matches = vscode.window.terminals.map(async (terminal) => {
-    if ((await terminal.processId) !== run.processId) {
+    if ((await terminal.processId) !== started.processId) {
       throw new Error("another terminal");
     }
     return terminal;

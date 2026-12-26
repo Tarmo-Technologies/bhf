@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { FakeBhf, FakeDaemon, project } from "../fakeBhf";
-import { FINDING, SOURCES } from "./sources";
+import { FINDING, OTHER_SOURCES, SOURCES } from "./sources";
 
 const [editor, ...options] = process.argv.slice(2);
 if (!editor) {
@@ -50,7 +50,7 @@ function runSuite(suite: string, workspace: string, trustOptions: string[]): boo
   return status === 0;
 }
 
-const folders = [project(SOURCES), project()].map((folder) => ({ path: folder }));
+const folders = [project(SOURCES), project(OTHER_SOURCES)].map((folder) => ({ path: folder }));
 const workspace = path.join(
   project({ "test.code-workspace": JSON.stringify({ folders }) }),
   "test.code-workspace",

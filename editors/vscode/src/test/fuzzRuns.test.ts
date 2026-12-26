@@ -113,6 +113,56 @@ test("a second run is not started while one goes on", async () => {
   await until(() => editor.executions.length === 0);
 });
 
+test("a second run is not started before the first one has its process", async () => {
+  const { folder } = setUp({ exit: 0 });
+  editor.open(folder.uri.fsPath, project());
+  const [one, two] = editor.folders as unknown as vscode.WorkspaceFolder[];
+  let isReady = () => {};
+  editor.readiness = new Promise<void>((resolve) => (isReady = resolve));
+  await Promise.all([
+    runs.start(one, { what: "one", files: [], targets: [] }),
+    runs.start(two, { what: "two", files: [], targets: [] }),
+  ]);
+  await runs.start(two, { what: "two", files: [], targets: [] });
+  assert.match((await editor.message()).text, /already fuzzing one/);
+  assert.match((await editor.message()).text, /already fuzzing one/);
+
+  isReady();
+  assert.equal((await editor.message()).text, "BHF finished fuzzing one: no findings.");
+  assert.equal(editor.started.length, 1);
+});
+
+test("a run is not taken for one before it that the editor did not start", async (t) => {
+  const { bhf, root, folder } = setUp({ exit: 0, findings: ["F-0000-aa"] });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  Object.assign(editor.settings, { workDir: "old", extraArgs: ["${config:no.such.setting}"] });
+  await runs.start(folder, { what: "src/parse.c", files: ["src/parse.c"], targets: [] });
+  assert.deepEqual(bhf.calls(), []);
+
+  t.mock.timers.tick(10_000);
+  Object.assign(editor.settings, { workDir: "new", extraArgs: [] });
+  editor.answer = () => "Open Report";
+  await runs.start(folder, { what: "src/codec.js", files: ["src/codec.js"], targets: [] });
+  assert.equal((await editor.message()).text, "BHF finished fuzzing src/codec.js: 1 finding.");
+  assert.deepEqual(bhf.calls().map(({ args }) => args.slice(0, 4)), [
+    ["auto", ".", "--work-dir", "new"],
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [[, report]] = editor.executedCommands;
+  assert.equal((report as vscode.Uri).fsPath, path.join(root, "new/results/INDEX.md"));
+});
+
+test("a run that the user cancels before it has a process does not hold up the next one", async () => {
+  const { bhf, folder } = setUp({ exit: 0 });
+  editor.settings.extraArgs = ["${input:seeds}"];
+  await runs.start(folder, WHOLE_FOLDER);
+  await until(() => editor.executions.length === 0);
+  editor.settings.extraArgs = [];
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.equal((await editor.message()).text, "BHF finished fuzzing demo: no findings.");
+  assert.equal(bhf.calls().length, 1);
+});
+
 test("stopping lets the run write its report", async () => {
   const { bhf, folder } = setUp({ findings: ["F-0000-aa"] });
   await begin(bhf, folder);

@@ -18,6 +18,9 @@ module.exports = { Codec, scan };
 `,
 };
 
+/** The file of the second folder. */
+export const OTHER_SOURCES = { "other.c": "int other(int n) {\n  return n;\n}\n" };
+
 /** A finding in the first line of `a.c`. */
 export const FINDING = {
   id: "F-0000-aa",
