@@ -262,7 +262,7 @@ function end() {
 // What V8 says of an operand, as it is in the source.
 function restore(text) {
   const passed = new RegExp(`${PASS}\\[(\\d+)\\]\\(\\.\\.\\.\\)`, 'g');
-  return text.replace(passed, (all, number) => operands[number].shown);
+  return text.replace(passed, (all, number) => (operands[number] || { shown: all }).shown);
 }
 
 function shown(node) {

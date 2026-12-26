@@ -118,8 +118,21 @@ function reportFinding(err, rule) {
   const msg = said.replace(/[\r\n]+/g, ' ');
   // Marker mirrors the JVM/Python drivers; the engine's `parse_js_finding` reads
   // the pre-resolved BHF rule token and maps it to a CWE.
-  process.stderr.write(`== bhf js finding: ${rule}: ${name}: ${msg}\n`);
-  if (err && err.stack) process.stderr.write(cov.restore(String(err.stack)) + '\n');
+  writeError(`== bhf js finding: ${rule}: ${name}: ${msg}\n`);
+  if (err && err.stack) writeError(cov.restore(String(err.stack)) + '\n');
+}
+
+// What a pipe has no room for `process.stderr` writes later, and the process ends
+// before that: a long message would take the place of the stack after it.
+function writeError(text) {
+  const bytes = Buffer.from(text);
+  for (let written = 0; written < bytes.length; ) {
+    try {
+      written += fs.writeSync(2, bytes, written);
+    } catch (error) {
+      if (error.code !== 'EAGAIN') return;
+    }
+  }
 }
 
 // --- browser globals (#288) -------------------------------------------------

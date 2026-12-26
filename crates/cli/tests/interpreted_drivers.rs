@@ -466,8 +466,9 @@ function compares(x) { const s = x ? KEY : 'other'
   s === 'keyword' && names.push('is')
   map.has(s) === false && names.push('has')
   return[s]=='keyword', [s == KEY, KEY !== s, x * 1000 < 4500, -300 === x, s.startsWith('keyw'), s?.endsWith('word'), map.get(x * 100), typeof s === 'string', (x > 4 ? null : map).get('alpha')] }
+function evals(x) { if (x > 300) return 1; return x > 2 ? eval('x === 3 || null.y') : new Function('x', 'return x.y.z')(x) }
 const owners = [(x) => map.none.get('alpha'), (x) => o.n.includes('abc'), (x) => o.a(0).includes(x), (x) => (x ? null : undefined).has('alpha'), (x) => o['n'].get('alpha'), (x) => o[x].get('alpha'), (x) => map.none?.a.get(x) === undefined && map.none?.a === KEY, (x) => o.missing() === 'keyword', (x) => names[x ? 'no' : 'none'](x === KEY)];
-const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep, compares };
+const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep, compares, evals };
 exports.run = async function run(data) {
   const log = [];
   const note = (name, f) => {
@@ -540,6 +541,41 @@ module.exports = { run: () => { console.log(typeof __bhf_hits === 'object' && __
     let (with, counted) = javascript_error(&dir, target, &maps, Some(&edge_map(&dir)));
     assert_eq!(with, without);
     assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
+}
+
+/// A target can put its input into a message. The report has it as it is, whatever it
+/// looks like, and is there at once: it is part of the time that the input has.
+#[test]
+fn a_javascript_error_with_a_long_message_is_told_of_at_once() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-long-message");
+    for piece in [
+        "x",
+        "word ",
+        "\\n",
+        " ",
+        "(",
+        "1:1:",
+        ":1:1)",
+        "    at f (/a/b.js:1:1)\\n",
+        "    at :1:1) (",
+    ] {
+        let target = format!(
+            "exports.run = () => {{ throw new Error('unexpected ' + '{piece}'.repeat({})); }};\n",
+            (1 << 16) / piece.len()
+        );
+        let began = std::time::Instant::now();
+        let (with, _) = javascript_error(&dir, &target, &[], Some(&edge_map(&dir)));
+        let took = began.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{piece:?}: {took:?}"
+        );
+        let (without, _) = javascript_error(&dir, &target, &[], None);
+        assert!(with == without, "{piece:?} is not as it was");
+    }
 }
 
 /// Either way that a branch goes has an edge the other has not, however the source

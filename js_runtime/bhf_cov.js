@@ -420,8 +420,10 @@ function moveSegments(line, moves) {
   return segments.join(',');
 }
 
-// What an error says and its stack, as they are without the counters.
+// What an error says and its stack, as they are without the counters. A message can
+// hold the input, so all of this takes a time that grows with the text's length only.
 function restore(text) {
+  if (!text.includes('__bhf_')) return restorePlaces(text);
   return restorePlaces(restoreNames(comparisons.restore(restoreSource(text))));
 }
 
@@ -481,7 +483,7 @@ function restoreSource(text) {
 function restoreNames(text) {
   const counter = `${HITS}.<computed>`;
   const named = new RegExp(
-    `(\\S*${HITS}\\.<computed>\\S*)( \\[as (\\S+)\\])?(?: \\((.*:\\d+:\\d+)\\))?`,
+    `(?<!\\S)(\\S*?${HITS}\\.<computed>\\S*)( \\[as (\\S+)\\])?(?: \\((.*:\\d+:\\d+)\\))?`,
     'g',
   );
   return text.replace(named, (all, name, as = '', method, place) => {
@@ -493,18 +495,27 @@ function restoreNames(text) {
   });
 }
 
+// The places in the frames of a stack, which V8 writes as `    at f (file:3:5)`,
+// `    at file:3:5` or `    at eval (eval at f (file:3:5), <anonymous>:1:1)`.
 function restorePlaces(text) {
-  return text.replace(/((?:file:\/\/)?[^\s()][^()\n]*):(\d+):(\d+)(?=\)?$)/gm, (all, place, line, column) => {
-    let path = place.replace(/^at (?:async )?/, '');
-    try {
-      if (path.startsWith('file://')) path = fileURLToPath(path);
-    } catch (_) {
-      return all;
-    }
-    const file = files.get(path);
-    if (file === undefined) return all;
-    return `${place}:${line}:${columnBefore(file, Number(line), Number(column) - 1) + 1}`;
+  return text.replace(/^ {4}at .*$/gm, (frame) => {
+    let start = frame.startsWith('async ', 7) ? 13 : 7; // of the next place's file
+    return frame.replace(/\(|:(\d+):(\d+)(?=\)|$)/g, (all, line, column, at) => {
+      const name = frame.slice(start, at);
+      start = at + all.length;
+      const file = line === undefined ? undefined : fileNamed(name);
+      if (file === undefined) return all;
+      return `:${line}:${columnBefore(file, Number(line), Number(column) - 1) + 1}`;
+    });
   });
+}
+
+function fileNamed(name) {
+  try {
+    return files.get(name.startsWith('file://') ? fileURLToPath(name) : name);
+  } catch (_) {
+    return undefined;
+  }
 }
 
 function foldSites() {
