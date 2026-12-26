@@ -529,7 +529,7 @@ jobs:
   # the host's files, cannot reach the host's log socket, shared memory,
   # devices or terminal, and gains no privileges; and those of `bhf fuzz
   # --sandbox`, whose campaigns find under both what they find outside of
-  # them. The hosted image's
+  # them, and of what a harness reads and writes in bubblewrap. The hosted image's
   # AppArmor policy (kernel.apparmor_restrict_unprivileged_userns=1) denies
   # an unprivileged bwrap its user namespace, so this job lifts it on its
   # own runner only; every other job keeps the image's policy and has no
@@ -580,7 +580,8 @@ jobs:
           BHF_REQUIRE_TOOLS: "1"
         run: |
           cargo nextest run --archive-file nightly-tests.tar.zst --workspace-remap . --extract-to . \
-            --no-fail-fast --profile ci -E 'binary_id(=bhf::ossfuzz_import) + binary_id(=bhf::sandbox)'
+            --no-fail-fast --profile ci \
+            -E 'binary_id(=bhf::ossfuzz_import) + binary_id(=bhf::sandbox) + binary_id(=replay_min::sandbox)'
 
       - name: Fail on unexpected skip lines
         if: ${{ always() }}

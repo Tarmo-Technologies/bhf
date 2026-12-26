@@ -166,6 +166,15 @@ pub struct HarnessRunner {
     launch: Option<Launch>,
 }
 
+/// The file that a run of the harness needs in its sandbox besides its own.
+#[derive(Debug, Clone, Copy)]
+pub enum HarnessFile<'a> {
+    /// The one with its input.
+    Input(&'a Path),
+    /// The one that it writes its events to.
+    Events(&'a Path),
+}
+
 /// How a harness whose `main` is not itself executable runs: the program
 /// (an interpreter), its arguments (the driver), and the environment it
 /// takes. The input follows the arguments, as it follows `main`.
@@ -338,23 +347,29 @@ impl HarnessRunner {
             .unwrap_or_else(|| emulator.unwrap_or(&self.harness_path).clone())
     }
 
+    /// [`Self::command_wrapped`] for a harness that writes its events to
+    /// `events_path`.
     pub fn command_for_events(&self, events_path: &Path) -> Result<Command, ReplayError> {
-        self.command_wrapped(events_path)
+        self.command_with(HarnessFile::Events(events_path))
     }
 
     /// Build a `Command` that launches the harness under the configured sandbox
-    /// and qemu-user prefix, with `io_file` within its reach. It does NOT append
-    /// `io_file` as an argv: the caller supplies the input per the harness
-    /// protocol (an Ada events file via env, a libFuzzer testcase appended as
-    /// argv, or AFL input piped to stdin). A sandbox that must be there and is
-    /// not is an error here, never a silent bypass, so the C/C++ replay paths
-    /// honor `--qemu-user`/sandbox exactly like the framed path instead of
-    /// spawning a bare `Command::new(harness)` (#81).
-    pub fn command_wrapped(&self, io_file: &Path) -> Result<Command, ReplayError> {
+    /// and qemu-user prefix, with `input` within its reach, to be read. It does
+    /// NOT append `input` as an argv: the caller supplies it per the harness
+    /// protocol (a libFuzzer testcase appended as argv, or AFL input piped to
+    /// stdin). A sandbox that must be there and is not is an error here, never a
+    /// silent bypass, so the C/C++ replay paths honor `--qemu-user`/sandbox
+    /// exactly like the framed path instead of spawning a bare
+    /// `Command::new(harness)` (#81).
+    pub fn command_wrapped(&self, input: &Path) -> Result<Command, ReplayError> {
+        self.command_with(HarnessFile::Input(input))
+    }
+
+    fn command_with(&self, file: HarnessFile<'_>) -> Result<Command, ReplayError> {
         let sandbox = self.its_sandbox()?;
         let (program, args, env) = self.program();
         let mut command = match &sandbox {
-            Some(sandbox) => self.sandboxed(sandbox, program, io_file, &[env, &self.env].concat()),
+            Some(sandbox) => self.sandboxed(sandbox, program, file, &[env, &self.env].concat()),
             None => {
                 let mut command = Command::new(program);
                 command.envs(env.iter().chain(&self.env).map(|(key, value)| (key, value)));
@@ -379,11 +394,11 @@ impl HarnessRunner {
     pub fn command_in_its_sandbox(
         &self,
         program: &Path,
-        io_file: &Path,
+        file: HarnessFile<'_>,
     ) -> Result<Option<Command>, ReplayError> {
         let sandbox = self.its_sandbox()?;
         Ok(sandbox.map(|sandbox| {
-            let mut command = self.sandboxed(&sandbox, program, io_file, &[]);
+            let mut command = self.sandboxed(&sandbox, program, file, &[]);
             crate::process::dump_no_core(&mut command);
             command
         }))
@@ -393,15 +408,29 @@ impl HarnessRunner {
         &self,
         sandbox: &Sandbox,
         program: &Path,
-        io_file: &Path,
+        file: HarnessFile<'_>,
         env: &[(String, String)],
     ) -> Command {
-        let its_own = Some(program.to_path_buf()).filter(|program| program.is_absolute());
+        let (input, events) = match file {
+            HarnessFile::Input(input) => (Some(input), None),
+            HarnessFile::Events(events) => (None, Some(events)),
+        };
+        // An emulator and its system root, or an interpreter and its driver.
+        let (launcher, args, _) = self.program();
+        let named = [program, launcher]
+            .into_iter()
+            .chain(args.iter().map(Path::new))
+            .filter(|path| path.is_absolute())
+            .chain(input);
+        // A path without a root starts where bhf is.
+        let from = input.filter(|input| input.is_relative());
+        let from = from.and_then(|_| std::env::current_dir().ok());
+        let read = self.extra_ro_binds.iter().cloned().chain(from);
         let mut command = sandbox.command(&Needs {
             harness: &self.harness_path,
-            io_file,
-            read: &[&self.extra_ro_binds[..], its_own.as_slice()].concat(),
+            read: &read.chain(named.map(Path::to_path_buf)).collect::<Vec<_>>(),
             written: self.written_dirs(),
+            events,
             env,
         });
         command.arg(program);
@@ -1234,6 +1263,7 @@ fn main() -> std::io::Result<()> {{
         qemu_path
     }
 
+    #[cfg(unix)]
     fn compile_fake_sandbox_wrapper(root: &Path, log_path: &Path) -> PathBuf {
         let source_path = root.join("fake_sandbox.rs");
         let sandbox_path = root.join("fake_firejail");
@@ -1283,6 +1313,7 @@ fn main() -> std::io::Result<()> {{
     /// non-functional); `fail_on_unshare_net` simulates a denied network
     /// namespace (loopback config). On the success path it logs its argv and
     /// execs the command after `--`, like real bwrap.
+    #[cfg(unix)]
     fn compile_fake_bwrap(
         root: &Path,
         name: &str,

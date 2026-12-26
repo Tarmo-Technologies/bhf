@@ -8,7 +8,7 @@
 //! when nobody can write to its stdin any more.
 
 use replay_min::process::wait_exit_within;
-use replay_min::HarnessRunner;
+use replay_min::{HarnessFile, HarnessRunner};
 use std::fs::File;
 use std::io::Read;
 use std::mem::ManuallyDrop;
@@ -35,7 +35,7 @@ struct Kept {
 /// what its stdin is to begin with, which is nothing without a sandbox.
 pub(super) fn command(runner: &HarnessRunner, events: &Path) -> Result<(Command, String), String> {
     let in_its_sandbox = match super::sandboxed::bhf() {
-        Some(bhf) => runner.command_in_its_sandbox(bhf, events),
+        Some(bhf) => runner.command_in_its_sandbox(bhf, HarnessFile::Events(events)),
         None => Ok(None),
     };
     let Some(mut command) = in_its_sandbox.map_err(|error| error.to_string())? else {

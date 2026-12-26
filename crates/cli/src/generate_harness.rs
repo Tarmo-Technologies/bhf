@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 mod compile_db;
 mod editor_flags;
+mod source_tree;
 
 use crate::auto::vscode::cmake::{configuration_of, Configuration};
 pub(crate) use compile_db::has_compile_command;
@@ -9708,8 +9709,14 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     } else {
         (args, BTreeSet::new())
     };
+    let tree = source_tree::tree_of(source_path);
     let mut flags = Vec::new();
-    if let Some(compiler) = compile_command_compiler(&args) {
+    // A name without a directory is the operator's compiler, on PATH.
+    let compiler = compile_command_compiler(&args).filter(|compiler| {
+        let compiler = Path::new(compiler);
+        !(compiler.is_absolute() && source_tree::holds(&tree, compiler))
+    });
+    if let Some(compiler) = compiler {
         flags.push(format!("{BUILD_CONTEXT_COMPILER_PREFIX}{compiler}"));
     }
     let mut in_tree_toolchain = false;
@@ -9717,7 +9724,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     while i < args.len() {
         let arg = &args[i];
         if let Some(toolchain) = toolchain_dir(&args[i..], &entry.directory) {
-            if is_inside_untrusted_tree(&toolchain.dir) {
+            if source_tree::holds(&tree, &toolchain.dir) {
                 in_tree_toolchain = true;
                 say_a_toolchain_is_left_out(&args[i..i + toolchain.words], source_path);
             } else if !arg.starts_with("-B") {
@@ -15129,7 +15136,9 @@ mod tests {
         BLOCKED_BY_NON_SELF_CONTAINED_HEADER,
     };
     use super::{c_mmio_windows, with_mmio_windows, MMIO_WINDOWS_RECORD};
-    use super::{compile_database_flags_in, BUILD_CONTEXT_LDFLAG_PREFIX};
+    use super::{
+        compile_database_flags_in, BUILD_CONTEXT_COMPILER_PREFIX, BUILD_CONTEXT_LDFLAG_PREFIX,
+    };
     use super::{expand_known_cmake_token, Configuration};
     use super::{
         finding_format_note, recorded_harness_format_version, stale_harness_format_note,
@@ -15789,22 +15798,12 @@ mod tests {
     /// scanned tree, whose linker it would run. What is left out is named.
     #[test]
     fn compile_database_does_not_choose_a_toolchain_of_the_tree() {
-        // The working directory is as untrusted as the scanned tree.
-        let tree = std::env::current_dir().unwrap().join("no-such-tree");
-        let flags_of = |options: &[&str]| {
-            let words = [&["clang"], options, &["-DMODE=3", "-c", "a.c"]].concat();
-            let entry = CompileCommandEntry {
-                directory: tree.join("build"),
-                file: PathBuf::from("a.c"),
-                arguments: Some(words.iter().map(|word| (*word).to_owned()).collect()),
-                command: None,
-            };
-            let flags = extract_compile_database_flags(&entry, &tree.join("build/a.c"));
-            let is_note = |flag: &String| flag.starts_with('@');
-            let (notes, flags): (Vec<_>, Vec<_>) = flags.into_iter().partition(is_note);
-            let named = notes.iter().any(|note| note.contains("toolchain_in_tree"));
-            (flags, named)
-        };
+        // It is known by its compile database.
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("project");
+        fs::create_dir_all(tree.join("build")).unwrap();
+        fs::write(tree.join("compile_commands.json"), "[]").unwrap();
+        let flags_of = |options: &[&str]| flags_in_tree(&tree, options);
         let in_tree = tree.join("sdk").display().to_string();
         for name in ["--sysroot", "--gcc-toolchain", "--gcc-install-dir"] {
             for dir in [in_tree.as_str(), "../sdk", "./sdk"] {
@@ -15829,6 +15828,62 @@ mod tests {
             let expected = (vec!["-DMODE=3".to_owned()], true);
             assert_eq!(flags_of(options), expected, "{options:?}");
         }
+        // One beside the tree is the operator's, unless both are of one
+        // repository.
+        let beside = format!("--sysroot={}", temp.path().join("sdk").display());
+        let mode = "-DMODE=3".to_owned();
+        assert_eq!(
+            flags_of(&[&beside]),
+            (vec![beside.clone(), mode.clone()], false)
+        );
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        assert_eq!(flags_of(&[&beside]), (vec![mode], true));
+    }
+
+    /// The flags of a row with `options` for a source in `tree`, and whether it
+    /// names a toolchain of the tree as left out.
+    fn flags_in_tree(tree: &Path, options: &[&str]) -> (Vec<String>, bool) {
+        let words = [&["clang"], options, &["-DMODE=3", "-c", "a.c"]].concat();
+        let entry = CompileCommandEntry {
+            directory: tree.join("build"),
+            file: PathBuf::from("a.c"),
+            arguments: Some(words.iter().map(|word| (*word).to_owned()).collect()),
+            command: None,
+        };
+        let flags = extract_compile_database_flags(&entry, &tree.join("build/a.c"));
+        let is_note = |flag: &String| flag.starts_with('@');
+        let (notes, flags): (Vec<_>, Vec<_>) = flags.into_iter().partition(is_note);
+        let named = notes.iter().any(|note| note.contains("toolchain_in_tree"));
+        (flags, named)
+    }
+
+    /// A compiler that is in the tree of its source is refused wherever bhf is
+    /// started, and one beside it is taken.
+    #[test]
+    fn compile_database_does_not_choose_a_compiler_of_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("project");
+        fs::create_dir_all(tree.join("bin")).unwrap();
+        fs::write(tree.join("compile_commands.json"), "[]").unwrap();
+        let taken = |compiler: &Path| {
+            let entry = CompileCommandEntry {
+                directory: tree.clone(),
+                file: PathBuf::from("a.c"),
+                arguments: Some(vec![
+                    compiler.display().to_string(),
+                    "-c".to_owned(),
+                    "a.c".to_owned(),
+                ]),
+                command: None,
+            };
+            let flags = extract_compile_database_flags(&entry, &tree.join("a.c"));
+            flags
+                .iter()
+                .any(|flag| flag.starts_with(BUILD_CONTEXT_COMPILER_PREFIX))
+        };
+        assert!(!taken(&tree.join("bin/clang")));
+        assert!(taken(&temp.path().join("clang")));
+        assert!(taken(Path::new("clang")));
     }
 
     /// A database row written by an MSVC build (`cl.exe`, or `clang-cl`) uses
