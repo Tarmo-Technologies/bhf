@@ -79,7 +79,11 @@ export function resolveReproducerPath(
   return path.resolve(config.findingsDir, artifact);
 }
 
-function findingPath(finding: BhfFinding, config: CommandConfig): string {
+/** The directory of a finding, whose ID comes from a file and has to be a mere name. */
+export function findingPath(
+  finding: BhfFinding,
+  config: Pick<CommandConfig, "findingsDir">,
+): string {
   if (
     !finding.id ||
     finding.id === "." ||

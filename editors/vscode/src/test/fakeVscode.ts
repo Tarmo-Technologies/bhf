@@ -6,7 +6,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import Module from "node:module";
 import path from "node:path";
 
@@ -187,6 +187,8 @@ export interface Message {
   level: string;
   text: string;
   actions: string[];
+  /** Whether the editor waits for the answer. */
+  isModal?: true;
 }
 
 const startProcess = new EventEmitter<{ execution: Execution; processId: number }>();
@@ -302,8 +304,13 @@ export async function until(condition: () => boolean): Promise<void> {
 }
 
 function show(level: string) {
-  return async (text: string, ...actions: string[]): Promise<string | undefined> => {
-    const message = { level, text, actions };
+  return async (
+    text: string,
+    ...rest: (string | { modal: boolean })[]
+  ): Promise<string | undefined> => {
+    const actions = rest.filter((item) => typeof item === "string");
+    const isModal = rest.some((item) => typeof item !== "string" && item.modal);
+    const message: Message = { level, text, actions, ...(isModal && { isModal }) };
     const reader = waiting.shift();
     if (reader) {
       reader(message);
@@ -424,6 +431,10 @@ const vscode = {
     }),
     get isTrusted() {
       return editor.isTrusted;
+    },
+    fs: {
+      delete: async (uri: Uri, { recursive }: { recursive: boolean }) =>
+        rmSync(uri.fsPath, { recursive }),
     },
     onDidGrantWorkspaceTrust: grantTrust.event,
     onDidChangeConfiguration: changeSettings.event,

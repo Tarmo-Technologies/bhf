@@ -19,7 +19,8 @@ The VS Code extension (`editors/vscode/`) and the GNAT Studio plugin (`editors/g
 | Replay a finding | CodeLens | Message action and menu action | VS Code runs a process task, GNAT Studio `GPS.Process`; both pass the arguments to `bhf replay` |
 | Minimize a finding | CodeLens | Menu action | In GNAT Studio, replay is the one inline message action and minimize is in the finding's menu |
 | Open `repro.adb` | CodeLens | Menu action | Shown only when the finding has `generated_repro_ada` |
+| Delete a finding | CodeLens | none | For a finding whose bug is fixed; see [Actions](vscode-thin-client.md#actions). For GNAT Studio, delete the finding's directory in the findings directory |
 | Daemon lifecycle | One long-lived stdio client, restarted when the configuration changes | One daemon subprocess per refresh | GNAT Studio keeps no background process between refreshes |
 | Grouping | Per-file diagnostics and CodeLens | Per-message Locations entries and per-finding menus | Each follows its IDE's own UI model |
 
-Apart from fuzz runs, the differences in the table are in presentation and process lifecycle; both editors cover the same finding workflows.
+Apart from fuzz runs and the deletion of findings, the differences in the table are in presentation and process lifecycle; both editors cover the same finding workflows.

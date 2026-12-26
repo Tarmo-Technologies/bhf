@@ -28,7 +28,7 @@ code --install-extension bhf.vsix
 
 The commands are in the command palette. The context menus of the editor and the explorer have those for a file and a function too, on source files of [the languages that bhf reads](site/auto.md#discovery).
 
-**The run.** A run is a task in a terminal of its own, with no shell in between, so bhf shows its progress there and takes its keys as in any terminal. One run goes on at a time in a window; starting a second one says so, and offers to stop the first. VS Code saves the changed files first (its setting `task.saveBeforeRun`).
+**The run.** A run is a task in a terminal of its own, with no shell in between, so bhf shows its progress there and takes its keys as in any terminal. One run goes on at a time in a window; starting a second one says so, and offers to stop the first. VS Code saves the changed files first (its setting `task.saveBeforeRun`). When the extension host is restarted (`Developer: Restart Extension Host`, or the update of an extension that asks for it), a run goes on in its terminal, but the extension does not know of it any more: stop it there with `q` or Ctrl-C, and use `BHF: Refresh Findings` when it has ended.
 
 **The program.** `bhf` is looked up on the `PATH` and in `~/.cargo/bin`, where the installers put it. For one elsewhere, set `bhf.cliPath` to its path. A `bhf` in the workspace folder is not taken unless the setting names its path. When there is no such program, no run starts, and the message has buttons for the installation guide and the settings.
 
@@ -42,7 +42,7 @@ The commands are in the command palette. The context menus of the editor and the
 
 ## Workspace trust
 
-A fuzz run builds and runs the project's code, and `.vscode/settings.json` in a folder can name the programs that the extension runs. So the extension runs nothing in a workspace that is not [trusted](https://code.visualstudio.com/docs/editor/workspace-trust): the commands to fuzz, replay, minimize and open a reproducer are off there, and `bhf-daemon` is not started. The settings that name programs, directories and extra arguments (`bhf.cliPath`, `bhf.daemonPath`, `bhf.harnessPath`, `bhf.workDir`, `bhf.findingsDir` and `bhf.extraArgs`) take no value from such a workspace, only from the user's own settings.
+A fuzz run builds and runs the project's code, and `.vscode/settings.json` in a folder can name the programs that the extension runs. So the extension runs nothing in a workspace that is not [trusted](https://code.visualstudio.com/docs/editor/workspace-trust): the commands to fuzz, to replay, minimize or delete a finding, and to open a reproducer are off there, and `bhf-daemon` is not started. The settings that name programs, directories and extra arguments (`bhf.cliPath`, `bhf.daemonPath`, `bhf.harnessPath`, `bhf.workDir`, `bhf.findingsDir` and `bhf.extraArgs`) take no value from such a workspace, only from the user's own settings.
 
 In a trusted workspace the folder's settings count. No shell is started, so metacharacters in names and settings are plain text. VS Code itself replaces variables such as `${workspaceFolder}` in the arguments of a task, and `${command:...}` runs one of its commands. That works in `bhf.extraArgs`; a file, a function, a finding or a folder with such a text in its name is refused.
 
@@ -104,7 +104,10 @@ Each finding that has a place in a source file has these actions above its line:
 - `Replay this finding` runs `bhf replay --finding <findings-dir>/<id>`.
 - `Minimize` runs `bhf minimize --finding <findings-dir>/<id> --strategy <strategy>`.
 - `Open repro.adb` opens the finding's `generated_repro_ada` file, resolved under the findings directory unless the finding stores an absolute path. It appears only when the finding has that field.
+- `Delete` asks, and then deletes `<findings-dir>/<id>` with the input and the logs in it.
 
-Both run the harness program of the run that found the finding. A run of `bhf auto` removes the programs of the runs before it in the same work directory, so after a run on another file or function there is none for the earlier findings. The actions say so then, and offer to fuzz the function again, which builds its program. Set `bhf.harnessPath` to use another program.
+**After a fix.** A run keeps the findings of the runs before it, so a finding is still a problem in the editor when its bug is fixed. To see whether the fix works, fuzz the file or the function again, which builds the harness from the changed code, and then replay the finding: with exit code 3 the input no longer causes this crash. Then delete the finding. If the bug is still there after all, a later run finds it again, as a new finding. The report lists a deleted finding until the next run.
 
-Replay and minimize run as process tasks in a `BHF` task terminal that shows their exit status. The extension builds each command line from these settings and the finding's ID; it ignores any command text stored in the finding JSON.
+**The program.** Replay and minimize run the harness program of the run that found the finding. A run of `bhf auto` removes the programs of the runs before it in the same work directory, so after a run on another file or function there is none for the earlier findings. The actions say so then, and offer to fuzz the function again, which builds its program. Set `bhf.harnessPath` to use another program.
+
+**The terminal.** The two run as process tasks in a `BHF` task terminal that shows their exit status. The extension builds each command line from these settings and the finding's ID; it ignores any command text stored in the finding JSON.

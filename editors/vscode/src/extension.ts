@@ -8,6 +8,7 @@ import * as vscode from "vscode";
 import {
   buildMinimizeProcess,
   buildReplayProcess,
+  findingPath,
   resolveReproducerPath,
   type CommandConfig,
   type ProcessCommand,
@@ -49,6 +50,9 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     "bhf.openReproducer": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, openReproducer),
+    ),
+    "bhf.deleteFinding": ifTrusted((findingId: string, folder?: string) =>
+      withFinding(view, findingId, folder, (loaded) => deleteFinding(view, loaded)),
     ),
   };
 
@@ -161,6 +165,23 @@ async function offerNewProgram(
   });
   if (answer) {
     await runs.start(folder, { what, files: [file], targets: [`::${name}`] });
+  }
+}
+
+/** Deletes the directory of a finding, for one that is fixed: a run keeps the findings before it. */
+async function deleteFinding(
+  view: FindingsView,
+  { folder, finding }: LoadedFinding,
+): Promise<void> {
+  const directory = findingPath(finding, readConfig(folder));
+  const answer = await vscode.window.showWarningMessage(
+    `Delete ${finding.id} with its input and its logs?`,
+    { modal: true },
+    "Delete",
+  );
+  if (answer) {
+    await vscode.workspace.fs.delete(vscode.Uri.file(directory), { recursive: true });
+    await view.refreshFolder(folder);
   }
 }
 

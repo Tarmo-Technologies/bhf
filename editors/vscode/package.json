@@ -26,7 +26,8 @@
     "onCommand:bhf.refreshFindings",
     "onCommand:bhf.replayFinding",
     "onCommand:bhf.minimizeFinding",
-    "onCommand:bhf.openReproducer"
+    "onCommand:bhf.openReproducer",
+    "onCommand:bhf.deleteFinding"
   ],
   "main": "./out/extension.js",
   "files": [
@@ -99,6 +100,11 @@
         "command": "bhf.openReproducer",
         "title": "BHF: Open Reproducer",
         "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "bhf.deleteFinding",
+        "title": "BHF: Delete Finding",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
     "menus": {
@@ -113,6 +119,10 @@
         },
         {
           "command": "bhf.openReproducer",
+          "when": "false"
+        },
+        {
+          "command": "bhf.deleteFinding",
           "when": "false"
         }
       ],

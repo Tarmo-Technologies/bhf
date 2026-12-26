@@ -75,7 +75,7 @@ const tests: Record<string, () => Promise<void>> = {
       );
       assert.deepEqual(
         actions.map(({ command }) => command?.title),
-        ["Replay this finding", "Minimize"],
+        ["Replay this finding", "Minimize", "Delete"],
       );
     }
     assert.ok(daemon.wasStarted());

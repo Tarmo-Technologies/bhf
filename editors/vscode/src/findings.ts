@@ -121,6 +121,7 @@ export function codeLensDescriptors(
       if (finding.generated_repro_ada) {
         actions.push({ title: "Open repro.adb", command: "bhf.openReproducer" });
       }
+      actions.push({ title: "Delete", command: "bhf.deleteFinding" });
       return actions.map((action) => ({ ...action, findingId: finding.id, range }));
     });
 }

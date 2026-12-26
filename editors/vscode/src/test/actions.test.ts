@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
@@ -103,6 +103,32 @@ test("replay without bhf says what to do", async () => {
   assert.deepEqual(editor.started, []);
 });
 
+test("a finding is deleted with its files when the user confirms it", async () => {
+  const directory = path.join(root, "bhf_work/results/findings/F-0000-aa");
+  await editor.commands.get("bhf.deleteFinding")?.("F-0000-aa");
+  const { text, actions, isModal } = await editor.message();
+  assert.match(text, /Delete F-0000-aa/);
+  assert.deepEqual([actions, isModal], [["Delete"], true]);
+  assert.ok(existsSync(directory));
+  assert.equal(editor.diagnostics.size, 1);
+
+  editor.answer = () => "Delete";
+  await editor.commands.get("bhf.deleteFinding")?.("F-0000-aa");
+  assert.ok(!existsSync(directory));
+  assert.ok(existsSync(path.dirname(directory)));
+  assert.equal(editor.diagnostics.size, 0);
+});
+
+test("a finding whose ID leads out of the findings directory is not deleted", async () => {
+  const file = path.join(root, "bhf_work/results/findings/F-0000-aa/finding.json");
+  writeFileSync(file, JSON.stringify({ ...FINDING, id: "../../.." }));
+  await editor.commands.get("bhf.refreshFindings")?.();
+  editor.answer = () => "Delete";
+  await editor.commands.get("bhf.deleteFinding")?.("../../..");
+  assert.match((await editor.message()).text, /invalid ID/);
+  assert.ok(existsSync(file));
+});
+
 test("an action on a finding that is gone says to refresh", async () => {
   await editor.commands.get("bhf.replayFinding")?.("F-0009-zz");
   assert.match((await editor.message()).text, /F-0009-zz is not loaded.*Refresh Findings/);
@@ -115,5 +141,7 @@ test("the actions on one finding are not offered without a finding", () => {
   const hidden = manifest.contributes.menus.commandPalette
     .filter(({ when }: { when: string }) => when === "false")
     .map(({ command }: { command: string }) => command);
-  assert.deepEqual(hidden, ["bhf.replayFinding", "bhf.minimizeFinding", "bhf.openReproducer"]);
+  assert.deepEqual(hidden, [
+    "bhf.replayFinding", "bhf.minimizeFinding", "bhf.openReproducer", "bhf.deleteFinding",
+  ]);
 });

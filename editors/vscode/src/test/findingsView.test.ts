@@ -120,7 +120,7 @@ test("without a daemon the same findings are read from their files", async () =>
   editor.settings = { daemonPath: "bhf-daemon-that-is-not-installed" };
   await view.refresh();
   assert.deepEqual(shown(), withDaemon);
-  assert.equal(lensesIn(path.join(root, "src/one.c")).length, 2);
+  assert.equal(lensesIn(path.join(root, "src/one.c")).length, 3);
   assert.deepEqual(editor.unread, []);
 });
 

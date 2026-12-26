@@ -139,14 +139,14 @@ test("a problem says first what went wrong", () => {
   }
 });
 
-test("codeLensDescriptors creates replay minimize and repro actions", () => {
+test("a finding has actions to replay, minimize and delete it, and to open its reproducer", () => {
   const diagnostics = diagnosticDescriptors([finding], folder);
   assert.deepEqual(codeLensDescriptors(diagnostics, "/work/project/src/other.adb"), []);
   const lenses = codeLensDescriptors(diagnostics, "/work/project/src/pkg.adb");
 
   assert.deepEqual(
     lenses.map((lens) => lens.title),
-    ["Replay this finding", "Minimize", "Open repro.adb"],
+    ["Replay this finding", "Minimize", "Open repro.adb", "Delete"],
   );
   assert.deepEqual(
     lenses.map((lens) => lens.command),
@@ -154,6 +154,7 @@ test("codeLensDescriptors creates replay minimize and repro actions", () => {
       "bhf.replayFinding",
       "bhf.minimizeFinding",
       "bhf.openReproducer",
+      "bhf.deleteFinding",
     ],
   );
   assert.deepEqual(lenses[0].range.start, { line: 4, character: 6 });
@@ -187,8 +188,8 @@ test("on Windows the actions show in a file that the editor spells in another ca
     path.win32,
   );
   const lenses = codeLensDescriptors(diagnostics, "c:\\lib\\src\\a.c", path.win32);
-  assert.deepEqual(lenses.map(({ findingId, range }) => [findingId, range.start.line]), [
-    ["F-0000-aa", 2],
-    ["F-0000-aa", 2],
-  ]);
+  assert.deepEqual(
+    lenses.map(({ title, findingId, range }) => [title, findingId, range.start.line]),
+    ["Replay this finding", "Minimize", "Delete"].map((title) => [title, "F-0000-aa", 2]),
+  );
 });
