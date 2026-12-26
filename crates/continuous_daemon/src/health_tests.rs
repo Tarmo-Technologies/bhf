@@ -2,7 +2,7 @@
 //! Filesystem, lifecycle, and fault-injection tests; no external targets.
 
 use super::*;
-use crate::{DaemonConfig, DaemonError, SchedulerLimits, DEFAULT_JOB_WALL_GRACE, UNTIL_CANCELLED};
+use crate::{DaemonConfig, DaemonError, SchedulerLimits, DEFAULT_JOB_WALL_GRACE};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -608,7 +608,7 @@ fn a_job_is_told_to_stop_before_it_is_killed() {
     };
 
     let (id, budget) = start("endless", Duration::ZERO);
-    assert_eq!(budget.trim(), format!("--time {UNTIL_CANCELLED}"));
+    assert_eq!(budget.trim(), format!("--time {}", crate::UNTIL_CANCELLED));
     assert_eq!(scheduler.cancel(&id).unwrap(), JobState::Running);
     wait_for(|| state(&scheduler, &id) == JobState::Cancelled);
     assert!(dir.path().join("saved-endless").exists());
