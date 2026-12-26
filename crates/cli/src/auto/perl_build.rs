@@ -531,20 +531,10 @@ mod tests {
         )
         .unwrap();
         let module = dir.path().join("Spin.pm").display().to_string();
-        for (input, frames) in [
-            ("t", vec![format!("Spin::turn @ {module}:3")]),
-            // An `eval` of the target's is one of its frames.
-            (
-                "e",
-                vec![
-                    format!("(eval) @ {module}:7"),
-                    format!("Spin::guarded @ {module}:6"),
-                ],
-            ),
-        ] {
-            let testcase = dir.path().join("input");
+        let start = |input: &str| {
+            let testcase = dir.path().join(input);
             std::fs::write(&testcase, input).unwrap();
-            let run = Command::new(&perl)
+            Command::new(&perl)
                 .arg("-d:BhfCov")
                 .arg(runtime.join("bhf_driver.pl"))
                 .arg(&testcase)
@@ -552,15 +542,49 @@ mod tests {
                 .env("PERL5LIB", &runtime)
                 .env("BHF_HANG_REPORT_MS", "300")
                 .env_remove("BHF_FRAMED")
-                .output()
-                .unwrap();
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let assert_reported = |run: std::process::Child, frames: &[String]| {
+            let run = run.wait_with_output().unwrap();
             let stderr = String::from_utf8_lossy(&run.stderr);
             let reported: Vec<&str> = stderr
                 .lines()
                 .filter_map(|line| line.strip_prefix("== bhf frame: "))
                 .collect();
-            assert_eq!(reported[..frames.len()], frames, "{stderr}");
-        }
+            let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+            assert!(reported.starts_with(&frames), "{frames:?}: {stderr}");
+        };
+        let looping = [format!("Spin::turn @ {module}:3")];
+        assert_reported(start("t"), &looping);
+        // An `eval` of the target's is one of its frames.
+        assert_reported(
+            start("e"),
+            &[
+                format!("(eval) @ {module}:7"),
+                format!("Spin::guarded @ {module}:6"),
+            ],
+        );
+        // The clock's next second begins while these start. It is no second
+        // that they have run, and the report still comes after its time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let ahead = std::time::Duration::from_nanos((1_000_000_000 - now.subsec_nanos()).into());
+        std::thread::scope(|scope| {
+            for before_ms in (0..32).step_by(4) {
+                let start = &start;
+                scope.spawn(move || {
+                    let before = std::time::Duration::from_millis(before_ms);
+                    std::thread::sleep(ahead.saturating_sub(before));
+                    let started = std::time::Instant::now();
+                    start("t").wait().unwrap();
+                    let ran = started.elapsed();
+                    assert!(ran.as_millis() >= 250, "{before_ms} ms before: {ran:?}");
+                });
+            }
+        });
     }
 
     #[test]

@@ -66,6 +66,14 @@ sub capture_frames_from {
     }
 }
 
+# How many seconds this process has run, by the CPU time it took. `$^T`, its
+# start, has whole seconds only: a start just before the next one looked like a
+# second's run, and the report of a hang came before the target ran.
+sub process_age {
+    my ($user, $system) = times;
+    return $user + $system;
+}
+
 # In bhf's re-run of an input that hung, print the frames the target is
 # running once the run reaches BHF_HANG_REPORT_MS, then halt: bhf keys the hang
 # finding on them. Perl runs a signal's handler between ops, so SIGALRM's
@@ -74,7 +82,7 @@ sub arm_hang_report {
     my $after = $ENV{BHF_HANG_REPORT_MS};
     return unless defined($after) && $after =~ /^\d+$/ && $after > 0;
     my $hires = eval { require Time::HiRes; 1 };
-    my $left = $after / 1000 - (time() - $^T);
+    my $left = $after / 1000 - process_age();
     $left = 0.001 if $left <= 0;
     $SIG{ALRM} = sub {
         # Perl runs a handler in an `eval` of its own, between it and the code
