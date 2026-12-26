@@ -1785,6 +1785,25 @@ static pid_t bhf_watched_pid = 0;
         bhf_watched->done++; \
     } \
 } while (0)
+/* The input under way runs in a child of its own (bhf_run_framed): how that ends is
+ * what is to be known. Once it has, and it was no end but of the child, nothing is. */
+extern void __sanitizer_set_report_fd(void *fd) __attribute__((weak));
+/* Where the zygote reads the report of a persistent process; -1 where it does not. */
+static int bhf_report_fd = -1;
+BHF_NOCOV static void bhf_watch_child(void) {
+    bhf_watched_pid = bhf_pid();
+    /* A sanitizer writes its report to a file of its own in a process other than the
+     * one it was told this in. */
+    if (bhf_report_fd >= 0 && __sanitizer_set_report_fd)
+        __sanitizer_set_report_fd((void *)(uintptr_t)bhf_report_fd);
+}
+#define BHF_WATCH_CHILD() bhf_watch_child()
+#define BHF_WATCH_CHILD_DONE() do { \
+    if (bhf_watched) bhf_watched->exited = bhf_watched->kept = 0; \
+} while (0)
+/* End this process as such a child did. What _exit() goes through here (__wrap__exit)
+ * would have it that the target called that, and a crash is no crash then. */
+#define BHF_END_AS_CHILD(code) syscall(SYS_exit_group, code)
 /* A process of the target's own, forked or vforked, that ends does not count. */
 BHF_NOCOV static void bhf_watch_exit(int exited) {
     if (bhf_watched && bhf_watched->started && bhf_pid() == bhf_watched_pid)
@@ -2696,13 +2715,19 @@ BHF_NOCOV BHF_NOINLINE static void bhf_run_one_bytes(const uint8_t *data, size_t
  * persistent process takes the next input. The child's coverage and events
  * reach the shared maps and the log as before. A child that dies of a signal or
  * exits non-zero is passed on as this process's own end, so the engine isolates
- * the input in a fresh process as it does any crash. */
+ * the input in a fresh process as it does any crash, unless it was the target
+ * that called exit(). */
 #if defined(__APPLE__)
 /* No shim on macOS (see BHF_PUBLISH_INPUT), so no desocket mode. */
 #define BHF_DESOCKET_ACTIVE() 0
 #else
 extern int bhf_shim_desocket_active(void) __attribute__((weak));
 #define BHF_DESOCKET_ACTIVE() (bhf_shim_desocket_active && bhf_shim_desocket_active())
+#endif
+#ifndef BHF_WATCH_CHILD
+#define BHF_WATCH_CHILD() ((void)0)
+#define BHF_WATCH_CHILD_DONE() ((void)0)
+#define BHF_END_AS_CHILD(code) _exit(code)
 #endif
 BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     pid_t pid;
@@ -2715,6 +2740,7 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     fflush(NULL);
     pid = fork();
     if (pid == 0) {
+        BHF_WATCH_CHILD();
         BHF_STACK_BEGIN();
         bhf_run_one_bytes(input, len);
         fflush(NULL);
@@ -2727,12 +2753,15 @@ BHF_NOCOV static void bhf_run_framed(const uint8_t *input, size_t len) {
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return;
     }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        BHF_WATCH_CHILD_DONE();
+        return;
+    }
     if (WIFSIGNALED(status)) {
         signal(WTERMSIG(status), SIG_DFL);
         raise(WTERMSIG(status));
     }
-    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+    BHF_END_AS_CHILD(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 #else
 #define bhf_run_framed(input, len) do { \
@@ -3236,7 +3265,6 @@ BHF_NOCOV static unsigned char bhf_run_ahead(void) {
 /* How often a process with a memory limit is held to it. */
 #define BHF_ZYGOTE_RSS_MS 20
 
-extern void __sanitizer_set_report_fd(void *fd) __attribute__((weak));
 extern int __sanitizer_get_module_and_offset_for_pc(void *pc, char *path, size_t room,
                                                     void **offset) __attribute__((weak));
 extern pid_t _Fork(void) __attribute__((weak));
@@ -3425,6 +3453,7 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
     setenv("BHF_FRAMED", "1", 1);
     report = fcntl(2, F_DUPFD_CLOEXEC, 3);
     dup2(0, 2);
+    bhf_report_fd = report;
     if (report >= 0 && __sanitizer_set_report_fd)
         __sanitizer_set_report_fd((void *)(uintptr_t)report);
     /* What all its inputs left behind is no one input's leak. */

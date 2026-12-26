@@ -159,6 +159,14 @@ fn a_server_parser_bug_is_found_in_the_fork_server_lane() {
     );
     let stderr = String::from_utf8_lossy(&fuzz.stderr);
 
+    // The loop knows a crash from a server that is done, whether or not the input
+    // reached something new.
+    let summary = std::fs::read(work.join("fuzz_runs/H-SERVE-latest.json")).unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&summary).unwrap();
+    let ends = &summary["execution"]["process_ends"];
+    assert!(ends["crashed"].as_u64() > Some(0), "{ends}\n{stderr}");
+    assert_eq!(ends["exited"], 0, "{ends}\n{stderr}");
+
     let findings_dir = work.join("results").join("findings");
     let overflow = std::fs::read_dir(&findings_dir)
         .unwrap_or_else(|e| panic!("{}: {e}\n{stderr}", findings_dir.display()))
