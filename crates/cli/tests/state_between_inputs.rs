@@ -4,7 +4,7 @@
 //! targets keep state from each. One that an input leaves where it does nothing
 //! with the others any more, as a receiver in its fault state, is given another
 //! process, and one that does the same each time keeps its own.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
 use std::path::Path;
@@ -36,17 +36,16 @@ fn build_into(dir: &Path, processes: &Path, first: &str) {
         .collect();
     let table: String = (0..12).map(|n| format!("step_{n}, ")).collect();
     let source = format!(
-        "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
-         #include <string.h>\n#include <time.h>\n#include <unistd.h>\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
+         #include <string.h>\n\
          static volatile int sink;\n{steps}\
          __attribute__((no_sanitize(\"coverage\"))) static void note_process(void) {{\n\
              static int noted;\n\
-             int log;\n\
+             FILE *log;\n\
              if (noted || !getenv(\"BHF_FRAMED\")) return;\n\
              noted = 1;\n\
-             log = open(\"{processes}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
-             if (log < 0 || write(log, \"p\", 1) < 0) _exit(9);\n\
-             close(log);\n\
+             log = fopen(\"{processes}\", \"ab\");\n\
+             if (!log || fputc('p', log) == EOF || fclose(log)) abort();\n\
          }}\n\
          __attribute__((noinline)) static int take(const uint8_t *data, size_t size) {{\n\
              static void (*const step[])(void) = {{{table}}};\n\
@@ -65,7 +64,7 @@ fn build_into(dir: &Path, processes: &Path, first: &str) {
              {first}\n\
              return take(data, size);\n\
          }}\n",
-        processes = processes.display()
+        processes = processes.display().to_string().replace('\\', "/")
     );
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("target.c"), source).unwrap();
@@ -85,9 +84,10 @@ fn build_into(dir: &Path, processes: &Path, first: &str) {
         "-fsanitize=address",
         "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
         "-o",
-        "main",
+        &format!("main{}", std::env::consts::EXE_SUFFIX),
         "target.c",
         "driver.o",
+        #[cfg(target_os = "linux")]
         "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose",
     ]);
 }
@@ -158,6 +158,9 @@ fn a_target_that_is_stuck_after_some_input_goes_on_in_another_process() {
         return;
     }
     for (forks, executions) in [(true, "60000"), (false, "30000")] {
+        if forks && cfg!(windows) {
+            continue;
+        }
         let args = ["--iterations", executions];
         let without = pass("no-fault", "", forks, &args);
         let with = pass("fault", FAULTS, forks, &args);
@@ -243,7 +246,9 @@ fn a_target_that_comes_back_by_itself_keeps_its_process() {
 
 /// What the target keeps is bounded by time as well, in a run that has one: a
 /// table that fills up, or a thread left behind by each input, is gone with its
-/// process. A run of so many executions does the same each time.
+/// process. A run of so many executions does the same each time. (Where bhf has to
+/// start a harness for that, it takes a hundred seconds and more to come to it.)
+#[cfg(target_os = "linux")]
 #[test]
 fn a_process_is_replaced_after_a_while() {
     if !clang_runs() {
