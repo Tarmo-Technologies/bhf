@@ -275,7 +275,7 @@ fn sink_subject_is_bhf_housekeeping(
 /// Where bhf materialises its own per-input temp files. Kept in step with
 /// `runtrace::is_bhf_owned_resource`, which has known about these since the
 /// resource-leak oracle — it was simply never consulted on the sink path.
-const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf"];
+const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf", "/dev/shm/bhf"];
 
 fn ensure_harness_scratch(work_dir: &Path) -> Result<PathBuf, String> {
     let scratch = work_dir.join("fuzz_scratch");
@@ -19284,6 +19284,11 @@ mod auto_path_tests {
             "unlinking the temp file bhf itself created for the input is \
              housekeeping, not a target finding"
         );
+        let in_memory = ConfirmedSink {
+            subject: "/dev/shm/bhf_in-1000-000/0000002a".to_owned(),
+            ..own_testcase.clone()
+        };
+        assert!(sink_subject_is_bhf_housekeeping(&in_memory, work));
 
         // A target deleting an attacker-named file OUTSIDE the work dir is the
         // real BHF-440 and must survive.

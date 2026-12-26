@@ -635,13 +635,10 @@ function loadRunOne() {
       // An expert feeds file parsers by materializing the bytes, not by treating
       // arbitrary bytes as a filename. Create the resource before the entry
       // checkpoint so setup failure can never masquerade as target execution.
-      const os = require('os');
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bhf-js-'));
-      const inputPath = path.join(dir, 'input');
+      const dir = inputDirectory(buf);
       try {
-        fs.writeFileSync(inputPath, buf);
         markTargetEntry();
-        return await bound(inputPath);
+        return await bound(path.join(dir, 'input'));
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
@@ -651,6 +648,25 @@ function loadRunOne() {
     markTargetEntry();
     return bound(buf);
   };
+}
+
+// A new directory with these bytes in the file `input`: in memory where the host
+// has room for it there, as a file on a disk takes longer to make than most targets
+// take to read it.
+function inputDirectory(buf) {
+  let failure;
+  for (const root of ['/dev/shm', require('os').tmpdir()]) {
+    let dir;
+    try {
+      dir = fs.mkdtempSync(path.join(root, 'bhf-js-'));
+      fs.writeFileSync(path.join(dir, 'input'), buf);
+      return dir;
+    } catch (error) {
+      failure = error;
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  throw failure;
 }
 
 // --- framed protocol --------------------------------------------------------

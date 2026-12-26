@@ -299,7 +299,7 @@ Length-named and offset-named parameters are the ones described above. Some para
 - a writable byte pointer with no partner (`unsigned char *`, `uint8_t *`, or an element type spelled through a typedef such as `u8_t *`, `BYTE *` or `std::uint8_t *`): a heap copy of the remaining input with 64 KiB of headroom;
 - C++ byte vectors and spans (`std::vector<uint8_t>`, `std::span<const uint8_t>`): a copy or view of the remaining input;
 - `FILE *`: `fmemopen` over a copy of the remaining input (on Windows, which has no `fmemopen`, a temporary file holding it, deleted on close);
-- the path parameter of a file loader (`load_file(const char *path)`): the remaining input written to a temporary file;
+- the path parameter of a file loader (`load_file(const char *path)`): the remaining input written to a [temporary file](auto.md#harness-setup), in memory on a Linux host with `/dev/shm`;
 - a read-only pointer to a record bhf cannot construct: a view of the remaining input.
 
 bhf's driver passes each input in a heap allocation of exactly its size (one byte for an empty input), in the fuzz loop and on replay, as libFuzzer does. A read one past a view of the input is a heap overflow the sanitizer reports. The AFL++ lane copies each input out of AFL++'s testcase buffer, which is larger than the input, into such an allocation too, so the same read is the same `heap-buffer-overflow` there.

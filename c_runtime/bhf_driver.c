@@ -1469,6 +1469,89 @@ BHF_NOCOV static int bhf_open_own(const char *path, int flags) {
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags | O_CLOEXEC, 0);
 }
 BHF_NOCOV static void bhf_close_own(int fd) { syscall(SYS_close, fd); }
+#include <errno.h>
+#include <sys/file.h>
+/* The files of a target that takes the path of one, in memory where the host has
+ * a place for that: a file on a disk takes longer to make than most targets take
+ * to read it. A process has a directory of its own for them, and a lock on it for
+ * as long as it lives. What one that died left there goes when the next takes the
+ * directory over: the input it died in, and what the target wrote beside others.
+ * Each input has a name of its own, since a target can remember by name what it
+ * has read. */
+static char bhf_files_dir[40];
+static pid_t bhf_files_pid = 0;
+static unsigned bhf_files_made = 0;
+/* How many inputs what the target writes beside them stays for. */
+#define BHF_FILES_KEPT 1024u
+BHF_NOCOV static int bhf_files_take(const char *root) {
+    unsigned n;
+    for (n = 0; n < 256; n++) {
+        struct stat dir;
+        int fd;
+        snprintf(bhf_files_dir, sizeof bhf_files_dir, "%s/bhf_in-%lu-%03u", root,
+                 (unsigned long)getuid(), n);
+        if (syscall(SYS_mkdirat, AT_FDCWD, bhf_files_dir, 0700) != 0 && errno != EEXIST) return 0;
+        fd = bhf_open_own(bhf_files_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd < 0) continue;
+        if (fstat(fd, &dir) == 0 && dir.st_uid == getuid()
+            && syscall(SYS_flock, fd, LOCK_EX | LOCK_NB) == 0)
+            return 1; /* and the descriptor stays open */
+        bhf_close_own(fd);
+    }
+    return 0;
+}
+/* Remove what is in there but the files of the last `keep` names. */
+BHF_NOCOV static void bhf_files_empty(unsigned keep) {
+    union {
+        uint64_t aligned;
+        char bytes[4096];
+    } list;
+    int dir = bhf_open_own(bhf_files_dir, O_RDONLY | O_DIRECTORY);
+    long size, at;
+    if (dir < 0) return;
+    while ((size = syscall(SYS_getdents64, dir, &list, sizeof list)) > 0) {
+        for (at = 0; at < size;) {
+            /* An entry: 16 bytes, its length, a byte for its kind, the name. */
+            const char *name = list.bytes + at + 19;
+            unsigned short length;
+            memcpy(&length, list.bytes + at + 16, sizeof length);
+            at += length;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            if (bhf_files_made - 1u - (unsigned)strtoul(name, NULL, 16) < keep) continue;
+            if (syscall(SYS_unlinkat, dir, name, 0) != 0)
+                syscall(SYS_unlinkat, dir, name, AT_REMOVEDIR);
+        }
+    }
+    bhf_close_own(dir);
+}
+/* A new file of these bytes, and its name in the `room` bytes at `path`: what
+ * bhf_make_tempfile (bhf_decode.h) has where a harness is built with this driver.
+ * NULL when it cannot be made. */
+BHF_NOCOV const char *bhf_driver_tempfile(const uint8_t *data, size_t size, char *path,
+                                          size_t room) {
+    size_t written = 0;
+    int fd;
+    if (bhf_files_pid != bhf_pid()) {
+        if (!bhf_files_take("/dev/shm") && !bhf_files_take("/tmp")) return NULL;
+        bhf_files_pid = bhf_pid();
+        bhf_files_empty(0);
+    } else if (bhf_files_made % BHF_FILES_KEPT == 0) {
+        /* A call can take the paths of several files. */
+        bhf_files_empty(16);
+    }
+    snprintf(path, room, "%s/%08x", bhf_files_dir, bhf_files_made++);
+    fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    while (written < size) {
+        long now = syscall(SYS_write, fd, data + written, size - written);
+        if (now <= 0) break;
+        written += (size_t)now;
+    }
+    bhf_close_own(fd);
+    if (written == size) return path;
+    syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+    return NULL;
+}
 /* What the zygote (below) knows of the process that runs one input after
  * another for it; NULL in every other process. */
 struct bhf_watch {

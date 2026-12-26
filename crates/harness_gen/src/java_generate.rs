@@ -520,40 +520,66 @@ fn temp_file_expr(is_rest: bool, suffix: &str) -> String {
 /// only when something references it, so an unused private method never appears.
 const TEMP_FILE_CALL: &str = "bhfFileOf(";
 
-/// A per-PROCESS temp file, rewritten for each input.
+/// A per-PROCESS temp file, rewritten for each input, in memory where the host has
+/// a place for that.
 ///
 /// A fresh file per execution would leave one behind per iteration — millions
 /// over a campaign — so the file is created once and truncated on every write.
 /// `deleteOnExit` covers the ordinary end of the run, and a persistent-mode fuzz
 /// process reuses the same path for its whole life.
 ///
-/// The file is named by the process id and created with `createNewFile`, which
-/// never opens a file (or link) already there. `File.createTempFile` names it
-/// from `SecureRandom`, whose first seeding can take seconds, longer than an
-/// input's timeout: a Windows session where the JVM's native seed source fails
-/// falls back to seeding from thread timing.
+/// The file has the first number that no process at work holds the lock of, so
+/// that what a process that was killed leaves is taken over by a later one, and
+/// two in namespaces of their own, where both can have the same process id, never
+/// share one. The lock is on a file beside it, which stays: closing any descriptor
+/// of a file gives up the locks a process has on it, and the target opens and
+/// closes this one. `File.createTempFile` names it from `SecureRandom`, whose
+/// first seeding can take seconds, longer than an input's timeout: a Windows
+/// session where the JVM's native seed source fails falls back to seeding from
+/// thread timing.
 const TEMP_FILE_HELPER: &str = concat!(
-    "\x20   /** Materialize this input as a file so a File/Path/URI parameter is a\n",
-    "\x20    *  real byte channel. One file per process, truncated per input. */\n",
+    "\x20   /** This input as a file, so that a File, Path or URI parameter is a real byte\n",
+    "\x20    *  channel: one file per process, written again for each input. */\n",
     "\x20   private static java.io.File bhfTempFile;\n",
+    "\x20   private static java.nio.channels.FileLock bhfTempLock;\n",
     "\x20   private static java.io.File bhfFileOf(byte[] bytes) throws java.io.IOException {\n",
-    "\x20       if (bhfTempFile == null) {\n",
-    "\x20           java.io.File dir = new java.io.File(System.getProperty(\"java.io.tmpdir\"));\n",
-    "\x20           long pid = ProcessHandle.current().pid();\n",
-    "\x20           for (int n = 0; bhfTempFile == null; n++) {\n",
-    "\x20               java.io.File file = new java.io.File(dir, \"bhf-input-\" + pid + \"-\" + n + \".bin\");\n",
-    "\x20               if (file.createNewFile()) {\n",
-    "\x20                   bhfTempFile = file;\n",
-    "\x20               } else if (n == 1000) {\n",
+    "\x20       if (bhfTempLock == null) {\n",
+    "\x20           java.io.File dir = new java.io.File(\"/dev/shm\");\n",
+    "\x20           if (!dir.isDirectory() || !dir.canWrite()) {\n",
+    "\x20               dir = new java.io.File(System.getProperty(\"java.io.tmpdir\"));\n",
+    "\x20           }\n",
+    "\x20           for (int n = 0; bhfTempLock == null; n++) {\n",
+    "\x20               if (n == 1000) {\n",
     "\x20                   throw new java.io.IOException(\"no free bhf-input file name in \" + dir);\n",
     "\x20               }\n",
+    "\x20               bhfTempLock = bhfLock(new java.io.File(dir, \"bhf-input-\" + n + \".lock\"));\n",
+    "\x20               bhfTempFile = new java.io.File(dir, \"bhf-input-\" + n + \".bin\");\n",
     "\x20           }\n",
     "\x20           bhfTempFile.deleteOnExit();\n",
     "\x20       }\n",
-    "\x20       try (java.io.FileOutputStream out = new java.io.FileOutputStream(bhfTempFile)) {\n",
+    "\x20       try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(bhfTempFile.toPath(),\n",
+    "\x20               java.nio.file.StandardOpenOption.CREATE,\n",
+    "\x20               java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,\n",
+    "\x20               java.nio.file.StandardOpenOption.WRITE,\n",
+    "\x20               java.nio.file.LinkOption.NOFOLLOW_LINKS)) {\n",
     "\x20           out.write(bytes);\n",
     "\x20       }\n",
     "\x20       return bhfTempFile;\n",
+    "\x20   }\n",
+    "\x20   /** The lock on this file until the process ends, or null where another has it. */\n",
+    "\x20   private static java.nio.channels.FileLock bhfLock(java.io.File file) throws java.io.IOException {\n",
+    "\x20       java.nio.channels.FileChannel held;\n",
+    "\x20       try {\n",
+    "\x20           held = java.nio.channels.FileChannel.open(file.toPath(),\n",
+    "\x20                   java.nio.file.StandardOpenOption.CREATE,\n",
+    "\x20                   java.nio.file.StandardOpenOption.WRITE,\n",
+    "\x20                   java.nio.file.LinkOption.NOFOLLOW_LINKS);\n",
+    "\x20       } catch (java.io.IOException anotherUsers) {\n",
+    "\x20           return null;\n",
+    "\x20       }\n",
+    "\x20       java.nio.channels.FileLock lock = held.tryLock();\n",
+    "\x20       if (lock == null) held.close();\n",
+    "\x20       return lock;\n",
     "\x20   }\n",
 );
 
@@ -874,14 +900,13 @@ mod tests {
             Some(HARNESS_PACKAGE),
             HARNESS_CLASS,
         );
-        assert!(harness.contains("file.createNewFile()"), "{harness}");
         assert!(
             !harness.contains("createTempFile"),
             "no SecureRandom-named temp file: {harness}"
         );
         assert!(harness.contains("deleteOnExit"), "{harness}");
         assert!(
-            harness.contains("if (bhfTempFile == null)"),
+            harness.contains("if (bhfTempLock == null)"),
             "the file must be created once, not per input: {harness}"
         );
         // An unrelated harness carries no dead helper.
@@ -892,6 +917,102 @@ mod tests {
             HARNESS_CLASS,
         );
         assert!(!plain.contains("bhfFileOf"), "{plain}");
+    }
+
+    /// A process that is killed leaves its file, and the next one writes to that
+    /// again; two that run at the same time have a file each. Skips without a JDK.
+    #[test]
+    fn a_file_left_by_a_killed_process_is_used_again() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let harness = render_harness(
+            &["        var a0 = bhfFileOf(c.consumeRemainingAsBytes());".to_owned()],
+            "Target.parse(a0)",
+            None,
+            HARNESS_CLASS,
+        );
+        let sources = [
+            (format!("{HARNESS_CLASS}.java"), harness),
+            (
+                "com/bhf/BhfData.java".to_owned(),
+                "package com.bhf; public class BhfData { final byte[] all; public BhfData(byte[] all) { this.all = all; } public byte[] consumeRemainingAsBytes() { return all; } }"
+                    .to_owned(),
+            ),
+            (
+                "Target.java".to_owned(),
+                format!(
+                    "class Target {{ static void parse(java.io.File file) throws Exception {{ System.out.println(file + \" \" + java.nio.file.Files.readString(file.toPath())); }}
+                     public static void main(String[] args) throws Throwable {{ var in = new java.util.Scanner(System.in); while (in.hasNextLine()) {HARNESS_CLASS}.bhfRunOne(in.nextLine().getBytes()); }} }}"
+                ),
+            ),
+        ];
+        let mut javac = Command::new("javac");
+        javac.arg("-d").arg(dir.path());
+        for (name, source) in &sources {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, source).unwrap();
+            javac.arg(path);
+        }
+        let Ok(output) = javac.output() else {
+            eprintln!("skipping: no javac");
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Give the process one input: the path the target has, and what is in it.
+        let run = |process: &mut Child, input: &str| {
+            let mut line = String::new();
+            writeln!(process.stdin.as_mut().unwrap(), "{input}").unwrap();
+            BufReader::new(process.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let (path, held) = line.trim_end().split_once(' ').expect("a path");
+            (path.to_owned(), held.to_owned())
+        };
+        let start = || {
+            Command::new("java")
+                .arg("-cp")
+                .arg(dir.path())
+                .arg("Target")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let (mut one, mut other) = (start(), start());
+        let (first, held) = run(&mut one, "a long first input");
+        assert_eq!(held, "a long first input");
+        assert_eq!(
+            run(&mut one, "second"),
+            (first.clone(), "second".to_owned())
+        );
+        let (beside, held) = run(&mut other, "beside");
+        assert_eq!(held, "beside");
+        assert_ne!(beside, first);
+        one.kill().unwrap();
+        one.wait().unwrap();
+        assert!(std::path::Path::new(&first).exists(), "it was killed");
+        // A harness at work on this host can have given up a lower number since.
+        let mut after = vec![other];
+        for n in 0.. {
+            assert!(n < 20, "{first} is not used again");
+            after.push(start());
+            let (path, held) = run(after.last_mut().unwrap(), "next");
+            assert_eq!(held, "next");
+            if path == first {
+                break;
+            }
+        }
+        for process in &mut after {
+            drop(process.stdin.take());
+            assert!(process.wait().unwrap().success());
+        }
+        assert!(!std::path::Path::new(&first).exists(), "it ended by itself");
     }
 
     #[test]

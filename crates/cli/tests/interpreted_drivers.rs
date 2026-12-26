@@ -697,3 +697,45 @@ for (let n = 0; n < 40; n++) all.push(new Function('x', 'return x;'));
     let least = took.min().unwrap();
     assert!(least < std::time::Duration::from_millis(3), "{least:?}");
 }
+
+/// A JavaScript target that takes a path has each input in a file of its own, in
+/// memory where the host has a place for that, and none of them stays.
+#[test]
+fn a_javascript_target_has_its_input_file_in_memory() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-path");
+    let target = "\
+const fs = require('fs');
+exports.run = (file) => {
+  fs.writeFileSync(`${file}.out`, 'beside');
+  fs.appendFileSync(__dirname + '/seen', `${file} ${fs.readFileSync(file)}\\n`);
+};
+";
+    let mut child = JAVASCRIPT
+        .command(&dir, target)
+        .env("BHF_FRAMED", "1")
+        .env("BHF_JS_ARG", "path")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let mut driver = Driver(child);
+    driver.run(b"first");
+    driver.run(b"second");
+    let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
+    let files: Vec<(&str, &str)> = seen
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .collect();
+    assert_eq!((files[0].1, files[1].1), ("first", "second"));
+    assert_ne!(files[0].0, files[1].0);
+    let memory = Path::new("/dev/shm/bhf-test-js-can-write");
+    let in_memory = std::fs::write(memory, "").is_ok() && std::fs::remove_file(memory).is_ok();
+    for (file, _) in files {
+        assert_eq!(file.starts_with("/dev/shm/bhf-js-"), in_memory, "{file}");
+        assert!(!Path::new(file).parent().unwrap().exists(), "{file}");
+    }
+}

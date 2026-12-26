@@ -322,12 +322,23 @@ static inline FILE *bhf_win_fmemopen(const unsigned char *buf, size_t size) {
  * buffer) — the file's CONTENT is the fuzz input, mirroring `fmemopen` for FILE*.
  * The caller unlinks `path_buf` after the call. POSIX only; on platforms without
  * mkstemp the path-param falls back to an empty-string decoder upstream. */
-#define bhf_tempfile_path_len 20
+#define bhf_tempfile_path_len 48
 #if defined(__unix__) || defined(__APPLE__) || defined(__linux__)
 #include <unistd.h>
+#if defined(__linux__) && defined(__GNUC__)
+/* The driver's own way, in memory. Only a build without the driver is without it. */
+extern const char *bhf_driver_tempfile(const uint8_t *data, size_t size, char *path_buf,
+                                       size_t room) __attribute__((weak));
+#endif
 static inline const char *bhf_make_tempfile(const uint8_t *data, size_t size, char *path_buf) {
-    static const char tmpl[bhf_tempfile_path_len] = "/tmp/bhf_inXXXXXX";
+    static const char tmpl[] = "/tmp/bhf_inXXXXXX";
     int fd;
+#if defined(__linux__) && defined(__GNUC__)
+    if (bhf_driver_tempfile &&
+        bhf_driver_tempfile(data, size, path_buf, bhf_tempfile_path_len)) {
+        return path_buf;
+    }
+#endif
     memcpy(path_buf, tmpl, sizeof(tmpl));
     fd = mkstemp(path_buf);
     if (fd < 0) return NULL;
