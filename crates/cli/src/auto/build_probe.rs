@@ -4402,8 +4402,14 @@ fn build_command(
                 c.arg(format!("--whitelist={}", hooks.display()));
                 c.arg(format!("--read-only={}", hooks.display()));
             }
+            // As above: the tree is read-only when there is a probe home, which
+            // may be in it.
             if let Some(home) = home {
+                if !cwd.starts_with(&home) {
+                    c.arg(format!("--read-only={}", cwd.display()));
+                }
                 c.arg(format!("--whitelist={}", home.display()));
+                c.arg(format!("--read-write={}", home.display()));
             }
             // A setuid Firejail launcher strips LD_PRELOAD before it starts the
             // sandboxed command. Reintroduce the probe's preload value after
@@ -4861,6 +4867,46 @@ mod tests {
         let name = shared_hooks_dir();
         let user = unsafe { libc::geteuid() }.to_string();
         assert!(name.display().to_string().ends_with(&user), "{name:?}");
+    }
+
+    /// The scanned tree is read-only for a build that has a probe home, wherever
+    /// that lies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_build_writes_only_to_its_probe_home() {
+        let dir = tmpdir();
+        for (name, work) in [("beside", "work"), ("inside", "beside/tree/work")] {
+            let tree = dir.join(name).join("tree");
+            let work = match name {
+                "beside" => dir.join(work),
+                _ => tree.join("work"),
+            };
+            fs::create_dir_all(&tree).unwrap();
+            register_probe_root(&tree, &work);
+            let home = probe_home(&tree).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            for (tool, options) in [
+                ("firejail", &["--quiet", "--net=none"][..]),
+                ("bwrap", &["--ro-bind", "/", "/"]),
+            ] {
+                let options: Vec<String> = options.iter().map(|&o| o.to_owned()).collect();
+                if !sandbox_launches(Path::new(tool), &options) {
+                    eprintln!("skipping: {tool} does not work here");
+                    continue;
+                }
+                let made = [tree.join(tool), home.join(tool)];
+                let touch = |file: &PathBuf| {
+                    let args = ["touch".to_owned(), file.display().to_string()];
+                    let mut command = build_command(&tree, &args, &[], Some(Path::new(tool)));
+                    command
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .unwrap();
+                    file.exists()
+                };
+                assert_eq!(made.each_ref().map(touch), [false, true], "{tool}, {name}");
+            }
+        }
     }
 
     /// A build runs what it has just made, which the default filter of firejail
