@@ -14,14 +14,14 @@ import {
   type ProcessCommand,
 } from "./commands";
 import { localFolders, readConfig } from "./configuration";
-import { isProgramRemoved, readFuzzedFunction } from "./findingFiles";
+import { functionWithoutProgram, programOf } from "./findingFiles";
 import type { BhfFinding } from "./findings";
 import { FindingsView, type LoadedFinding } from "./findingsView";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "./fuzzCommands";
 import { FuzzRuns } from "./fuzzRuns";
 import { displayName } from "./listing";
 import { errorMessage, show } from "./messages";
-import { editorPath } from "./places";
+import { editorPath, type FuzzedFunction } from "./places";
 import { requireBhf, requireTrust, startTask } from "./processes";
 
 type Command = (...args: any[]) => Promise<void>;
@@ -127,8 +127,12 @@ async function runProcessAction(
 ): Promise<void> {
   const { folder, finding } = loaded;
   const config = readConfig(folder);
-  if (!config.harnessPath.trim() && isProgramRemoved(config.findingsDir, finding)) {
-    return offerNewProgram(runs, loaded, action);
+  const orphaned = config.harnessPath.trim()
+    ? undefined
+    : functionWithoutProgram(config.findingsDir, finding);
+  const harnessPath = orphaned ? programOf(config.findingsDir, orphaned) : config.harnessPath;
+  if (orphaned && !harnessPath) {
+    return offerNewProgram(runs, loaded, orphaned, action);
   }
   const cliPath = await requireBhf(config);
   if (!cliPath) {
@@ -138,7 +142,7 @@ async function runProcessAction(
     definition: { type: "bhf", action: action.toLowerCase(), findingId: finding.id },
     folder,
     name: `BHF ${action} ${finding.id}`,
-    command: buildCommand(finding, { ...config, cliPath }),
+    command: buildCommand(finding, { ...config, cliPath, harnessPath: harnessPath ?? "" }),
     presentation: { panel: vscode.TaskPanelKind.New },
   });
 }
@@ -147,12 +151,12 @@ async function runProcessAction(
 async function offerNewProgram(
   runs: FuzzRuns,
   { folder, finding }: LoadedFinding,
+  fuzzed: FuzzedFunction,
   action: string,
 ): Promise<void> {
-  const { findingsDir, workspaceRoot: root } = readConfig(folder);
-  const fuzzed = readFuzzedFunction(findingsDir, String(finding.harness_id));
-  const name = String(fuzzed?.name);
-  const source = editorPath(String(fuzzed?.source_path), {
+  const root = folder.uri.fsPath;
+  const name = String(fuzzed.name);
+  const source = editorPath(String(fuzzed.source_path), {
     root,
     realRoot: fs.realpathSync.native(root),
   });

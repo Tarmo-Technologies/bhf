@@ -14,7 +14,12 @@ export interface BhfFinding {
   actionability?: FindingActionability;
   harness_id?: string;
   /** The function that was fuzzed; `location` is the place that a source analyzer reports. */
-  target?: { source_path?: string; line?: number; location?: { path?: string; line?: number } };
+  target?: {
+    source_path?: string;
+    line?: number;
+    location?: { path?: string; line?: number };
+    harness_id?: string;
+  };
   generated_repro_ada?: string;
   replay?: {
     command?: string;

@@ -68,9 +68,14 @@ export function placeOf(
   const elsewhere = locations.find(({ file }) => paths.isAbsolute(file));
   return (
     firstThere(locations) ??
-    firstThere(readLocation(folder.fuzzedBy(String(finding.harness_id)))) ??
+    firstThere(readLocation(folder.fuzzedBy(harnessOf(finding)))) ??
     (elsewhere && toPlace(elsewhere, editorPath(elsewhere.file, folder, paths)))
   );
+}
+
+/** The ID of a finding's harness, or no ID. bhf-daemon has it in the target, the record beside that. */
+export function harnessOf({ harness_id, target }: BhfFinding): string {
+  return String(harness_id ?? target?.harness_id ?? "");
 }
 
 /** The source file of a location, unless it is one in the folder that is not there. */

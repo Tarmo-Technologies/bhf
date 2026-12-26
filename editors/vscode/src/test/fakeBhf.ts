@@ -118,7 +118,11 @@ if (behavior.failsAtFirst && isFirst) process.exit(7);
 const { encodeFrame, FrameDecoder } = require(${JSON.stringify(path.join(__dirname, "..", "jsonRpc.js"))});
 const decoder = new FrameDecoder(({ id, params }) => {
   if (behavior.isSilent) return;
-  const read = (name) => JSON.parse(fs.readFileSync(path.join(params.findings, name, "finding.json"), "utf8"));
+  const read = (name) => {
+    const raw = JSON.parse(fs.readFileSync(path.join(params.findings, name, "finding.json"), "utf8"));
+    const { harness_id, ...finding } = raw;
+    return { id: name, ...finding, target: { ...finding.target, harness_id }, raw };
+  };
   const findings = fs.readdirSync(params.findings).map(read);
   const answer = encodeFrame({ jsonrpc: "2.0", id, result: { findings } });
   setTimeout(() => process.stdout.write(answer), behavior.answersAfter ?? 0);
@@ -134,7 +138,10 @@ interface DaemonBehavior {
   answersAfter?: number;
 }
 
-/** A `bhf-daemon` that answers every request with the findings of a directory. */
+/**
+ * A `bhf-daemon` that answers every request with the findings of a directory. As
+ * the real one, it has the harness of a finding in the target, not beside it.
+ */
 export class FakeDaemon {
   private readonly directory = temporaryDirectory();
   readonly program = path.join(this.directory, "bhf-daemon");

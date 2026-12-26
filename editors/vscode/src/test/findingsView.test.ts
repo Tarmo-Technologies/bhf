@@ -206,12 +206,15 @@ test("a finding without a place is shown at the function that its harness fuzzes
     writeFileSync(path.join(harnesses, id, "result.json"), JSON.stringify(record));
   }
   editor.open(root);
-  const withoutPlace = await view.refreshFolder(
-    editor.folders[0] as unknown as vscode.WorkspaceFolder,
-  );
-  assert.equal(withoutPlace, 4);
   const line = `${path.join(root, "src/table.c")}:7`;
-  assert.deepEqual(shown(), [`${line} F-DIFF-0000 1`, `${line} F-MEM-0000 1`]);
+  for (const daemonPath of [new FakeDaemon().program, "none"]) {
+    editor.settings = { daemonPath };
+    const withoutPlace = await view.refreshFolder(
+      editor.folders[0] as unknown as vscode.WorkspaceFolder,
+    );
+    assert.equal(withoutPlace, 4);
+    assert.deepEqual(shown(), [`${line} F-DIFF-0000 1`, `${line} F-MEM-0000 1`]);
+  }
 });
 
 test("a directory is not the source of a finding", async () => {
