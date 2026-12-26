@@ -2,7 +2,7 @@
 //! Filesystem, lifecycle, and fault-injection tests; no external targets.
 
 use super::*;
-use crate::{DaemonConfig, DaemonError, SchedulerLimits, DEFAULT_JOB_WALL_GRACE};
+use crate::{DaemonConfig, DaemonError, SchedulerLimits, DEFAULT_JOB_WALL_GRACE, UNTIL_CANCELLED};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -574,6 +574,56 @@ fn real_worker_completion_storage_failure_stops_the_next_job() {
     assert!(!health.accepting_submissions);
     assert!(!dir.path().join("entered-second").exists());
     assert_eq!(scheduler.list_jobs().unwrap()[1].state, JobState::Queued);
+}
+
+/// A job that is cancelled, or stopped with the scheduler, gets to save what it
+/// has found. One without a budget is given a time, as `bhf fuzz` ends after some
+/// executions without.
+#[cfg(unix)]
+#[test]
+fn a_job_is_told_to_stop_before_it_is_killed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("worker.sh");
+    fs::write(
+        &script,
+        b"#!/bin/sh\ntrap 'touch \"$2/saved-$4\"; exit 143' TERM\n\
+          echo \"$5 $6\" > \"$2/budget-$4\"\ntouch \"$2/entered-$4\"\n\
+          while :; do sleep 0.01; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = config(dir.path());
+    cfg.bhf_bin = script;
+    let scheduler = Scheduler::start(&cfg).unwrap();
+    let state = |scheduler: &Scheduler, id: &str| {
+        let jobs = scheduler.list_jobs().unwrap();
+        jobs.into_iter().find(|job| job.job_id == id).unwrap().state
+    };
+    let start = |name: &str, budget: Duration| {
+        let id = scheduler.submit(dir.path().to_owned(), name.into(), budget);
+        wait_for(|| dir.path().join(format!("entered-{name}")).exists());
+        let given = fs::read_to_string(dir.path().join(format!("budget-{name}")));
+        (id.unwrap(), given.unwrap())
+    };
+
+    let (id, budget) = start("endless", Duration::ZERO);
+    assert_eq!(budget.trim(), format!("--time {UNTIL_CANCELLED}"));
+    assert_eq!(scheduler.cancel(&id).unwrap(), JobState::Running);
+    wait_for(|| state(&scheduler, &id) == JobState::Cancelled);
+    assert!(dir.path().join("saved-endless").exists());
+
+    let (id, budget) = start("timed", Duration::from_secs(600));
+    assert_eq!(budget.trim(), "--time 600s");
+    drop(scheduler);
+    assert!(dir.path().join("saved-timed").exists());
+    let jobs = fs::read_to_string(dir.path().join("jobs.jsonl")).unwrap();
+    let job: FuzzJob = jobs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|job: &FuzzJob| job.job_id == id)
+        .unwrap();
+    assert_eq!(job.state, JobState::Queued);
 }
 
 /// `cancel` (#271): a queued job is `Cancelled` at once and never starts; a
