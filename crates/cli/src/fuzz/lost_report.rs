@@ -25,11 +25,15 @@ pub(super) fn options_of_the_loop() -> String {
 
 /// Whether a run that ended in `status` and left no report in `stderr` may have ended
 /// in a crash. Not when the runtime said there that it could not go on itself:
-/// `==7==LeakSanitizer has encountered a fatal error.` On Windows a runtime that
+/// `==7==LeakSanitizer has encountered a fatal error.`, or that it gave up on a format
+/// ([`crate::fatal_signal::sanitizer_gave_up_on_a_format`]). On Windows a runtime that
 /// aborts leaves an exit code as well.
 pub(super) fn may_be_lost(status: ExitStatus, stderr: &str) -> bool {
     let is_of_a_runtime = |line: &str| line.starts_with("==") && line.contains("Sanitizer");
-    cfg!(unix) && status.code() == Some(EXIT_CODE) && !stderr.lines().any(is_of_a_runtime)
+    cfg!(unix)
+        && status.code() == Some(EXIT_CODE)
+        && !stderr.lines().any(is_of_a_runtime)
+        && !crate::fatal_signal::sanitizer_gave_up_on_a_format(stderr)
 }
 
 /// What an input comes to that had this `run`, in `env`: where a report may be lost,
@@ -77,6 +81,9 @@ mod tests {
         // It has its stderr, and says what it ended for.
         let refused = "==7==LeakSanitizer has encountered a fatal error.\n";
         assert!(!may_be_lost(exit(EXIT_CODE), refused));
+        let format =
+            "AddressSanitizer: CHECK failed: sanitizer_common_interceptors_format.inc:515\n";
+        assert!(!may_be_lost(exit(EXIT_CODE), format));
     }
 
     #[test]

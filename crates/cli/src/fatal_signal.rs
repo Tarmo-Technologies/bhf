@@ -52,10 +52,23 @@ pub(crate) fn sanitizer_runtime_start_failure(stderr: &str) -> Option<String> {
         .map(|line| line.trim().chars().take(240).collect())
 }
 
+/// Whether the process ended in the sanitizer's own reading of a `printf` or `scanf`
+/// format. It goes past the end of a format that breaks off after a `%`, and ends the
+/// process there with a failed check of its own. The C library reads that format and
+/// returns an error, so this is no crash of the target. A format that the input
+/// controls has its finding from the runtime oracle (BHF-408).
+pub(crate) fn sanitizer_gave_up_on_a_format(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("Sanitizer")
+            && line.contains("CHECK failed: ")
+            && line.contains("sanitizer_common_interceptors_format.inc")
+    })
+}
+
 /// Classify an undiagnosed fatal-signal exit. Plain non-zero exits, external
 /// termination signals, SIGPIPE, diagnosed assertion/panic aborts, a leak check
-/// that was refused and a sanitizer runtime that could not start are not crashes
-/// for this purpose.
+/// that was refused, a sanitizer runtime that could not start and one that gave up
+/// on a format are not crashes for this purpose.
 #[cfg(unix)]
 pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Option<FatalSignal> {
     use std::os::unix::process::ExitStatusExt;
@@ -72,7 +85,9 @@ pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Optio
     }
 
     let signal = status.signal()?;
-    let no_crash = corpus::abort::is_rejection(stderr) || crate::leak_check::was_refused(stderr);
+    let no_crash = corpus::abort::is_rejection(stderr)
+        || crate::leak_check::was_refused(stderr)
+        || sanitizer_gave_up_on_a_format(stderr);
     if signal == 6 && no_crash {
         return None;
     }
@@ -134,6 +149,22 @@ mod tests {
         let refused = "==7==LeakSanitizer has encountered a fatal error.\n";
         assert_eq!(classify(&by_signal(6), refused), None);
         assert!(classify(&by_signal(11), refused).is_some());
+    }
+
+    /// The runtimes of clang and gcc name the file of the check differently. Any
+    /// other failed check of theirs can come of memory that the target overwrote.
+    #[test]
+    fn an_abort_of_the_sanitizer_over_a_broken_format_is_no_crash() {
+        let clang = "AddressSanitizer: CHECK failed: sanitizer_common_interceptors_format.inc:515 \
+                     \"((*p)) == ((0))\" (0x25, 0x0) (tid=7)\n    #0 0x5e7 (/w/main+0xd0395)\n";
+        assert_eq!(classify(&by_signal(6), clang), None);
+        let gcc = "AddressSanitizer: CHECK failed: ../../../../src/libsanitizer/sanitizer_common/\
+                   sanitizer_common_interceptors_format.inc:547 \"((*p)) == ((0))\" (0x25, 0x0)\n";
+        assert_eq!(classify(&by_signal(6), gcc), None);
+        assert!(classify(&by_signal(11), clang).is_some());
+        let metadata = "AddressSanitizer: CHECK failed: asan_allocator.cpp:190 \"((old)) == \
+                        ((kAllocBegMagic))\" (0x0, 0xcc6e96b9cc6e96b9)\n";
+        assert!(classify(&by_signal(6), metadata).is_some());
     }
 
     #[test]
