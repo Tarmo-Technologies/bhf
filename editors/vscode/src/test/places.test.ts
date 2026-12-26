@@ -16,12 +16,12 @@ interface Case {
   files?: string[];
 }
 
-/** The place of a finding as `file:line:column`. */
+/** The place of a finding as `file:line:column`, or as `file:line` when that is all that is known. */
 function place(finding: Partial<BhfFinding>, { root, realRoot = root, files = [] }: Case): string {
   const paths = root.startsWith("/") ? path.posix : path.win32;
   const exists = (file: string) => files.includes(file);
   const found = placeOf({ id: "F-0000-aa", ...finding }, { root, realRoot, exists }, paths);
-  return found ? `${found.file}:${found.line}:${found.column}` : "none";
+  return found ? [found.file, found.line, found.column ?? []].flat().join(":") : "none";
 }
 
 function fixAt(file: string): Partial<BhfFinding> {
@@ -51,18 +51,18 @@ test("a path of bhf leads to the file as the editor names it", () => {
     ["\\\\?\\UNC\\srv\\code\\demo\\a.c", "z:\\demo", "z:\\demo\\a.c", "\\\\srv\\code\\demo"],
   ];
   for (const [file, root, expected, realRoot] of cases) {
-    assert.equal(place(fixAt(file), { root, realRoot }), `${expected}:25:1`, file);
+    assert.equal(place(fixAt(file), { root, realRoot }), `${expected}:25`, file);
   }
 });
 
 test("a finding without a line to fix is shown at the function that was fuzzed", () => {
   const target = { source_path: "/work/demo/src/parse.c", line: 5, subprogram: "parse" };
-  assert.equal(place({ target }, { root: LINUX }), "/work/demo/src/parse.c:5:1");
+  assert.equal(place({ target }, { root: LINUX }), "/work/demo/src/parse.c:5");
   // Without a source line, the location names a function in the place of the file.
   const fix = { path: "memcpy", reason: "sink_frame_no_source" };
   assert.equal(
     place({ target, actionability: { fix_location: fix } }, { root: LINUX }),
-    "/work/demo/src/parse.c:5:1",
+    "/work/demo/src/parse.c:5",
   );
   assert.equal(place({}, { root: LINUX }), "none");
 });
@@ -72,9 +72,9 @@ test("a file without its directory is the one next to the source that was fuzzed
   const finding = (file: string) => ({ target, ...fixAt(file) });
   const files = ["/work/demo/src/com/x/Frame.java", "/work/demo/src/com/x/Codec.java"];
   const demo = { root: LINUX, files };
-  assert.equal(place(finding("Codec.java"), demo), "/work/demo/src/com/x/Codec.java:25:1");
+  assert.equal(place(finding("Codec.java"), demo), "/work/demo/src/com/x/Codec.java:25");
   // A file of the runtime, or of a package that the record does not tell.
-  assert.equal(place(finding("String.java"), demo), "/work/demo/src/com/x/Frame.java:2:1");
+  assert.equal(place(finding("String.java"), demo), "/work/demo/src/com/x/Frame.java:2");
 
   const windows = {
     target: { source_path: "C:\\Work\\demo\\src\\Frame.java", line: 2 },
@@ -82,7 +82,7 @@ test("a file without its directory is the one next to the source that was fuzzed
   };
   assert.equal(
     place(windows, { root: WINDOWS, files: ["c:\\Work\\demo\\src\\Frame.java"] }),
-    "c:\\Work\\demo\\src\\Frame.java:25:1",
+    "c:\\Work\\demo\\src\\Frame.java:25",
   );
 });
 
@@ -106,7 +106,7 @@ test("the column of the report counts for the same line only", () => {
     exception: { location: { file: "/work/demo/src/a.c", line, column: 17 } },
   });
   assert.equal(place(at(25), { root: LINUX }), "/work/demo/src/a.c:25:17");
-  assert.equal(place(at(24), { root: LINUX }), "/work/demo/src/a.c:25:1");
+  assert.equal(place(at(24), { root: LINUX }), "/work/demo/src/a.c:25");
 });
 
 test("a record with values of other types does no harm", () => {
@@ -115,5 +115,5 @@ test("a record with values of other types does no harm", () => {
     exception: { handler: null, location: { file: "", line: 2 } },
     target: { source_path: "/work/demo/a.c", line: -4 },
   } as unknown as Partial<BhfFinding>;
-  assert.equal(place(broken, { root: LINUX }), "/work/demo/a.c:1:1");
+  assert.equal(place(broken, { root: LINUX }), "/work/demo/a.c:1");
 });

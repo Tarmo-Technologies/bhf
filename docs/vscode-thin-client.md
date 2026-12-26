@@ -93,6 +93,8 @@ The extension loads the findings when it starts, when a run ends, and on `BHF: R
 
 **The file.** A relative path starts at the workspace folder. The file name alone, as a Java stack trace has it, is looked for next to the source that was fuzzed. bhf writes absolute paths without symbolic links, on Windows in the case of the disk; the extension maps those in the folder back to the path that the folder is open under, so that the problem is in the editor that you have open.
 
+**The text.** It starts with what went wrong, as the title in the report does (`Heap-based Buffer Overflow`). After it come the name of the crash (`ASAN_HEAP_BUFFER_OVERFLOW`), its classification, bhf's verdict and confidence, the ID of the finding and its signature. When bhf knows the line but not the column, the whole line is underlined.
+
 **The severity.** It is the one of the reports: critical and high are errors, medium is a warning, and low is information.
 
 ## Actions

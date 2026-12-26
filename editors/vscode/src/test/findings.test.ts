@@ -100,6 +100,39 @@ test("diagnosticDescriptors falls back to last breadcrumb when no handler exists
   });
 });
 
+test("a finding whose column is not known marks its whole line", () => {
+  const exception = { handler: { file: "src/pkg.adb", line: 5 } };
+  const [{ range }] = diagnosticDescriptors([{ ...finding, exception }], folder);
+
+  assert.deepEqual(range, {
+    start: { line: 4, character: 0 },
+    end: { line: 4, character: Number.MAX_VALUE },
+  });
+});
+
+test("a problem says first what went wrong", () => {
+  const signature = "b87d647f".repeat(8);
+  const handler = { file: "src/parse.c", line: 9 };
+  const crash = { id: "F-0001-b87d647f", classification: "unhandled", signature };
+  const actionability = {
+    cwe_name: "Heap-based Buffer Overflow",
+    verdict: "likely_reachable",
+    confidence: "medium",
+  };
+  const name = "ASAN_HEAP_BUFFER_OVERFLOW";
+  const cases: [record: BhfFinding, expected: string][] = [
+    [
+      { ...crash, exception: { name, handler }, actionability },
+      `Heap-based Buffer Overflow: ${name}, unhandled, likely_reachable, medium confidence, ${crash.id}, ${signature}`,
+    ],
+    [{ ...crash, exception: { name, handler } }, `${name}: unhandled, ${crash.id}, ${signature}`],
+    [{ id: crash.id, exception: { handler } }, `BHF finding: ${crash.id}`],
+  ];
+  for (const [record, expected] of cases) {
+    assert.equal(diagnosticDescriptors([record], folder)[0].message, expected);
+  }
+});
+
 test("codeLensDescriptors creates replay minimize and repro actions", () => {
   const diagnostics = diagnosticDescriptors([finding], folder);
   assert.deepEqual(codeLensDescriptors(diagnostics, "/work/project/src/other.adb"), []);

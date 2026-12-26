@@ -41,6 +41,8 @@ export interface FindingActionability {
   verdict?: string;
   impact?: string;
   confidence?: string;
+  /** What kind of error it is, in words. */
+  cwe_name?: string;
   fix_location?: FindingLocation & { path?: string; reason?: string };
   sink?: FindingLocation;
 }
@@ -125,10 +127,11 @@ export function findingById(
   return findings.find((finding) => finding.id === findingId);
 }
 
+/** The character at the column, or the whole line: the editor cuts the end off where the line ends. */
 function rangeAt({ line, column }: Place): TextRange {
   return {
-    start: { line: line - 1, character: column - 1 },
-    end: { line: line - 1, character: column },
+    start: { line: line - 1, character: (column ?? 1) - 1 },
+    end: { line: line - 1, character: column ?? Number.MAX_VALUE },
   };
 }
 
@@ -149,22 +152,23 @@ function severityOf({ actionability, severity }: BhfFinding): DiagnosticSeverity
   return known ?? "warning";
 }
 
-function messageForFinding(finding: BhfFinding): string {
-  const parts = [
-    `BHF ${finding.classification ?? "finding"}`,
-    finding.id,
+/** What went wrong comes first, as a list of problems cuts off the end of a long text. */
+function messageForFinding({
+  id,
+  classification,
+  signature,
+  actionability,
+  exception,
+}: BhfFinding): string {
+  const names = [actionability?.cwe_name, exception?.name].filter(Boolean);
+  const [what = "BHF finding", ...otherNames] = names;
+  const details = [
+    ...otherNames,
+    classification,
+    actionability?.verdict,
+    actionability?.confidence && `${actionability.confidence} confidence`,
+    id,
+    signature,
   ];
-  if (finding.actionability?.verdict) {
-    parts.push(finding.actionability.verdict);
-  }
-  if (finding.actionability?.confidence) {
-    parts.push(finding.actionability.confidence);
-  }
-  if (finding.signature) {
-    parts.push(finding.signature);
-  }
-  if (finding.exception?.name) {
-    parts.push(finding.exception.name);
-  }
-  return parts.join(" ");
+  return `${what}: ${details.filter(Boolean).join(", ")}`;
 }

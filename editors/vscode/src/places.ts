@@ -20,7 +20,8 @@ export interface FindingFolder {
 export interface Place {
   file: string;
   line: number;
-  column: number;
+  /** Missing when bhf knows only the line. */
+  column?: number;
 }
 
 interface Location {
@@ -62,7 +63,7 @@ export function placeOf(
   return {
     file: fileOf(location) ?? editorPath(location.file, folder, paths),
     line: location.line ?? 1,
-    column: location.column ?? columnFor(location, locations) ?? 1,
+    column: location.column ?? columnFor(location, locations),
   };
 }
 
