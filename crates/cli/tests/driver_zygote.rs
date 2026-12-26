@@ -1437,6 +1437,30 @@ fn a_library_has_the_same_edges_in_every_process() {
     assert_eq!(edges(&mut zygote, b"a"), a);
 }
 
+/// What an input did to the buffer that it came in shows when that is freed: the
+/// crash is that input's, and the harness goes on with the next.
+#[test]
+fn a_crash_in_the_free_of_an_input_is_that_inputs() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &["-fsanitize=address"],
+        "int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size && data[0] == 'f') free((void *)data);\n\
+           return 0;\n\
+         }\n",
+    );
+    let mut zygote = harness.start();
+    for _ in 0..2 {
+        zygote.persist(WAIT, Limits::default());
+        assert!(zygote.feed(b"x").is_none());
+        let crashed = zygote.feed(b"f").expect("it ended");
+        assert_eq!(crashed.code(), 1);
+        assert!(crashed.stderr.contains("double-free"), "{}", crashed.stderr);
+    }
+}
+
 /// The time limit holds for each input by itself, and the first may take
 /// longer. Past it the process is ended, with what the target started.
 #[test]

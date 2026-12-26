@@ -3089,8 +3089,9 @@ BHF_NOCOV BHF_NOINLINE static unsigned char bhf_run_answered(uint8_t *input, uin
     bhf_run_framed(input, size);
     if (bhf_is_a_fork()) _exit(0);
     ran = bhf_heap_answer();
-    BHF_WATCH_END();
+    /* Of a target that wrote past it, or freed it, this is the crash. */
     free(input);
+    BHF_WATCH_END();
     return ran;
 }
 /* What the runtrace shim wrote to its log so far, counted; NULL without a shim that
