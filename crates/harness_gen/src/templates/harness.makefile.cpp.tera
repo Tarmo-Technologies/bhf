@@ -24,7 +24,7 @@ endif
 # installation it has only cmd to run commands with.
 BHF_NO_FILE := $(if $(filter Windows_NT,$(OS)),NUL,/dev/null)
 BHF_FAMILY_BY_MACROS = $(if $(findstring __clang__,$(1)),clang,$(if $(findstring __GNUC__,$(1)),gcc,$(2)))
-BHF_FAMILY_OF = $(call BHF_FAMILY_BY_MACROS,$(shell $(1) -dM -E -x $(2) $(BHF_NO_FILE) 2>$(BHF_NO_FILE)),$(3))
+BHF_FAMILY_OF = $(call BHF_FAMILY_BY_MACROS,$(shell $(1) -dM -E -x $(2) $(BHF_NO_FILE) 2>&1),$(3))
 ifndef BHF_CXX_FAMILY
 ifneq ($(filter bhf-cl bhf-cl.exe,$(notdir $(subst ",,$(CXX)))),)
 BHF_CXX_FAMILY := msvc
