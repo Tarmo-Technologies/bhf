@@ -183,6 +183,41 @@ fn normalize(source: &str) -> Vec<String> {
     out
 }
 
+/// How much of what follows a line is read for the end of its parameter list.
+const HEAD_LINES: usize = 40;
+
+/// The lines with a parameter list that goes on below them as one, which is how a
+/// formatter writes a long one:
+///
+/// ```js
+/// export function parse(
+///   text,
+///   options,
+/// ) {
+/// ```
+///
+/// Each stays at its place, and so do the lines that it takes in.
+fn heads(lines: &[String]) -> Vec<String> {
+    let open = |line: &str| line.matches('(').count() as i64 - line.matches(')').count() as i64;
+    let joined = |(at, line): (usize, &String)| {
+        let mut left = open(line);
+        if left <= 0 {
+            return line.clone();
+        }
+        let mut head = line.clone();
+        for more in lines[at + 1..].iter().take(HEAD_LINES) {
+            head.push(' ');
+            head.push_str(more.trim());
+            left += open(more);
+            if left <= 0 {
+                return head;
+            }
+        }
+        line.clone()
+    };
+    lines.iter().enumerate().map(joined).collect()
+}
+
 /// A top-level function/arrow declaration: `name -> (params, line)`.
 #[derive(Clone)]
 struct Decl {
@@ -323,10 +358,12 @@ fn parse_decl_line(line: &str) -> Option<(String, Vec<String>)> {
     parse_assignment(t)
 }
 
-/// `NAME = <function-expr>` → `(name, params)` if the RHS is a function/arrow.
+/// `NAME = <function-expr>` → `(name, params)` if the RHS is a function/arrow. In
+/// TypeScript the name can have a type.
 fn parse_assignment(rest: &str) -> Option<(String, Vec<String>)> {
     let eq = rest.find('=')?;
-    let name = rest[..eq].trim().to_owned();
+    let name = rest[..eq].split(':').next().unwrap_or_default();
+    let name = name.trim().to_owned();
     if !is_ident(&name) {
         return None;
     }
@@ -391,6 +428,120 @@ fn exports_assignment_ident(t: &str) -> Option<&str> {
     is_ident(rhs).then_some(rhs)
 }
 
+/// What a statement makes the whole of what its module exports: the value of
+/// `module.exports = VALUE`, also where that has other names given to it at once
+/// (`exports = module.exports = VALUE`, `const api = module.exports = VALUE`), and of
+/// TypeScript's `export = VALUE`.
+fn whole_export(t: &str) -> Option<&str> {
+    let mut value = t;
+    let mut found = false;
+    while let Some((target, rest)) = value.split_once('=') {
+        let target = target.trim();
+        let whole = matches!(target, "module.exports" | "export");
+        let variable = ["var ", "let ", "const "]
+            .iter()
+            .find_map(|keyword| target.strip_prefix(keyword))
+            .map_or(target, str::trim);
+        // Not `==` or `=>`.
+        if rest.starts_with(['=', '>']) || !(whole || is_ident(variable)) {
+            break;
+        }
+        found |= whole;
+        value = rest;
+    }
+    found.then(|| value.trim().trim_end_matches(';').trim())
+}
+
+/// The lines that the end of an export list, or of an exported object, is looked for in.
+const EXPORT_LINES: usize = 5_000;
+
+/// The functions that the object literal opening on line `start` has written out, each
+/// on a line of its own (`read: function (text) {`, `read: (text) => ...`,
+/// `read(text) {`), by their keys. `heads` are the `lines` as [`heads`] has them.
+fn literal_members(
+    lines: &[String],
+    heads: &[String],
+    raw: &[&str],
+    start: usize,
+) -> Vec<(String, Decl)> {
+    let mut members = Vec::new();
+    let mut depth = 0i32;
+    for (idx, line) in lines.iter().enumerate().skip(start).take(EXPORT_LINES) {
+        if depth == 1 {
+            let head = &heads[idx];
+            let value = head.split_once(':').map(|(_, value)| value);
+            let member = match value.and_then(function_params) {
+                // Without its quotes only the line itself has the key.
+                Some(params) => raw.get(idx).and_then(|line| {
+                    let key = line.split_once(':')?.0.trim();
+                    let bare = key.trim_matches(['\'', '"']);
+                    let whole = [key.len(), key.len().wrapping_sub(2)].contains(&bare.len());
+                    (whole && is_ident(bare)).then(|| (bare.to_owned(), params))
+                }),
+                None => class_member_signature(head.trim()),
+            };
+            if let Some((key, params)) = member {
+                let line = (idx + 1) as u32;
+                members.push((key, Decl { params, line }));
+            }
+        }
+        for byte in line.bytes() {
+            match byte {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return members;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    members
+}
+
+/// What the export list that starts on line `start` exports (`export { parse, read as
+/// default };`): the name of each in the module, and the one it has outside. None for
+/// one that passes on what another module exports (`export { parse } from './parse'`).
+fn export_list(lines: &[String], start: usize) -> Vec<(String, String)> {
+    let opens = |line: &String| {
+        let rest = line.trim().strip_prefix("export")?.trim_start();
+        rest.starts_with('{').then_some(())
+    };
+    if lines.get(start).and_then(opens).is_none() {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    for line in lines[start..].iter().take(EXPORT_LINES) {
+        text.push_str(line);
+        text.push(' ');
+        if line.contains('}') {
+            break;
+        }
+    }
+    let Some((list, after)) = text
+        .split_once('{')
+        .and_then(|(_, list)| list.split_once('}'))
+    else {
+        return Vec::new();
+    };
+    if after.trim_start().starts_with("from") {
+        return Vec::new();
+    }
+    list.split(',')
+        .filter_map(|entry| {
+            let words: Vec<&str> = entry.split_whitespace().collect();
+            let (inside, outside) = match words[..] {
+                [name] => (name, name),
+                [inside, "as", outside] => (inside, outside),
+                _ => return None,
+            };
+            (is_ident(inside) && is_ident(outside)).then(|| (inside.to_owned(), outside.to_owned()))
+        })
+        .collect()
+}
+
 /// If `rhs` is a function/arrow expression, return its parameter names.
 fn function_params(rhs: &str) -> Option<Vec<String>> {
     let rhs = rhs.trim();
@@ -406,14 +557,12 @@ fn function_params(rhs: &str) -> Option<Vec<String>> {
     let arrow = rhs.strip_prefix("async ").unwrap_or(rhs).trim_start();
     // Arrow: `(...) =>` or `x =>`.
     if arrow.starts_with('(') {
-        // Must actually be an arrow (contain `=>` after the params).
-        if let Some(inner) = balanced(arrow) {
-            let after_paren = &arrow[arrow.find(')').map(|i| i + 1).unwrap_or(arrow.len())..];
-            if after_paren.trim_start().starts_with("=>") {
-                return Some(inner.split(',').filter_map(param_entry).collect());
-            }
-        }
-        return None;
+        // Must actually be an arrow: `=>` after the params, in TypeScript with the
+        // type of the result between them.
+        let inner = balanced(arrow)?;
+        let after = arrow[inner.len() + 2..].trim_start();
+        let is_arrow = after.starts_with("=>") || (after.starts_with(':') && after.contains("=>"));
+        return is_arrow.then(|| inner.split(',').filter_map(param_entry).collect());
     }
     // `single =>` single-identifier arrow.
     let name: String = arrow
@@ -432,9 +581,10 @@ fn function_params(rhs: &str) -> Option<Vec<String>> {
 /// Scan JS source for exported, fuzzable functions.
 pub fn parse_js(source: &str) -> Vec<JsFunction> {
     let lines = normalize(source);
+    let heads = heads(&lines);
     // Pass 1: collect top-level declarations (name -> params, line).
     let mut decls: std::collections::HashMap<String, Decl> = std::collections::HashMap::new();
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in heads.iter().enumerate() {
         if let Some((name, params)) = parse_decl_line(line) {
             decls.entry(name).or_insert(Decl {
                 params,
@@ -452,7 +602,9 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
     // KEYS, which `normalize` strips because it discards quoted-string contents (a key
     // like `'encode'` survives normalization only as the bare quote).
     let raw: Vec<&str> = source.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
+    // The line of the literal that a variable starts as.
+    let mut literals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, line) in heads.iter().enumerate() {
         if let Some((obj, prop, decl)) = parse_obj_property_fn(line, &decls, (idx + 1) as u32) {
             obj_props.entry(obj).or_default().push((prop, decl));
         }
@@ -468,8 +620,27 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
                         .push((key, decl.clone()));
                 }
             }
+            literals.entry(obj).or_insert(idx);
         }
     }
+    // The functions of the literal that opens on a line, and those of an object by its
+    // name: given to it one by one, or in the literal that it starts as.
+    let in_literal = |idx: usize| -> Vec<(String, Decl)> {
+        let named = brace_kv(&raw, idx)
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, decls.get(&value)?.clone())));
+        named
+            .chain(literal_members(&lines, &heads, &raw, idx))
+            .collect()
+    };
+    let in_object = |name: &str| -> Vec<(String, Decl)> {
+        let given = obj_props.get(name).cloned().unwrap_or_default();
+        let written = literals
+            .get(name)
+            .map(|idx| literal_members(&lines, &heads, &raw, *idx))
+            .unwrap_or_default();
+        given.into_iter().chain(written).collect()
+    };
 
     let mut out: Vec<JsFunction> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -488,7 +659,7 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
         });
     };
 
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in heads.iter().enumerate() {
         let t = line.trim();
         let line_no = (idx + 1) as u32;
 
@@ -517,6 +688,15 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
         {
             if let Some((name, params)) = parse_assignment(rest) {
                 push(name.clone(), name, &params, line_no);
+            } else if let Some((name, value)) = rest.split_once('=') {
+                // `export const codec = { decode(text) { ... } }`.
+                let name = name.split(':').next().unwrap_or_default().trim();
+                if is_ident(name) && value.trim_start().starts_with('{') {
+                    for (key, decl) in in_literal(idx) {
+                        let path = format!("{name}.{key}");
+                        push(path.clone(), path, &decl.params, decl.line);
+                    }
+                }
             }
             continue;
         }
@@ -524,8 +704,29 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
         if let Some(rest) = t.strip_prefix("export default ") {
             if let Some(params) = function_params(rest) {
                 push("default".to_owned(), "default".to_owned(), &params, line_no);
+            } else if let Some(decl) = decls.get(rest.trim_end_matches(';').trim()) {
+                // `export default someTopLevelFn`.
+                let (p, l) = (decl.params.clone(), decl.line);
+                push("default".to_owned(), "default".to_owned(), &p, l);
+            } else {
+                // `export default { parse, read(text) { ... } }`, or the name of one.
+                let members = match rest.trim_start().starts_with('{') {
+                    true => in_literal(idx),
+                    false => in_object(rest.trim_end_matches(';').trim()),
+                };
+                for (key, decl) in members {
+                    let path = format!("default.{key}");
+                    push(path.clone(), path, &decl.params, decl.line);
+                }
             }
             continue;
+        }
+        // ESM: `export { parse, read as default }`, as bundlers end a module.
+        for (inside, outside) in export_list(&lines, idx) {
+            if let Some(decl) = decls.get(&inside) {
+                let (p, l) = (decl.params.clone(), decl.line);
+                push(outside.clone(), outside, &p, l);
+            }
         }
 
         // CommonJS: `exports.NAME = ...` / `module.exports.NAME = ...`.
@@ -548,30 +749,30 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
                         // `exports.NAME = someTopLevelFn`.
                         let (p, l) = (decl.params.clone(), decl.line);
                         push(name.clone(), name, &p, l);
+                    } else if rhs.starts_with('{') {
+                        // `exports.NAME = { decode(text) { ... } }`.
+                        for (key, decl) in in_literal(idx) {
+                            let path = format!("{name}.{key}");
+                            push(path.clone(), path, &decl.params, decl.line);
+                        }
                     }
                 }
             }
         }
 
         // CommonJS default: `module.exports = function(...)` / `= (...) =>`.
-        if let Some(rhs) = t
-            .strip_prefix("module.exports =")
-            .or_else(|| t.strip_prefix("module.exports="))
-        {
-            let rhs = rhs.trim();
+        let whole = whole_export(t);
+        if let Some(rhs) = whole {
             if let Some(params) = function_params(rhs) {
                 push("default".to_owned(), String::new(), &params, line_no);
             } else if rhs.starts_with('{') {
                 // `module.exports = { key: fn, shorthand }` — the export name is the KEY
                 // (`require(mod).key`), resolved to the value's decl. Shorthand keys
-                // equal their value.
-                for (key, val) in brace_kv(&raw, idx) {
-                    if let Some(decl) = decls.get(&val) {
-                        let (p, l) = (decl.params.clone(), decl.line);
-                        push(key.clone(), key, &p, l);
-                    }
+                // equal their value. Or the functions are written out in it.
+                for (key, decl) in in_literal(idx) {
+                    push(key.clone(), key, &decl.params, decl.line);
                 }
-            } else if let Some(decl) = decls.get(rhs.trim_end_matches(';').trim()) {
+            } else if let Some(decl) = decls.get(rhs) {
                 let (p, l) = (decl.params.clone(), decl.line);
                 push("default".to_owned(), String::new(), &p, l);
             }
@@ -581,12 +782,9 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
         // (e.g. `freeModule.exports = he`) where OBJ is an exports object built by
         // property assignment. Resolve each function member to a dotted export the
         // driver reaches via `require(mod).PROP` at runtime.
-        if let Some(ident) = exports_assignment_ident(t) {
-            if let Some(props) = obj_props.get(ident) {
-                for (prop, decl) in props {
-                    let (p, l) = (decl.params.clone(), decl.line);
-                    push(prop.clone(), prop.clone(), &p, l);
-                }
+        if let Some(ident) = whole.or_else(|| exports_assignment_ident(t)) {
+            for (prop, decl) in in_object(ident) {
+                push(prop.clone(), prop, &decl.params, decl.line);
             }
         }
     }
@@ -594,7 +792,7 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
     // Pass 2: exported classes → fuzz each public instance method as `Class#method`.
     // The driver `new`s the class (no-arg) and calls the method, so only
     // no-arg-constructible classes qualify (mirrors the C# instance-method guard).
-    let classes = collect_classes(&lines);
+    let classes = collect_classes(&lines, &heads);
     let mut push_method = |export_path: &str, method: &ClassMethod, class_constructible: bool| {
         if method.params.is_empty() || non_input_first_param(param_name(&method.params[0])) {
             return;
@@ -623,58 +821,100 @@ pub fn parse_js(source: &str) -> Vec<JsFunction> {
             arg_kind: arg_kind_for(&method.params[0]),
         });
     };
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        let line_no = (idx + 1) as u32;
-        // (class-key, export-path). The class-key selects the ClassInfo; the
-        // export-path is what the driver resolves from module.exports.
+    for (idx, line) in heads.iter().enumerate() {
         // TS allows an `abstract` modifier before `class`; normalize it away so the
         // prefix matches (`export abstract class` / `export default abstract class`).
-        let t_norm = t.replace("abstract class", "class");
-        let t = t_norm.as_str();
-        let exported: Option<(Option<String>, String)> =
-            if let Some(r) = t.strip_prefix("export class ") {
-                class_name(r).map(|n| (Some(n.clone()), n))
-            } else if let Some(rest) = t.strip_prefix("export default class") {
-                // ESM default: interop-loaded as `mod.default`.
-                Some((
-                    class_name(rest).or_else(|| class_at_line(&classes, line_no)),
-                    "default".to_owned(),
-                ))
-            } else if let Some(r) = t
-                .strip_prefix("module.exports = class")
-                .or_else(|| t.strip_prefix("module.exports=class"))
-            {
-                // `module.exports = class [Name] {` — default export, path "".
-                Some((
-                    class_name(r).or_else(|| class_at_line(&classes, line_no)),
-                    String::new(),
-                ))
-            } else {
-                class_export_assignment(t).map(|(k, p)| (Some(k), p))
-            };
-        if let Some((Some(key), export_path)) = exported {
-            if let Some(info) = classes.get(&key) {
+        let normalized = line.trim().replace("abstract class", "class");
+        for (class, export_path) in exported_classes(&normalized, idx, &lines, &raw, &classes) {
+            if let Some(info) = classes.get(&class) {
                 for m in &info.methods {
                     push_method(&export_path, m, info.constructible);
                 }
             }
         }
     }
-    // Classes exported via `module.exports = { Foo }` / `export { Foo }`.
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        let names = if t.starts_with("module.exports =") && t.contains('{') {
-            brace_names(&lines, idx).unwrap_or_default()
-        } else if let Some(r) = t.strip_prefix("export {") {
-            parse_object_keys(r.trim_end_matches('}'))
-        } else {
-            continue;
-        };
-        for name in names {
-            if let Some(info) = classes.get(&name) {
-                for m in &info.methods {
-                    push_method(&name, m, info.constructible);
+    one_name_each(out)
+}
+
+/// The classes that the statement `t`, on line `idx`, exports: the name of each among
+/// `classes`, and the export path that the driver resolves it by.
+fn exported_classes(
+    t: &str,
+    idx: usize,
+    lines: &[String],
+    raw: &[&str],
+    classes: &std::collections::HashMap<String, ClassInfo>,
+) -> Vec<(String, String)> {
+    // What a class is given to: `class [Name] ...` itself, or the name of one.
+    let class_of = |value: &str| {
+        let value = value.trim().trim_end_matches(';').trim();
+        match value.strip_prefix("class") {
+            Some(rest) if rest.is_empty() || rest.starts_with([' ', '{']) => {
+                class_name(rest).or_else(|| class_at_line(classes, (idx + 1) as u32))
+            }
+            _ => is_ident(value).then(|| value.to_owned()),
+        }
+    };
+    if let Some(rest) = t.strip_prefix("export class ") {
+        return class_name(rest)
+            .map(|name| (name.clone(), name))
+            .into_iter()
+            .collect();
+    }
+    if let Some(value) = t.strip_prefix("export default ") {
+        // ESM default: interop-loaded as `mod.default`.
+        if value.trim_start().starts_with('{') {
+            let pairs = brace_kv(raw, idx).into_iter();
+            return pairs
+                .map(|(key, value)| (value, format!("default.{key}")))
+                .collect();
+        }
+        return class_of(value)
+            .map(|name| (name, "default".to_owned()))
+            .into_iter()
+            .collect();
+    }
+    if let Some(value) = whole_export(t) {
+        if value.starts_with('{') {
+            // `module.exports = { Foo, Bar: Baz }`.
+            let pairs = brace_kv(raw, idx).into_iter();
+            return pairs.map(|(key, value)| (value, key)).collect();
+        }
+        return class_of(value)
+            .map(|name| (name, String::new()))
+            .into_iter()
+            .collect();
+    }
+    if let Some((name, value)) = named_export(t) {
+        return class_of(value)
+            .map(|class| (class, name.to_owned()))
+            .into_iter()
+            .collect();
+    }
+    export_list(lines, idx)
+}
+
+/// A function that is exported by more names than one (`module.exports = parse;
+/// module.exports.parse = parse;`) is one target, by the first of them that is a
+/// name: it would have the time of a target for each.
+fn one_name_each(functions: Vec<JsFunction>) -> Vec<JsFunction> {
+    let unnamed = |function: &JsFunction| {
+        let first = function.export_path.split(['#', '.']).next();
+        matches!(first, None | Some("" | "default"))
+    };
+    let mut out: Vec<JsFunction> = Vec::with_capacity(functions.len());
+    let mut at = std::collections::HashMap::new();
+    for function in functions {
+        // One line declares one function here.
+        match at.entry(function.line) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(out.len());
+                out.push(function);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let kept = &mut out[*entry.get()];
+                if unnamed(kept) && !unnamed(&function) {
+                    *kept = function;
                 }
             }
         }
@@ -708,25 +948,14 @@ fn class_name(rest: &str) -> Option<String> {
     is_ident(&name).then_some(name)
 }
 
-/// `exports.Foo = class` / `module.exports.Foo = class` → (class-name-key, export-path).
-fn class_export_assignment(t: &str) -> Option<(String, String)> {
-    for prefix in ["exports.", "module.exports."] {
-        if let Some(rest) = t.strip_prefix(prefix) {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                .collect();
-            let after = rest[name.len()..].trim_start();
-            if is_ident(&name) {
-                if let Some(rhs) = after.strip_prefix('=') {
-                    if rhs.trim_start().starts_with("class") {
-                        return Some((name.clone(), name));
-                    }
-                }
-            }
-        }
-    }
-    None
+/// `exports.NAME = VALUE` / `module.exports.NAME = VALUE`.
+fn named_export(t: &str) -> Option<(&str, &str)> {
+    let rest = t
+        .strip_prefix("exports.")
+        .or_else(|| t.strip_prefix("module.exports."))?;
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim();
+    (is_ident(name) && !value.starts_with(['=', '>'])).then_some((name, value))
 }
 
 fn class_at_line(
@@ -742,7 +971,12 @@ fn class_at_line(
 /// Scan for class declarations and their public instance methods, tracking brace
 /// depth so nested braces don't confuse method detection. A class is
 /// no-arg-constructible unless it declares a `constructor` with a required argument.
-fn collect_classes(lines: &[String]) -> std::collections::HashMap<String, ClassInfo> {
+///
+/// `heads` are the `lines` as [`heads`] has them: what a method takes is read there.
+fn collect_classes(
+    lines: &[String],
+    heads: &[String],
+) -> std::collections::HashMap<String, ClassInfo> {
     let mut classes = std::collections::HashMap::new();
     let mut depth = 0i32;
     // Stack of (class_name, body_depth). A method is directly in the class body when
@@ -751,7 +985,7 @@ fn collect_classes(lines: &[String]) -> std::collections::HashMap<String, ClassI
     let mut pending_class: Option<String> = None;
 
     for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
+        let t = heads[idx].trim();
         let line_no = (idx + 1) as u32;
         // A class header (any form): `[export] [default] class Name ...` or
         // `... = class Name ...`. Extract the name (may be anonymous).
@@ -882,43 +1116,15 @@ fn class_member_signature(t: &str) -> Option<(String, Vec<String>)> {
     Some((name.to_owned(), params))
 }
 
-/// Per-parameter "has a default value" flags for a `constructor(...)` line.
+/// Per-parameter "can be left out" flags for a `constructor(...)` line: it has a
+/// default value, or is optional in TypeScript.
 fn constructor_has_default(t: &str) -> Vec<bool> {
     let open = match t.find('(') {
         Some(o) => o,
         None => return Vec::new(),
     };
     let inner = balanced(&t[open..]).unwrap_or_default();
-    inner.split(',').map(|p| p.contains('=')).collect()
-}
-
-/// Collect the bare identifier keys of a `module.exports = { ... }` object literal
-/// spanning one or more lines from `start`. Handles `{ a, b, foo: bar }` (takes the
-/// KEY for `key: value`, and the value name for shorthand).
-fn brace_names(lines: &[String], start: usize) -> Option<Vec<String>> {
-    let mut collected = String::new();
-    let mut depth = 0i32;
-    let mut started = false;
-    for line in lines.iter().skip(start) {
-        for c in line.chars() {
-            match c {
-                '{' => {
-                    depth += 1;
-                    started = true;
-                }
-                '}' => {
-                    depth -= 1;
-                    if started && depth == 0 {
-                        return Some(parse_object_keys(&collected));
-                    }
-                }
-                _ if started && depth >= 1 => collected.push(c),
-                _ => {}
-            }
-        }
-        collected.push(' ');
-    }
-    None
+    inner.split(',').map(|p| p.contains(['=', '?'])).collect()
 }
 
 /// If `line` is `[var|let|const] IDENT = {` (an object literal assigned to a
@@ -1028,24 +1234,6 @@ fn parse_object_kv(inner: &str) -> Vec<(String, String)> {
                 }
             };
             (is_ident(&key) && is_ident(&val)).then_some((key, val))
-        })
-        .collect()
-}
-
-fn parse_object_keys(inner: &str) -> Vec<String> {
-    inner
-        .split(',')
-        .filter_map(|entry| {
-            // `key: value` -> the value is the referenced function; `name` -> shorthand.
-            let name = match entry.split_once(':') {
-                Some((_k, v)) => v.trim(),
-                None => entry.trim(),
-            };
-            let id: String = name
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                .collect();
-            is_ident(&id).then_some(id)
         })
         .collect()
 }
@@ -1160,31 +1348,25 @@ module.exports = he;
         // The `he` shape: functions defined as var-fn-expressions, collected into an
         // object literal with QUOTED keys (whose contents `normalize` strips, so the
         // key must be recovered from the raw source), exported via a UMD alias. The
-        // `'unescape': decode` alias resolves to the `decode` function.
+        // `'unescape': decode` alias is the `decode` function, which is one target.
         let src = "\
 ;(function(root) {
 \tvar encode = function(string, options) { return string; };
 \tvar decode = function(html, options) { return html; };
+\tvar clean = function(html) { return html; };
 \tvar he = {
 \t\t'version': '1.2.0',
 \t\t'encode': encode,
 \t\t'decode': decode,
-\t\t'unescape': decode
+\t\t'unescape': decode,
+\t\t'strip': clean
 \t};
 \tvar freeModule = module;
 \tfreeModule.exports = he;
 }(this));
 ";
-        let fns = parse_js(src);
-        let paths: Vec<&str> = fns.iter().map(|f| f.export_path.as_str()).collect();
-        assert!(paths.contains(&"encode"), "encode missing: {paths:?}");
-        assert!(paths.contains(&"decode"), "decode missing: {paths:?}");
-        assert!(
-            paths.contains(&"unescape"),
-            "unescape alias missing: {paths:?}"
-        );
-        // `version` is a string, not a function — it must NOT be a target.
-        assert!(!paths.contains(&"version"), "non-function property leaked");
+        // `version` is a string, not a function: it must not be a target.
+        assert_eq!(paths(src), ["encode", "decode", "strip"]);
     }
 
     #[test]
@@ -1227,6 +1409,258 @@ export const toJson = (text) => text;
         assert_eq!(fns[0].name, "parseXml");
         assert_eq!(fns[0].arg_kind, JsArgKind::Str);
         assert_eq!(fns[1].name, "toJson");
+    }
+
+    /// The export paths of what `source` exports, in the order of its lines.
+    fn paths(source: &str) -> Vec<String> {
+        let mut functions = parse_js(source);
+        functions.sort_by_key(|function| function.line);
+        functions
+            .into_iter()
+            .map(|function| function.export_path)
+            .collect()
+    }
+
+    /// An ES module can name what it exports at its end, as every bundler writes it.
+    #[test]
+    fn an_export_list_names_functions_and_classes() {
+        let source = "\
+function parse(text) { return text.length; }
+const read = (bytes) => bytes.length;
+function hidden(text) { return text; }
+class Lexer {
+  next(source) { return source; }
+}
+export { parse, read as decode, Lexer as Scanner, missing, type Options };
+";
+        assert_eq!(paths(source), ["parse", "decode", "Scanner#next"]);
+
+        let lines = "\
+function parse(text) { return text.length; }
+class Lexer {
+  next(source) { return source; }
+}
+export {
+  Lexer,
+  parse as default,
+};
+";
+        assert_eq!(paths(lines), ["default", "Lexer#next"]);
+        let minified = "function a(text) { return 1; }\nexport{a as parse};\n";
+        assert_eq!(paths(minified), ["parse"]);
+
+        // What another module exports is a target there.
+        let passed_on = "function parse(text) {}\nexport { parse } from './other';\n";
+        assert_eq!(paths(passed_on), [""; 0]);
+        let open = "function parse(text) {}\nexport { parse\n";
+        assert_eq!(paths(open), [""; 0]);
+    }
+
+    #[test]
+    fn a_default_export_can_name_what_it_exports() {
+        let function = "function parse(text) { return 1; }\nexport default parse;\n";
+        let functions = parse_js(function);
+        assert_eq!(functions.len(), 1);
+        assert_eq!(functions[0].export_path, "default");
+        assert_eq!(
+            (functions[0].line, functions[0].arg_kind),
+            (1, JsArgKind::Str)
+        );
+
+        let class = "class Lexer {\n  next(source) { return 1; }\n}\nexport default Lexer\n";
+        assert_eq!(paths(class), ["default#next"]);
+        assert_eq!(paths("export default config;\n"), [""; 0]);
+    }
+
+    #[test]
+    fn all_that_a_module_exports_can_have_other_names_too() {
+        let function = "function parse(text) { return 1; }\n";
+        for export in [
+            "module.exports = parse;",
+            "module.exports=parse",
+            "exports = module.exports = parse;",
+            "module.exports = exports = parse;",
+            "const api = module.exports = parse;",
+            "export = parse;",
+        ] {
+            assert_eq!(paths(&format!("{function}{export}\n")), [""], "{export}");
+        }
+        // The variable `exports` alone exports nothing, and neither does a comparison.
+        for none in [
+            "exports = parse;",
+            "api = parse;",
+            "module.exports == parse;",
+        ] {
+            assert_eq!(paths(&format!("{function}{none}\n")), [""; 0], "{none}");
+        }
+        let expression = "var api = module.exports = function (text) { return 1; };\n";
+        assert_eq!(paths(expression), [""]);
+        let arrow = "exports = module.exports = text => text.length;\n";
+        assert_eq!(paths(arrow), [""]);
+        let object = "exports = module.exports = {\n  read: parse,\n};\n";
+        assert_eq!(paths(&format!("{function}{object}")), ["read"]);
+        let members = "var api = {};\napi.read = parse;\nexports = module.exports = api;\n";
+        assert_eq!(paths(&format!("{function}{members}")), ["read"]);
+    }
+
+    #[test]
+    fn a_class_is_exported_by_its_name() {
+        let class = "class Lexer {\n  next(source) { return 1; }\n}\n";
+        for (export, path) in [
+            ("module.exports = Lexer;", "#next"),
+            ("exports.Scanner = Lexer;", "Scanner#next"),
+            ("module.exports.default = Lexer;", "default#next"),
+            ("module.exports = { Scanner: Lexer };", "Scanner#next"),
+            ("module.exports = { Lexer };", "Lexer#next"),
+        ] {
+            assert_eq!(paths(&format!("{class}{export}\n")), [path], "{export}");
+        }
+        let named = "exports.Scanner = class Lexer {\n  next(source) { return 1; }\n};\n";
+        assert_eq!(paths(named), ["Scanner#next"]);
+        let without = "exports.Scanner = class {\n  next(source) { return 1; }\n};\n";
+        assert_eq!(paths(without), ["Scanner#next"]);
+        let other = "module.exports = classify;\nfunction classify(text) { return 1; }\n";
+        assert_eq!(paths(other), [""]);
+    }
+
+    /// How a formatter writes a head that is too long for a line.
+    #[test]
+    fn a_parameter_list_can_go_on_below() {
+        let source = "\
+export function parse(
+  text,
+  options = defaults(),
+) {
+  return text;
+}
+export const read = async (
+  bytes,
+  offset,
+) => {
+  return bytes;
+};
+export class Lexer {
+  next(
+    source,
+    at,
+  ) {
+    return source;
+  }
+  other(text) { return text; }
+}
+export class Closed {
+  constructor(
+    port,
+  ) {
+    this.port = port;
+  }
+  next(source) { return source; }
+}
+export default function (
+  text
+) {}
+";
+        let functions = parse_js(source);
+        let found: Vec<(&str, u32)> = functions
+            .iter()
+            .map(|function| (function.export_path.as_str(), function.line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("parse", 1),
+                ("read", 7),
+                ("default", 30),
+                ("Lexer#next", 14),
+                ("Lexer#other", 20),
+            ]
+        );
+        // One without an end takes no part of what comes below it.
+        let open = "export function parse(\n".to_owned() + &"  text,\n".repeat(100);
+        assert_eq!(paths(&(open + ") {}\n")), [""; 0]);
+    }
+
+    #[test]
+    fn the_functions_of_an_exported_object_are_targets() {
+        let members = "\
+  parse: function (text) {
+    const inner = { deep(text) { return text; } };
+    return text;
+  },
+  'read': async (bytes) => bytes,
+  decode(
+    source,
+  ) {
+    return source;
+  },
+  get size() { return 1; },
+  limit: 4,
+};
+";
+        for (opens, before) in [
+            ("module.exports = {\n", ""),
+            ("exports = module.exports = {\n", ""),
+            ("export default {\n", "default."),
+            ("exports.codec = {\n", "codec."),
+            ("export const codec = {\n", "codec."),
+            ("export const codec: Codec = {\n", "codec."),
+        ] {
+            let expected = ["parse", "read", "decode"].map(|name| format!("{before}{name}"));
+            assert_eq!(paths(&format!("{opens}{members}")), expected, "{opens}");
+        }
+        for (export, before) in [
+            ("module.exports = api;", ""),
+            ("export default api;", "default."),
+        ] {
+            let expected = ["parse", "read", "decode"].map(|name| format!("{before}{name}"));
+            let source = format!("const api = {{\n{members}{export}\n");
+            assert_eq!(paths(&source), expected, "{export}");
+        }
+        // One that stays in the module is none.
+        assert_eq!(paths(&format!("const api = {{\n{members}")), [""; 0]);
+        let named = "function parse(text) {}\nexport default { read: parse };\n";
+        assert_eq!(paths(named), ["default.read"]);
+        let class = "class Lexer {\n  next(source) {}\n}\nexport default {\n  Lexer,\n};\n";
+        assert_eq!(paths(class), ["default.Lexer#next"]);
+    }
+
+    #[test]
+    fn typescript_arrows_have_types() {
+        let source = "\
+export const parse = (text: string): Ast => build(text);
+export const read: Reader = (bytes) => bytes.length;
+export const nested = (text: string, map: (x: string) => string = same()): Ast => build(text);
+export const ratio = (width) * 2;
+export class Lexer {
+  constructor(private readonly name?: string) {}
+  next(source: string): Token { return source; }
+}
+";
+        assert_eq!(paths(source), ["parse", "read", "nested", "Lexer#next"]);
+        assert_eq!(parse_js(source)[0].arg_kind, JsArgKind::Str);
+    }
+
+    /// It had the time of a target for each of its names.
+    #[test]
+    fn a_function_of_several_names_is_one_target() {
+        let source = "\
+function parse(text) { return text.length; }
+function read(bytes) { return bytes.length; }
+module.exports = parse;
+module.exports.default = parse;
+module.exports.parse = parse;
+module.exports.again = parse;
+module.exports.read = read;
+";
+        assert_eq!(paths(source), ["parse", "read"]);
+        let class = "\
+class Lexer {
+  next(source) { return 1; }
+}
+module.exports = Lexer;
+module.exports.Lexer = Lexer;
+";
+        assert_eq!(paths(class), ["Lexer#next"]);
     }
 
     #[test]
