@@ -180,6 +180,61 @@ fn auto_builds_a_receiver_from_its_init_arguments_and_finds_the_bug() {
     );
 }
 
+/// A magic, a keyword and a number, each behind the one before it and none of them
+/// in the source as it is: only what the target compares tells of them.
+#[test]
+fn auto_finds_the_values_a_target_compares_its_input_with() {
+    if !have_python() {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    }
+    let src = TestDir::new("pylane_gates");
+    std::fs::write(
+        src.join("gates.py"),
+        "\
+import struct
+
+MAGIC = bytes(n ^ 0x55 for n in (0xDC, 0x13, 0x07, 0x18))
+KINDS = {''.join(chr(ord(c) - 1) for c in word) for word in ('mjhiuxbz', 'tobqtipu')}
+SIZE = 7919 * 61297 + 11
+
+
+def open_frame(data: bytes) -> int:
+    if data[:4] != MAGIC:
+        raise ValueError('no frame')
+    if data[4:12].decode('latin-1') not in KINDS:
+        return 1
+    if len(data) < 16:
+        return 2
+    size, = struct.unpack('>I', data[12:16])
+    if size == SIZE:
+        raise RuntimeError('the frame is open')
+    return 3
+",
+    )
+    .unwrap();
+    let work_guard = TestDir::new("pylane_gateswork");
+    let work = work_guard.join("work");
+    let out = Command::new(bhf_bin())
+        .args([
+            "auto",
+            "--single-pass",
+            "--per-target-time",
+            "10",
+            "--work-dir",
+            work.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bhf auto");
+    let findings = std::fs::read_to_string(work.join("results/findings.json"));
+    assert!(
+        findings.is_ok_and(|findings| findings.contains("RuntimeError: the frame is open")),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn results_doc(work: &std::path::Path) -> serde_json::Value {
     let bytes = std::fs::read(work.join("results/findings.json")).unwrap_or_default();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)

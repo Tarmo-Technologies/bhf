@@ -114,6 +114,30 @@ def begin_input():
         _start_events()
 
 
+# Whether what runs is left out of the map.
+_paused = False
+
+
+def pause():
+    """Leave out of the map what runs until the function returned is called."""
+    global _paused
+    tracer = sys.gettrace()
+    sys.settrace(None)
+    _paused = True
+
+    def resume():
+        global _paused
+        _paused = False
+        sys.settrace(tracer)
+
+    return resume
+
+
+def traced_files():
+    """The files of the target that have run."""
+    return list(_file_blocks)
+
+
 def _record(block):
     global _prev
     m = _map
@@ -227,6 +251,8 @@ def _install_monitoring(prefix):
             lines = _file_lines(fn, prefix)
             if lines is None:
                 return disable
+        if _paused:
+            return None
         block = lines.get(line_number)
         if block is None:
             block = _first_run(lines, fn, line_number)
@@ -243,6 +269,8 @@ def _install_monitoring(prefix):
         fn = code.co_filename
         if blocks.get(fn) is None and _file_lines(fn, prefix) is None:
             return disable
+        if _paused:
+            return None
         m[_way_block(code, offset, destination)] = 1
         if first is not None:
             return disable

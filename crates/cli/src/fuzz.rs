@@ -5342,15 +5342,21 @@ const COV_TAIL_CHECK_EVERY: u32 = 64;
 /// Ruby, Lua, PHP), by the marker in it: such a harness's process is the
 /// interpreter's.
 fn is_interpreter_launcher(harness: &Path) -> bool {
-    read_bounded_marker_text(harness, true)
-        .map(|s| {
-            s.contains("BHF_PY_LAUNCHER")
-                || s.contains("BHF_PL_LAUNCHER")
-                || s.contains("BHF_RB_LAUNCHER")
-                || s.contains("BHF_LUA_LAUNCHER")
-                || s.contains("BHF_PHP_LAUNCHER")
-        })
-        .unwrap_or(false)
+    has_launcher_marker(harness, &["PY", "PL", "RB", "LUA", "PHP"])
+}
+
+/// Whether `harness` is the launcher of a driver that itself records what the
+/// target compares, for the engine to put into the inputs.
+fn is_recording_launcher(harness: &Path) -> bool {
+    has_launcher_marker(harness, &["PY", "JVM"])
+}
+
+fn has_launcher_marker(harness: &Path, languages: &[&str]) -> bool {
+    read_bounded_marker_text(harness, true).is_some_and(|text| {
+        languages
+            .iter()
+            .any(|language| text.contains(&format!("BHF_{language}_LAUNCHER")))
+    })
 }
 
 #[cfg(any(unix, windows))]
@@ -6442,6 +6448,13 @@ fn run_builtin_with_progress(
     // comparisons suggest (#400).
     let (cmplog_log, cmplog_summary) =
         load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds);
+    // The empty input runs in a process of its own, where no comparison is
+    // recorded (#400). A target in these languages compares a slice of its
+    // input without a look at the length first, so that no other input has an
+    // edge which that one has not, until the comparison holds.
+    if is_recording_launcher(&prepared.harness_path) && prepared.seeds.iter().all(Vec::is_empty) {
+        prepared.seeds.push(b"\n".to_vec());
+    }
     // Move (rather than clone) seeds into the pool. Large structured seeds used
     // to remain duplicated in `prepared.seeds` for the full campaign.
     let initial_seed_count = prepared.seeds.len();

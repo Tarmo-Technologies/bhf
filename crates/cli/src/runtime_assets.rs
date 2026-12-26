@@ -169,6 +169,10 @@ const EMBEDDED_FILES: &[EmbeddedFile] = &[
         include_bytes!("../../../php_runtime/bhf_driver.php"),
     ),
     (
+        "python_runtime/bhf_cmp.py",
+        include_bytes!("../../../python_runtime/bhf_cmp.py"),
+    ),
+    (
         "python_runtime/bhf_cov.py",
         include_bytes!("../../../python_runtime/bhf_cov.py"),
     ),
@@ -363,6 +367,7 @@ mod tests {
             "lua_runtime/bhf_driver.lua",
             "perl_runtime/Devel/BhfCov.pm",
             "php_runtime/bhf_driver.php",
+            "python_runtime/bhf_cmp.py",
             "python_runtime/bhf_driver.py",
             "ruby_runtime/bhf_driver.rb",
             "rust_runtime/Cargo.toml",

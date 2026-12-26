@@ -698,6 +698,312 @@ for (let n = 0; n < 40; n++) all.push(new Function('x', 'return x;'));
     assert!(least < std::time::Duration::from_millis(3), "{least:?}");
 }
 
+/// A Python new enough for `match`, in a target whose comparisons are recorded.
+fn python_records() -> bool {
+    let check = "import sys; sys.exit(sys.version_info < (3, 10))";
+    PYTHON.is_there()
+        && Command::new("python3")
+            .args(["-c", check])
+            .status()
+            .unwrap()
+            .success()
+}
+
+/// Start the Python driver with a ring for the comparisons in `dir`. The driver
+/// makes its file: `bhf auto` starts the harness first, and makes a file that is not
+/// there later.
+fn start_recording(dir: &Path, target: &str) -> (Driver, PathBuf) {
+    let ring = dir.join("comparisons.shm");
+    let mut child = PYTHON
+        .command(dir, target)
+        .env("BHF_FRAMED", "1")
+        .env("BHF_COV_SHM", edge_map(dir))
+        .env("BHF_CMP_SHM", &ring)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    (Driver(child), ring)
+}
+
+/// Run `input` with the ring armed or not: the pairs that were compared, a number
+/// in its bytes from the lowest on.
+fn compared(
+    driver: &mut Driver,
+    ring: &Path,
+    input: &[u8],
+    armed: bool,
+) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(ring).unwrap();
+    file.write_all(&[u8::from(armed), 0, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    driver.run(input);
+    let bytes = std::fs::read(ring).unwrap();
+    let used = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+    assert_eq!(used >> 31, u32::from(armed), "it says that it recorded");
+    let mut records = &bytes[8..8 + (used & !(1 << 31)) as usize];
+    let mut pairs = BTreeSet::new();
+    while !records.is_empty() {
+        let (a, b) = (usize::from(records[5]), usize::from(records[6]));
+        let operands = &records[8..8 + a + b];
+        pairs.insert((operands[..a].to_vec(), operands[a..].to_vec()));
+        records = &records[(8 + a + b).next_multiple_of(4)..];
+    }
+    pairs
+}
+
+/// Python has no event for a comparison: an input whose comparisons the engine asks
+/// for tells of them, however the source writes them.
+#[test]
+fn a_python_target_tells_what_it_compares() {
+    if !python_records() {
+        return;
+    }
+    let dir = TestDir::new("driver-python-comparisons");
+    let shapes: [(&str, &[u8], &[u8]); 27] = [
+        ("return data[:4] == b'\\x89FRM'", b"move", b"\x89FRM"),
+        ("return b'\\x89FRM' != data[:4]", b"\x89FRM", b"move"),
+        ("return word == 'snapshot'", b"move", b"snapshot"),
+        ("return word < WORDS[0]", b"move", b"GET"),
+        (
+            "return size == 0x1CEB00DA",
+            b"\x02\x01\0\0",
+            b"\xda\0\xeb\x1c",
+        ),
+        ("return 10 < size < limit()", b"\x02\x01", b"\x88\x13"),
+        ("return size == -2", b"\x02\x01", b"\xfe\xff"),
+        ("return digit == 700", b"7", b"700"),
+        ("return size == Kind.HELLO", b"\x02\x01", b"BA"),
+        ("return 'needle' in text", b"needle", b"move \x01"),
+        ("return word in ('GET', 'POST')", b"move", b"POST"),
+        ("return word not in {'GET': 1}", b"move", b"GET"),
+        ("return text.startswith('BEGIN')", b"BEGIN", b"move "),
+        ("return text.endswith(('END', 'FIN'))", b"FIN", b"\x02 7"),
+        ("return data.find(b'\\x01\\x01')", b"\x01\x01", b"mo"),
+        ("return data.partition(b'=')", b"=", b""),
+        ("return ', ' in text", b", ", b""),
+        ("return TABLE.get(word, 3)", b"move", b"alpha"),
+        ("return TABLE[word]", b"move", b"beta"),
+        ("return [one for one in data if one == 200]", b"7", b"\xc8"),
+        ("return (lambda one: one == 'four')(word)", b"move", b"four"),
+        ("return Box(word).is_it()", b"move", b"inner"),
+        // A loop leaves room for what follows it.
+        (
+            "for one in range(50000): one == 70000\n    return word == 'after'",
+            b"move",
+            b"after",
+        ),
+        (
+            "match word:\n        case 'quit' | 'exit': return 1",
+            b"move",
+            b"exit",
+        ),
+        (
+            "match text.split(' '):\n        case ['go', _]: return 1",
+            b"move",
+            b"go",
+        ),
+        (
+            "match {'kind': word}:\n        case {'kind': 'k'}: return 1",
+            b"move",
+            b"k",
+        ),
+        (
+            "match size:\n        case Kind.HELLO: return 1",
+            b"\x02\x01",
+            b"BA",
+        ),
+    ];
+    let bodies: Vec<String> = shapes
+        .iter()
+        .map(|(shape, _, _)| {
+            format!(
+                "def shape(data, text, word, size, digit):\n    {shape}\nshapes.append(shape)\n"
+            )
+        })
+        .collect();
+    let target = format!(
+        "\
+import enum
+class Kind(enum.IntEnum):
+    HELLO = 0x4142
+class Box:
+    __inner = 'inner'
+    def __init__(self, word): self.word = word
+    def is_it(self): return self.word == self.__inner
+TABLE = {{'alpha': 1, 'beta': 2}}
+WORDS = ['GET', 'POST']
+def limit(): return 5000
+shapes = []
+{}
+def bhf_run_one(data):
+    data, shape = data[1:], shapes[data[0] - 65]
+    text = data.decode('latin-1')
+    return shape(data, text, text.split(' ')[0], int.from_bytes(data[5:7], 'big'), int(text[8]))
+",
+        bodies.concat()
+    );
+    let (mut driver, ring) = start_recording(&dir, &target);
+    for ((shape, a, b), letter) in shapes.iter().zip(b'A'..) {
+        let input = [&[letter], &b"move \x01\x02 7"[..]].concat();
+        assert!(compared(&mut driver, &ring, &input, false).is_empty());
+        let pairs = compared(&mut driver, &ring, &input, true);
+        assert!(
+            pairs.contains(&(a.to_vec(), b.to_vec())),
+            "{shape}: {pairs:?}"
+        );
+    }
+}
+
+/// A target does the same when its comparisons are recorded: what it compares in
+/// which order, results that are no bool, and errors with the lines they come from.
+#[test]
+fn a_python_target_does_the_same_when_its_comparisons_are_recorded() {
+    if !python_records() {
+        return;
+    }
+    let dir = TestDir::new("driver-python-recorded");
+    let (mut driver, ring) = start_recording(&dir, EVERY_COMPARISON);
+    let pairs = compared(&mut driver, &ring, b"x", true);
+    assert!(
+        pairs.contains(&(b"x".to_vec(), b"last".to_vec())),
+        "{pairs:?}"
+    );
+    let results = std::fs::read_to_string(dir.join("results")).unwrap();
+    let runs: Vec<&str> = results.lines().collect();
+    // The run that is judged, and the one that is recorded.
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].contains("('fails', 'KeyError', 59, "), "{results}");
+    assert_eq!(runs[0], runs[1]);
+    // The next input finds the functions as they were.
+    assert!(compared(&mut driver, &ring, b"x", false).is_empty());
+    let results = std::fs::read_to_string(dir.join("results")).unwrap();
+    assert_eq!(results.lines().count(), 3);
+    assert_eq!(results.lines().next(), results.lines().last());
+}
+
+/// What a comparison can be in Python.
+const EVERY_COMPARISON: &str = r#"
+import os, sys
+log = []
+
+class Odd:
+    """Its comparisons are no bools, and are told of."""
+    def __init__(self, n): self.n = n
+    def __eq__(self, other): log.append(('eq', self.n)); return [self.n]
+    def __lt__(self, other): log.append(('lt', self.n)); return self.n and Odd(self.n - 1)
+    def __contains__(self, one): log.append(('in', one)); return 'yes'
+    def __bool__(self): log.append(('bool', self.n)); return self.n > 1
+    def __getitem__(self, key): log.append(('item', key)); return key
+    def __getattr__(self, name): log.append(('attribute', name)); raise AttributeError(name)
+    def startswith(self, *args, **named): return args, named
+    def __repr__(self): return 'Odd(%d)' % self.n
+
+def told(name, value):
+    log.append(name)
+    return value
+
+def order():
+    return told('a', 1) < told('b', 2) < told('c', 1) < told('d', 4)
+
+def odd():
+    o = Odd(3)
+    return o == 1, o < 2 < 9, 5 in o, 'k' not in o, o['key'], o.startswith('x', end=3), (o < 1) is None
+
+def closure(n):
+    def inner(x):
+        return x == n, [y for y in range(n) if y != x], lambda z: z in (n, x)
+    one, two, three = inner(3)
+    return one, two, three(3), three(9)
+
+def generator(n):
+    got = yield n == 1
+    while got != 'stop':
+        got = yield (got in ('a', 'b'), got)
+    return 'done' == got
+
+def generated():
+    made = generator(1)
+    out = [next(made), made.send('a'), made.send('z')]
+    try:
+        made.send('stop')
+    except StopIteration as end:
+        out.append(end.value)
+    return out
+
+def fails(kind, x):
+    if kind == 'type': return x < 'a'
+    if kind == 'attribute':
+        return (
+            x
+            == 1
+            and x.nothing
+            == 2
+        )
+    if kind == 'key':
+        return {'a': 1}[
+            'b'
+        ]
+    if kind == 'index': return [1, 2][x == 1 and 7 or 9]
+    if kind == 'container': return x in 5
+    if kind == 'assert': assert x == 'no', 'what'
+
+def errors():
+    for kind in ('type', 'attribute', 'key', 'index', 'container', 'assert'):
+        try:
+            yield fails(kind, 1)
+        except Exception as error:
+            trace = error.__traceback__.tb_next
+            yield trace.tb_frame.f_code.co_name, type(error).__name__, trace.tb_lineno, str(error)
+
+class Base:
+    v = 3
+    def same(self, x): return x == 4, type(self).__name__
+
+class Sub(Base):
+    @staticmethod
+    def static(x): return x == 4
+    @classmethod
+    def of_class(cls, x): return x == 4, cls.__name__
+    @property
+    def is_three(self): return self.v == 3
+    def same(self, x): return super().same(x) == (True, 'Sub'), super().same(x)
+    def walrus(self, xs): return [y for x in xs if (y := x * 2) > 3], y
+
+def matching(x):
+    match x:
+        case 1 | 2: return 'small'
+        case 'a': return 'a'
+        case -5: return 'minus'
+        case [1, *rest] if rest == [2]: return 'list', rest
+        case ['go', str(where), ('n' | 's') as way]: return where, way
+        case {'kind': 'x', 'n': n}: return 'kind', n
+        case Sub(): return 'class'
+        case None: return 'none'
+        case _: return 'other'
+
+def matched():
+    subjects = 1, 2, 'a', -5, [1, 2], [1, 3], ['go', 'home', 's'], ['go', 1, 's'], {'kind': 'x', 'n': 9}, {'kind': 'y'}, Sub(), None, 7.5
+    return [matching(x) for x in subjects]
+
+def subscripts(d, k, l):
+    d[k] = l[0]; d[k] += 1; del d['gone']
+    return d[k], l[1:], l[-1], l[::2], d['a'], f"{k == 'a'=} {k!r:>5}", type(k) is str, k is not None
+
+def bhf_run_one(data):
+    del log[:]
+    s = Sub()
+    results = [
+        order(), odd(), closure(4), generated(), list(errors()), matched(),
+        s.static(4), s.of_class(4), s.is_three, s.same(4), s.walrus([1, 2, 3]),
+        subscripts({'a': 1, 'gone': 2}, 'a', [5, 6, 7]), 'abc'.startswith(*('a', 1)),
+        {'x': 1}.get(*('y',), **{}), data == b'last', list(log),
+    ]
+    with open(os.path.join(os.path.dirname(__file__), 'results'), 'a') as out:
+        out.write(repr(results) + '\n')
+"#;
+
 /// A JavaScript target that takes a path has each input in a file of its own, in
 /// memory where the host has a place for that, and none of them stays.
 #[test]

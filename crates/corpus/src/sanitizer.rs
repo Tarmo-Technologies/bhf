@@ -1029,6 +1029,7 @@ fn parse_python_stack_frames(stderr: &str) -> Vec<StackFrame> {
             .unwrap_or_default();
         if file.ends_with("bhf_driver.py")
             || file.ends_with("bhf_cov.py")
+            || file.ends_with("bhf_cmp.py")
             || file.ends_with("harness.py")
         {
             continue;
