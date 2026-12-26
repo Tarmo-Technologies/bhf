@@ -1613,7 +1613,11 @@ fn an_inherited_symbolize_0_is_not_named_as_the_cause() {
     let stderr = text(&output.stderr);
     assert_eq!(output.status.code(), Some(4), "{stderr}");
     let options = fs::read_to_string(harness.parent().unwrap().join("asan-options.txt")).unwrap();
-    assert!(options.ends_with("symbolize=1"), "{options}");
+    let last = options
+        .split(':')
+        .rev()
+        .find(|item| item.starts_with("symbolize="));
+    assert_eq!(last, Some("symbolize=1"), "{options}");
     assert!(stderr.contains("ASAN_SYMBOLIZER_PATH"), "{stderr}");
     assert!(!stderr.contains("sets symbolize=0"), "{stderr}");
 }
