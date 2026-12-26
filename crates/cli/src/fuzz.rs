@@ -39,8 +39,10 @@ mod honggfuzz;
 mod input_length;
 mod libafl;
 mod libfuzzer;
+mod outgrown;
 mod peer_sync;
 mod pool;
+mod recursion;
 mod resident;
 mod saved_queue;
 pub(crate) mod shared_map;
@@ -7560,6 +7562,7 @@ fn run_builtin_with_progress(
         let mut server_ended = false;
         // What it left, where that is worth a run of the input on its own.
         let mut crash_of_server = None;
+        let mut server_died = false;
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
@@ -7597,6 +7600,7 @@ fn run_builtin_with_progress(
                     if let (None, ForkOutcome::Crashed(output)) = (&counted, &ended) {
                         crash_of_server = Some(output.clone());
                     }
+                    server_died = matches!(ended, ForkOutcome::Died);
                     match (counted, ended) {
                         (Some(run), _) => run,
                         // Whether it hangs on its own is asked below, with twice
@@ -7684,6 +7688,9 @@ fn run_builtin_with_progress(
         if let Some(crash) = crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run)) {
             prepared.process_ends.assertions.add(&crash);
         }
+        if server_died {
+            prepared.process_ends.outgrown.ran(&run);
+        }
         // What it left in the runtrace log, before anything else runs: those that
         // ran ahead of it in its round left nothing there.
         let runtrace_events = runtrace_cursor.read_new_events();
@@ -7728,6 +7735,13 @@ fn run_builtin_with_progress(
                     );
                 }
                 HangConfirmation::NotRerun => hangs.not_rerun += 1,
+            }
+            // Two builds in step are to have had the same time for an input, and
+            // `--deadline` is about those that take long.
+            if hangs.are_known() && !followed && prepared.deadline.is_none() {
+                if let (Some(server), Some(longest)) = (fork_server.as_mut(), pool.longest_time()) {
+                    server.expect_hangs(prepared.per_input_timeout, longest);
+                }
             }
         }
         target_entry_observed |= run.testcases.iter().any(|testcase| testcase.target_entered);
@@ -11435,13 +11449,23 @@ impl InLoopSymbolization {
         if frames.is_empty() || !report.stack.is_empty() {
             return None;
         }
-        let top = &frames[..frames.len().min(Self::FRAMES)];
+        let filled_it = recursion::calls(&report.kind, &frames);
+        let place = if filled_it.is_empty() {
+            frames[..frames.len().min(Self::FRAMES)].join(",")
+        } else {
+            filled_it.join(",")
+        };
         Some(format!(
-            "unsymbolized:{}:{}:{}",
-            report.rule_id,
-            report.kind,
-            top.join(",")
+            "unsymbolized:{}:{}:{place}",
+            report.rule_id, report.kind
         ))
+    }
+
+    /// The key a crash with `signature` was reported under before.
+    fn key(&self, signature: &str) -> Option<&String> {
+        self.keys
+            .get(signature)
+            .or_else(|| recursion::reported(signature, &self.keys))
     }
 
     /// The run of an input that crashed the persistent process, which left
@@ -11457,8 +11481,7 @@ impl InLoopSymbolization {
         let signature = Self::signature(&report, Some(&stderr))?;
         let settled = dedup.is_settled(&signature)
             || self
-                .keys
-                .get(&signature)
+                .key(&signature)
                 .is_some_and(|key| dedup.is_settled(key));
         settled.then(|| HarnessRun {
             sanitizer: Some(report),
@@ -11480,7 +11503,7 @@ impl InLoopSymbolization {
         if settled(&signature, dedup) {
             return InLoopCrash::Duplicate;
         }
-        match self.keys.get(&signature) {
+        match self.key(&signature) {
             Some(key) if settled(key, dedup) => InLoopCrash::Duplicate,
             _ => InLoopCrash::Symbolize(signature),
         }
@@ -12935,7 +12958,8 @@ const MAX_HANG_CONFIRMATIONS: usize = 4;
 pub struct HangRunSummary {
     /// The per-input timeout, in milliseconds.
     pub timeout_ms: u64,
-    /// Executions killed at the per-input timeout.
+    /// Executions killed at the per-input timeout, or after what
+    /// [`ForkServer::expect_hangs`] gives them.
     pub observed: usize,
     /// Hangs that hung again when re-run in a fresh process with twice the
     /// timeout. Each is a finding, or a later hit of one.
@@ -12945,6 +12969,14 @@ pub struct HangRunSummary {
     /// Hangs not re-run: the pass had already re-run
     /// [`MAX_HANG_CONFIRMATIONS`], or too little of its time was left.
     pub not_rerun: usize,
+}
+
+impl HangRunSummary {
+    /// The pass has re-run as many as it does, and most of them hung again: the
+    /// next one tells nothing new.
+    fn are_known(&self) -> bool {
+        self.confirmed + self.cleared >= MAX_HANG_CONFIRMATIONS && self.confirmed > self.cleared
+    }
 }
 
 /// What re-running a hung input showed.
@@ -19539,6 +19571,43 @@ mod auto_path_tests {
             dedup.unconfirmed(signature.clone());
         }
         assert!(symbolization.counted(&output(&other), &dedup).is_some());
+    }
+
+    /// An input that nests takes a way of its own through the functions of a
+    /// recursion, and runs out of stack in any of them.
+    #[test]
+    fn a_stack_overflow_is_counted_by_the_calls_that_were_reported() {
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let overflow = |frames: &[&str]| {
+            let (_, stderr) = unsymbolized(frames);
+            let stderr = stderr.replace("heap-buffer-overflow", "stack-overflow");
+            (corpus::parse_sanitizer_report(&stderr).unwrap(), stderr)
+        };
+        let (value, list, object) = ("0x12b1b2", "0x13f001", "0x15a000");
+        let (report, stderr) = overflow(&[value, list, value, object, value, list, value, object]);
+        let InLoopCrash::Symbolize(signature) =
+            symbolization.classify(&report, Some(&stderr), &mut dedup)
+        else {
+            panic!("a new signature is symbolized");
+        };
+        let key = dedup
+            .first_sighting(&sanitizer_report(report.rule_id, vec!["value"]))
+            .unwrap();
+        symbolization.symbolized(signature, key.clone());
+        dedup.consumed(key.clone());
+
+        let (copy, other) = ("0x9f10", "0x170000");
+        for (frames, counted) in [
+            (vec![copy, list, value, list, value, list], true),
+            (vec![object, value, object, value, object, value], true),
+            (vec![value, other, value, other, value, list], false),
+        ] {
+            let (report, stderr) = overflow(&frames);
+            let crash = symbolization.classify(&report, Some(&stderr), &mut dedup);
+            assert_eq!(crash == InLoopCrash::Duplicate, counted, "{frames:?}");
+        }
+        assert_eq!(dedup.duplicate_hits().get(&key), Some(&2));
     }
 
     /// The two stacks of one crash differ below the target's frames, where the

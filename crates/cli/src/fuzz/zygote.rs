@@ -278,6 +278,12 @@ impl Persistent {
         }
     }
 
+    /// From the next process on, no input may take longer than `limit`.
+    pub(super) fn hold_to(&mut self, limit: Duration) {
+        self.limits.first = limit;
+        self.limits.each = limit;
+    }
+
     /// Run `input` in the process, or in a new one if there is none.
     pub(super) fn feed(&mut self, input: &[u8]) -> Fed {
         let limit = match self.process {

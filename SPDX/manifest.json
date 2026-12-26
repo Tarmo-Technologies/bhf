@@ -2151,11 +2151,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/outgrown.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/peer_sync.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/cli/src/fuzz/pool.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/recursion.rs",
       "license": "Apache-2.0"
     },
     {
