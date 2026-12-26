@@ -3,6 +3,8 @@
 pub mod capture;
 pub mod differential;
 pub mod interrupt;
+#[cfg(windows)]
+pub mod job;
 pub mod minimize;
 pub mod process;
 pub mod raised;

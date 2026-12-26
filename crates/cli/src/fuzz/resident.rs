@@ -198,20 +198,165 @@ mod linux {
     }
 }
 
+/// Windows says how large a process has been at most, also when it has ended and
+/// for as long as somebody holds a handle on it. So an input that gave back what it
+/// took is found out, too.
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    type Handle = *mut std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        others: [usize; 6],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn K32GetProcessMemoryInfo(
+            process: Handle,
+            counters: *mut MemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn opened(pid: u32) -> Option<OwnedHandle> {
+        // SAFETY: a new handle, which the value made of it owns.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle.cast()))
+        }
+    }
+
+    fn peak_mb(process: &OwnedHandle) -> Option<usize> {
+        let size = std::mem::size_of::<MemoryCounters>() as u32;
+        let mut counters = MemoryCounters {
+            size,
+            ..Default::default()
+        };
+        // SAFETY: writes no more than the counters, whose size it is given.
+        let told =
+            unsafe { K32GetProcessMemoryInfo(process.as_raw_handle().cast(), &mut counters, size) };
+        (told != 0).then_some(counters.peak_working_set / (1024 * 1024))
+    }
+
+    /// The processes of a harness, held open: a persistent harness's size is asked
+    /// for after every input it runs.
+    pub(in crate::fuzz) struct ResidentSize(Vec<OwnedHandle>);
+
+    impl ResidentSize {
+        /// Of the harness bhf started as the process `started`, whose handle the
+        /// caller holds, with what runs below it by now: a launcher starts the
+        /// harness proper, as the `python.exe` of a virtual environment does.
+        pub(in crate::fuzz) fn of(started: u32) -> Option<Self> {
+            let mut pids = replay_min::job::processes_of(started);
+            if !pids.contains(&started) {
+                pids.push(started);
+            }
+            let processes: Vec<_> = pids.into_iter().filter_map(opened).collect();
+            (!processes.is_empty()).then_some(Self(processes))
+        }
+
+        /// The most that any of them has taken so far, in MiB.
+        pub(in crate::fuzz) fn mb(&self) -> Option<usize> {
+            self.0.iter().filter_map(peak_mb).max()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::process_rss_mb;
+        use super::*;
+        use replay_min::process::{tree_of, Tree};
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::process::{Child, Command, Stdio};
+
+        const PART: &str = "BHF_RESIDENT_TEST_PART";
+        const TAKES: usize = 200;
+
+        /// Not a test of its own: what the one below starts, takes [`TAKES`] MiB
+        /// for a moment and stays until its stdin ends.
+        #[test]
+        fn part() {
+            if std::env::var_os(PART).is_none() {
+                return;
+            }
+            let taken = std::hint::black_box(vec![1u8; TAKES << 20]);
+            drop(taken);
+            println!("\ntook it");
+            std::io::stdout().flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0]);
+        }
+
+        fn start(program: &std::ffi::OsStr, launches: Option<&std::path::Path>) -> (Child, Tree) {
+            let mut command = Command::new(program);
+            if let Some(test) = launches {
+                command.args(["/d", "/c"]).arg(test);
+            }
+            let mut child = command
+                .args(["--exact", "fuzz::resident::windows::tests::part"])
+                .arg("--nocapture")
+                .env(PART, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let tree = tree_of(&child);
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut lines = stdout.by_ref().lines().map_while(Result::ok);
+            assert!(lines.any(|line| line == "took it"));
+            // It still has something to say when it ends.
+            child.stdout = Some(stdout.into_inner());
+            (child, tree)
+        }
+
+        #[test]
+        fn the_most_a_harness_took_is_told_behind_a_launcher_and_when_it_has_ended() {
+            let test = std::env::current_exe().unwrap();
+            let expected = TAKES..TAKES + 100;
+            for (program, launches) in [
+                (test.as_os_str(), None),
+                ("cmd".as_ref(), Some(test.as_path())),
+            ] {
+                let (mut child, _tree) = start(program, launches);
+                let size = ResidentSize::of(child.id()).unwrap().mb().unwrap();
+                assert!(expected.contains(&size), "{program:?}: {size}");
+                drop(child.stdin.take());
+                child.wait().unwrap();
+                // Of the launcher nothing is told but its own size then.
+                let size = process_rss_mb(child.id()).unwrap();
+                let itself = launches.is_none();
+                assert_eq!(expected.contains(&size), itself, "{program:?}: {size}");
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) use linux::ResidentSize;
+#[cfg(windows)]
+pub(super) use windows::ResidentSize;
 
 /// The resident size, in MiB, of the harness bhf started as the process
-/// `started`; `None` once it is gone, and off Linux.
-#[cfg(target_os = "linux")]
+/// `started`; on Windows, the most it has been. `None` when nothing tells.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn process_rss_mb(started: u32) -> Option<usize> {
     ResidentSize::of(started)?.mb()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) struct ResidentSize;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl ResidentSize {
     pub(super) fn of(_started: u32) -> Option<Self> {
         None
@@ -222,7 +367,7 @@ impl ResidentSize {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn process_rss_mb(_started: u32) -> Option<usize> {
     None
 }

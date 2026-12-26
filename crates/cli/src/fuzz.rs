@@ -117,7 +117,7 @@ fn apply_runaway_rlimits(_cmd: &mut std::process::Command) {}
 /// the group id; `kill(-pid, ...)` then reaps the forked grandchildren (e.g. the
 /// persistent harness afl-fuzz forks) that a plain `child.kill()` would orphan.
 /// Shared with replay and minimization.
-use replay_min::process::kill_process_group;
+use replay_min::process::{kill_process_group, tree_of};
 
 /// SIGKILL any process still executing `exe`. AFL++'s persistent forkserver
 /// `setsid()`s its worker into a fresh session, so a group kill of afl-fuzz can
@@ -8856,6 +8856,7 @@ fn replay_afl_input(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", harness.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -9268,6 +9269,7 @@ fn confirm_external_hang(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", main_afl.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -10654,6 +10656,42 @@ fn too_big_note(rss_limit_mb: usize, rss_mb: usize) -> String {
     format!("\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB (used {rss_mb} MB) - killed\n")
 }
 
+/// The size in MiB of the harness started as the process `pid`, when it is above
+/// the limit; a limit of 0 is none.
+fn above_its_limit(pid: u32, rss_limit_mb: usize) -> Option<usize> {
+    if rss_limit_mb == 0 {
+        return None;
+    }
+    process_rss_mb(pid).filter(|&rss| rss > rss_limit_mb)
+}
+
+/// What the process `pid` wrote, which has ended by itself. Windows still tells how
+/// large it was: one that was too large between two looks at it is as one that was
+/// killed for it.
+#[cfg(windows)]
+fn ended_within_its_limit(
+    mut output: std::process::Output,
+    pid: u32,
+    rss_limit_mb: usize,
+) -> std::process::Output {
+    use std::os::windows::process::ExitStatusExt as _;
+    if let Some(rss) = above_its_limit(pid, rss_limit_mb) {
+        output.status = std::process::ExitStatus::from_raw(1);
+        let note = too_big_note(rss_limit_mb, rss);
+        output.stderr.extend_from_slice(note.as_bytes());
+    }
+    output
+}
+
+#[cfg(not(windows))]
+fn ended_within_its_limit(
+    output: std::process::Output,
+    _pid: u32,
+    _rss_limit_mb: usize,
+) -> std::process::Output {
+    output
+}
+
 /// One run of [`run_with_timeout`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_timeout_once(
@@ -10708,6 +10746,7 @@ fn run_with_timeout_once(
             harness_path.display()
         )
     })?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     let mut lowered = tweaks.low_priority;
 
@@ -10724,7 +10763,10 @@ fn run_with_timeout_once(
             wait = wait.min(PER_SPAWN_CANCEL_CHECK_INTERVAL);
         }
         match replay_min::process::wait_exit_within(&mut child, wait) {
-            Ok(Some(status)) => return Ok(collected_child_output(status, stderr_reader)),
+            Ok(Some(status)) => {
+                let output = collected_child_output(status, stderr_reader);
+                return Ok(ended_within_its_limit(output, child.id(), rss_limit_mb));
+            }
             Ok(None) => {
                 if lowered
                     && tweaks
@@ -10769,23 +10811,19 @@ fn run_with_timeout_once(
                         .extend_from_slice(timed_out_note(timeout).as_bytes());
                     return Ok(output);
                 }
-                if rss_limit_mb > 0 {
-                    if let Some(rss) = process_rss_mb(child.id()) {
-                        if rss > rss_limit_mb {
-                            kill_process_group(&mut child);
-                            let status = child.wait().map_err(|error| {
-                                format!(
-                                    "failed to reap OOM harness '{}': {error}",
-                                    harness_path.display()
-                                )
-                            })?;
-                            let mut output = collected_child_output(status, stderr_reader);
-                            output
-                                .stderr
-                                .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
-                            return Ok(output);
-                        }
-                    }
+                if let Some(rss) = above_its_limit(child.id(), rss_limit_mb) {
+                    kill_process_group(&mut child);
+                    let status = child.wait().map_err(|error| {
+                        format!(
+                            "failed to reap OOM harness '{}': {error}",
+                            harness_path.display()
+                        )
+                    })?;
+                    let mut output = collected_child_output(status, stderr_reader);
+                    output
+                        .stderr
+                        .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
+                    return Ok(output);
                 }
             }
             Err(error) => {
@@ -12609,6 +12647,7 @@ fn run_harness_with_protocol(
             runner.harness_path().display()
         )
     })?;
+    let _tree = tree_of(&child);
 
     {
         let stdin = child
@@ -13498,9 +13537,7 @@ fn run_traced_stdin(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
-    let too_big = |pid| {
-        limits.rss_limit_mb > 0 && process_rss_mb(pid).is_some_and(|rss| rss > limits.rss_limit_mb)
-    };
+    let too_big = |pid| above_its_limit(pid, limits.rss_limit_mb).is_some();
     replay_min::process::guard_process_group(&child)
         .wait_then_kill_unless(&mut child, limits.timeout, too_big)
         .map_err(|error| format!("poll '{}': {error}", harness.display()))?;
@@ -13597,6 +13634,7 @@ fn resolve_fork_server(force_on: bool, force_off: bool) -> bool {
 /// reports it precisely) and the caller starts another one.
 struct StartedHarness {
     child: std::process::Child,
+    _tree: replay_min::process::Tree,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
     /// The frame of the input being sent, kept to build the next one in.
@@ -14992,6 +15030,7 @@ impl StartedHarness {
         let mut child = command
             .spawn()
             .map_err(|error| format!("spawn fork-server harness: {error}"))?;
+        let tree = tree_of(&child);
         std::mem::forget(unstarted);
         let stdin = child
             .stdin
@@ -15025,6 +15064,7 @@ impl StartedHarness {
             .flatten();
         Ok(Self {
             child,
+            _tree: tree,
             stdin,
             stdout,
             frame: Vec::new(),
@@ -15048,9 +15088,9 @@ impl StartedHarness {
         self
     }
 
-    /// Whether the persistent child's RSS now exceeds the configured ceiling.
-    /// Polling `/proc/<pid>/statm` mirrors the per-spawn path; `false` when no
-    /// limit is set or the stat is unavailable.
+    /// Whether the persistent child's RSS now exceeds the configured ceiling, as
+    /// the per-spawn path finds it out; `false` when no limit is set or nothing
+    /// tells.
     fn rss_exceeded(&self) -> bool {
         self.rss_limit_mb > 0
             && self
@@ -15069,14 +15109,14 @@ impl StartedHarness {
         self.outcome_of_frame(framed, Duration::ZERO)
     }
 
-    /// Whether what a harness does with one input is known once it has run
-    /// others after it: not how much memory it took, which is looked at when the
-    /// answer is there.
     fn runs_ahead(&self) -> bool {
-        self.resident.is_none() && !self.text_frames
+        !self.text_frames
     }
 
-    /// Have it run the inputs left for it in a file ([`ahead`]).
+    /// Have it run the inputs left for it in a file ([`ahead`]). How much memory
+    /// it has taken is looked at once they have run, and by then the one that
+    /// took it is still the last: it takes longer than [`ahead::TIME`] to fill
+    /// even the smallest default limit.
     fn run_ahead(&mut self) -> ForkOutcome {
         let framed = self.stdin.write_all(&ahead::FRAME.to_le_bytes());
         // It begins none after that time, so the last has had its own by then.

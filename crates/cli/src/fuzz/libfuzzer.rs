@@ -284,6 +284,7 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", prepared.harness_path.display()))?;
+    let _tree = replay_min::process::tree_of(&child);
     // libFuzzer stops itself at -max_total_time; this is the backstop for a
     // wedged run.
     let hard_deadline = start + time_budget.saturating_mul(2) + Duration::from_secs(30);
