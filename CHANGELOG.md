@@ -53,6 +53,7 @@
 - A crashing harness dumps no core: where the kernel hands cores to a collector, as most distributions have it, a dump held each crashed process for a tenth of a second. `BHF_CORE_DUMPS=1` brings them back.
 
 ### Fixed
+- A runtime-oracle finding of `bhf auto`, such as a command injection (BHF-431, BHF-304), names its function in `results/` (#470). It has no stack, so the results place it at the fuzzed target's line, and they left the target's name out.
 - Cancelling a job of the daemon tells its `bhf fuzz` to stop, which saves the queue and the summary, and kills it only when it has not ended after 12 s; stopping the scheduler does so too, and waits for half of its shutdown timeout, which is 1 s by default. It was killed at once, as it still is on Windows. A job with `time_budget_secs` 0 runs until it is cancelled; it ended after 256 executions.
 - The workers of a `--workers` campaign get a `--time` that is no whole number of seconds as it is; it was cut to whole seconds.
 - A Go module whose path ends in a major version as on gopkg.in (`gopkg.in/yaml.v3`), or stands in quotes in its `go.mod`, builds: every target of it failed.

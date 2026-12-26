@@ -632,8 +632,8 @@ fn sink_location(a: &actionability::ActionabilityRecord, root: Option<&Path>) ->
 
 /// Location for records without a sink (auto static rows, some oracle and
 /// capability records): the `source` oracle evidence (`file:line:function`),
-/// then `target.location`, then `target.source_path`/`target.line`, then the
-/// exception's `source_file`/`source_line`.
+/// then `target.location`, then `target.source_path`/`target.line` with
+/// `target.subprogram`, then the exception's `source_file`/`source_line`.
 fn record_location(raw: &Value, root: Option<&Path>) -> Option<Location> {
     let line_of = |v: Option<&Value>| -> Option<u64> {
         let v = v?;
@@ -656,15 +656,17 @@ fn record_location(raw: &Value, root: Option<&Path>) -> Option<Location> {
             function,
         });
     }
-    if let Some(path) = str_at(raw, &["target", "location", "path"])
-        .or_else(|| str_at(raw, &["target", "source_path"]))
-    {
+    let own = str_at(raw, &["target", "location", "path"]);
+    // Without a location of its own, the finding is at its target's line, so
+    // the function there is the target.
+    let function = str_at(raw, &["target", "subprogram"]).filter(|_| own.is_none());
+    if let Some(path) = own.or_else(|| str_at(raw, &["target", "source_path"])) {
         return Some(Location {
             file: relativize(&path, root),
             line: line_of(raw.pointer("/target/location/line"))
                 .or_else(|| line_of(raw.pointer("/target/line"))),
             column: None,
-            function: None,
+            function: function.and_then(|function| non_empty(&function)),
         });
     }
     let file = str_at(raw, &["exception", "source_file"])?;
@@ -2415,6 +2417,34 @@ mod tests {
         );
 
         assert!(record_location(&json!({"exception": {"source_file": ""}}), None).is_none());
+    }
+
+    /// A runtime-oracle finding has no stack: its location is the fuzzed
+    /// target's own line, and its function that target (#470).
+    #[test]
+    fn a_finding_located_at_its_target_names_the_target() {
+        let root = std::path::Path::new("/work/proj");
+        let oracle = json!({
+            "target": {"harness_id": "H-C0001", "subprogram": "run_cmd",
+                       "source_path": "/work/proj/csrc/cmd.c", "line": 3},
+            "exception": {"name": "ORACLE_COMMAND_CONTROLLED_RUNTIME"}
+        });
+        let loc = record_location(&oracle, Some(root)).unwrap();
+        assert_eq!(
+            (loc.file.as_str(), loc.line, loc.function.as_deref()),
+            ("csrc/cmd.c", Some(3), Some("run_cmd"))
+        );
+
+        // A location of its own is not the target's: its function is unknown.
+        let elsewhere = json!({
+            "target": {"subprogram": "run_cmd", "source_path": "/work/proj/csrc/cmd.c", "line": 3,
+                       "location": {"path": "/work/proj/csrc/util.c", "line": 9}}
+        });
+        let loc = record_location(&elsewhere, Some(root)).unwrap();
+        assert_eq!(
+            (loc.file.as_str(), loc.line, loc.function),
+            ("csrc/util.c", Some(9), None)
+        );
     }
 
     #[test]
