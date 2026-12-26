@@ -828,7 +828,7 @@ mod tests {
             driver.contains("markTargetEntry();\n    return bound(buf);"),
             "buffer export call lacks an entry checkpoint"
         );
-        let write = driver.find("const dir = inputDirectory(buf);").unwrap();
+        let write = driver.find("dir = inputDirectory(buf);").unwrap();
         let path_call = driver
             .find("return await bound(path.join(dir, 'input'));")
             .unwrap();
