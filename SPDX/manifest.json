@@ -1103,6 +1103,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/event_count.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/event_key.rs",
       "license": "Apache-2.0"
     },
@@ -1332,6 +1336,10 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/determinism.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/event_count.rs",
       "license": "Apache-2.0"
     },
     {

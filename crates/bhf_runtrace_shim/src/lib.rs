@@ -24,6 +24,8 @@
 #[cfg(target_os = "linux")]
 pub mod dlsym;
 #[cfg(target_os = "linux")]
+mod event_count;
+#[cfg(target_os = "linux")]
 pub mod event_key;
 #[cfg(target_os = "linux")]
 pub mod execution_log;

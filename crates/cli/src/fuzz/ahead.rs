@@ -208,8 +208,8 @@ pub(super) fn showed_nothing(
 /// ([`super::COV_SEEN_ENV`]).
 pub(super) struct Area<'a> {
     /// In the file's first page: which input runs, or ran last, how many there
-    /// are, for how many milliseconds to go on, a word that is not used, and then
-    /// where each ends.
+    /// are, for how many milliseconds to go on, a word of the driver's
+    /// ([`CoverageTracker::rounds_end_at_events`]), and then where each ends.
     words: *mut u32,
     /// The inputs, one after another.
     bytes: *mut u8,

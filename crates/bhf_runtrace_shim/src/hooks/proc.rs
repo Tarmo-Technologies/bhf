@@ -13,6 +13,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_count;
 use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
@@ -71,6 +72,7 @@ fn append_command_taint(b: &mut Builder, command: &[u8]) {
 }
 
 fn log_command(event: &[u8], command: &[u8]) {
+    event_count::add();
     if command.is_empty() {
         return;
     }
@@ -106,6 +108,7 @@ unsafe fn append_cstr(buf: &mut [u8; 1024], mut n: usize, p: *const libc::c_char
 /// suppressed by the cross-execution correlator. Signal-safe: a fixed 1 KiB
 /// stack buffer, at most 64 argv entries, no heap.
 unsafe fn log_exec(api: &[u8], path: *const libc::c_char, argv: Argv) {
+    event_count::add();
     let mut buf = [0u8; 1024];
     let mut n = append_cstr(&mut buf, 0, path);
     if !argv.is_null() {

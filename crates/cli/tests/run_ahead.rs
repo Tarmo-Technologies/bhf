@@ -161,7 +161,11 @@ fn pass(name: &str, run: &str, inputs: Inputs, args: &[&str]) -> Pass {
     let work = root.join("work");
     let rounds = root.join("rounds.log");
     build_into(&work.join("harnesses/H-LOOP"), &rounds, run);
-    let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
+    let mut bhf = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    if args.contains(&"--runtime-oracles") {
+        support::configure_runtrace_shim(&mut bhf);
+    }
+    let output = bhf
         .arg("fuzz")
         .arg(&work)
         .args(["--harness", "H-LOOP", "--engine", "builtin"])
@@ -322,6 +326,40 @@ fn an_input_that_takes_too_much_memory_is_found_out() {
         assert_eq!(
             found,
             BTreeSet::from([("BHF-209".to_owned(), '4')]),
+            "{inputs:?}"
+        );
+    }
+}
+
+/// What an input has the system do is in the runtime oracles' event log. That is
+/// read after a round, and an input that left something there ends its round: the
+/// finding is of the one that opened the file it is the name of, and the shell
+/// command that is the same each time is of none.
+#[test]
+fn an_event_is_of_the_input_that_raised_it() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "if (data[0] == '7' && size > 4) {\n\
+                   char path[17] = {0};\n\
+                   memcpy(path, data, size);\n\
+                   int file = open(path, O_RDONLY);\n\
+                   if (file >= 0) close(file);\n\
+               }\n\
+               if (data[0] == '2' && size > 4) sink += access(\"/etc/of-the-target\", 0);";
+    let args = ["--iterations", "30000", "--runtime-oracles", "on"];
+    let ways = [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
+    for inputs in ways {
+        let pass = pass("events", run, inputs, &args);
+        assert_eq!(pass.number("executions"), 30_000);
+        let one_by_one = inputs == Inputs::ByThemselves;
+        assert_eq!(pass.in_rounds < 15_000, one_by_one, "{}", pass.in_rounds);
+        let mut found = pass.found();
+        // `note_round` makes its log in a directory that others can write to.
+        found.retain(|(rule, _)| rule != "BHF-417");
+        assert_eq!(
+            found,
+            BTreeSet::from([("BHF-405".to_owned(), '7')]),
             "{inputs:?}"
         );
     }

@@ -748,18 +748,26 @@ impl Seen<'_> {
     /// Leave `inputs` for the driver to run one after another from the one at
     /// `from` on, and to stop at the end of one once it took `within` with them.
     fn lay_out(&self, inputs: &[&[u8]], from: usize, within: Duration) {
-        let mut words = [from, inputs.len(), within.as_millis() as usize, 0].to_vec();
+        let store = |at: u64, words: Vec<usize>| {
+            let words: Vec<u8> = words
+                .into_iter()
+                .flat_map(|word| u32::try_from(word).unwrap().to_ne_bytes())
+                .collect();
+            self.0.store("seen", at, &words);
+        };
         let mut end = 0;
-        words.extend(inputs.iter().map(|input| {
+        let ends = inputs.iter().map(|input| {
             end += input.len();
             end
-        }));
-        let words: Vec<u8> = words
-            .into_iter()
-            .flat_map(|word| u32::try_from(word).unwrap().to_ne_bytes())
-            .collect();
-        self.0.store("seen", 16, &words);
+        });
+        store(16, vec![from, inputs.len(), within.as_millis() as usize]);
+        store(32, ends.collect());
         self.0.store("seen", Self::AHEAD as u64, &inputs.concat());
+    }
+
+    /// Whether the driver said that it stops at an input that raised an event.
+    fn counts_events(&self) -> bool {
+        word(&self.0.read("seen"), 28) == 1
     }
 
     /// Which of them it ran last.
@@ -988,6 +996,47 @@ fn inputs_made_ahead_run_until_one_shows_something() {
     assert_eq!(looped.go_on(), Some(1));
     assert!(looped.run(b"b"));
     assert_eq!(ran(), ["b"]);
+}
+
+/// What the engine finds in the event log after a round is of the input that
+/// ended it. So one that left something there does, as the runtrace shim counts
+/// it, and the engine is told whether the harness can tell.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_input_that_raised_an_event_ends_a_round() {
+    if !have("clang") {
+        return;
+    }
+    const TARGET: &str = "static uint64_t events;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size && data[0] == 'e') events++;\n\
+           return 0;\n\
+         }\n";
+    let stands_for_the_shim = |answer: &str| {
+        format!(
+            "{TARGET}const volatile uint64_t *bhf_shim_event_count(void) {{ return {answer}; }}\n"
+        )
+    };
+    let run = |source: &str| {
+        let harness = Harness::clang(&[COUNTERS], &[], source);
+        let seen = Seen(&harness);
+        let mut looped = Loop::start(seen.command());
+        let counts_events = seen.counts_events();
+        for input in [&b"a"[..], b"e"] {
+            seen.begin(false);
+            assert!(looped.run(input));
+            seen.news(true);
+        }
+        seen.lay_out(&[b"a", b"a", b"e", b"a"], 0, Duration::from_secs(60));
+        seen.begin(false);
+        assert_eq!(looped.go_on(), Some(1));
+        let stopped_at = seen.ran_last();
+        assert_eq!(seen.said(), Seen::NOTHING_NEW);
+        (counts_events, stopped_at)
+    };
+    assert_eq!(run(&stands_for_the_shim("&events")), (true, 2));
+    assert_eq!(run(&stands_for_the_shim("0")), (false, 3));
+    assert_eq!(run(TARGET), (false, 3));
 }
 
 /// A deeper stack is news without a new edge, and so is a comparison that got

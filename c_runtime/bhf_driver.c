@@ -828,6 +828,8 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
  *           last; how many there are; and for how many milliseconds to go on
  *           with them. From word 8 on: where each of them ends in the bytes that
  *           come after the classes
+ *   word 7  1 when bhf_run_ahead() stops at an input that left something in the
+ *           runtrace log (bhf_events)
  * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs and
  * crates/cli/src/fuzz/ahead.rs. */
 #define BHF_SEEN_CLASSES 4096u
@@ -2700,6 +2702,21 @@ BHF_NOCOV static unsigned char bhf_run_answered(uint8_t *input, uint32_t size, u
     free(input);
     return ran;
 }
+/* What the runtrace shim wrote to its log so far, counted; NULL without a shim that
+ * counts. The engine reads the log after a round and takes what is new there for
+ * the doing of the input that ended it. */
+static const volatile uint64_t *bhf_events = NULL;
+#if defined(__linux__)
+extern const volatile uint64_t *bhf_shim_event_count(void) __attribute__((weak));
+#define BHF_EVENTS_FIND()                                                                       \
+    do {                                                                                        \
+        if (bhf_shim_event_count) bhf_events = bhf_shim_event_count();                          \
+        bhf_seen_open();                                                                        \
+        if (bhf_seen) bhf_seen[7] = bhf_events != NULL;                                         \
+    } while (0)
+#else
+#define BHF_EVENTS_FIND() ((void)0)
+#endif
 /* Run the inputs the engine made ahead (`bhf_seen` has where they are), from the
  * one it names on, until one shows something, and answer for that one. A round
  * trip to the engine takes longer than most targets take for an input, and after
@@ -2710,6 +2727,7 @@ BHF_NOCOV static unsigned char bhf_run_ahead(void) {
     volatile uint32_t *const words = bhf_seen;
     const unsigned char *const bytes =
         (const unsigned char *)bhf_seen + BHF_SEEN_CLASSES + bhf_cov_bytes();
+    const uint64_t events = bhf_events ? *bhf_events : 0;
     const uint32_t began = bhf_now_ms();
     uint32_t now = began, at, count, limit;
     unsigned char ran = BHF_RAN;
@@ -2729,7 +2747,7 @@ BHF_NOCOV static unsigned char bhf_run_ahead(void) {
         words[0] = 0;
         BHF_STACK_FORGET();
         ran = bhf_run_answered(input, end - begin, now);
-        if (words[0] != BHF_SEEN_NOTHING_NEW) break;
+        if (words[0] != BHF_SEEN_NOTHING_NEW || (bhf_events && *bhf_events != events)) break;
         now = bhf_now_ms();
         if (now - began >= limit) break;
     }
@@ -3028,6 +3046,7 @@ BHF_NOCOV static int bhf_zygote_main(void) {
     fflush(NULL);
     if (bhf_threads() != 1) ready = BHF_ZYGOTE_REFUSED;
     bhf_calls_find();
+    BHF_EVENTS_FIND();
     /* A sanitizer reads the list of the loaded modules for its first report, and
      * so once for all that are forked from here. */
     if (__sanitizer_get_module_and_offset_for_pc) {
@@ -3125,6 +3144,7 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_input_running = 0;
         bhf_heap_count();
         bhf_calls_find();
+        BHF_EVENTS_FIND();
         if (bhf_write(answers, &ready, 1) != 1) return 1;
         for (;;) {
             uint32_t len = 0;

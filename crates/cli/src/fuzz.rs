@@ -5585,6 +5585,14 @@ impl CoverageTracker {
         word == COV_SEEN_NOTHING_NEW
     }
 
+    /// Whether the driver stops at an input that left something in the runtrace
+    /// log when it runs one after another ([`Self::area_for_inputs`]).
+    fn rounds_end_at_events(&self) -> bool {
+        // SAFETY: a valid mapping of more than a page, or null.
+        !self.seen_map.is_null()
+            && unsafe { std::ptr::read_volatile((self.seen_map as *const u32).add(7)) } == 1
+    }
+
     /// Where to leave inputs for the harness to run one after another, when its
     /// driver can tell the first that shows something ([`ahead`]).
     fn area_for_inputs(&self) -> Option<ahead::Area<'_>> {
@@ -7146,10 +7154,8 @@ fn run_builtin_with_progress(
     let mut persistent_runs = PersistentRuns::default();
     // What another build's process follows is not replaced on its own (#345).
     let mut state_watch = (!followed).then(StateWatch::new);
-    let looks_at_each = differential.is_some()
-        || extension_stage.is_some()
-        || prepared.deadline.is_some()
-        || runtrace_cursor.reads_a_log();
+    let looks_at_each =
+        differential.is_some() || extension_stage.is_some() || prepared.deadline.is_some();
     let mut next_iteration = 0;
     while next_iteration < prepared.iterations {
         let iteration = next_iteration;
@@ -7188,7 +7194,7 @@ fn run_builtin_with_progress(
         // An input may have left the target where it does nothing more with
         // others: another process takes over, as it does after a while anyway.
         if let (Some(watch), Some(cov)) = (state_watch.as_mut(), cov_tracker.as_mut()) {
-            watch.look_after(
+            let ran = watch.look_after(
                 cov,
                 &mut fork_server,
                 executions,
@@ -7204,6 +7210,10 @@ fn run_builtin_with_progress(
                     )
                 },
             );
+            if ran {
+                // What inputs that are known raise again is of none to come.
+                drop(runtrace_cursor.read_new_events());
+            }
         }
         let mut parents = crate::fuzz_lineage::InputParents::Queued(iteration);
         // One of the start inputs, which is in the pool already.
@@ -7258,9 +7268,15 @@ fn run_builtin_with_progress(
             // The children made ahead, and once those have run, the next ones.
             // One round has the loop run at most one base, to record its
             // comparisons.
+            let one_by_one = looks_at_each
+                || !fork_server.as_ref().is_some_and(ForkServer::runs_ahead)
+                || (runtrace_cursor.reads_a_log()
+                    && !cov_tracker
+                        .as_ref()
+                        .is_some_and(CoverageTracker::rounds_end_at_events));
             let wanted = if !ahead.is_empty() {
                 0
-            } else if looks_at_each || !fork_server.as_ref().is_some_and(ForkServer::runs_ahead) {
+            } else if one_by_one {
                 1
             } else {
                 ahead.wanted().min(prepared.iterations - iteration)
@@ -7294,6 +7310,7 @@ fn run_builtin_with_progress(
                         suggestions.admit(ring.splices(&entry.bytes, rng.next_u64()))
                     };
                     learn_tokens = true;
+                    sink_taint.observe(&runtrace_cursor.read_new_events(), &entry.bytes);
                     if let Some(cov) = cov_tracker.as_mut() {
                         if stopped {
                             cov.discard_run();
@@ -7401,7 +7418,7 @@ fn run_builtin_with_progress(
             // another one after that has consumed the pass budget.
             let over = pass_deadline.is_some_and(|deadline| Instant::now() >= deadline);
             let round = match (cov_tracker.as_ref(), fork_server.as_mut()) {
-                (Some(cov), Some(server)) if !over && !looks_at_each => {
+                (Some(cov), Some(server)) if !over && !one_by_one => {
                     let left = state_watch
                         .as_ref()
                         .map_or(usize::MAX, |watch| watch.left(executions));
@@ -7615,6 +7632,12 @@ fn run_builtin_with_progress(
             run
         };
         executions += 1;
+        // What it left in the runtrace log, before anything else runs: those that
+        // ran ahead of it in its round left nothing there.
+        let runtrace_events = runtrace_cursor.read_new_events();
+        // #422: record this execution's sink taint for end-of-run correlation
+        // (before the finding loop drains anything) across all sink classes.
+        sink_taint.observe(&runtrace_events, &input);
         // An execution killed at the per-input timeout is a hang finding once
         // a fresh process with twice the timeout hangs on it too (#207).
         if run.hung.is_some() && run.sanitizer.is_none() {
@@ -7677,6 +7700,7 @@ fn run_builtin_with_progress(
         };
         ahead.ran(
             !stopped
+                && runtrace_events.is_empty()
                 && cov_tracker
                     .as_ref()
                     .is_some_and(CoverageTracker::nothing_written),
@@ -7732,10 +7756,6 @@ fn run_builtin_with_progress(
                 dictionary.learn(tokens);
             }
         }
-        let runtrace_events = runtrace_cursor.read_new_events();
-        // #422: record this execution's sink taint for end-of-run correlation
-        // (before the finding loop drains anything) across all sink classes.
-        sink_taint.observe(&runtrace_events, &input);
         if let Some(tick) = progress {
             if last_tick.elapsed() >= Duration::from_millis(500) {
                 tick(&FuzzTick {
@@ -8034,6 +8054,16 @@ fn run_builtin_with_progress(
                     arrived.extend(reruns.submit(input.clone()));
                 }
             }
+        }
+        // What it raised when it ran again is of the same input, not of the next.
+        if ran_aside
+            || made_progress
+            || run.kept_memory
+            || server_ended
+            || run.hung.is_some()
+            || run.sanitizer.is_some()
+        {
+            sink_taint.observe(&runtrace_cursor.read_new_events(), &input);
         }
         // #416: a persistent fork-server `Ran` cannot observe a fault that the warm
         // process masks but a fresh process aborts on — a crash gated on per-process

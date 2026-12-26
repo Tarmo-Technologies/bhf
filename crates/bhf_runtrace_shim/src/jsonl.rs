@@ -63,6 +63,10 @@ pub fn log_len() -> Option<u64> {
 /// the same bytes to leave these lines out.
 const COMPARISON: &[u8] = b"{\"e\":\"cmplog\"";
 
+pub fn is_comparison(line: &[u8]) -> bool {
+    line.starts_with(COMPARISON)
+}
+
 /// Read the log from the offset `at` on: where it ends, and how many bytes of
 /// events are in that part. `None` for a log that can only be written.
 pub fn events_behind(at: u64) -> Option<(u64, u64)> {
@@ -86,7 +90,7 @@ fn count_events(fd: i32, mut at: u64) -> Option<(u64, u64)> {
         for newline in memchr::memchr_iter(b'\n', read) {
             let line = &read[line_start..=newline];
             line_start += line.len();
-            if !line.starts_with(COMPARISON) {
+            if !is_comparison(line) {
                 events += line.len() as u64;
             }
         }

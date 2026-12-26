@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::event_key::EventKey;
 use crate::own_lock::OwnLock;
-use crate::{jsonl, log_size, seen};
+use crate::{event_count, jsonl, log_size, seen};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -251,6 +251,9 @@ fn write_single(line: &[u8]) -> bool {
 fn write(bytes: &[u8]) {
     jsonl::append(bytes);
     log_size::add(bytes.len());
+    if !jsonl::is_comparison(bytes) {
+        event_count::add();
+    }
 }
 
 /// The events of the current execution while it is [`Mode::Held`]. Not on the

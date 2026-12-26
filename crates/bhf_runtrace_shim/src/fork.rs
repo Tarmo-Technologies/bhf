@@ -26,6 +26,7 @@ extern "C" fn prepare_at_load() {
     unsafe {
         libc::pthread_atfork(None, None, Some(start_child));
     }
+    crate::event_count::make();
     make_what_is_kept();
 }
 

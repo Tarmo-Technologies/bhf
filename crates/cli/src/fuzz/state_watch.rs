@@ -271,7 +271,7 @@ impl StateWatch {
     /// Have another process take over from the one of the fork `server` if that
     /// is stuck, `executions` into the run, or if it has had its time, in a run
     /// whose budget is time and which began at `timed`. `restart` gives the server
-    /// one that has run nothing.
+    /// one that has run nothing. Whether the target did anything for it.
     pub(super) fn look_after(
         &mut self,
         cov: &mut CoverageTracker,
@@ -279,12 +279,13 @@ impl StateWatch {
         executions: usize,
         timed: Option<Instant>,
         restart: impl Fn(Option<ForkServer>) -> Option<ForkServer>,
-    ) {
+    ) -> bool {
         let Some(running) = server.as_mut() else {
-            return;
+            return false;
         };
         self.is_about(running.serial(), running.forks(), executions);
-        let stuck = self.left(executions) == 0 && {
+        let looks = self.left(executions) == 0;
+        let stuck = looks && {
             let began = Instant::now();
             let stuck = self.is_stuck(cov, running, executions);
             if let Some(start) = timed {
@@ -294,7 +295,7 @@ impl StateWatch {
             stuck
         };
         if !stuck && !(timed.is_some() && running.has_had_its_time()) {
-            return;
+            return looks;
         }
         self.seen.renewed += 1;
         *server = restart(server.take());
@@ -303,6 +304,7 @@ impl StateWatch {
                 *server = restart(server.take());
             }
         }
+        true
     }
 
     /// The run's process is number `process`, `executions` into the run, and the
