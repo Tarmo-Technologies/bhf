@@ -214,6 +214,20 @@ BHF_NOCOV void __asan_on_error(void) {
 #define BHF_UNCHECKED BHF_NOCOV
 #endif
 
+/* Have MemorySanitizer know what this file stored in a local before a function of
+ * the C library reads it. This file is compiled without the target's sanitizer
+ * flags, so its stores tell the runtime nothing: it goes by what the frames that
+ * were there before, the target's or its libraries', left, and would report the
+ * driver in place of the target. */
+#if defined(__linux__) && !defined(_WIN32)
+extern void __msan_unpoison(const volatile void *at, size_t size) __attribute__((weak));
+BHF_NOCOV static void bhf_stored(const volatile void *at, size_t size) {
+    if (__msan_unpoison) __msan_unpoison(at, size);
+}
+#else
+#define bhf_stored(at, size) ((void)0)
+#endif
+
 /* The engine's pipes: those of a process that it sends inputs to (BHF_FRAMED), and of
  * the zygote (BHF_ZYGOTE=1), which gets no input file. They are taken before the
  * target's own code runs, its constructors and its start-up: what these print would
@@ -236,6 +250,7 @@ BHF_NOCOV static int bhf_makes_files(void) {
 #else
     struct pollfd in = {bhf_requests < 0 ? 0 : bhf_requests, POLLIN, 0};
     if (!getenv("BHF_FRAMED") && !getenv("BHF_ZYGOTE")) return 1;
+    bhf_stored(&in, sizeof in);
     return poll(&in, 1, 0) <= 0 || (in.revents & (POLLIN | POLLHUP)) != POLLHUP;
 #endif
 }
@@ -767,6 +782,7 @@ BHF_NOCOV static void bhf_cmplog_line(const char *kind, const void *pc, uint32_t
         (void)WriteFile(bhf_cmplog_handle, line, (DWORD)len, &wrote, NULL);
     }
 #else
+    bhf_stored(line, len);
     if (bhf_write(bhf_cmplog_fd, line, len) < 0) return;
 #endif
 }
@@ -1833,6 +1849,7 @@ BHF_NOCOV static void bhf_ends_install(void) {
     action.sa_handler = bhf_on_abort;
     action.sa_flags = SA_RESETHAND;
     sigemptyset(&action.sa_mask);
+    bhf_stored(&action, sizeof action);
     for (i = 0; i < sizeof signals / sizeof signals[0]; i++) {
         if (sigaction(signals[i], NULL, &previous) != 0 || (previous.sa_flags & SA_SIGINFO)
             || previous.sa_handler != SIG_DFL)
@@ -3305,6 +3322,8 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
         }
         wait.tv_sec = (time_t)(left / 1000);
         wait.tv_nsec = (long)(left % 1000) * 1000000;
+        bhf_stored(&hangup, sizeof hangup);
+        bhf_stored(&wait, sizeof wait);
         if (ppoll(&hangup, 1, &wait, &zygote->waiting) > 0) {
             engine = 0;
             break;
@@ -3407,6 +3426,7 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
         if (input) ran = bhf_run_answered(input, size, bhf_now_ms());
         else if (size == BHF_AHEAD) ran = bhf_run_ahead();
         else _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
+        bhf_stored(&ran, 1);
         if (write(zygote->answers, &ran, 1) != 1) _exit(0);
         if (flags & BHF_ZYGOTE_KEPT) continue;
         if (!bhf_watched->held || !bhf_holds_much()) {
@@ -3442,6 +3462,7 @@ BHF_NOCOV static int bhf_zygote_persist(const struct bhf_zygote *zygote, const u
             answer[0] = bhf_watched->kept ? BHF_ZYGOTE_EXITED_KEPT : BHF_ZYGOTE_EXITED;
     }
     memcpy(end + 1, answer, sizeof answer);
+    bhf_stored(end, sizeof end);
     if (write(zygote->answers, end, sizeof end) != (ssize_t)sizeof end) return 0;
     /* The next frame may be in the pipe already, where the next request was to
      * be. */
@@ -3468,12 +3489,14 @@ BHF_NOCOV static int bhf_zygote_main(void) {
     memset(&action, 0, sizeof action);
     action.sa_handler = bhf_zygote_on_child;
     sigemptyset(&action.sa_mask);
+    bhf_stored(&action, sizeof action);
     sigemptyset(&child);
     sigaddset(&child, SIGCHLD);
     sigaction(SIGCHLD, &action, &zygote.on_child);
     sigprocmask(SIG_BLOCK, &child, &zygote.mask);
     zygote.waiting = zygote.mask;
     sigdelset(&zygote.waiting, SIGCHLD);
+    bhf_stored(&zygote, sizeof zygote);
     counts_heap = bhf_heap_count();
     /* What start-up reached is no input's, as in the framed loop. */
     bhf_framed = 1;
@@ -3492,6 +3515,7 @@ BHF_NOCOV static int bhf_zygote_main(void) {
         __sanitizer_get_module_and_offset_for_pc((void *)(uintptr_t)bhf_run_one_bytes, dir,
                                                  sizeof dir, &offset);
     }
+    bhf_stored(&ready, 1);
     if (write(zygote.answers, &ready, 1) != 1 || ready != BHF_ZYGOTE_READY) _exit(0);
     for (;;) {
         uint32_t request[5], answer[2] = {BHF_ZYGOTE_NOT_RUN, 0};
@@ -3534,6 +3558,7 @@ BHF_NOCOV static int bhf_zygote_main(void) {
             return 0;
         }
         if (pid > 0 && !bhf_zygote_wait(&zygote, pid, request, answer)) break;
+        bhf_stored(answer, sizeof answer);
         if (write(zygote.answers, answer, sizeof answer) != (ssize_t)sizeof answer) break;
     }
     _exit(0);
@@ -3585,6 +3610,7 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_heap_count();
         bhf_calls_find();
         BHF_EVENTS_FIND();
+        bhf_stored(&ready, 1);
         if (bhf_write(bhf_answers, &ready, 1) != 1) return 1;
         for (;;) {
             uint32_t len = 0;
@@ -3593,6 +3619,7 @@ BHF_NOCOV int main(int argc, char **argv) {
             if (input) ran = bhf_run_answered(input, len, 0);
             else if (len == BHF_AHEAD) ran = bhf_run_ahead();
             else break;
+            bhf_stored(&ran, 1);
             if (bhf_write(bhf_answers, &ran, 1) != 1) break;
         }
         return 0;

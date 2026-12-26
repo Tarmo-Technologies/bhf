@@ -635,6 +635,98 @@ fn a_run_ends_with_the_engine_or_the_process_that_forked_it() {
     }
 }
 
+/// The driver is compiled without the target's sanitizer flags. What it stores
+/// in a local is as unknown to MemorySanitizer as what the target, whose frames
+/// were there before, left: a C++ library's start-up was enough for the
+/// `sigaction` of the driver to be reported, in place of what the target does.
+#[test]
+fn memory_sanitizer_reports_the_target_and_not_the_driver() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &["-fsanitize=memory", "-Wno-uninitialized"],
+        "static void keep(volatile char *at) { at[0] = 1; }\n\
+         static void (*volatile kept)(volatile char *) = keep;\n\
+         /* Leaves nothing but what is not initialized where the driver's\n\
+          * frames come to lie. */\n\
+         __attribute__((noinline)) static void soil(void) {\n\
+             volatile char deep[256 * 1024];\n\
+             kept(deep);\n\
+         }\n\
+         __attribute__((constructor)) static void start_up(void) { soil(); }\n\
+         void bhf_run_one(const uint8_t *data, size_t size) {\n\
+             int *fields = malloc(4 * sizeof *fields);\n\
+             soil();\n\
+             if (size && data[0] == 'u' && fields[1] > 3) puts(\"large\");\n\
+             free(fields);\n\
+         }\n",
+    );
+    let reported = |stderr: &[u8]| {
+        let text = String::from_utf8_lossy(stderr).into_owned();
+        (text.contains("use-of-uninitialized-value"), text)
+    };
+    // As bhf's replays and its engine have it, and as it is by hand.
+    for dumps in ["0", "1"] {
+        let input = harness.dir.path().join("input");
+        for (bytes, expected) in [("fine", false), ("u", true)] {
+            std::fs::write(&input, bytes).unwrap();
+            let run = harness
+                .command()
+                .env("BHF_CORE_DUMPS", dumps)
+                .args([&input, &input])
+                .output()
+                .unwrap();
+            let (found, text) = reported(&run.stderr);
+            assert_eq!(found, expected, "dumps {dumps}, {bytes}: {text}");
+            assert!(!text.contains("Uninitialized bytes in"), "{text}");
+        }
+
+        let mut framed = harness
+            .command()
+            .env("BHF_CORE_DUMPS", dumps)
+            .env("BHF_FRAMED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut answer = [0u8; 1];
+        let mut to = framed.stdin.take().unwrap();
+        let mut from = framed.stdout.take().unwrap();
+        let mut answered = from.read_exact(&mut answer).is_ok();
+        for _ in 0..3 {
+            answered = answered
+                && to.write_all(&4u32.to_le_bytes()).is_ok()
+                && to.write_all(b"fine").is_ok()
+                && from.read_exact(&mut answer).is_ok();
+        }
+        drop(to);
+        let ended = framed.wait_with_output().unwrap();
+        let (found, text) = reported(&ended.stderr);
+        assert!(answered && !found, "dumps {dumps}, framed: {text}");
+    }
+
+    let mut zygote = harness.start();
+    for _ in 0..2 {
+        let run = zygote.run(b"fine");
+        assert_eq!(run.code(), 0, "{}", run.stderr);
+        assert!(!reported(run.stderr.as_bytes()).0, "{}", run.stderr);
+        let run = zygote.run(b"u");
+        assert!(reported(run.stderr.as_bytes()).0, "{}", run.stderr);
+        assert!(
+            !run.stderr.contains("Uninitialized bytes in"),
+            "{}",
+            run.stderr
+        );
+    }
+    zygote.persist(Duration::from_secs(10), Limits::default());
+    for _ in 0..3 {
+        assert_eq!(zygote.fed(b"fine"), RAN);
+    }
+    zygote.run_out();
+}
+
 #[test]
 fn a_run_past_its_memory_limit_is_ended() {
     if !clang_runs() {
