@@ -1311,7 +1311,8 @@ pub fn existing_harness_sources(root: &Path) -> Vec<PathBuf> {
                     .and_then(|n| n.to_str())
                     .map(|n| n.starts_with('.') || n == "target" || n == "node_modules")
                     .unwrap_or(false);
-                if !skip {
+                // What an earlier run made is none of the project's.
+                if !skip && !super::work_state::is_work_dir(&path) {
                     stack.push(path);
                 }
                 continue;
@@ -4122,6 +4123,18 @@ mod tests {
         assert!(names.contains(&"rust_target.rs".to_owned()), "{names:?}");
         // Ordinary library source is not a harness.
         assert!(!names.contains(&"lib.c".to_owned()), "{names:?}");
+        // Nor are those that a run with the tree as its sources made there.
+        let mine = root.join("old_run/harnesses/H-C0001-0A0B0C0D");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(root.join("old_run/auto")).unwrap();
+        fs::copy(
+            root.join("fuzz/xml_parse_fuzzer.c"),
+            mine.join("bhf_libfuzzer.c"),
+        )
+        .unwrap();
+        assert_eq!(existing_harness_sources(&root).len(), found.len() + 1);
+        fs::write(root.join("old_run/auto/work-state.json"), "{}").unwrap();
+        assert_eq!(existing_harness_sources(&root), found);
 
         let _ = fs::remove_dir_all(&root);
     }
