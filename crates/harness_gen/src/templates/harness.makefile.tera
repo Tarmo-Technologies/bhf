@@ -200,7 +200,9 @@ C_COMPAT_FLAGS ?=
 # strict `-std=c99` from the project's compile database that leaves bhf's
 # OWN runtime without `mkstemp`/`ftruncate` (c_runtime/bhf_decode.h), so the
 # harness fails to build for a reason that has nothing to do with the target.
-FEATURE_TEST_FLAGS ?= -D_GNU_SOURCE -D_DEFAULT_SOURCE
+# On Windows, the C runtime's headers warn at every use of getenv, strcpy and the
+# like, over ten lines each time, unless _CRT_SECURE_NO_WARNINGS is defined.
+FEATURE_TEST_FLAGS ?= -D_GNU_SOURCE -D_DEFAULT_SOURCE$(if $(filter Windows_NT,$(OS)), -D_CRT_SECURE_NO_WARNINGS)
 # OSS-Fuzz's FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION, which a project tests to
 # skip checksum and signature checks and make randomness repeatable in a fuzz
 # build; AFL++'s compiler wrappers define it too. Every lane's compile of the

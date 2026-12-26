@@ -21453,6 +21453,35 @@ int parse_record(const unsigned char *data, size_t size) {
         fs::remove_dir_all(&root).ok();
     }
 
+    /// What a build prints is of the project's own sources: the harness and bhf's
+    /// driver compile without a warning, about `getenv` in Microsoft's headers too.
+    #[test]
+    fn a_harness_builds_without_a_warning() {
+        if !have_tool("make") || !have_tool("clang") || !have_tool("clang++") {
+            eprintln!("skip: make/clang/clang++ unavailable");
+            return;
+        }
+        let root = temp_dir("make-warnings");
+        for lang in ["c", "cpp"] {
+            let tree = root.join(lang);
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+                 { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+            )
+            .unwrap();
+            let id = format!("H-WARN-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let output = make_main(&dir, &[("CC", "clang"), ("CXX", "clang++")]);
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            assert!(!text.contains("warning:"), "{text}");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// For a clang without `stack-depth`, bhf hands make the guards. The
     /// counters' link options go with the counters.
     #[cfg(target_os = "linux")]

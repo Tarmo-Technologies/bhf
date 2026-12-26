@@ -21,7 +21,7 @@ use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 /// The one command that covers the usual job, shown at the end of
 /// `bhf auto --help`. Long-form help spells out how to size each flag; the
@@ -1361,7 +1361,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     )?;
     bhfeprintln!(
         "bhf auto: checkpointing offline requirements to {}",
-        work.join("auto/missing-deps.txt").display()
+        work.join("auto").join("missing-deps.txt").display()
     );
     let mut dependency_pointer_guard = DependencyPointerGuard::new(&work);
 
@@ -5096,7 +5096,7 @@ impl AutoSummary {
         if self.findings > 0 {
             let _ = writeln!(
                 s,
-                "  Evidence:     {}/",
+                "  Evidence:     {}{MAIN_SEPARATOR}",
                 corpus::layout::findings_dir(&self.work).display()
             );
         }
@@ -5254,11 +5254,15 @@ impl AutoSummary {
             "  requirements: {}",
             crate::auto::report::dependency_manifest_pointer(&self.work)
         );
-        let _ = writeln!(s, "  harnesses: {}/<harness-id>/", harness_root.display());
+        let _ = writeln!(
+            s,
+            "  harnesses: {}{MAIN_SEPARATOR}",
+            harness_root.join("<harness-id>").display()
+        );
         if self.findings > 0 {
             let _ = writeln!(
                 s,
-                "  findings:  {}/",
+                "  findings:  {}{MAIN_SEPARATOR}",
                 corpus::layout::findings_dir(&self.work).display()
             );
         }
@@ -8095,8 +8099,16 @@ mod tests {
             files_with_targets: 2,
             per_language: vec![("C", 191, 12)],
         };
-        // Paths are joined with the host separator; compare them with `/`.
-        let out = summary.render().replace('\\', "/");
+        let out = summary.render();
+        // Paths are joined with the host's separator, all along.
+        if cfg!(windows) {
+            for named in ["Evidence:", "requirements:", "harnesses:", "findings:"] {
+                let line = out.lines().find(|line| line.trim().starts_with(named));
+                let path = line.unwrap().split_once("/w").unwrap().1;
+                assert!(!path.contains('/'), "{path}");
+            }
+        }
+        let out = out.replace('\\', "/");
         assert!(out.contains("Duration:     2m 14s"), "{out}");
         // #405: campaign throughput = executions ÷ measured fuzz wall.
         assert!(out.contains("Throughput:   1000 exec/s"), "{out}");
