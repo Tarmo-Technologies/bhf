@@ -12,6 +12,7 @@ repository.workspace = true
 corpus = { path = "../corpus" }
 event_log = { path = "../event_log" }
 fuzz_engine_builtin = { path = "../fuzz_engine/builtin" }
+memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

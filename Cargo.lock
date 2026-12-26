@@ -1885,6 +1885,7 @@ dependencies = [
  "event_log",
  "fuzz_engine_builtin",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "tempfile",

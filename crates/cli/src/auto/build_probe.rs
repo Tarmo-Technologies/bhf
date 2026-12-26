@@ -4351,7 +4351,7 @@ fn build_command(
 ) -> Command {
     let hooks = Some(shared_hooks_dir()).filter(|hooks| hooks.is_dir());
     let home = writable_probe_home(cwd);
-    match sandbox_program {
+    let mut command = match sandbox_program {
         Some(program) if program.file_name().and_then(|n| n.to_str()) == Some("bwrap") => {
             let mut c = Command::new(program);
             c.args(bwrap_fs_args());
@@ -4402,7 +4402,7 @@ fn build_command(
                     c.arg(format!("--env=LD_PRELOAD={value}"));
                 }
             }
-            c.arg("--");
+            c.args(replay_min::firejail_to_program(program, true));
             c.args(args);
             c.current_dir(cwd);
             for (key, value) in env {
@@ -4421,7 +4421,11 @@ fn build_command(
             }
             c
         }
-    }
+    };
+    // A build runs programs that it has just made, with the sanitizer of the
+    // harnesses: MSan's and TSan's need their addresses.
+    replay_min::fixed_addresses::give(&mut command);
+    command
 }
 
 /// Run a build command in `cwd` with `env`, wrapped in the sandbox when one is
@@ -4800,6 +4804,29 @@ mod tests {
         assert!(
             firejail.contains(&format!("--whitelist={hooks} --read-only={hooks} ")),
             "{firejail}"
+        );
+    }
+
+    /// A build runs what it has just made, which the default filter of firejail
+    /// ends before its `main` when its sanitizer is MSan or TSan.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_build_in_firejail_can_run_programs_that_need_fixed_addresses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let firejail = dir.join("firejail");
+        let runs_the_program =
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
+        fs::write(&firejail, runs_the_program).unwrap();
+        fs::set_permissions(&firejail, fs::Permissions::from_mode(0o755)).unwrap();
+        let command = build_command(&dir, &["make".to_owned()], &[], Some(&firejail));
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            args.ends_with(
+                &["--seccomp=!personality", "--", "setarch", "-R", "make"]
+                    .map(std::ffi::OsStr::new)
+            ),
+            "{args:?}"
         );
     }
 

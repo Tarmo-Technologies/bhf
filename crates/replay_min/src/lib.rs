@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod differential;
+pub mod fixed_addresses;
 pub mod interrupt;
 pub mod minimize;
 pub mod process;
@@ -21,6 +22,6 @@ pub use minimize::{
 };
 pub use raised::{closest_to, raised_exceptions, RaisedException};
 pub use replay::{
-    replay, replay_report_with_runner, replay_with_runner, HarnessRunner, Launch, ReplayError,
-    ReplayReport, ReplayResult, SandboxConfig, SandboxMetadata,
+    firejail_to_program, replay, replay_report_with_runner, replay_with_runner, HarnessRunner,
+    Launch, ReplayError, ReplayReport, ReplayResult, SandboxConfig, SandboxMetadata,
 };

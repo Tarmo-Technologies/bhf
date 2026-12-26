@@ -10859,7 +10859,11 @@ fn run_with_timeout_once(
                 cmd.envs(launch.env.iter().map(|(key, value)| (key, value)));
                 cmd
             }
-            None => std::process::Command::new(harness_path),
+            None => {
+                let mut cmd = std::process::Command::new(harness_path);
+                replay_min::fixed_addresses::give_if_needed(&mut cmd, harness_path);
+                cmd
+            }
         },
     };
     timeout_cmd
