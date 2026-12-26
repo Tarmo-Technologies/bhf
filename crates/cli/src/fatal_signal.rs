@@ -5,8 +5,13 @@
 /// Rule emitted for a fatal signal that has no more specific runtime diagnostic.
 pub(crate) const RULE_ID: &str = "BHF-210";
 
-/// The exit code used by the Windows harness exception handler.
+/// The exit code used by the Windows harness exception handler, as in
+/// `c_runtime/bhf_driver.c` and the harness templates.
 pub(crate) const BHF_WIN_CRASH_EXIT: i32 = 0x39;
+
+/// What such a handler prints before that.
+#[cfg(unix)]
+const WIN_CRASH_LINE: &str = "BHF_CRASH ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FatalSignal {
@@ -57,7 +62,9 @@ pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Optio
     if sanitizer_runtime_start_failure(stderr).is_some() {
         return None;
     }
-    if status.code() == Some(BHF_WIN_CRASH_EXIT) {
+    // Of a Windows harness run with wine. A native target can end with any exit
+    // code of its own.
+    if status.code() == Some(BHF_WIN_CRASH_EXIT) && stderr.contains(WIN_CRASH_LINE) {
         return Some(FatalSignal {
             name: "Windows exception (access violation / fault, via wine)".to_owned(),
         });
@@ -156,6 +163,20 @@ mod tests {
             assert_eq!(classify(&by_signal(signal), ""), None);
         }
         assert_eq!(classify(&ExitStatus::from_raw(2 << 8), ""), None);
+    }
+
+    /// wine reports no signal: the harness's own handler says that it crashed.
+    #[test]
+    fn the_exit_code_of_a_windows_crash_is_one_with_the_line_of_its_handler() {
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let said = "reading 3 records\nBHF_CRASH code=0xc0000005\n";
+        let crash = classify(&exit(super::BHF_WIN_CRASH_EXIT), said).expect("a crash");
+        assert!(crash.name.starts_with("Windows exception"), "{crash:?}");
+        assert_eq!(
+            classify(&exit(super::BHF_WIN_CRASH_EXIT), "bad header\n"),
+            None
+        );
+        assert_eq!(classify(&exit(2), said), None);
     }
 
     /// A sanitizer runtime that cannot start (GCC's ThreadSanitizer under

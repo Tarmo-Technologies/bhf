@@ -1898,13 +1898,8 @@ impl HarnessRun {
 ///
 /// EXCEPTION — the Windows (mingw + wine) path: a guest hardware fault is NOT
 /// delivered as a POSIX signal; the driver's vectored exception handler reports it
-/// by exiting with [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. That specific exit code is a genuine
-/// crash, not a rejection — any OTHER nonzero exit stays a rejection as before.
-///
-/// The exit code the Windows (mingw) driver's vectored exception handler uses to
-/// report a fatal hardware fault when fuzzing under wine. MUST match
-/// `BHF_WIN_CRASH_EXIT` in `c_runtime/bhf_driver.c` and the
-/// `direct_harness.{c,cpp}.tera` templates.
+/// with a line on stderr and [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. The two
+/// together are a crash. Either alone is the target's own output or exit code.
 fn is_input_rejection(status: &std::process::ExitStatus, stderr: &str) -> bool {
     crate::fatal_signal::classify(status, stderr).is_none()
 }
@@ -16691,7 +16686,6 @@ fn parse_worker_count(value: &str) -> Result<FuzzWorkerCount, String> {
 #[cfg(all(test, unix))]
 mod signal_classification_tests {
     use super::is_input_rejection;
-    use crate::fatal_signal::BHF_WIN_CRASH_EXIT;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
@@ -16775,24 +16769,6 @@ mod signal_classification_tests {
         assert_ne!(
             corpus::finding::sanitizer_dedupe_key_scoped(&abort, "H-1"),
             corpus::finding::sanitizer_dedupe_key_scoped(&illegal, "H-1")
-        );
-    }
-
-    #[test]
-    fn windows_crash_sentinel_exit_is_a_crash_not_a_rejection() {
-        // Under wine a guest fault carries NO POSIX signal; the driver's vectored
-        // exception handler reports it via the BHF_WIN_CRASH_EXIT exit code.
-        // That code must classify as a crash; any other nonzero exit stays a
-        // rejection.
-        let crash = ExitStatus::from_raw(BHF_WIN_CRASH_EXIT << 8);
-        assert_eq!(crash.code(), Some(BHF_WIN_CRASH_EXIT));
-        assert!(
-            !is_input_rejection(&crash, ""),
-            "the Windows crash sentinel exit must be a crash, not a rejection",
-        );
-        assert!(
-            is_input_rejection(&ExitStatus::from_raw(2 << 8), ""),
-            "an ordinary nonzero exit remains an input rejection",
         );
     }
 }
