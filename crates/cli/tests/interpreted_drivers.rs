@@ -922,7 +922,7 @@ def order():
 
 def odd():
     o = Odd(3)
-    return o == 1, o < 2 < 9, 5 in o, 'k' not in o, o['key'], o.startswith('x', end=3), (o < 1) is None
+    return o == 1, o < 2 < 9, 5 in o, 'k' not in o, o['key'], o.startswith('x', end=3, site=4, bound=5), (o < 1) is None
 
 def closure(n):
     def inner(x):

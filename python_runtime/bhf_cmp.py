@@ -313,7 +313,7 @@ def _bhf_key_(site, value):
     return value
 
 
-def _bhf_call_(site, bound, *args, **named):
+def _bhf_call_(site, bound, /, *args, **named):
     if args:
         _note(_called, site, _flags[site], bound, args)
     return bound(*args, **named)
