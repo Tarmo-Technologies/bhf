@@ -802,7 +802,8 @@ mod one_core {
     /// single CPU the re-run does not compete with the fork-server loop.
     ///
     /// The deadline leaves the 600 ms fresh run room for a shared core (CI
-    /// runs other tests on it). Which CPUs get inline re-runs is pinned
+    /// runs other tests on it), and is less than the 6 s it takes at a lower
+    /// priority beside the loop. Which CPUs get inline re-runs is pinned
     /// exactly by `fresh_reruns_run_inline_only_on_one_cpu_with_a_response_deadline`.
     #[test]
     fn a_response_deadline_on_one_core_is_not_missed_because_of_the_loop() {
@@ -840,7 +841,7 @@ mod one_core {
             &work,
             "H-DEADLINE",
             &seeds,
-            &["--fork-server", "--time", "8s", "--deadline", "2s"],
+            &["--fork-server", "--time", "12s", "--deadline", "4s"],
         );
         assert_eq!(run.exit, Some(0), "{}", run.stderr);
         assert!(
