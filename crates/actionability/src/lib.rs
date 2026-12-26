@@ -1705,7 +1705,8 @@ fn is_libc_internal_function(function: &str) -> bool {
 
 /// An unsymbolized frame's module, as the sanitizer prints it in place of a
 /// source position (`(/lib/x86_64-linux-gnu/libc.so.6+0x29d90)`), naming libc
-/// or the dynamic loader.
+/// or the dynamic loader. On macOS libc is several modules
+/// (`(libsystem_c.dylib:arm64e+0x7833c)`).
 fn is_libc_module(file: &str) -> bool {
     let Some(module) = file.strip_prefix('(') else {
         return false;
@@ -1718,6 +1719,7 @@ fn is_libc_module(file: &str) -> bool {
         || name.starts_with("ld.so")
         || name.starts_with("ld-musl")
         || name.starts_with("libc.musl")
+        || name.starts_with("libsystem_")
 }
 
 /// The bare callable name with any argument list / trailing `()` stripped, so

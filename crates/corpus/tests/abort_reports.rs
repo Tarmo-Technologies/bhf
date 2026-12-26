@@ -246,6 +246,60 @@ fn what_glibc_aborts_for_is_a_crash_in_its_words() {
     }
 }
 
+/// It aborts as soon as it has said so. The same words of the target, or some like
+/// them, are its own output, and a failed assertion after those is still its word on
+/// the input.
+#[test]
+fn what_the_target_prints_is_not_taken_for_the_words_of_a_runtime() {
+    let caller = "check /src/widget/records.c:13:3";
+    let traces = "malloc(): 64 bytes\nfree(): block\nrealloc(): 128 bytes\n";
+    for said in [
+        format!("{traces}{FAILED}"),
+        format!("free(): invalid pointer\n{FAILED}"),
+        "*** Assertion failed ***: size == 5\n".to_owned(),
+        format!("*** Error in line 3 ***\n{FAILED}"),
+        format!("{FAILED}free(): block\n"),
+    ] {
+        let stderr = aborted("AddressSanitizer", &said, IN_ASSERT, caller);
+        assert_eq!(parse_sanitizer_report(&stderr), None, "{said}");
+        assert!(corpus::abort::is_rejection(&stderr), "{said}");
+        // The same without a sanitizer to report the abort.
+        assert!(corpus::abort::is_rejection(&said), "{said}");
+    }
+    let silent = parse_sanitizer_report(&aborted("AddressSanitizer", traces, &[], caller));
+    let message = silent
+        .expect("an abort that nothing was said about")
+        .message;
+    assert!(!message.contains("free()"), "{message}");
+}
+
+#[test]
+fn a_runtime_that_says_more_than_a_line_is_heard() {
+    let words = corpus::abort::runtime_words;
+    let heap = "*** Error in `./main': double free or corruption (out): 0x0000000001a2 ***\n";
+    let backtrace = "======= Backtrace: =========\n/lib64/libc.so.6(+0x7ab54)[0x7f20]\n\
+                     ======= Memory map: ========\n00400000-00401000 r-xp 0 08:01 42 /w/main\n";
+    assert_eq!(
+        words(&format!("reading\n{heap}{backtrace}")),
+        Some(heap.trim_end())
+    );
+    for called in [
+        "pure virtual method called",
+        "deleted virtual method called",
+    ] {
+        let said = format!("{called}\nterminate called without an active exception\n");
+        assert_eq!(words(&said), Some(called));
+    }
+    let emulated = "free(): invalid pointer\n\
+                    qemu: uncaught target signal 6 (Aborted) - core dumped\n";
+    assert_eq!(words(emulated), Some("free(): invalid pointer"));
+    // Behind what the target printed without an end of line.
+    assert_eq!(
+        words("record 7: free(): double free detected in tcache 2\n"),
+        Some("free(): double free detected in tcache 2")
+    );
+}
+
 /// An abort without its symbols: the frames of libc on top are the same for
 /// every assertion, and are no part of what tells two apart.
 #[test]
@@ -278,6 +332,44 @@ fn the_unsymbolized_frames_of_an_abort_begin_at_its_caller() {
         .map(|line| format!("{line}\n"))
         .collect();
     assert_eq!(unsymbolized_frames(&from_outside)[0], "libc.so.6+0x9e92c");
+}
+
+/// The runtime for macOS has the offset with the name of a function without sources,
+/// and the architecture with that of a module.
+#[test]
+fn the_frames_of_libc_are_left_out_on_macos_too() {
+    let of = |frames: &str| {
+        parse_sanitizer_report(&format!(
+            "==9==ERROR: AddressSanitizer: ABRT on unknown address 0x00018e1d9d98 (pc 0x1 T0)\n{frames}\n"
+        ))
+        .unwrap()
+    };
+    let named = |caller: &str| {
+        of(&format!(
+            "    #0 0x18e1d9d98 in __pthread_kill+0x8 (libsystem_kernel.dylib:arm64e+0x9d98)\n\
+             \x20   #1 0x18e212ee0 in pthread_kill+0x124 (libsystem_pthread.dylib:arm64e+0x6ee0)\n\
+             \x20   #2 0x18e14d33c in abort+0x78 (libsystem_c.dylib:arm64e+0x7833c)\n\
+             \x20   #3 0x1029ffe0c in die records.c:7\n\
+             \x20   #4 0x1029ffe40 in {caller} records.c:21\n\
+             \x20   #5 0x18de9b0dc in start+0x940 (dyld:arm64e+0x60dc)\n"
+        ))
+    };
+    let header = named("read_header");
+    let functions: Vec<&str> = header.stack.iter().map(|f| f.function.as_str()).collect();
+    assert_eq!(functions, ["die", "read_header", "start+0x940"]);
+    let key = |report| sanitizer_dedupe_key_scoped(report, "H-C0001");
+    assert_ne!(key(&header), key(&named("read_length")));
+
+    let unsymbolized = "==9==ERROR: AddressSanitizer: ABRT on unknown address 0x1 (pc 0x1 T0)\n\
+        \x20   #0 0x18e1d9d98  (libsystem_kernel.dylib:arm64e+0x9d98)\n\
+        \x20   #1 0x18e212ee0  (libsystem_pthread.dylib:arm64e+0x6ee0)\n\
+        \x20   #2 0x18e14d33c  (libsystem_c.dylib:arm64e+0x7833c)\n\
+        \x20   #3 0x1029ffe0c  (main:arm64+0x100003e0c)\n\
+        \x20   #4 0x1029ffe40  (main:arm64+0x100003e40)\n\n";
+    assert_eq!(
+        unsymbolized_frames(unsymbolized),
+        ["main:arm64+0x100003e0c", "main:arm64+0x100003e40"]
+    );
 }
 
 /// bhf stops a process that hangs with SIGABRT for its stack, which is where it
