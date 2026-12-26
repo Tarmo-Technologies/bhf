@@ -197,7 +197,7 @@ fn go_comparisons_are_solved_in_data_behind_an_out_parameter() {
     let work = guard.join("work");
     let out = Command::new(bhf_bin())
         .args(["auto", "--per-target-time", "15", "--single-pass"])
-        .arg("--corpus")
+        .arg("--seed-dir")
         .arg(&seeds)
         .arg("--work-dir")
         .arg(&work)
@@ -213,6 +213,60 @@ fn go_comparisons_are_solved_in_data_behind_an_out_parameter() {
     assert!(
         has_cwe(&doc, 125),
         "the index past the four sizes was not reached:\n{doc:#}"
+    );
+}
+
+/// `NewReader(r).Next()`: the constructor has the input and the method has no parameter.
+/// The record that fails is the third, so one call would not reach it.
+#[test]
+fn a_go_method_reads_what_its_constructor_was_given_to_the_end() {
+    if !have_go() {
+        eprintln!("skipping: no go toolchain on PATH");
+        return;
+    }
+    let guard = TestDir::new("golane_reads_on");
+    let src = guard.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("go.mod"),
+        "module example.test/records\n\ngo 1.18\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("records.go"),
+        "package records\n\nimport \"io\"\n\n\
+         // Reader reads records.\n\
+         type Reader struct {\n\tfrom io.Reader\n\tread int\n}\n\n\
+         // NewReader reads records of at most limit bytes from r.\n\
+         func NewReader(r io.Reader, limit uint8) (*Reader, error) {\n\
+         \treturn &Reader{from: r}, nil\n}\n\n\
+         // Next gives the next record: a length and as many bytes.\n\
+         func (r *Reader) Next() ([]byte, error) {\n\
+         \tvar size [1]byte\n\
+         \tif _, err := io.ReadFull(r.from, size[:]); err != nil {\n\t\treturn nil, err\n\t}\n\
+         \trecord := make([]byte, size[0])\n\
+         \tif _, err := io.ReadFull(r.from, record); err != nil {\n\t\treturn nil, err\n\t}\n\
+         \tif r.read++; r.read == 3 && size[0] == 2 {\n\t\treturn record[:3:3], nil\n\t}\n\
+         \treturn record, nil\n}\n",
+    )
+    .unwrap();
+    let work = guard.join("work");
+    let out = Command::new(bhf_bin())
+        .args(["auto", "--per-target-time", "10", "--single-pass"])
+        .arg("--work-dir")
+        .arg(&work)
+        .arg(&src)
+        .output()
+        .expect("run bhf auto");
+    assert!(
+        out.status.success(),
+        "bhf auto exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = results_doc(&work);
+    assert!(
+        has_cwe(&doc, 125),
+        "the slice past the third record was not reached:\n{doc:#}"
     );
 }
 

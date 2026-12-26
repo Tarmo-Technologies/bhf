@@ -821,6 +821,9 @@ pub(crate) struct GoReceiver {
     /// `Some(detail)` only when the value was FABRICATED rather than constructed,
     /// so the report can floor a finding on it. A real constructor is not forced.
     forced: Option<String>,
+    /// The constructor, when it has parameters: `r0`, `r1`, ... are decoded for it
+    /// before `setup`.
+    constructor: Option<GoFunc>,
 }
 
 /// The receiver for a method target, or `None` for a plain function.
@@ -863,21 +866,38 @@ fn receiver_synthesis(
         ));
     }
 
-    if let Some(ctor) = find_go_constructor(bare, siblings) {
-        // A `*T` constructor already yields a pointer; a `T` one needs its
-        // address so a pointer-receiver method is still callable.
-        let returns_pointer = ctor
-            .returns
-            .as_deref()
-            .is_some_and(|r| r.trim().starts_with('*'));
+    if let Some(ctor) = find_go_constructor(func, bare, siblings) {
+        let results = target_rank::go_rank::result_types(ctor);
+        let makes_pointer = results[0].starts_with('*');
+        let args: Vec<_> = (0..ctor.params.len()).map(|i| format!("r{i}")).collect();
+        let make = format!("tgt.{}({})", ctor.name, args.join(", "));
+        // It can refuse the input that it is given.
+        let refused = match (results.len() > 1, makes_pointer) {
+            (true, true) => "err != nil || recv == nil",
+            (true, false) => "err != nil",
+            (false, true) if !args.is_empty() => "recv == nil",
+            _ => "",
+        };
+        let names = if results.len() > 1 {
+            "recv, err"
+        } else {
+            "recv"
+        };
+        let mut setup = format!("\t{names} := {make}\n");
+        if !refused.is_empty() {
+            setup.push_str(&format!("\tif {refused} {{\n\t\treturn\n\t}}\n"));
+        }
         return Ok(Some(GoReceiver {
-            setup: format!("\trecv := tgt.{}()\n", ctor.name),
-            callee: if returns_pointer {
+            setup,
+            // A `*T` constructor already yields a pointer; a `T` one needs its
+            // address so a pointer-receiver method is still callable.
+            callee: if makes_pointer {
                 "recv".to_owned()
             } else {
                 "(&recv)".to_owned()
             },
             forced: None,
+            constructor: (!ctor.params.is_empty()).then(|| ctor.clone()),
         }));
     }
 
@@ -891,13 +911,14 @@ fn receiver_synthesis(
             setup: format!("\tvar recv tgt.{bare}\n"),
             callee: "(&recv)".to_owned(),
             forced: None,
+            constructor: None,
         }));
     }
 
     if !force {
         return Err(format!(
-            "Go method `{}` needs a receiver value and its type `{bare}` has no no-arg \
-             constructor; pass --force to call it on a zero-valued receiver (skipped cleanly)",
+            "Go method `{}` needs a receiver value and its type `{bare}` has no constructor \
+             that bhf can call; pass --force to call it on a zero-valued receiver (skipped cleanly)",
             func.name
         ));
     }
@@ -905,28 +926,52 @@ fn receiver_synthesis(
         setup: format!("\tvar recv tgt.{bare}\n"),
         callee: "(&recv)".to_owned(),
         forced: Some(format!("receiver tgt.{bare}")),
+        constructor: None,
     }))
 }
 
-/// A sibling no-arg constructor for `bare` — `func NewT() T` or `func NewT() *T`.
-///
-/// Restricted to the `New…` naming convention on purpose. Any exported no-arg
-/// function returning the type would compile, but only the convention says it is
-/// meant to CONSTRUCT one; `Open…`/`Connect…` shapes touch the world, and calling
-/// those per harness build is not something to do on a guess.
-fn find_go_constructor<'a>(bare: &str, siblings: &'a [GoFunc]) -> Option<&'a GoFunc> {
-    siblings
-        .iter()
-        .filter(|f| {
-            !f.is_method && f.is_exported && f.params.is_empty() && f.name.starts_with("New")
-        })
-        .find(|f| {
-            f.returns
-                .as_deref()
-                .map(|r| r.trim().trim_start_matches('*').trim())
-                .is_some_and(|returned| returned == bare)
+/// The sibling constructor of `bare` ([`target_rank::go_rank::is_constructor_of`]) to
+/// make the receiver of `func` with. For a method that has no data of its own the one
+/// that takes some; else one without parameters; else the one with the fewest that
+/// bhf has a value for each of. For a method that a sibling feeds one without.
+fn find_go_constructor<'a>(
+    func: &GoFunc,
+    bare: &str,
+    siblings: &'a [GoFunc],
+) -> Option<&'a GoFunc> {
+    let is_fed = target_rank::go_rank::find_stateful_byte_feeder(func, siblings).is_some();
+    let drivable = |ctor: &GoFunc| {
+        (0..ctor.params.len()).all(|i| !is_fed && go_param_reads(ctor, i).is_some())
+    };
+    target_rank::go_rank::find_data_constructor(func, siblings)
+        .filter(|ctor| drivable(ctor))
+        .or_else(|| {
+            siblings
+                .iter()
+                .filter(|f| target_rank::go_rank::is_constructor_of(f, bare) && drivable(f))
+                .min_by_key(|f| f.params.len())
         })
 }
+
+/// The statement that calls the target. One that takes the next piece of the data its
+/// receiver was made of is called until it says that there is none, by its error or
+/// its `bool`, or for a while: the first piece alone is the first line of a file.
+fn call_statement(func: &GoFunc, call: &str, until_the_end: bool) -> String {
+    if !until_the_end {
+        return format!("\t{call}\n");
+    }
+    let results = target_rank::go_rank::result_types(func);
+    let others = "_, ".repeat(results.len().saturating_sub(1));
+    let step = match results.last() {
+        Some(&"error") => format!("if {others}err := {call}; err != nil {{\n\t\t\tbreak\n\t\t}}"),
+        Some(&"bool") => format!("if {others}more := {call}; !more {{\n\t\t\tbreak\n\t\t}}"),
+        _ => call.to_owned(),
+    };
+    format!("\tfor step := 0; step < {MOST_STEPS}; step++ {{\n\t\t{step}\n\t}}\n")
+}
+
+/// How often a target that reads on is called for one input.
+const MOST_STEPS: usize = 256;
 
 /// Build the decode lines + the call statement for the target's params. Returns an
 /// error (clean skip) if a required parameter type can't be synthesized.
@@ -949,22 +994,41 @@ fn generate_call_with_data_types(
     force: bool,
 ) -> Result<GoCall, String> {
     let n = func.params.len();
+    let constructor = receiver.and_then(|receiver| receiver.constructor.as_ref());
     let paired_json = !force
+        && constructor.is_none()
         && n == 2
         && func.params[0].ty.trim() == "[]byte"
         && go_param_reads(func, 1).is_none();
+    // All that is decoded: for the receiver's constructor, then for the target.
+    let constructors = constructor.map_or(0, |ctor| ctor.params.len());
+    let params: Vec<(&GoFunc, usize, String)> = constructor
+        .into_iter()
+        .flat_map(|ctor| (0..constructors).map(move |i| (ctor, i, format!("r{i}"))))
+        .chain((0..n).map(|i| (func, i, format!("a{i}"))))
+        .collect();
     // One data parameter takes all that the others leave, so that a file of the
     // target's format is an input as it is, or behind the few bytes of the others.
     // It is decoded after them.
     let takes_rest = if paired_json {
         None
     } else {
-        (0..n)
-            .filter(|&i| go_param_reads(func, i) == Some(Reads::Data))
-            .max_by_key(|&i| (document_rank(&func.params[i].ty), i))
+        (0..params.len())
+            .filter(|&at| go_param_reads(params[at].0, params[at].1) == Some(Reads::Data))
+            .max_by_key(|&at| (document_rank(&params[at].0.params[params[at].1].ty), at))
     };
+    // One that has a place to write to and else no parameter gets nothing of the input.
+    let reads_nothing =
+        |(of, i, _): &(&GoFunc, usize, String)| go_param_reads(of, *i) == Some(Reads::Nothing);
+    if !force && state_feeder.is_none() && params.iter().all(reads_nothing) {
+        let types = params.iter().map(|(of, i, _)| of.params[*i].ty.trim());
+        if let Some(ty) = types.into_iter().find(|ty| ty.ends_with(".Writer")) {
+            return Err(format!("unsupported Go parameter type `{ty}` (skipped)"));
+        }
+    }
     let mut rest_line = String::new();
     let mut steps = Vec::new();
+    let mut rest_steps = Vec::new();
     let mut has_layout = state_feeder.is_none();
     let mut lines = String::new();
     let mut args = Vec::new();
@@ -972,7 +1036,9 @@ fn generate_call_with_data_types(
     let mut json_seed_tokens = Vec::new();
     let mut structured_seed_inputs = Vec::new();
     if let Some(receiver) = receiver {
-        lines.push_str(&receiver.setup);
+        if constructor.is_none() {
+            lines.push_str(&receiver.setup);
+        }
         if let Some(detail) = &receiver.forced {
             forced.push(detail.clone());
         }
@@ -996,12 +1062,18 @@ fn generate_call_with_data_types(
             receiver.callee, feeder.name
         ));
     }
-    for (i, p) in func.params.iter().enumerate() {
-        let last = takes_rest == Some(i);
-        let expr = match decode_for_param(func, i, last) {
+    for (at, (of, i, var)) in params.iter().enumerate() {
+        let (i, p) = (*i, &of.params[*i]);
+        let call = if at < constructors {
+            "constructor"
+        } else {
+            "target"
+        };
+        let last = takes_rest == Some(at);
+        let expr = match decode_for_param(of, i, last) {
             Some(expr) => {
                 if !last {
-                    steps.push(layout_step(p, i, go_param_reads(func, i)));
+                    steps.push(layout_step(call, p, i, go_param_reads(of, i)));
                 }
                 expr
             }
@@ -1055,7 +1127,7 @@ fn generate_call_with_data_types(
                 })?;
                 lines.push_str(&format!("\tvar z{i} {ty}\n"));
                 forced.push(format!("{} {}", p.name, p.ty));
-                steps.push(layout_step(p, i, Some(Reads::Nothing)));
+                steps.push(layout_step(call, p, i, Some(Reads::Nothing)));
                 format!("z{i}")
             }
             None => {
@@ -1065,21 +1137,36 @@ fn generate_call_with_data_types(
                 ))
             }
         };
-        let line = format!("\ta{i} := {expr}\n");
+        let line = format!("\t{var} := {expr}\n");
         if last {
             rest_line = line;
+            let mut step = empty_layout_param(call, p, i);
+            step.input = "remainder".to_owned();
+            step.decoder = if target_rank::go_rank::is_byte_stream(&p.ty) {
+                "input_stream"
+            } else {
+                "input_buffer"
+            }
+            .to_owned();
+            step.static_decode = true;
+            rest_steps = vec![
+                LayoutStep::Remainder {
+                    call: call.to_owned(),
+                    sized: false,
+                },
+                LayoutStep::Param(step),
+            ];
         } else {
             lines.push_str(&line);
         }
-        args.push(format!("a{i}"));
+        if at >= constructors {
+            args.push(var.clone());
+        }
     }
     lines.push_str(&rest_line);
-    if let Some(i) = takes_rest {
-        steps.push(LayoutStep::Remainder {
-            call: "target".to_owned(),
-            sized: false,
-        });
-        steps.push(rest_layout_step(&func.params[i], i));
+    steps.extend(rest_steps);
+    if let (Some(receiver), Some(_)) = (receiver, constructor) {
+        lines.push_str(&receiver.setup);
     }
     for (order, step) in steps
         .iter_mut()
@@ -1095,8 +1182,13 @@ fn generate_call_with_data_types(
         Some(receiver) => format!("{}.{}", receiver.callee, func.name),
         None => format!("tgt.{}", func.name),
     };
+    let has_its_data_already = takes_rest.is_some_and(|at| at < constructors);
     lines.push_str("\tbhfMarkTargetEntry()\n");
-    lines.push_str(&format!("\t{callee}({})\n", args.join(", ")));
+    lines.push_str(&call_statement(
+        func,
+        &format!("{callee}({})", args.join(", ")),
+        has_its_data_already && target_rank::go_rank::reads_on(func),
+    ));
     Ok(GoCall {
         body: lines,
         forced_detail: (!forced.is_empty())
@@ -1111,7 +1203,8 @@ fn generate_call_with_data_types(
 /// option: `Parse(src []byte, filename string)`.
 fn document_rank(ty: &str) -> u8 {
     match ty.trim() {
-        "[]byte" | "io.Reader" | "io.ReadCloser" => 3,
+        "[]byte" => 3,
+        stream if target_rank::go_rank::is_byte_stream(stream) => 3,
         "string" | "[]rune" => 2,
         "[]string" => 1,
         _ => 0,
@@ -1145,8 +1238,8 @@ fn go_param_reads(func: &GoFunc, index: usize) -> Option<Reads> {
 }
 
 /// The layout step of a parameter that does not take the rest of the input.
-fn layout_step(param: &GoParam, index: usize, reads: Option<Reads>) -> LayoutStep {
-    let mut step = empty_layout_param(param, index);
+fn layout_step(call: &str, param: &GoParam, index: usize, reads: Option<Reads>) -> LayoutStep {
+    let mut step = empty_layout_param(call, param, index);
     let kind = match param.ty.trim() {
         "bool" => "bool",
         "byte" | "uint8" => "u8",
@@ -1192,23 +1285,9 @@ fn layout_step(param: &GoParam, index: usize, reads: Option<Reads>) -> LayoutSte
     LayoutStep::Param(step)
 }
 
-/// The layout step of the parameter that takes the rest of the input.
-fn rest_layout_step(param: &GoParam, index: usize) -> LayoutStep {
-    let mut step = empty_layout_param(param, index);
-    step.input = "remainder".to_owned();
-    step.decoder = if param.ty.contains("io.Read") {
-        "input_stream"
-    } else {
-        "input_buffer"
-    }
-    .to_owned();
-    step.static_decode = true;
-    LayoutStep::Param(step)
-}
-
-fn empty_layout_param(param: &GoParam, index: usize) -> ParamLayout {
+fn empty_layout_param(call: &str, param: &GoParam, index: usize) -> ParamLayout {
     ParamLayout {
-        call: "target".to_owned(),
+        call: call.to_owned(),
         role: "param".to_owned(),
         index,
         name: param.name.clone(),
@@ -1507,7 +1586,9 @@ const GO_TYPE_KEYWORDS: &[&str] = &["chan", "map", "struct", "interface", "func"
 
 /// The packages the generated harness already imports, so a qualified type naming
 /// one of them resolves without touching the import block.
-const GO_HARNESS_IMPORTS: &[&str] = &["bytes", "fmt", "io", "math", "os", "syscall"];
+const GO_HARNESS_IMPORTS: &[&str] = &[
+    "bufio", "bytes", "fmt", "io", "math", "os", "strings", "syscall",
+];
 
 /// Rewrite a Go type spelling from the TARGET package into one valid in the
 /// harness package, where the target is imported as `tgt`. `None` when the
@@ -1602,6 +1683,17 @@ fn decode_for_type(ty: &str, last: bool) -> Option<String> {
         "[]string" => format!("bhfArgs({data})"),
         "io.Reader" => format!("bytes.NewReader({data})"),
         "io.ReadCloser" => format!("io.NopCloser(bytes.NewReader({data}))"),
+        "*strings.Reader" => format!("strings.NewReader(string({data}))"),
+        "*bytes.Buffer" => format!("bytes.NewBuffer({data})"),
+        "*bufio.Reader" => format!("bufio.NewReader(bytes.NewReader({data}))"),
+        "*bufio.Scanner" => format!("bufio.NewScanner(bytes.NewReader({data}))"),
+        // The interfaces that a reader over bytes is as well.
+        stream if target_rank::go_rank::is_byte_stream(stream) => {
+            format!("bytes.NewReader({data})")
+        }
+        // Where the target writes to is no input.
+        "io.Writer" => "io.Discard".to_owned(),
+        "*bufio.Writer" => "bufio.NewWriter(io.Discard)".to_owned(),
         "bool" => "(c.u8()&1 == 1)".to_owned(),
         "byte" | "uint8" => "c.u8()".to_owned(),
         "rune" | "int32" => "int32(c.i64())".to_owned(),
@@ -1639,6 +1731,9 @@ fn decode_for_type(ty: &str, last: bool) -> Option<String> {
 fn decode_for_param(func: &GoFunc, index: usize, last: bool) -> Option<String> {
     let param = func.params.get(index)?;
     let ty = param.ty.trim();
+    if target_rank::go_rank::is_read(func) {
+        return Some("make([]byte, 512)".to_owned());
+    }
     if ty != "interface{}" && ty != "any" {
         return decode_for_type(ty, last);
     }
@@ -1799,6 +1894,7 @@ fn generate_main_go(import_path: &str, body: &str, must_target: bool) -> String 
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1871,6 +1967,7 @@ func (c *cur) ctx() context.Context {{ return context.Background() }}
 
 // reader keeps the io import referenced even when no io.Reader param is decoded.
 var _ = io.EOF
+var _ = bufio.NewReader
 var _ = json.Unmarshal
 
 // A target parameter's type may name syscall (it is among the imports a type
@@ -3389,8 +3486,9 @@ func setupFailed(name, why string) {
 }
 
 // layout is where the arguments are in an input, the same as in one of bhf's
-// generated Go harnesses: the last []byte or string takes the rest of the
-// input, behind all others, which are in their order; any other one has its
+// generated Go harnesses: the last []byte, or without one the last string,
+// takes the rest of the input, behind all others, which are in their order; any
+// other one has its
 // length before it, in one byte or, from 128 on, two; a bool or byte is one
 // byte, every other integer 8 bytes and a float the 8 bytes of a float64,
 // little-endian; zero when the input runs out. It gives the order and the
@@ -3398,7 +3496,9 @@ func setupFailed(name, why string) {
 func layout(args []reflect.Type) (order []int, rest int) {
 	rest = -1
 	for i, ty := range args {
-		if kind := ty.Kind(); kind == reflect.Slice || kind == reflect.String {
+		kind := ty.Kind()
+		bytes := kind == reflect.Slice
+		if bytes || kind == reflect.String && (rest < 0 || args[rest].Kind() == reflect.String) {
 			rest = i
 		}
 	}
@@ -3842,6 +3942,120 @@ mod tests {
             let call = plain(&func("F", &[("v", ty)], false)).unwrap();
             assert!(call.body.contains(&format!("a0 := {expr}\n")), "{ty}");
         }
+    }
+
+    /// A receiver is made by its type's constructor, from the input where it takes
+    /// one, and then the method reads on until there is no more.
+    #[test]
+    fn a_method_is_called_on_what_the_constructor_makes_of_the_input() {
+        let source = "package p\n\
+             func NewDecoder(r io.Reader) *Decoder { return nil }\n\
+             func (d *Decoder) Decode(v any) error { return nil }\n\
+             func NewScanner(depth uint16, src string) (s Scanner, err error) { return }\n\
+             func (s *Scanner) Next() (Token, bool) { return 0, false }\n\
+             func (s *Scanner) Read(p []byte) (n int, err error) { return 0, nil }\n\
+             func (s *Scanner) Peek() Token { return 0 }\n\
+             func (s *Scanner) NextToken() Token { return 0 }\n\
+             func NewChecker(depth int) *Checker { return nil }\n\
+             func (c *Checker) Check(doc []byte) error { return nil }\n\
+             func NewDialer(d net.Dialer) *Dialer { return nil }\n\
+             func (d *Dialer) Next() error { return nil }\n";
+        let functions = go_parser::parse_go_functions(source).unwrap();
+        let call = |name: &str| {
+            let target = functions
+                .iter()
+                .find(|f| f.name == name && f.is_method)
+                .unwrap();
+            let receiver = receiver_synthesis(target, &functions, false).unwrap();
+            generate_call(target, receiver.as_ref(), None, false).unwrap()
+        };
+        let decode = call("Decode");
+        assert_eq!(
+            decode.body,
+            "\ta0 := new(interface{})\n\
+             \tr0 := bytes.NewReader(c.rest())\n\
+             \trecv := tgt.NewDecoder(r0)\n\
+             \tif recv == nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\
+             \tfor step := 0; step < 256; step++ {\n\
+             \t\tif err := recv.Decode(a0); err != nil {\n\t\t\tbreak\n\t\t}\n\
+             \t}\n"
+        );
+        assert_eq!(decode.layout.unwrap().seed_prefix_len(), None);
+        let next = call("Next");
+        assert_eq!(
+            next.body,
+            "\tr0 := uint16(c.i64())\n\
+             \tr1 := string(c.rest())\n\
+             \trecv, err := tgt.NewScanner(r0, r1)\n\
+             \tif err != nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\
+             \tfor step := 0; step < 256; step++ {\n\
+             \t\tif _, more := (&recv).Next(); !more {\n\t\t\tbreak\n\t\t}\n\
+             \t}\n"
+        );
+        assert_eq!(next.layout.unwrap().seed_prefix_len(), Some(8));
+        // The bytes of `Read` are where the data goes to.
+        let read = call("Read").body;
+        assert!(
+            read.contains("a0 := make([]byte, 512)\n")
+                && read.contains("if _, err := (&recv).Read(a0); err != nil {"),
+            "{read}"
+        );
+        assert!(call("NextToken")
+            .body
+            .contains("{\n\t\t(&recv).NextToken()\n\t}\n"));
+        // One that does not read on is called once, and so is one with its own data.
+        assert!(call("Peek").body.ends_with("()\n\t(&recv).Peek()\n"));
+        let check = call("Check").body;
+        assert_eq!(
+            check,
+            "\tr0 := int(c.i64())\n\ta0 := c.rest()\n\trecv := tgt.NewChecker(r0)\n\
+             \tif recv == nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\trecv.Check(a0)\n"
+        );
+        let dialer = functions
+            .iter()
+            .find(|f| f.receiver_type.as_deref() == Some("*Dialer"))
+            .unwrap();
+        assert!(receiver_synthesis(dialer, &functions, false).is_err());
+    }
+
+    /// What a sibling feeds has its input from there, so its constructor is the one
+    /// that takes none, and a function that only writes has no input at all.
+    #[test]
+    fn a_method_that_is_fed_has_no_data_from_its_constructor() {
+        let source = "package p\n\
+             func NewParser(src string) *Parser { return nil }\n\
+             func NewEmptyParser() *Parser { return nil }\n\
+             func (p *Parser) SetInput(src []byte) {}\n\
+             func (p *Parser) Parse() error { return nil }\n\
+             func Dump(w io.Writer, on context.Context) {}\n\
+             func Render(w io.Writer, page []byte) {}\n";
+        let functions = go_parser::parse_go_functions(source).unwrap();
+        let named = |name: &str| functions.iter().find(|f| f.name == name).unwrap();
+        let parse = named("Parse");
+        let feeder = target_rank::go_rank::find_stateful_byte_feeder(parse, &functions);
+        let receiver = receiver_synthesis(parse, &functions, false).unwrap();
+        let body = generate_call(parse, receiver.as_ref(), feeder, false)
+            .unwrap()
+            .body;
+        assert_eq!(
+            body,
+            "\trecv := tgt.NewEmptyParser()\n\tstateInput := c.rest()\n\
+             \trecv.SetInput(stateInput)\n\tbhfMarkTargetEntry()\n\trecv.Parse()\n"
+        );
+        let refused = generate_call(named("Dump"), None, None, false)
+            .err()
+            .unwrap();
+        assert!(refused.contains("`io.Writer`"), "{refused}");
+        let render = generate_call(named("Render"), None, None, false)
+            .unwrap()
+            .body;
+        assert!(
+            render.contains("a0 := io.Discard\n\ta1 := c.rest()\n"),
+            "{render}"
+        );
     }
 
     /// The layout says where the arguments are, so that a seed gets the bytes of
@@ -4917,7 +5131,11 @@ func main() {{
         let bin = build_parse_harness(dir.path(), &which::which("go").unwrap(), source);
         let mut served = Served::start(&bin, dir.path());
         served.run(b"a");
-        let edges = served.map("BHF_COV_SHM").iter().filter(|&&b| b != 0).count();
+        let edges = served
+            .map("BHF_COV_SHM")
+            .iter()
+            .filter(|&&b| b != 0)
+            .count();
         assert_eq!(edges, 1);
     }
 

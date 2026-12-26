@@ -288,6 +288,8 @@ The lane generators also write the call setup a fuzzing engineer would otherwise
 - JavaScript, Ruby and COBOL back a path argument with a temporary file.
 - JavaScript awaits an asynchronous call before cleanup.
 - Go can mine a one-input feeder call followed by a zero-argument terminal call.
+- Go makes a method's receiver with its type's `New…` constructor, whose parameters come from the input too (`NewDecoder(r).Decode(&v)`), and calls a method that reads on in what the constructor was given (`Decode`, `Next`, `Token`, …) until it reports an error or that there is no more, 256 times at most.
+- Go gives the rest of the input to the parameter that is most likely the document (the last `[]byte` or reader, else the last string) and puts all others before it, so a file of the target's format is an input as it is, or behind a few bytes.
 - PHP constructs bounded, typed value objects recursively.
 - C++ handles defaulted arguments, common public member templates and byte-string instantiations.
 - Fortran emits descriptors for assumed-shape character arrays.
@@ -462,7 +464,7 @@ The package and what it imports from its module are copied into the harness dire
 
 The fuzz target's arguments (`[]byte`, `string`, `bool`, the integer types, `float32`, `float64`) are decoded from each input in the layout bhf's generated Go harnesses use:
 
-- the last `[]byte` or `string` takes the rest of the input, behind all other arguments; any other one is a length, one byte or two from 128 on (`0x80` plus the high part, then the low part), and then that many bytes;
+- the last `[]byte`, or without one the last `string`, takes the rest of the input, behind all other arguments; any other one is a length, one byte or two from 128 on (`0x80` plus the high part, then the low part), and then that many bytes;
 - a `bool` or `byte` takes one byte;
 - any other integer, and a float, takes 8 bytes, little-endian.
 
@@ -723,7 +725,7 @@ A work directory written by an earlier release can hold corpus entries in which 
 - **Multi-threaded targets.** The shim is thread-safe, but each fake resource has one random-number state, so two threads reading the same fake file descriptor compete for its bytes.
 - **Runtime shim by lane.** The `LD_PRELOAD` behavioral and taint shim is armed for native Ada, C, C++, Rust, Go, COBOL and Fortran harnesses and for the Python, Perl, Ruby, Lua and PHP interpreters. Java, C#, JavaScript and TypeScript targets, and cross-built or emulated targets, keep their fuzz coverage and their crash and exception oracles, and do not get the runtrace findings (BHF-405, BHF-304, BHF-417, BHF-305 and the other runtime promotions). Java and JavaScript/TypeScript drivers run their own sink checks; each fuzzed target's `behavioral_oracles` in `run.json` says which applied.
 - **C++ API lifecycles.** C++ harnesses cover direct calls and lifecycle sequences, and the sequence selection is heuristic. Template metaprogramming, user-defined literals, abstract receivers that need non-default constructors, and operator-overload or `shared_ptr` receivers usually need a wrapper or more manual flags (see [C and C++: Current Limits](c-cpp.md#current-limits)).
-- **Go coverage.** Go gets edge counters and comparisons from the compiler's instrumentation for a fuzzer (`-gcflags=-d=libfuzzer`), for the packages of the target's module; the standard library and other modules have none. If the module does not build so, the lane builds with `go build -cover -covermode=atomic`, for the module and then for the selected package alone, and then falls back to black-box mode; the target is kept and no coverage is invented.
+- **Go coverage.** Go gets edge counters and comparisons from the compiler's instrumentation for a fuzzer (`-gcflags=-d=libfuzzer`), for the packages of the target's module, of the modules it uses and of the standard library's parsers (`encoding/…`, `go/…`, `text/template`, …; `fmt`, `strconv`, the runtime and the rest have none). A program with more than 262,144 edges then has them in the target's module only. If the module does not build so, the lane builds with `go build -cover -covermode=atomic`, for the module and then for the selected package alone, and then falls back to black-box mode; the target is kept and no coverage is invented.
 - **Hand-written wrappers.** Private Rust targets that need an in-package harness, complex generated or platform-specific build graphs, framework hosts, coherent scientific array and dimension inputs, and longer state or resource protocols can need a hand-written wrapper. See the [expert harness parity audit](harness-parity-audit.md) for the measured differences.
 
 See [Runtime Virtualisation](runtime-virtualisation.md) for the shim's intercept list, environment-variable contract and replay envelope.

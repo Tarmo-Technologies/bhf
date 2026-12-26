@@ -1368,9 +1368,15 @@ mod tests {
         );
         // Nothing before the buffer: a seed already lines up.
         assert_eq!(prefix(vec![rest(), buffer()]), None);
-        // A string's length is the input's to decide.
+        // A string before it is left empty: its length, zero.
         let mut string = param("cursor", "length_prefixed_string");
         string.length_prefix_bytes = Some(2);
+        assert_eq!(
+            prefix(vec![scalar(4), LayoutStep::Param(string), rest(), buffer()]),
+            Some(6)
+        );
+        // Not where the layout does not say how long that length is.
+        let string = param("cursor", "length_prefixed_string");
         assert_eq!(
             prefix(vec![scalar(4), LayoutStep::Param(string), rest(), buffer()]),
             None
