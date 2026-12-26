@@ -108,8 +108,10 @@ impl Sweep {
     }
 
     fn exit_code(&self, dir: &str) -> i32 {
-        let main = self.root.join(dir).join("main");
-        Command::new(main).status().unwrap().code().unwrap()
+        // Where a coverage build writes its profile.
+        let dir = self.root.join(dir);
+        let mut main = Command::new(dir.join("main"));
+        main.current_dir(dir).status().unwrap().code().unwrap()
     }
 
     /// How often the compiler has compiled `source` since the last time.
@@ -303,6 +305,40 @@ fn a_build_says_what_the_compiler_says() {
         assert_eq!(stderr(&through_bhf), stderr(&by_itself), "{args:?}");
         assert_eq!(through_bhf.stdout, by_itself.stdout, "{args:?}");
         assert_eq!(through_bhf.status, by_itself.status, "{args:?}");
+    }
+}
+
+/// The repairs of each harness write the macros a source lacks to a header in
+/// the harness directory, which is forced into every source.
+#[test]
+fn a_forced_header_of_macros_counts_by_what_it_says() {
+    let Some(sweep) = Sweep::new("forced header") else {
+        return;
+    };
+    sweep.write("src/part.c", "int part(void) { return PART; }\n");
+    let compiles = |dir: &str, header: &str, flags: &[&str]| {
+        sweep.write(&format!("{dir}/main.c"), MAIN);
+        let header = sweep.write(&format!("{dir}/repairs/defines.h"), header);
+        let mut flags = flags.to_vec();
+        flags.extend(["-include", header.to_str().unwrap()]);
+        sweep.built(dir, &flags, &["part.c"]);
+        (sweep.compiles("part.c"), sweep.exit_code(dir))
+    };
+    let macros = "/* What the sources lack. */\n#define PART 5\n";
+    assert_eq!(compiles("h1", macros, &[]), (1, 5));
+    assert_eq!(compiles("h2", macros, &[]), (0, 5), "the same macros");
+    assert_eq!(compiles("h3", "#define PART 6\n", &[]), (1, 6));
+    assert_eq!(compiles("h2", macros, &[]), (0, 5), "each text has its own");
+
+    // The place of a header shows where it declares something, in a coverage
+    // mapping and in what the compiler says.
+    let declares = "#define PART 5\nstatic inline int more(void) { return 0; }\n";
+    let twice = "#define PART 5\n#define PART 5 + 0\n";
+    let coverage: &[&str] = &["-fprofile-instr-generate", "-fcoverage-mapping"];
+    for (header, flags) in [(declares, &[][..]), (macros, coverage), (twice, &[])] {
+        assert_eq!(compiles("h1", header, flags), (1, 5), "{header}{flags:?}");
+        assert_eq!(compiles("h2", header, flags), (1, 5), "{header}{flags:?}");
+        assert_eq!(compiles("h1", header, flags), (0, 5), "{header}{flags:?}");
     }
 }
 

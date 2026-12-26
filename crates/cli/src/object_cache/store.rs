@@ -66,6 +66,8 @@ pub(super) struct Keys {
     here: String,
     /// The directories searched for headers.
     dirs: Vec<PathBuf>,
+    /// The forced headers of the harness directory that count by what they say.
+    forced: Vec<PathBuf>,
     relative_source: bool,
 }
 
@@ -132,13 +134,33 @@ impl Store {
     ///
     /// A directory to search under the current one is written without it, so
     /// that the harness directories of a sweep, which each search their own,
-    /// find each other's objects. Every other word is taken as it stands.
+    /// find each other's objects. So is a header that is forced into the source,
+    /// with what it says, if it only defines macros. Every other word is taken as
+    /// it stands.
     pub(super) fn keys(&self, flags: &[String], unit: &Unit) -> Keys {
         let (dirs, rest) = split_include_dirs(flags);
+        // A coverage mapping names the files that define the macros of a source.
+        let mapped = rest.contains(&"-fcoverage-mapping");
         let mut digest = Sha256::new();
         field(&mut digest, &self.compiler);
-        for word in rest {
+        let mut forced = Vec::new();
+        let mut words = rest.iter().copied();
+        while let Some(word) = words.next() {
             field(&mut digest, word);
+            if word != "-include" {
+                continue;
+            }
+            let header = words.next().unwrap_or_default();
+            let path = self.cwd.join(header);
+            let own = path.strip_prefix(&self.cwd).ok().zip(fs::read(&path).ok());
+            match own.filter(|(_, text)| !mapped && only_directives(text)) {
+                Some((below, text)) => {
+                    field(&mut digest, below.as_os_str());
+                    field(&mut digest, OsStr::from_bytes(&text));
+                    forced.push(path);
+                }
+                None => field(&mut digest, header),
+            }
         }
         for (option, dir) in &dirs {
             field(&mut digest, option);
@@ -162,6 +184,7 @@ impl Store {
             here: hex(digest),
             anywhere,
             dirs: vec![self.cwd.clone()],
+            forced,
             relative_source: Path::new(&unit.source).is_relative(),
         };
         keys.dirs.extend(searched.map(|dir| self.cwd.join(dir)));
@@ -244,19 +267,25 @@ impl Store {
         };
         let mut read = Vec::new();
         let mut asked = BTreeSet::new();
-        for file in files {
+        // What the compiler said is said again wherever the object is taken.
+        let mut bound = memmem::find(said, self.cwd.as_os_str().as_bytes()).is_some();
+        for mut file in files {
             let path = self.cwd.join(&file);
             let text = fs::read(&path)?;
             if changed_since(&path, started)? || !note_requests(&text, &mut asked) {
                 return Ok(());
             }
             let digest = hex(Sha256::new_with_prefix(&text));
+            if let Ok(below) = path.strip_prefix(&self.cwd) {
+                match below.to_str() {
+                    // Every harness directory that finds the object has it.
+                    Some(below) if keys.forced.contains(&path) => file = below.to_owned(),
+                    _ => bound = true,
+                }
+            }
             self.digests.borrow_mut().insert(path, Some(digest.clone()));
             read.push((file, digest));
         }
-        let bound = read.iter().any(|(file, _)| {
-            Path::new(file).is_relative() || Path::new(file).starts_with(&self.cwd)
-        });
         let key = if bound { &keys.here } else { &keys.anywhere };
         let asked: Vec<String> = asked.into_iter().collect();
         let record = Record {
@@ -455,6 +484,33 @@ fn files_read(list: &str) -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// Whether `text` holds nothing but preprocessor directives and comments. No
+/// object shows where such a header is: what a macro stands for counts as
+/// written where the macro is used.
+fn only_directives(text: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(text);
+    let (mut in_comment, mut in_directive) = (false, false);
+    text.split(['\n', '\r']).all(|line| {
+        let mut rest = line.trim();
+        while in_comment || rest.starts_with("/*") {
+            let opened = if in_comment { 0 } else { 2 };
+            let Some((_, after)) = rest[opened..].split_once("*/") else {
+                in_comment = true;
+                return true;
+            };
+            in_comment = false;
+            rest = after.trim_start();
+        }
+        let known = in_directive
+            || rest.is_empty()
+            || rest.starts_with('#')
+            || (rest.starts_with("//") && !rest.ends_with('\\'));
+        in_directive = rest.ends_with('\\');
+        // A comment that goes on in the next line is not followed from here.
+        known && rest.rfind("/*") <= rest.rfind("*/")
+    })
+}
+
 /// Add the headers `text` asks for with `__has_include` to `asked`. False when
 /// an object made from it depends on more than the files the compiler lists:
 /// the time of the compile, a file the assembler reads, or whether there is one
@@ -539,6 +595,30 @@ mod tests {
             asked.into_iter().collect::<Vec<_>>(),
             ["a/b.h", "sys/random.h"]
         );
+    }
+
+    #[test]
+    fn a_header_of_macros_is_told_from_one_that_declares() {
+        for text in [
+            "",
+            "#define LIMIT 64\n\n  # undef X\n",
+            "/* bhf: macros\n * int a; */ #define A 1\n// int b;\n#include <stdio.h>\n",
+            "#define SUM(a, b) \\\n    ((a) + \\\n     (b)) /* both */\n#pragma once\n",
+        ] {
+            assert!(only_directives(text.as_bytes()), "{text}");
+        }
+        for text in [
+            "int a;\n",
+            "#define A 1\nextern int a;\n",
+            "#define A 1\rextern int a;\r",
+            "/* one */ int a;\n",
+            "/*/\n#define A */ int a;\n",
+            "#define A \\\n  1\nint a;\n",
+            "#define A 1 /* goes\n on */ int a;\n",
+            "// goes on \\\n#define A 1\n",
+        ] {
+            assert!(!only_directives(text.as_bytes()), "{text}");
+        }
     }
 
     #[test]
