@@ -947,11 +947,11 @@ mod tests {
 
     /// The in-process loop records what each finding's input was mutated
     /// from. Pass 1 keeps the listed seed in the queue and its record beside
-    /// it; pass 2 is reseeded from that queue with the seed list gone, and
-    /// its finding, a mutation of the reseeded entry, still names the seed.
+    /// it; pass 2 starts from that queue with the seed list gone, and its
+    /// finding, a mutation of the saved entry, still names the seed.
     #[test]
     #[cfg(unix)]
-    fn a_finding_mutated_from_a_reseeded_seed_names_the_seed_after_a_rerun() {
+    fn a_finding_mutated_from_a_saved_seed_names_the_seed_after_a_rerun() {
         let work = tempfile::tempdir().unwrap();
         let work = work.path();
         let seed = b"LINEAGE-SEED".to_vec();
@@ -972,10 +972,7 @@ mod tests {
                 seed_file.display()
             ),
         );
-        let mut reseeded = Vec::new();
-        crate::auto::attempt::reseed_from_corpus_queue(work, "H-LIN", &mut reseeded, 16);
-        assert_eq!(reseeded, std::slice::from_ref(&seed));
-        let second = fuzz(work, "H-LIN", reseeded);
+        let second = fuzz(work, "H-LIN", vec![b"0".to_vec()]);
         assert_eq!(second.findings.len(), 1, "{second:?}");
         let lineage = finding_lineage(work, &second.findings[0]);
         assert_eq!(lineage["origin"], "mined_seed", "{lineage}");

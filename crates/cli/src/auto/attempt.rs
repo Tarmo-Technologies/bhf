@@ -536,17 +536,15 @@ pub(crate) fn corpus_format_note(
     ))
 }
 
-/// Cap on inputs reseeded from the persisted corpus into a later pass (#383),
-/// so a long-running target's queue can't blow the seed set up unboundedly.
-pub(crate) const CORPUS_RESEED_CAP: usize = 256;
+/// How many inputs of the saved queue another engine gets as seeds, which it
+/// runs several times each before it makes anything of its own.
+const CORPUS_RESEED_CAP: usize = 1024;
 
-/// #383: load the per-target persisted corpus queue — one input per coverage
-/// signature, written by `CorpusManager` at `<work>/corpus/<id>/queue/*.bin`,
-/// so it is coverage-minimal by construction — into the seed set, so coverage
-/// carries forward to the next pass instead of every pass restarting from the
-/// tiny built-in seeds. Deduped against existing seeds and capped. Returns how
-/// many were added.
-pub(crate) fn reseed_from_corpus_queue(
+/// #383: add what the builtin passes saved in the target's queue
+/// (`<work>/corpus/<id>/queue`) to the `seeds` of an engine that does not start
+/// from it by itself, as the builtin one does. Leaves out what is a seed already,
+/// and stops at `cap`. Returns how many it added.
+fn reseed_from_corpus_queue(
     work_dir: &std::path::Path,
     harness_id: &str,
     seeds: &mut Vec<Vec<u8>>,
@@ -4017,18 +4015,6 @@ fn run_attempt(
                         });
                     };
                     let pass_started = std::time::Instant::now();
-                    // #383: carry coverage forward — reseed this pass from the
-                    // prior passes' persisted, signature-deduped corpus queue so
-                    // deep code reached once stays reachable, instead of every
-                    // pass restarting from the tiny built-in seeds.
-                    if pass_idx > 0 {
-                        reseed_from_corpus_queue(
-                            work_dir,
-                            &candidate.harness_id,
-                            &mut seeds,
-                            CORPUS_RESEED_CAP,
-                        );
-                    }
                     // Feed forward operands mined by earlier passes (#378).
                     let cmplog_log = cmplog_snapshot.exists().then(|| cmplog_snapshot.clone());
                     // How many MORE distinct findings this pass may emit before the
@@ -4468,6 +4454,8 @@ fn run_attempt(
                             harness_dir,
                         });
                     }
+                }
+                if pass_runs.is_empty() {
                     // Cascade aborted before completing pass 1 — no
                     // fuzz signal at all. Downgrade to `Built` so the
                     // outer report still acknowledges the build.
@@ -12879,9 +12867,10 @@ mod corpus_reseed_tests {
     #[test]
     #[cfg(unix)]
     fn reseeded_queue_entry_reaches_the_engine_unchanged() {
-        // A later cascade pass (and the AFL++ stage) reseeds from the queue the
-        // earlier passes persisted. A queue entry that is not valid UTF-8 must be
-        // run exactly as stored, not rewritten on its way back into the engine.
+        // A later cascade pass starts from the queue the earlier passes saved, and
+        // the AFL++ stage has it among its seeds. A queue entry that is not valid
+        // UTF-8 must be run exactly as stored, not rewritten on its way back into
+        // the engine.
         use std::os::unix::fs::PermissionsExt;
         let root_guard = crate::test_support::TestDir::new("reseed-bytes");
         let root = root_guard.join("root");
@@ -12915,11 +12904,13 @@ mod corpus_reseed_tests {
         .unwrap();
         std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut seeds = vec![b"".to_vec(), b"A".to_vec()];
+        let seeds = vec![b"".to_vec(), b"A".to_vec()];
+        let mut with_queue = seeds.clone();
         assert_eq!(
-            reseed_from_corpus_queue(&work, "H-RQ", &mut seeds, CORPUS_RESEED_CAP),
+            reseed_from_corpus_queue(&work, "H-RQ", &mut with_queue, CORPUS_RESEED_CAP),
             1
         );
+        assert_eq!(with_queue.last(), Some(&entry));
         let summary = crate::fuzz::run_one_target_programmatic(
             &work,
             "H-RQ",
