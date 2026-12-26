@@ -118,7 +118,11 @@ int bhf_no_fuzzer_initialize(int *argc, char ***argv) {
     (void)argv;
     return 0;
 }
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_LLVMFuzzerInitialize=_bhf_no_fuzzer_initialize")
+#else
 #pragma comment(linker, "/alternatename:LLVMFuzzerInitialize=bhf_no_fuzzer_initialize")
+#endif
 extern int LLVMFuzzerInitialize(int *argc, char ***argv);
 #define BHF_FUZZER_INITIALIZE(argc, argv) LLVMFuzzerInitialize((argc), (argv))
 #elif defined(__APPLE__)

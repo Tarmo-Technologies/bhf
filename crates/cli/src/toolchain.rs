@@ -1400,13 +1400,15 @@ fn dump_machine(compiler: &str) -> Option<String> {
 }
 
 /// Whether `triple` can run on this host without an emulator: its
-/// architecture is the host's and it targets the host OS family.
+/// architecture is the host's and it targets the host OS family. A 64-bit
+/// Windows runs 32-bit programs, too.
 pub(crate) fn triple_runs_natively(triple: &str) -> bool {
     let arch = triple.split('-').next().unwrap_or_default();
     let host = std::env::consts::ARCH;
+    let x86 = matches!(arch, "i386" | "i486" | "i586" | "i686" | "x86");
     let same_arch = match host {
-        "x86_64" => matches!(arch, "x86_64" | "amd64"),
-        "x86" => matches!(arch, "i386" | "i486" | "i586" | "i686" | "x86"),
+        "x86_64" => matches!(arch, "x86_64" | "amd64") || (cfg!(windows) && x86),
+        "x86" => x86,
         "aarch64" => matches!(arch, "aarch64" | "arm64"),
         "arm" => arch.starts_with("arm"),
         other => arch == other,
@@ -2113,6 +2115,13 @@ mod tests {
         };
         assert!(!triple_runs_natively(foreign));
         assert!(!triple_runs_natively("x86_64-w64-mingw32") || cfg!(windows));
+        assert_eq!(
+            triple_runs_natively("i686-pc-windows-msvc"),
+            cfg!(all(
+                windows,
+                any(target_arch = "x86", target_arch = "x86_64")
+            ))
+        );
     }
 
     #[test]
