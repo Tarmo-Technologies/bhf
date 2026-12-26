@@ -7,6 +7,7 @@
 //! and no header stands where the compiler would have found it first.
 
 use super::command::{split_include_dirs, Unit};
+use super::units_dir;
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -24,6 +25,10 @@ use std::time::SystemTime;
 
 /// The layout of the records; another one's objects are not found.
 const FORMAT: &str = "bhf-object-1";
+
+/// The lock file that says how many bytes the kept objects take. They may take
+/// fewer, but never more.
+const BYTES: &str = "bytes";
 
 /// The variables that change what a compiler reads or says.
 const COMPILER_ENV: &[&str] = &[
@@ -82,8 +87,8 @@ pub(super) struct Store {
     listings: RefCell<HashMap<PathBuf, Rc<HashSet<OsString>>>>,
 }
 
-/// The lock on the units whose keys begin alike, held until it is dropped.
-pub(super) struct Lock(#[allow(dead_code)] fs::File);
+/// A lock file, held until it is dropped.
+pub(super) struct Lock(fs::File);
 
 impl Store {
     /// The objects in `dir`, which may take `max_bytes`, for a `compiler` run
@@ -94,8 +99,7 @@ impl Store {
         compiler: &Path,
         cwd: &Path,
     ) -> io::Result<Self> {
-        let units = dir.join("units");
-        fs::create_dir_all(&units)?;
+        fs::create_dir_all(units_dir(dir))?;
         fs::create_dir_all(dir.join("locks"))?;
         let program = fs::canonicalize(compiler)?;
         let metadata = fs::metadata(&program)?;
@@ -223,14 +227,24 @@ impl Store {
         Some(record.said)
     }
 
-    /// Wait until no other build compiles the unit of `keys`.
+    /// Wait until no other build compiles the unit of `keys`, or another one
+    /// whose key begins alike.
     pub(super) fn lock(&self, keys: &Keys) -> io::Result<Lock> {
         let key = if keys.relative_source {
             &keys.here
         } else {
             &keys.anywhere
         };
-        let file = fs::File::create(self.dir.join("locks").join(&key[..2]))?;
+        self.lock_file(&key[..2])
+    }
+
+    fn lock_file(&self, name: &str) -> io::Result<Lock> {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("locks").join(name))?;
         loop {
             // SAFETY: the descriptor is open for as long as `file` lives.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -296,23 +310,45 @@ impl Store {
             object: digest_of(object).ok_or(io::ErrorKind::NotFound)?,
         };
         let staged = object.with_extension("kept");
+        let staged_record = object.with_extension("json");
         link_or_copy(object, &staged)?;
-        fs::rename(&staged, self.object_path(key))?;
-        fs::write(&staged, serde_json::to_vec(&record)?)?;
-        fs::rename(&staged, self.record_path(key))?;
-        // One in sixteen looks at the size of them all.
-        if key.starts_with('0') {
-            trim(&self.dir, self.max_bytes)?;
+        fs::write(&staged_record, serde_json::to_vec(&record)?)?;
+        let bytes = bytes_of(&fs::metadata(&staged)?) + bytes_of(&fs::metadata(&staged_record)?);
+        if let Some(_room) = self.make_room(bytes)? {
+            fs::rename(&staged, self.object_path(key))?;
+            fs::rename(&staged_record, self.record_path(key))?;
         }
         Ok(())
     }
 
+    /// Count `bytes` more for the kept objects. The ones used longest ago go
+    /// first if they would take too many with them. No other build adds an
+    /// object until the lock is dropped. `None` when `bytes` alone are too many.
+    fn make_room(&self, bytes: u64) -> io::Result<Option<Lock>> {
+        let Some(room) = self.max_bytes.checked_sub(bytes) else {
+            return Ok(None);
+        };
+        let lock = self.lock_file(BYTES)?;
+        let mut file = &lock.0;
+        let mut count = String::new();
+        file.read_to_string(&mut count)?;
+        // Nothing was counted yet, or a run was cut off before it wrote here.
+        let mut taken = count.parse().unwrap_or(u64::MAX);
+        if taken > room {
+            taken = trim(&self.dir, room)?;
+        }
+        file.rewind()?;
+        file.set_len(0)?;
+        write!(file, "{}", taken + bytes)?;
+        Ok(Some(lock))
+    }
+
     fn record_path(&self, key: &str) -> PathBuf {
-        self.dir.join("units").join(format!("{key}.json"))
+        units_dir(&self.dir).join(format!("{key}.json"))
     }
 
     fn object_path(&self, key: &str) -> PathBuf {
-        self.dir.join("units").join(format!("{key}.o"))
+        units_dir(&self.dir).join(format!("{key}.o"))
     }
 
     fn digest(&self, file: &str) -> Option<String> {
@@ -385,10 +421,10 @@ impl Store {
 }
 
 /// Remove the units used longest ago when all of them take more than `limit`
-/// bytes, until they take three quarters of it.
-fn trim(dir: &Path, limit: u64) -> io::Result<()> {
+/// bytes, until they take three quarters of it. Returns what they take then.
+fn trim(dir: &Path, limit: u64) -> io::Result<u64> {
     let mut units: HashMap<OsString, (SystemTime, u64)> = HashMap::new();
-    for entry in fs::read_dir(dir.join("units"))?.flatten() {
+    for entry in fs::read_dir(units_dir(dir))?.flatten() {
         let (path, Ok(metadata)) = (entry.path(), entry.metadata()) else {
             continue;
         };
@@ -396,11 +432,11 @@ fn trim(dir: &Path, limit: u64) -> io::Result<()> {
             .entry(path.file_stem().unwrap_or_default().to_owned())
             .or_insert((SystemTime::UNIX_EPOCH, 0));
         unit.0 = unit.0.max(metadata.modified()?);
-        unit.1 += metadata.blocks() * 512;
+        unit.1 += bytes_of(&metadata);
     }
     let mut bytes: u64 = units.values().map(|(_, bytes)| bytes).sum();
     if bytes <= limit {
-        return Ok(());
+        return Ok(bytes);
     }
     let mut oldest_first: Vec<_> = units.into_iter().collect();
     oldest_first.sort_by_key(|(_, (used, _))| *used);
@@ -408,12 +444,18 @@ fn trim(dir: &Path, limit: u64) -> io::Result<()> {
         if bytes <= limit / 4 * 3 {
             break;
         }
-        let path = dir.join("units").join(unit);
+        let path = units_dir(dir).join(unit);
         let _ = fs::remove_file(path.with_extension("json"));
         let _ = fs::remove_file(path.with_extension("o"));
         bytes = bytes.saturating_sub(size);
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// What a file takes on the disk. A file system can count the blocks of a new
+/// file only when it writes them.
+fn bytes_of(metadata: &fs::Metadata) -> u64 {
+    metadata.len().max(metadata.blocks() * 512)
 }
 
 /// Add a word to a digest, so that no two lists of words read alike.
@@ -621,6 +663,52 @@ mod tests {
         }
     }
 
+    /// Whatever their keys are, and whichever build adds one: the kept objects
+    /// never take more than they may, and the one added last is among them.
+    #[test]
+    fn the_kept_objects_stay_within_their_limit() {
+        const LIMIT: u64 = 300 * 1024;
+        let work = tempfile::tempdir().unwrap();
+        let (cache, object) = (work.path().join("cache"), work.path().join("part.o"));
+        let depfile = work.path().join("part.d");
+        fs::write(work.path().join("part.c"), "").unwrap();
+        fs::write(&depfile, "unit: part.c\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let keep = |define: String, bytes: usize| {
+            let compiler = std::env::current_exe().unwrap();
+            let store = Store::open(&cache, LIMIT, &compiler, work.path()).unwrap();
+            let unit = Unit {
+                language: None,
+                source: "part.c".to_owned(),
+            };
+            let keys = store.keys(&[define], &unit);
+            let _ = fs::remove_file(&object);
+            fs::write(&object, vec![1_u8; bytes]).unwrap();
+            store
+                .keep(&keys, &object, &depfile, b"", SystemTime::now())
+                .unwrap();
+            store.take(&keys, &work.path().join("taken.o")).is_some()
+        };
+        let taken = || -> u64 {
+            fs::read_dir(cache.join("units"))
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
+                .sum()
+        };
+        for number in 0..40 {
+            assert!(keep(format!("-DNUMBER={number}"), 40 * 1024), "{number}");
+            assert!(taken() <= LIMIT, "{} bytes after {number}", taken());
+        }
+        assert!(taken() > LIMIT / 2, "{} bytes", taken());
+        // A run that was cut off can leave the count of the bytes unwritten.
+        fs::write(cache.join("locks/bytes"), "").unwrap();
+        assert!(keep("-DCUT_OFF".to_owned(), 40 * 1024));
+        assert!(taken() <= LIMIT, "{} bytes", taken());
+        let before = taken();
+        assert!(!keep("-DTOO_LARGE".to_owned(), 400 * 1024));
+        assert_eq!(taken(), before);
+    }
+
     #[test]
     fn the_units_used_longest_ago_give_way() {
         let dir = tempfile::tempdir().unwrap();
@@ -642,9 +730,9 @@ mod tests {
             left.sort();
             left
         };
-        trim(dir.path(), 240 * 1024).unwrap();
+        assert_eq!(trim(dir.path(), 240 * 1024).unwrap(), 240 * 1024);
         assert_eq!(left().len(), 6);
-        trim(dir.path(), 200 * 1024).unwrap();
+        assert_eq!(trim(dir.path(), 200 * 1024).unwrap(), 80 * 1024);
         assert_eq!(left(), ["new.json", "new.o"]);
     }
 }
