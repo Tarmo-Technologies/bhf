@@ -329,8 +329,9 @@ impl Sandbox {
     /// The command that starts a program in this sandbox, up to that program.
     pub(crate) fn command(&self, needs: &Needs<'_>) -> Command {
         let mut command = self.isolated();
-        if self.kind == Kind::Bubblewrap {
-            bind_what_it_needs(&mut command, needs);
+        match self.kind {
+            Kind::Firejail => show_what_is_hidden(&mut command, needs),
+            Kind::Bubblewrap => bind_what_it_needs(&mut command, needs),
         }
         for (key, value) in needs.env {
             if !NOT_HANDED_ON.contains(&key.as_str()) {
@@ -446,6 +447,27 @@ fn emptied_entry(path: &Path) -> Option<PathBuf> {
         let first = path.strip_prefix(dir).ok()?.components().next()?;
         Some(dir.join(first))
     })
+}
+
+/// Show a program in firejail the `~/.cargo` that its default profile hides, when
+/// it `needs` something there: bhf's installer puts bhf and its runtime shim in
+/// it. It cannot be written to.
+fn show_what_is_hidden(command: &mut Command, needs: &Needs<'_>) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let cargo = Path::new(&home).join(".cargo");
+    let read = needs.read.iter().map(PathBuf::as_path);
+    if read
+        .chain([needs.harness])
+        .any(|path| path.starts_with(&cargo))
+    {
+        for option in ["--noblacklist=", "--read-only="] {
+            let mut option = OsString::from(option);
+            option.push(&cargo);
+            command.arg(option);
+        }
+    }
 }
 
 /// Show a program in bubblewrap what the harness `needs` that is in an emptied
@@ -632,6 +654,31 @@ mod tests {
             let set: Vec<_> = command.get_envs().collect();
             assert_eq!(set, [("BHF_MODE".as_ref(), Some("main".as_ref()))]);
         }
+    }
+
+    /// firejail hides `~/.cargo`, where bhf and its shim may be installed.
+    #[test]
+    fn firejail_shows_what_is_installed_with_cargo() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let cargo = Path::new(&home).join(".cargo");
+        let of_cargo = |read: PathBuf| {
+            let command = sandbox(Kind::Firejail).command(&Needs {
+                harness: Path::new("/work/main"),
+                io_file: Path::new("/work/input"),
+                read: &[read],
+                written: Vec::new(),
+                env: &[],
+            });
+            let mut arguments = arguments(&command);
+            arguments.retain(|argument| argument.ends_with(".cargo"));
+            arguments
+        };
+        let shown =
+            ["--noblacklist", "--read-only"].map(|option| format!("{option}={}", cargo.display()));
+        assert_eq!(of_cargo(cargo.join("bin/bhf")), shown);
+        assert_eq!(of_cargo("/opt/bhf/bin/bhf".into()), Vec::<String>::new());
     }
 
     /// Bubblewrap shows the harness an empty `/tmp`: a project in it is there to
