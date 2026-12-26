@@ -148,6 +148,9 @@ fn enclosing_probe_home(path: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 const PROBE_REQUIREMENTS_FILE: &str = "missing-requirements.json";
 const PROBE_ARTIFACTS_FILE: &str = "bhf-artifacts.json";
+/// The file that marks the build directory of a CMake project that is
+/// configured without what its developers configure it with.
+const CONFIGURED_WITHOUT_FILE: &str = "bhf-configured-without";
 
 /// Exact native instrumentation requested for project artifacts produced by an
 /// opt-in build probe. A prebuilt archive is useful for closing a link only if
@@ -1645,6 +1648,8 @@ fn configure_cmake<T>(
     probe_dir: &Path,
     mut run: impl FnMut(&Configuration) -> T,
 ) -> T {
+    let mark = probe_dir.join(CONFIGURED_WITHOUT_FILE);
+    let _ = std::fs::remove_file(&mark);
     let result = run(configuration);
     if configuration.count() == 0 || probe_dir.join("compile_commands.json").is_file() {
         return result;
@@ -1656,6 +1661,7 @@ fn configure_cmake<T>(
     );
     let _ = std::fs::remove_file(probe_dir.join("CMakeCache.txt"));
     let _ = std::fs::remove_dir_all(probe_dir.join("CMakeFiles"));
+    let _ = std::fs::write(&mark, "");
     run(&Configuration::default())
 }
 
@@ -3303,13 +3309,17 @@ fn cmake_command(configuration: &Configuration) -> Vec<String> {
 }
 
 /// The command line that builds `targets`, or everything when there are none,
-/// of the project configured in `probe_dir`.
+/// of the project configured in `probe_dir`, with the `configuration` or
+/// without.
 fn cmake_build_args(
     configuration: &Configuration,
     probe_dir: &Path,
     targets: &[String],
 ) -> Vec<String> {
-    let mut args = cmake_command(configuration);
+    let mut args = match probe_dir.join(CONFIGURED_WITHOUT_FILE).is_file() {
+        true => cmake_command(&Configuration::default()),
+        false => cmake_command(configuration),
+    };
     args.extend([
         "--build".to_owned(),
         probe_dir.display().to_string(),
@@ -4631,7 +4641,7 @@ mod tests {
     }
 
     /// Variables that make the configure fail here are given up, with what the
-    /// failed run left in the cache.
+    /// failed run left in the cache, and the build does without them too.
     #[test]
     fn a_project_that_its_variables_do_not_configure_is_configured_without() {
         let probe = tmpdir();
@@ -4652,9 +4662,12 @@ mod tests {
             });
             seen
         };
+        let build = || cmake_build_args(&configuration, &probe, &[]);
         assert_eq!(run(&configuration, false), [(1, false), (0, false)]);
+        assert_eq!(build()[..2], ["cmake", "--build"]);
         assert_eq!(run(&Configuration::default(), false), [(0, true)]);
         assert_eq!(run(&configuration, true), [(1, true)]);
+        assert_eq!(build()[..5], ["cmake", "-E", "env", "A=1", "cmake"]);
     }
 
     #[test]
