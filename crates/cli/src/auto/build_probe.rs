@@ -889,10 +889,10 @@ impl ImportedEntry {
         self
     }
 
-    /// How many bytes the arguments take.
+    /// How many bytes the arguments and the libraries take.
     pub(crate) fn size(&self) -> usize {
-        let arguments = self.entry.arguments.iter();
-        arguments.map(|word| word.len() + size_of::<String>()).sum()
+        let words = self.entry.arguments.iter().chain(&self.link_libraries);
+        words.map(|word| word.len() + size_of::<String>()).sum()
     }
 
     #[cfg(test)]

@@ -8825,7 +8825,8 @@ pub(crate) fn compile_databases_in(dir: &Path) -> impl Iterator<Item = PathBuf> 
 
 /// The compile database that is asked after those of all builds in the tree.
 pub(crate) fn project_compile_database() -> Option<PathBuf> {
-    std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from)
+    let named = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
+    named.filter(|path| path.is_file())
 }
 
 fn compile_database_candidates(source_path: &Path) -> Vec<PathBuf> {

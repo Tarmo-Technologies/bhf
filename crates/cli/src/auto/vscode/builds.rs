@@ -83,6 +83,21 @@ mod tests {
     use super::super::testing::write;
     use super::*;
     use crate::auto::msbuild_import::normalize_lexically;
+    use crate::generate_harness::PROJECT_COMPILE_DB_ENV;
+
+    /// Every reader of the variable passes over a database that is not there,
+    /// so this one may be named while other tests run.
+    #[test]
+    fn a_database_that_is_not_there_is_no_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_lexically(temp.path());
+        write(&root, "a.h", "");
+        let tree = Tree::new(&root, Path::new("/nowhere"));
+        std::env::set_var(PROJECT_COMPILE_DB_ENV, root.join("gone.json"));
+        let build = Builds::new(&tree).file_for(&root.join("a.h"));
+        std::env::remove_var(PROJECT_COMPILE_DB_ENV);
+        assert_eq!(build, None);
+    }
 
     #[test]
     fn a_source_belongs_to_the_builds_around_it() {

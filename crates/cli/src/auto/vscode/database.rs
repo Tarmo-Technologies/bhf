@@ -21,8 +21,9 @@ use crate::auto::build_probe::ImportedEntry;
 use crate::auto::msbuild_import::normalize_lexically;
 use crate::generate_harness::{compile_database_commands, is_c_family_header};
 
-/// How many bytes the arguments of one import's entries may take together.
-const MAX_TEXT: usize = if cfg!(test) { 1 << 20 } else { 1 << 28 };
+/// How many bytes the arguments of one import's entries may take together. The
+/// text of the database and what it is read into take several times as many.
+const MAX_TEXT: usize = if cfg!(test) { 1 << 20 } else { 1 << 27 };
 
 /// What the settings of a tree say of its sources.
 #[derive(Default)]
@@ -207,9 +208,14 @@ impl Importer<'_> {
     /// Add the sources that a task compiles in folders without settings.
     fn finish(mut self) -> Import {
         for (source, command) in std::mem::take(&mut self.commands).rest() {
-            if !self.builds.compile(&source) {
-                self.add_source(&source, None, Some(command));
+            if self.builds.compile(&source) {
+                continue;
             }
+            if self.import.is_full() {
+                self.import.left_out += 1;
+                continue;
+            }
+            self.add_source(&source, None, Some(command));
         }
         self.libraries.report(&mut self.import.notes);
         self.import
@@ -712,6 +718,35 @@ mod tests {
         let native = import_on(Platform::Windows, root);
         let from_task = |line: &String| line.contains("(task cl) and ");
         assert!(native.read().iter().any(from_task), "{:?}", native.read());
+    }
+
+    /// What comes after the last entry there is room for is not worked out, and
+    /// the libraries of an entry take room as its arguments do.
+    #[test]
+    fn a_full_database_looks_at_no_more_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let define = format!("-DN={}", "1".repeat(MAX_TEXT / 3 * 2));
+        let tasks = json!({"tasks": [
+            {"label": "a", "command": "gcc", "args": [define, "a/*.c"]},
+            {"label": "b", "command": "gcc", "args": ["b.c", "-lno_such_library"]},
+        ]});
+        write(root, ".vscode/tasks.json", &tasks.to_string());
+        for file in ["a/1.c", "a/2.c", "b.c"] {
+            write(root, file, "");
+        }
+        let import = import_on(Platform::Linux, root);
+        assert_eq!(import.entries.len(), 1);
+        assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
+        assert!(import.notes[0].contains("not applied to 2 of them"));
+
+        let size = |arguments: &[&str], libraries: &[&str]| {
+            let [arguments, libraries] =
+                [arguments, libraries].map(|words| words.iter().map(|word| (*word).to_owned()));
+            let (arguments, libraries) = (arguments.collect(), libraries.collect());
+            ImportedEntry::new(PathBuf::new(), PathBuf::new(), arguments, libraries).size()
+        };
+        assert_eq!(size(&["clang"], &["z.lib"]), size(&["clang", "z.lib"], &[]));
     }
 
     /// The example of `docs/site/windows.md`: its files give what it shows.

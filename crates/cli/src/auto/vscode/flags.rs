@@ -3,6 +3,7 @@
 //! The compile flags of one source: those of the task that compiles it, and
 //! those the settings of its folder add.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use harness_gen::build_safety::make_path;
@@ -87,12 +88,13 @@ impl FolderFlags<'_> {
     /// Add the macros that `flags` do not name and that the editor did not
     /// make up, and the headers that go before every source.
     fn add_macros(&self, flags: &mut Vec<String>) {
-        let named: Vec<String> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
+        let named: HashSet<&str> = flags.iter().filter_map(|flag| macro_name(flag)).collect();
         let missing = self.properties.defines.iter().filter(|define| {
             let name = defined_macro(define);
-            !EDITOR_MACROS.contains(&name) && !named.iter().any(|named| named == name)
+            !EDITOR_MACROS.contains(&name) && !named.contains(name)
         });
-        flags.extend(missing.map(|define| format!("-D{define}")));
+        let missing: Vec<String> = missing.map(|define| format!("-D{define}")).collect();
+        flags.extend(missing);
         add_paths(flags, "-include", &self.forced_includes);
     }
 
@@ -133,15 +135,51 @@ pub(super) fn fits(flag: &str, source: &Path) -> bool {
 }
 
 /// The macro a `-D` or `-U` flag names.
-fn macro_name(flag: &str) -> Option<String> {
+fn macro_name(flag: &str) -> Option<&str> {
     let definition = flag
         .strip_prefix("-D")
         .or_else(|| flag.strip_prefix("-U"))?;
-    Some(defined_macro(definition).to_owned())
+    Some(defined_macro(definition))
 }
 
 fn add_paths(flags: &mut Vec<String>, option: &str, paths: &[PathBuf]) {
     for path in paths {
         flags.extend([option.to_owned(), make_path(path)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// The settings and a command may have thousands of macros each, and the
+    /// command thousands of sources.
+    #[test]
+    fn many_macros_are_told_apart_at_once() {
+        const OWN: usize = 10_000;
+        const COMMAND: usize = 20_000;
+        let named = |start: &str, count: usize| -> Vec<String> {
+            (0..count).map(|index| format!("{start}{index}")).collect()
+        };
+        let properties = Properties {
+            defines: named("M", OWN),
+            ..Properties::default()
+        };
+        let folder = FolderFlags {
+            root: Path::new("/tree"),
+            properties: &properties,
+            forced_includes: Vec::new(),
+        };
+        let command = Compile::of_options([named("-UN", COMMAND), named("-DM", 10)].concat());
+        let started = Instant::now();
+        for _ in 0..60 {
+            let flags = folder.after(&command, Path::new("a.c"), &NeededDirs::default());
+            assert_eq!(flags.len(), COMMAND + OWN);
+            assert_eq!(flags.last().unwrap(), "-DM9999");
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
     }
 }

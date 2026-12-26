@@ -73,6 +73,22 @@ impl Compile {
     }
 }
 
+#[cfg(test)]
+impl Compile {
+    /// A command with `options` of which something is left out.
+    pub(super) fn of_options(options: Vec<String>) -> Self {
+        Self {
+            directory: PathBuf::new(),
+            libraries: Vec::new(),
+            is_complete: false,
+            is_foreign: false,
+            origin: String::new(),
+            options,
+            is_cpp: false,
+        }
+    }
+}
+
 /// A command of a task that runs a compiler.
 struct Run {
     compile: Compile,

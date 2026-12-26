@@ -22,6 +22,9 @@ use crate::generate_harness::{
 const MAX_RESPONSE_FILES: usize = 32;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
+/// How many libraries one command line may link.
+const MAX_LIBRARIES: usize = 256;
+
 /// What a compiler command line says.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Arguments {
@@ -33,7 +36,8 @@ pub(super) struct Arguments {
     /// The libraries it links, as `name.lib`.
     pub libraries: Vec<String>,
     /// What could not be used: response files that are not in the tree,
-    /// options that choose a toolchain, and those no Makefile can hold.
+    /// options that choose a toolchain, those no Makefile can hold, and what is
+    /// over a limit.
     pub left_out: Vec<String>,
     /// How much work it was to read: the bytes of its words, and [`TEXT_WORK`]
     /// for each.
@@ -116,6 +120,8 @@ impl Arguments {
             words = respelled(tree, &words, directory);
         }
         found.sort(words, directory);
+        found.keep_last_standards();
+        found.limit_libraries();
         found
     }
 
@@ -155,6 +161,30 @@ impl Arguments {
             }
         }
         out
+    }
+
+    /// Keep the last standard of each language: it is the one that counts, and
+    /// a source is given only one for its language.
+    fn keep_last_standards(&mut self) {
+        let mut has_standard = [false; 2];
+        self.options.reverse();
+        self.options.retain(|option| {
+            let standard = option.strip_prefix("-std=");
+            standard.is_none_or(|standard| {
+                let is_for_cpp = standard.contains("++");
+                !std::mem::replace(&mut has_standard[usize::from(is_for_cpp)], true)
+            })
+        });
+        self.options.reverse();
+    }
+
+    /// Keep no more libraries than [`MAX_LIBRARIES`].
+    fn limit_libraries(&mut self) {
+        let over = self.libraries.len().saturating_sub(MAX_LIBRARIES);
+        if over > 0 {
+            self.libraries.truncate(MAX_LIBRARIES);
+            self.left_out.push(format!("{over} of its libraries"));
+        }
     }
 
     /// Tell the options in `words`, in the GCC spelling, from the files. Paths
@@ -299,6 +329,38 @@ mod tests {
         assert_eq!(found.files, ["a.c", "libd.a"]);
         assert_eq!(found.libraries, ["z.lib", "m.lib"]);
         assert_eq!(found.left_out, ["-DC=$(id)", "-include e#.h"]);
+    }
+
+    /// Every source a command names has a list of its libraries.
+    #[test]
+    fn a_command_links_not_too_many_libraries() {
+        let temp = tempfile::tempdir().unwrap();
+        for (speaks_cl, start, end) in [(false, "-lx", ""), (true, "x", ".lib")] {
+            let named = (0..MAX_LIBRARIES + 3).map(|index| format!("{start}{index}{end}"));
+            let named: Vec<String> = named.collect();
+            let named: Vec<&str> = named.iter().map(String::as_str).collect();
+            let found = read(temp.path(), speaks_cl, &named);
+            assert_eq!(found.libraries.len(), MAX_LIBRARIES);
+            assert_eq!(found.libraries[0], "x0.lib");
+            assert_eq!(found.left_out, ["3 of its libraries"]);
+        }
+    }
+
+    /// A standard that is not for the language of a source is looked at and
+    /// left out for each source again.
+    #[test]
+    fn a_command_has_one_standard_for_each_language() {
+        let temp = tempfile::tempdir().unwrap();
+        let named = [
+            "-std=c++17",
+            "-DA",
+            "-std=c99",
+            "-std=gnu++20",
+            "-std=c11",
+            "-Wall",
+        ];
+        let found = read(temp.path(), false, &named);
+        assert_eq!(found.options, ["-DA", "-std=gnu++20", "-std=c11", "-Wall"]);
     }
 
     /// An option whose operand is not known to be one takes the word after it
