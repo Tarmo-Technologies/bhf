@@ -28,6 +28,7 @@ import mmap
 import os
 import struct
 import sys
+import time
 import traceback
 
 import bhf_cov
@@ -207,7 +208,7 @@ def _write_input_file(data):
 
 
 def _run_input(run_one, data):
-    bhf_cov.reset_prev()
+    bhf_cov.begin_input()
     _publish_input(data)
     try:
         run_one(data)
@@ -286,7 +287,23 @@ def _read_exact(fd, n):
     return buf
 
 
+# The seconds an input takes at most to have its comparisons recorded: it runs
+# again for that, and some ten times as long.
+_LONGEST_RECORDED = 0.02
+
+
+def _comparisons():
+    """The module that records what the target compares, where the engine asks
+    for it and the interpreter is new enough."""
+    if sys.version_info < (3, 8) or not os.environ.get("BHF_CMP_SHM"):
+        return None
+    import bhf_cmp
+
+    return bhf_cmp if bhf_cmp.open_ring() else None
+
+
 def _framed_loop(run_one):
+    comparisons = _comparisons()
     # Save control pipe (fd 1) then redirect stdout to /dev/null so target prints
     # can't corrupt the sync stream (#427).
     control_fd = os.dup(1)
@@ -299,7 +316,13 @@ def _framed_loop(run_one):
         if n < 0:
             break
         data = _read_exact(0, n)
-        _run_input(run_one, data)
+        if comparisons is None or not comparisons.armed():
+            _run_input(run_one, data)
+        else:
+            began = time.time()
+            _run_input(run_one, data)
+            if time.time() - began < _LONGEST_RECORDED:
+                comparisons.record(run_one, data)
         os.write(control_fd, b"\x01")  # sync byte
         # Periodically persist covered lines for negative fuzz-confirmation; the
         # dump no-ops unless the covered set grew (coverage plateaus, so writes are

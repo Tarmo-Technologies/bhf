@@ -192,7 +192,12 @@ struct Finder<'a> {
 impl Finder<'_> {
     /// Two buffers or strings that were compared.
     fn bytes(&mut self, from: &[u8], to: &[u8]) {
-        self.enter(from, to, from.len() > 1);
+        if from.is_empty() {
+            // The input ended where this was looked for.
+            self.replace(from, to, vec![self.input.len()], true);
+        } else {
+            self.enter(from, to, from.len() > 1);
+        }
     }
 
     /// Two numbers that were compared, little-endian and equally wide. The
@@ -249,15 +254,18 @@ impl Finder<'_> {
 
     /// Replace `from` by `to` wherever the input holds it.
     fn enter(&mut self, from: &[u8], to: &[u8], strong: bool) {
-        if from == to
-            || from.len() > usize::from(u8::MAX)
-            || to.len() > usize::from(u8::MAX)
-            || !self.pairs.may_hold(from)
-        {
-            return;
+        if from != to && self.pairs.may_hold(from) {
+            self.replace(from, to, places(self.input, from), strong);
         }
-        let places = places(self.input, from);
-        if places.is_empty() || !self.seen.insert((from.to_vec(), to.to_vec())) {
+    }
+
+    /// Replace `from`, which the input holds at `places`, by `to`.
+    fn replace(&mut self, from: &[u8], to: &[u8], places: Vec<usize>, strong: bool) {
+        if from.len() > usize::from(u8::MAX)
+            || to.len() > usize::from(u8::MAX)
+            || places.is_empty()
+            || !self.seen.insert((from.to_vec(), to.to_vec()))
+        {
             return;
         }
         let list = if strong && places.len() <= FEW_PLACES {
@@ -427,6 +435,23 @@ mod tests {
         let mut constant = string(b"get", b"subscribe");
         constant.constant_a = true;
         assert!(Splices::of([constant], input, 1).is_empty());
+    }
+
+    /// A parser that finds nothing where it looks for a word has read the whole
+    /// input: the word goes to the end.
+    #[test]
+    fn a_word_that_nothing_was_compared_with_is_appended() {
+        let input = b"\x89FRM";
+        let mut word = string(b"", b"snapshot");
+        word.constant_b = true;
+        let mut splices = Splices::of([word, word], input, 1);
+        assert_eq!(strong(&mut splices, input), [b"\x89FRMsnapshot".to_vec()]);
+        assert!(splices.is_empty(), "once");
+        // The program's own empty string says nothing of the input.
+        let mut nothing = string(b"", b"FRM");
+        nothing.constant_a = true;
+        let mut splices = Splices::of([nothing], input, 1);
+        assert_eq!(strong(&mut splices, input), [b"\x89".to_vec()]);
     }
 
     /// Each replacement is handed out once, however often the comparison was

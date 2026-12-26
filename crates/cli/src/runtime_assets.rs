@@ -145,6 +145,14 @@ const EMBEDDED_FILES: &[EmbeddedFile] = &[
         include_bytes!("../../../java_runtime/src/com/bhf/Sink.java"),
     ),
     (
+        "js_runtime/bhf_cmp.js",
+        include_bytes!("../../../js_runtime/bhf_cmp.js"),
+    ),
+    (
+        "js_runtime/bhf_cov.js",
+        include_bytes!("../../../js_runtime/bhf_cov.js"),
+    ),
+    (
         "js_runtime/bhf_driver.js",
         include_bytes!("../../../js_runtime/bhf_driver.js"),
     ),
@@ -163,6 +171,10 @@ const EMBEDDED_FILES: &[EmbeddedFile] = &[
     (
         "php_runtime/bhf_driver.php",
         include_bytes!("../../../php_runtime/bhf_driver.php"),
+    ),
+    (
+        "python_runtime/bhf_cmp.py",
+        include_bytes!("../../../python_runtime/bhf_cmp.py"),
     ),
     (
         "python_runtime/bhf_cov.py",
@@ -354,10 +366,13 @@ mod tests {
             "java_runtime/build-agent.sh",
             "java_runtime/build-agent.ps1",
             "java_runtime/src/com/bhf/CoverageAgent.java",
+            "js_runtime/bhf_cmp.js",
+            "js_runtime/bhf_cov.js",
             "js_runtime/bhf_driver.js",
             "lua_runtime/bhf_driver.lua",
             "perl_runtime/Devel/BhfCov.pm",
             "php_runtime/bhf_driver.php",
+            "python_runtime/bhf_cmp.py",
             "python_runtime/bhf_driver.py",
             "ruby_runtime/bhf_driver.rb",
             "rust_runtime/Cargo.toml",

@@ -38,7 +38,7 @@ $cov_files = [];
 
 // Fold what pcov collected for one input (file => line => hits) into the map.
 function bhf_fold_lines(array $data): void {
-    global $cov, $cov_prefix, $cov_files, $covered;
+    global $cov, $cov_new, $cov_prefix, $cov_files, $covered;
     foreach ($data as $file => $lines) {
         if (!isset($cov_files[$file])) {
             $cov_files[$file] =
@@ -57,6 +57,7 @@ function bhf_fold_lines(array $data): void {
                 $covered["$file:$line"] = true;
             }
             $v = ord($cov[$idx]);
+            if ($v === 0) $cov_new[] = $idx;
             if ($v < 0xFF) $cov[$idx] = chr($v + 1);
         }
     }
@@ -70,22 +71,47 @@ function bhf_fold_coverage(): void {
 }
 
 // The map's file, opened once: the engine reads the one file for as long as
-// this process runs, and opening and closing it for every input was a third
-// of what a flush cost.
+// this process runs. The processes of a run share it, so each writes only the
+// edges it hit, and each of them once.
 $cov_file = null;
+// The edges that are not in the file yet, and one that this process put there.
+$cov_new = [];
+$cov_written = null;
+
+// Before an input: when the engine has cleared the file, to see what this input
+// hits, no edge is in it any more.
+function bhf_begin_cov(): void {
+    global $cov, $cov_file, $cov_new, $cov_written;
+    if ($cov_written === null) return;
+    fseek($cov_file, $cov_written);
+    if (fread($cov_file, 1) !== "\0") return;
+    $cov = str_repeat("\0", COV_BITS);
+    $cov_new = [];
+}
+
+function bhf_open_cov(): void {
+    global $cov_file;
+    $path = getenv('BHF_COV_SHM');
+    $file = $path ? @fopen($path, 'c+b') : false;
+    if (!$file) return;
+    // A byte that is read is the file's, not one PHP has kept of it.
+    stream_set_read_buffer($file, 0);
+    if (fstat($file)['size'] < COV_BITS) ftruncate($file, COV_BITS);
+    $cov_file = $file;
+}
 
 function bhf_flush_cov(): void {
-    global $cov, $cov_file;
-    if ($cov_file === null) {
-        $path = getenv('BHF_COV_SHM');
-        if (!$path) return;
-        $f = @fopen($path, 'cb');
-        if (!$f) return;
-        $cov_file = $f;
+    global $cov, $cov_file, $cov_new, $cov_written;
+    if (!$cov_new) return;
+    if ($cov_file === null) bhf_open_cov();
+    if ($cov_file === null) return;
+    foreach ($cov_new as $idx) {
+        fseek($cov_file, $idx);
+        fwrite($cov_file, $cov[$idx]);
+        $cov_written = $idx;
     }
-    fseek($cov_file, 0);
-    fwrite($cov_file, $cov);
     fflush($cov_file);
+    $cov_new = [];
 }
 
 function bhf_dump_covered(): void {
@@ -235,6 +261,7 @@ function bhf_publish_input(string $data): void {
 
 function bhf_run_input(string $data): void {
     global $BHF_RUN_ONE, $have_pcov;
+    bhf_begin_cov();
     bhf_publish_input($data);
     if ($have_pcov) \pcov\clear();
     ob_start();

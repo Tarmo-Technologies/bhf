@@ -60,7 +60,7 @@ use heap_watch::HeapWatch;
 use input_length::InputLength;
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
-use resident::ResidentSize;
+use resident::{Growth, ResidentSize};
 use saved_queue::{EarlierInputs, SavedCorpusSummary, SavedQueue};
 use state_watch::StateWatch;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
@@ -280,7 +280,7 @@ fn sink_subject_is_bhf_housekeeping(
 /// Where bhf materialises its own per-input temp files. Kept in step with
 /// `runtrace::is_bhf_owned_resource`, which has known about these since the
 /// resource-leak oracle — it was simply never consulted on the sink path.
-const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf"];
+const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf", "/dev/shm/bhf"];
 
 fn ensure_harness_scratch(work_dir: &Path) -> Result<PathBuf, String> {
     let scratch = work_dir.join("fuzz_scratch");
@@ -1802,7 +1802,7 @@ pub(crate) struct PersistentRuns {
     /// memory each time, or whether the process is stuck.
     run_again: usize,
     /// How many times another process took over from one that had not ended: one
-    /// that was stuck ([`state_watch`]), or that had had its time.
+    /// that was stuck ([`state_watch`]), had grown, or had had its time.
     renewed: usize,
 }
 
@@ -5480,15 +5480,32 @@ const COV_TAIL_CHECK_EVERY: u32 = 64;
 /// Ruby, Lua, PHP), by the marker in it: such a harness's process is the
 /// interpreter's.
 fn is_interpreter_launcher(harness: &Path) -> bool {
-    read_bounded_marker_text(harness, true)
-        .map(|s| {
-            s.contains("BHF_PY_LAUNCHER")
-                || s.contains("BHF_PL_LAUNCHER")
-                || s.contains("BHF_RB_LAUNCHER")
-                || s.contains("BHF_LUA_LAUNCHER")
-                || s.contains("BHF_PHP_LAUNCHER")
-        })
-        .unwrap_or(false)
+    has_launcher_marker(harness, &["PY", "PL", "RB", "LUA", "PHP"])
+}
+
+/// Whether `harness` is the launcher of a driver that itself records what the
+/// target compares, for the engine to put into the inputs.
+fn is_recording_launcher(harness: &Path) -> bool {
+    has_launcher_marker(harness, &["PY", "JS", "JVM"])
+}
+
+/// Give a campaign that has only the empty input another of bhf's own start
+/// inputs. The empty one runs in a process of its own, where no comparison is
+/// recorded (#400), and a target in the languages of [`is_recording_launcher`]
+/// compares a slice of its input without a look at the length first: until the
+/// comparison holds, no other input has an edge which the empty one has not.
+fn start_beside_the_empty_input(harness: &Path, seeds: &mut Vec<Vec<u8>>) {
+    if is_recording_launcher(harness) && seeds.iter().all(Vec::is_empty) {
+        seeds.push(b"A".to_vec());
+    }
+}
+
+fn has_launcher_marker(harness: &Path, languages: &[&str]) -> bool {
+    read_bounded_marker_text(harness, true).is_some_and(|text| {
+        languages
+            .iter()
+            .any(|language| text.contains(&format!("BHF_{language}_LAUNCHER")))
+    })
 }
 
 #[cfg(any(unix, windows))]
@@ -5954,8 +5971,8 @@ impl CoverageTracker {
     /// The edges the re-run hit, as [`Self::edges_of_run`] gives them. What of
     /// the news it did not show is dropped from the news.
     ///
-    /// `None` when the harness does not tell: the Lua driver writes an edge to
-    /// the map once in its process's life, so the emptied map stays empty.
+    /// `None` when the harness does not tell: one that writes an edge to the
+    /// map once in its process's life leaves the emptied map empty.
     fn end_rerun(&mut self) -> Option<Vec<u8>> {
         self.rescan_bound();
         let edges = if self.emptied {
@@ -6598,6 +6615,7 @@ fn run_builtin_with_progress(
     // comparisons suggest (#400).
     let (cmplog_log, cmplog_summary) =
         load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds);
+    start_beside_the_empty_input(&prepared.harness_path, &mut prepared.seeds);
     // Move (rather than clone) seeds into the pool. Large structured seeds used
     // to remain duplicated in `prepared.seeds` for the full campaign.
     let initial_seed_count = prepared.seeds.len();
@@ -13887,9 +13905,9 @@ struct StartedHarness {
     /// The most event log one input may add ([`max_event_delta_bytes`]),
     /// taken when the process starts.
     event_delta_limit: u64,
-    /// The process's resident size, when the run has an RSS limit to hold
-    /// it to.
+    /// The process's resident size, where the system tells.
     resident: Option<ResidentSize>,
+    growth: Growth,
     /// Per-input RSS ceiling (MB), mirrored from the run so the persistent
     /// process enforces `--rss-limit-mb` too. 0 disables. Without this the
     /// fork-server path (the common driver path since #399) silently ignored the
@@ -13947,6 +13965,34 @@ const DRAIN_LOOK: Duration = Duration::from_millis(50);
 fn fresh_rerun_drain_window(budget: Duration, forked: bool) -> Duration {
     let most = if forked { budget } else { budget / 2 };
     (budget / FRESH_RERUN_DRAIN_SHARE).max(most.min(FRESH_RERUN_DRAIN_FLOOR))
+}
+
+/// A campaign without seeds has an input whose comparisons its driver records. It is
+/// bhf's own, so that no finding is said to come from a seed of the user's.
+#[cfg(test)]
+#[test]
+fn a_campaign_without_seeds_starts_with_an_input_that_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("main");
+    for (language, records) in [("PY", true), ("JS", true), ("JVM", true), ("LUA", false)] {
+        fs::write(&launcher, format!("#!/bin/sh\n# BHF_{language}_LAUNCHER\n")).unwrap();
+        let started_from = |seeds: &[&[u8]]| {
+            let mut seeds: Vec<Vec<u8>> = seeds.iter().map(|seed| seed.to_vec()).collect();
+            start_beside_the_empty_input(&launcher, &mut seeds);
+            seeds
+        };
+        let seeds = started_from(&[b""]);
+        let recorded: Vec<&[u8]> = seeds
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|seed| !seed.is_empty())
+            .collect();
+        assert_eq!(recorded.len(), usize::from(records), "{language}");
+        assert!(recorded
+            .iter()
+            .all(|seed| crate::auto::attempt::BOOTSTRAP_SEEDS.contains(seed)));
+        assert_eq!(started_from(&[b"", b"seed"]).len(), 2, "{language}");
+    }
 }
 
 #[cfg(test)]
@@ -15305,9 +15351,7 @@ impl StartedHarness {
                 });
             }
         };
-        let resident = (rss_limit_mb > 0)
-            .then(|| ResidentSize::of(child.id()))
-            .flatten();
+        let resident = ResidentSize::of(child.id());
         Ok(Self {
             child,
             _tree: tree,
@@ -15320,6 +15364,7 @@ impl StartedHarness {
             events_offset: 0,
             event_delta_limit: max_event_delta_bytes(),
             resident,
+            growth: Growth::default(),
             rss_limit_mb,
             run_timeout,
             first_input_timeout: None,
@@ -15344,6 +15389,13 @@ impl StartedHarness {
                 .as_ref()
                 .and_then(ResidentSize::mb)
                 .is_some_and(|rss| rss > self.rss_limit_mb)
+    }
+
+    /// Whether the process keeps so much memory of the inputs it ran that
+    /// another had better take its place.
+    fn has_grown(&mut self) -> bool {
+        let resident = self.resident.as_ref();
+        self.growth.is_much(|| resident?.mb())
     }
 
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
@@ -18426,8 +18478,8 @@ mod coverage_tracker_tests {
         }
     }
 
-    /// The Lua driver writes an edge to the map once in its process's life, so
-    /// the emptied map stays empty: that says nothing against the input.
+    /// A driver may write an edge to the map once in its process's life, so
+    /// that the emptied map stays empty: that says nothing against the input.
     #[test]
     fn a_driver_that_writes_an_edge_once_keeps_its_inputs() {
         let maps = Maps::new("cov-rerun-once", &[("BHF_COV_SHM", "cov")]);
@@ -18442,10 +18494,11 @@ mod coverage_tracker_tests {
         assert_eq!(run(&mut tracker, || maps.hit(&[(9, 1)])), (0, 0));
     }
 
-    /// The JavaScript, Perl, Ruby and PHP drivers write their process's own
-    /// map over the shared one after every input. It is empty again in a
-    /// harness that was started anew: an edge reached before that is not news
-    /// after it, and none is lost to the report.
+    /// A driver may write its process's own map over the shared one after every
+    /// input, as those of harnesses do that an older bhf built for JavaScript,
+    /// Perl, Ruby and PHP. It is empty again in a harness that was started
+    /// anew: an edge reached before that is not news after it, and none is lost
+    /// to the report.
     #[test]
     fn a_driver_that_writes_its_own_map_over_the_edges_repeats_no_news() {
         let maps = Maps::new("cov-overwrite", &[("BHF_COV_SHM", "cov")]);
@@ -19573,6 +19626,11 @@ mod auto_path_tests {
             "unlinking the temp file bhf itself created for the input is \
              housekeeping, not a target finding"
         );
+        let in_memory = ConfirmedSink {
+            subject: "/dev/shm/bhf_in-1000-000/0000002a".to_owned(),
+            ..own_testcase.clone()
+        };
+        assert!(sink_subject_is_bhf_housekeeping(&in_memory, work));
 
         // A target deleting an attacker-named file OUTSIDE the work dir is the
         // real BHF-440 and must survive.

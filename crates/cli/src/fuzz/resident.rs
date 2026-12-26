@@ -5,6 +5,37 @@
 //! and waits for the harness it started in turn. Its own size says nothing: a
 //! harness could grow without end behind it.
 
+/// Whether a process that runs one input after another takes so much more
+/// memory than at first that another had better take its place. The same rule as
+/// that of bhf's C driver for its own (`bhf_has_grown` in
+/// `c_runtime/bhf_driver.c`).
+#[derive(Debug, Default)]
+pub(super) struct Growth {
+    asked: usize,
+    first_mb: Option<usize>,
+}
+
+impl Growth {
+    /// How often it is looked at, in times asked.
+    const EVERY: usize = 64;
+    /// How much more than twice what it was at first is much.
+    const MUCH_MB: usize = 512;
+
+    /// Asked after every input, or every round of them, with what the process
+    /// takes `now`.
+    pub(super) fn is_much(&mut self, now: impl FnOnce() -> Option<usize>) -> bool {
+        self.asked += 1;
+        if !self.asked.is_multiple_of(Self::EVERY) {
+            return false;
+        }
+        let Some(now) = now() else {
+            return false;
+        };
+        let first = *self.first_mb.get_or_insert(now);
+        now > 2 * first + Self::MUCH_MB
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;

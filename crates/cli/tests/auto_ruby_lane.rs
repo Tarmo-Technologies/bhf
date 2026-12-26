@@ -151,10 +151,9 @@ end
 
 /// The agent's map and its covered-line list are those of the lines that ran:
 /// each traced line an edge from the line before it by the hash the lanes
-/// share, a count that stays at 255, nothing from a file outside the traced
-/// prefix, and a traced method still recorded when a file outside the prefix
-/// calls it. The process runs one input, so its lines join the list that was
-/// there.
+/// share, nothing from a file outside the traced prefix, and a traced method
+/// still recorded when a file outside the prefix calls it. The process runs one
+/// input, so its lines join the list that was there.
 ///
 /// On Unix: the check holds the agent's file names to the ones the test
 /// wrote, and on Windows Ruby spells a required file's path its own way
@@ -253,12 +252,14 @@ fn the_coverage_agent_records_the_edges_of_the_lines_that_ran() {
         })
         .collect();
     let called_back = format!("{}:5", root.join("traced/tgt.rb").display());
-    let expected = support::edge_map_of_lines(
+    let mut expected = support::edge_map_of_lines(
         lines
             .iter()
             .map(|(path, line)| support::line_block_fnv32(path, *line)),
     );
-    assert_eq!(expected.iter().copied().max(), Some(255));
+    for hits in &mut expected {
+        *hits = (*hits).min(1);
+    }
     assert_eq!(
         support::map_differences(&std::fs::read(&map).unwrap(), &expected),
         Vec::new()

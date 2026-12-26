@@ -3027,6 +3027,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_js_comparisons.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_js_unconstructible_receiver.rs",
       "license": "Apache-2.0"
     },
@@ -3331,6 +3335,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/c_input_files.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/capability_cli.rs",
       "license": "Apache-2.0"
     },
@@ -3616,6 +3624,10 @@
     },
     {
       "path": "crates/cli/tests/hang_findings_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/interpreted_drivers.rs",
       "license": "Apache-2.0"
     },
     {

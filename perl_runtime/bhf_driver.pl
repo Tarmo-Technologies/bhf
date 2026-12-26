@@ -136,7 +136,7 @@ sub publish_input {
 
 sub run_input {
     my ($data) = @_;
-    Devel::BhfCov::reset_prev();
+    Devel::BhfCov::begin_input();
     publish_input($data);
     @DIE_FRAMES = ();
     my $ok = eval {

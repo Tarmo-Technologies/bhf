@@ -287,7 +287,7 @@ In every lane, a generated harness records a checkpoint immediately before it ca
 
 The lane generators also write the call setup a fuzzing engineer would otherwise write by hand:
 
-- JavaScript, Ruby and COBOL back a path argument with a temporary file.
+- JavaScript, Ruby and COBOL back a path argument with a temporary file. So do C and C++ for the path of a file loader, and Java for a `File`, a `java.nio.file.Path` and a `file:` URI. On a Linux host with a writable `/dev/shm` the file of JavaScript, C, C++ and Java is there, in memory, because a file on a disk takes longer to make than most targets take to read it: `/dev/shm/bhf-js-<random>/` for JavaScript, `/dev/shm/bhf_in-<uid>-<n>/` for C and C++, `/dev/shm/bhf-input-<n>.bin` for Java, else in `/tmp`. No two processes at work use the same `<n>`, and what one that crashed or was killed leaves there goes when a later one takes its `<n>` over.
 - JavaScript awaits an asynchronous call before cleanup.
 - Go can mine a one-input feeder call followed by a zero-argument terminal call.
 - PHP constructs bounded, typed value objects recursively.

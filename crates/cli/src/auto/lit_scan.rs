@@ -3,7 +3,7 @@
 //! Lightweight literal scanner shared by the hand-rolled C-family lanes (C#, JS)
 //! to mine an AFL fuzzing dictionary from a target's string and integer literals.
 //!
-//! The managed/interpreted drivers (SharpFuzz IL coverage, V8 block coverage) carry
+//! The managed/interpreted drivers (SharpFuzz IL coverage, counters in JavaScript) carry
 //! **no CmpLog/RedQueen channel**, so a single multi-byte comparison gate
 //! (`if (s == "OPENSESAME")`) is all-or-nothing for coverage — the engine cannot
 //! guess the constant byte-by-byte the way it can for a chain of single-byte

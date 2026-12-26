@@ -232,8 +232,10 @@ fn emit_js_harness(
         return JsBuildResult::Failed(format!("create {}: {e}", hdir.display()));
     }
     let driver = hdir.join("bhf_driver.js");
-    if let Err(e) = std::fs::copy(runtime.join("bhf_driver.js"), &driver) {
-        return JsBuildResult::Failed(format!("copy driver: {e}"));
+    for file in ["bhf_driver.js", "bhf_cov.js", "bhf_cmp.js"] {
+        if let Err(e) = std::fs::copy(runtime.join(file), hdir.join(file)) {
+            return JsBuildResult::Failed(format!("copy {file}: {e}"));
+        }
     }
 
     // Emit the launcher `main`. Carries the BHF_FRAMED marker the engine greps
@@ -243,8 +245,9 @@ fn emit_js_harness(
         "#!/bin/sh\n\
          # BHF_FRAMED BHF_JS_LAUNCHER bhf Node.js driver launcher.\n\
          # The engine sets BHF_FRAMED + BHF_COV_SHM in the environment; node\n\
-         # inherits them across this exec. The driver records V8 precise block coverage\n\
-         # into the file-backed BHF_COV_SHM map and speaks the framed protocol.\n\
+         # inherits them across this exec. The driver counts the target's functions\n\
+         # and branches (bhf_cov.js) and records the edges in the file-backed\n\
+         # BHF_COV_SHM map, and speaks the framed protocol.\n\
          # BHF_JS_MODULE = the target module; BHF_JS_EXPORT = the export path;\n\
          # BHF_JS_ARG = buffer|string|path (how fuzz bytes reach the first param).\n\
          # BHF_JS_SHIM_RECORD = where the driver records the browser globals it\n\
@@ -825,8 +828,10 @@ mod tests {
             driver.contains("markTargetEntry();\n    return bound(buf);"),
             "buffer export call lacks an entry checkpoint"
         );
-        let write = driver.find("fs.writeFileSync(inputPath, buf);").unwrap();
-        let path_call = driver.find("return await bound(inputPath);").unwrap();
+        let write = driver.find("const dir = inputDirectory(buf);").unwrap();
+        let path_call = driver
+            .find("return await bound(path.join(dir, 'input'));")
+            .unwrap();
         let checkpoint = driver[write..path_call]
             .find("markTargetEntry();")
             .map(|offset| write + offset)

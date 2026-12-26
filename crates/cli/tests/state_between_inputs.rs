@@ -37,7 +37,7 @@ fn build_into(dir: &Path, processes: &Path, first: &str) {
     let table: String = (0..12).map(|n| format!("step_{n}, ")).collect();
     let source = format!(
         "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
-         #include <string.h>\n#include <time.h>\n#include <unistd.h>\n\
+         #include <string.h>\n#include <sys/mman.h>\n#include <time.h>\n#include <unistd.h>\n\
          static volatile int sink;\n{steps}\
          __attribute__((no_sanitize(\"coverage\"))) static void note_process(void) {{\n\
              static int noted;\n\
@@ -253,4 +253,23 @@ fn a_process_is_replaced_after_a_while() {
     assert_eq!(timed.renewed(), 1, "{:#}", timed.summary);
     assert_eq!(timed.stuck(), 0, "{:#}", timed.summary);
     assert_eq!(timed.processes, 2);
+}
+
+/// A harness that is started and not forked: another process takes over from one
+/// that has grown by much, before it has had its time.
+#[test]
+fn a_started_process_that_has_grown_makes_way() {
+    if !clang_runs() {
+        return;
+    }
+    // Once it has run for a while, so that what it takes at first is known.
+    let grows = "static unsigned ran;\n\
+                 if (++ran == 20000 &&\n\
+                     mmap(NULL, 600u << 20, PROT_READ | PROT_WRITE,\n\
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0) == MAP_FAILED)\n\
+                     return -1;";
+    let pass = pass("grows", grows, false, &["--time", "9s"]);
+    assert!(pass.renewed() > 0, "{:#}", pass.summary);
+    assert_eq!(pass.stuck(), 0, "{:#}", pass.summary);
+    assert_eq!(pass.processes as u64, pass.renewed() + 1);
 }

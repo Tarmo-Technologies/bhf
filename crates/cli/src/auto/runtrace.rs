@@ -1041,10 +1041,11 @@ pub fn is_bhf_owned_resource(path: &str) -> bool {
         "/events/fuzz-events-",
         "/bhf/fake_env/",
     ];
-    // `bhf_make_tempfile()` materializes fuzz bytes at `/tmp/bhf_inXXXXXX`;
-    // attempt/stub scratch and the fake-env dir live under `/tmp/bhf*`
+    // The fuzz bytes a harness hands on as a path: in memory
+    // (`/dev/shm/bhf_in-1000-000/0000002a`), or `/tmp/bhf_inXXXXXX`.
+    // Attempt/stub scratch and the fake-env dir live under `/tmp/bhf*` too
     // (`std::env::temp_dir()` is `/tmp`).
-    const OWNED_PREFIXES: &[&str] = &["/tmp/bhf"];
+    const OWNED_PREFIXES: &[&str] = &["/tmp/bhf", "/dev/shm/bhf"];
     // Shared-memory maps the C/C++ driver opens from `<work_dir>/build/<id>/`.
     const OWNED_SUFFIXES: &[&str] = &[
         "/coverage.shm",
@@ -3125,6 +3126,8 @@ mod tests {
         for owned in [
             "/home/u/campaign-work/work/mpack/fuzz_inputs/input-1545529-99.bin",
             "/tmp/bhf_inwZay20",
+            "/dev/shm/bhf_in-1000-000/0000002a",
+            "/dev/shm/bhf-input-0.bin",
             "/tmp/bhf/fake_env/ACME_HOME",
             "/tmp/bhf-attempt-foo-3",
             "/home/u/work/build/H-1/coverage.shm",
@@ -3199,6 +3202,7 @@ mod tests {
         for owned in [
             "/home/u/campaign-work/work/mpack/fuzz_inputs/input-1545529-99.bin",
             "/tmp/bhf_inwZay20",
+            "/dev/shm/bhf_in-1000-000/0000002a",
         ] {
             let hits = oracle_hits_from_events(&[RuntraceEvent::FileOpened {
                 syscall: "open".to_owned(),

@@ -30,6 +30,10 @@ const LIFETIME: Duration = Duration::from_secs(10);
 /// One that has to be started goes on for so many times what that took: the
 /// runtimes of some languages take some seconds more to be as quick as before.
 const STARTS_PER_LIFETIME: u32 = 1000;
+/// Of its lifetime, how much of it a process that was started goes on for
+/// however much it grows. The heap of a managed language can be large and hold
+/// next to nothing.
+const LEAST_OF_LIFETIME: u32 = 10;
 
 /// How many times what the slowest of the inputs that a run keeps takes any other
 /// may take, once the target is known to hang.
@@ -250,6 +254,15 @@ impl ForkServer {
     /// Whether this process has gone on for as long as one does.
     pub(super) fn has_had_its_time(&self) -> bool {
         self.began.elapsed() >= self.lifetime
+    }
+
+    /// Whether it takes much more memory than at first, asked between two
+    /// inputs. The process that forks the others sees to that by itself.
+    pub(super) fn has_grown(&mut self) -> bool {
+        let Process::Started(harness) = &mut self.process else {
+            return false;
+        };
+        harness.has_grown() && self.began.elapsed() >= self.lifetime / LEAST_OF_LIFETIME
     }
 
     pub(super) fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
