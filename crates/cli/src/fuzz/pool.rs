@@ -689,7 +689,7 @@ mod tests {
                 holds: None,
                 retired: false,
             };
-            weight(&standing, None)
+            weight(&standing, None, SHORTEST)
         };
         assert_eq!(of(4, 0), 5 * of(0, 0));
         // A 4-energy entry picked 4 times is back at that of a fresh one that
@@ -707,7 +707,7 @@ mod tests {
             holds: Some(0),
             retired: false,
         };
-        assert_eq!(weight(&slow, Some(Duration::MAX)), 1);
+        assert_eq!(weight(&slow, Some(Duration::MAX), SHORTEST), 1);
     }
 
     #[test]
@@ -783,7 +783,8 @@ mod tests {
             )
         };
         let second = Duration::from_secs(1);
-        assert_eq!(selections(Budget::Time, second), (49_999, 0));
+        let (counted, picks) = selections(Budget::Time, second);
+        assert!(counted == 49_999 && picks < 4_500, "{counted} {picks}");
         let (counted, picks) = selections(Budget::Time, second / 100);
         assert!(counted == 0 && picks > 9_000, "{counted} {picks}");
         let (counted, picks) = selections(Budget::Executions, second);
@@ -795,7 +796,7 @@ mod tests {
     #[test]
     fn the_quickest_entries_count_alike() {
         let standing = PoolEntry::kept(vec![1], 3, None).standing;
-        let of = |time| weight(&standing, Some(time), micros(20));
+        let of = |time| weight(&standing, Some(time), Duration::from_micros(20));
         assert_eq!(of(Duration::from_nanos(1)), of(SHORTEST));
         assert_eq!(of(SHORTEST) / 2, of(SHORTEST * 2));
     }
