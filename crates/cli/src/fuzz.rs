@@ -13868,7 +13868,8 @@ pub(crate) fn trace_arguments(
             None,
         );
     }
-    let mut env = extra_env.to_vec();
+    // Printing the arguments reaches edges that are not the target's.
+    let mut env = fresh_rerun_env(extra_env);
     env.retain(|(key, _)| key != corpus::decoded_args::TRACE_ARGS_ENV);
     env.push((
         corpus::decoded_args::TRACE_ARGS_ENV.to_owned(),
@@ -21201,6 +21202,40 @@ exit 0
             .expect("the corpus records its format");
         assert_eq!(format.version, 4);
         assert!(!format.buffer_len_dimension);
+    }
+
+    /// What prints the arguments is in the harness and has edges: the trace run is not
+    /// to write the maps of the pass it is made in.
+    #[test]
+    #[cfg(unix)]
+    fn the_argument_trace_run_has_none_of_the_passes_maps() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        let traced = root.join("traced");
+        let script = format!(
+            "#!/bin/sh\n[ \"$BHF_TRACE_ARGS\" = 1 ] && env > '{}'\nexit 0\n",
+            traced.display()
+        );
+        let harness = write_c_libfuzzer_harness(&work_dir, "H-MAPS", &script);
+        let mut env = vec![("KEPT".to_owned(), "1".to_owned())];
+        let maps = [
+            "BHF_COV_SHM",
+            "BHF_COV_CNT_SHM",
+            COV_SEEN_ENV,
+            "BHF_CMP_SHM",
+        ];
+        for map in maps {
+            env.push((map.to_owned(), root.join("map").display().to_string()));
+        }
+        let limits = TraceLimits {
+            timeout: Duration::from_secs(20),
+            rss_limit_mb: 0,
+        };
+        let runner = replay_min::HarnessRunner::direct(harness);
+        trace_arguments(&runner, &work_dir, b"x", TraceInput::ArgvFile, &env, limits);
+        let seen = fs::read_to_string(&traced).unwrap();
+        assert!(seen.contains("KEPT=1"), "{seen}");
+        assert!(maps.iter().all(|map| !seen.contains(map)), "{seen}");
     }
 
     /// A new finding is re-run once with the argument trace on, and its
