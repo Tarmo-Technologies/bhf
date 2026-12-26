@@ -21293,7 +21293,8 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
     }
 
     /// `main`'s output for `input` in `dir`, with `options` as its sanitizer
-    /// options.
+    /// options. As in bhf's own runs, its symbolizer asks no server for the
+    /// debug information of the system's libraries.
     #[cfg(unix)]
     fn run_main(dir: &Path, input: &[u8], options: &[(&str, &str)]) -> std::process::Output {
         let case = dir.join("case.bin");
@@ -21302,6 +21303,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             .arg(&case)
             .env("ASAN_OPTIONS", "abort_on_error=0:symbolize=1")
             .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .env("DEBUGINFOD_URLS", "")
             .envs(options.iter().copied())
             .output()
             .unwrap()
