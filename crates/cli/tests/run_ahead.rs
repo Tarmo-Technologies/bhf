@@ -411,6 +411,56 @@ fn an_event_is_of_the_input_that_raised_it() {
     }
 }
 
+/// A pass of `bhf auto` writes what the target compares with into the log that the
+/// oracles' events are in, and runs its inputs in rounds all the same.
+#[test]
+fn a_sweep_runs_its_inputs_in_rounds() {
+    if !clang_runs() {
+        return;
+    }
+    let root = TestDir::new("run-ahead-sweep");
+    let (tree, work) = (root.join("tree"), root.join("work"));
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("words.c"),
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         int count_words(const uint8_t *data, size_t size) {\n\
+             int words = 0;\n\
+             for (size_t i = 0; i < size; i++)\n\
+                 if (data[i] != ' ' && (i == 0 || data[i - 1] == ' ')) words++;\n\
+             return words;\n\
+         }\n",
+    )
+    .unwrap();
+    let mut bhf = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    support::with_sanitizer_runtime(&mut bhf);
+    #[cfg(unix)]
+    support::configure_runtrace_shim(&mut bhf);
+    let output = bhf
+        .arg("auto")
+        .arg(&tree)
+        .arg("--work-dir")
+        .arg(&work)
+        .args(["--per-target-time", "4"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let passes: Vec<serde_json::Value> = fs::read_dir(work.join("fuzz_runs"))
+        .unwrap_or_else(|error| panic!("{error}: {said}"))
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-latest.json")
+        })
+        .map(|entry| serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(passes.len(), 1, "{said}");
+    let ahead = passes[0]["execution"]["run_ahead"].as_u64();
+    assert!(ahead.is_some_and(|runs| runs > 0), "{:#}", passes[0]);
+}
+
 /// A pass of so many executions is the same each time for the same `--rng-seed`,
 /// though the harness answers sooner when the inputs of a round take long, and so
 /// never at the same place.

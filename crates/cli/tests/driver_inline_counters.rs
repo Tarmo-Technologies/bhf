@@ -866,8 +866,8 @@ impl Seen<'_> {
         self.0.store("seen", Self::AHEAD as u64, &inputs.concat());
     }
 
-    /// Whether the driver said that it stops at an input that raised an event.
-    #[cfg(target_os = "linux")]
+    /// Whether the driver said that it stops at an input that raised an event, or
+    /// that none can.
     fn counts_events(&self) -> bool {
         word(&self.0.read("seen"), 28) == 1
     }
@@ -1102,8 +1102,8 @@ fn inputs_made_ahead_run_until_one_shows_something() {
 
 /// What the engine finds in the event log after a round is of the input that
 /// ended it. So one that left something there does, as the runtrace shim counts
-/// it, and the engine is told whether the harness can tell.
-#[cfg(target_os = "linux")]
+/// it, and the engine is told whether the harness can tell. Where there is no
+/// shim, no input leaves anything there, and that is what the engine is told.
 #[test]
 fn an_input_that_raised_an_event_ends_a_round() {
     if !have("clang") {
@@ -1114,11 +1114,6 @@ fn an_input_that_raised_an_event_ends_a_round() {
            if (size && data[0] == 'e') events++;\n\
            return 0;\n\
          }\n";
-    let stands_for_the_shim = |answer: &str| {
-        format!(
-            "{TARGET}const volatile uint64_t *bhf_shim_event_count(void) {{ return {answer}; }}\n"
-        )
-    };
     let run = |source: &str| {
         let harness = Harness::clang(&[COUNTERS], &[], source);
         let seen = Seen(&harness);
@@ -1136,9 +1131,17 @@ fn an_input_that_raised_an_event_ends_a_round() {
         assert_eq!(seen.said(), Seen::NOTHING_NEW);
         (counts_events, stopped_at)
     };
-    assert_eq!(run(&stands_for_the_shim("&events")), (true, 2));
-    assert_eq!(run(&stands_for_the_shim("0")), (false, 3));
-    assert_eq!(run(TARGET), (false, 3));
+    let has_a_shim = cfg!(target_os = "linux");
+    assert_eq!(run(TARGET), (!has_a_shim, 3));
+    if has_a_shim {
+        let stands_for_the_shim = |answer: &str| {
+            format!(
+                "{TARGET}const volatile uint64_t *bhf_shim_event_count(void) {{ return {answer}; }}\n"
+            )
+        };
+        assert_eq!(run(&stands_for_the_shim("&events")), (true, 2));
+        assert_eq!(run(&stands_for_the_shim("0")), (false, 3));
+    }
 }
 
 /// A deeper stack is news without a new edge, and so is a comparison that got

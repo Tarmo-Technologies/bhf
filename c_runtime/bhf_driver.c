@@ -877,7 +877,7 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
  *           with them. From word 8 on: where each of them ends in the bytes that
  *           come after the classes
  *   word 7  1 when bhf_run_ahead() stops at an input that left something in the
- *           runtrace log (bhf_events)
+ *           runtrace log (bhf_events), or when nothing would: there is no shim
  * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs and
  * crates/cli/src/fuzz/ahead.rs. */
 #define BHF_SEEN_CLASSES 4096u
@@ -2892,7 +2892,12 @@ extern const volatile uint64_t *bhf_shim_event_count(void) __attribute__((weak))
         if (bhf_seen) bhf_seen[7] = bhf_events != NULL;                                         \
     } while (0)
 #else
-#define BHF_EVENTS_FIND() ((void)0)
+/* There is no shim, and so no event to stop at. */
+#define BHF_EVENTS_FIND()                                                                       \
+    do {                                                                                        \
+        bhf_seen_open();                                                                        \
+        if (bhf_seen) bhf_seen[7] = 1;                                                          \
+    } while (0)
 #endif
 /* Run the inputs the engine made ahead (`bhf_seen` has where they are), from the
  * one it names on, until one shows something, and answer for that one. A round
