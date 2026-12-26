@@ -68,7 +68,7 @@ pub(super) struct Ends {
     timed_out: AtomicUsize,
     died: AtomicUsize,
     /// The assertions seen to fail. One that fails again ends the process as an
-    /// `exit()` does.
+    /// `exit()` does, but for those that are asked about once more.
     pub(super) assertions: failed_assertion::Known,
     /// What is known of the inputs that end it by the memory they take.
     pub(super) outgrown: outgrown::Known,

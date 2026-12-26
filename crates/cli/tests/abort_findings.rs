@@ -51,16 +51,24 @@ const COVERAGE: &str = "-fsanitize-coverage=trace-pc-guard,trace-cmp";
 /// The harness `H-ABORT` of `target` in `work`, built with the `-fsanitize` options
 /// `flags`.
 fn build(work: &Path, target: &str, flags: &[&str]) {
+    build_file(work, "target.c", target, flags);
+}
+
+/// The same of a target in C++.
+fn build_cpp(work: &Path, target: &str, flags: &[&str]) {
+    build_file(work, "target.cc", target, &[flags, &["-lstdc++"]].concat());
+}
+
+fn build_file(work: &Path, name: &str, target: &str, flags: &[&str]) {
     let dir = work.join("harnesses/H-ABORT");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("target.c"), target).unwrap();
+    fs::write(dir.join(name), target).unwrap();
     let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
     let built = Command::new("clang")
         .current_dir(&dir)
-        .args(["-O1", "-g"])
-        .args(flags)
-        .args(["-o", "main", "target.c"])
+        .args(["-O1", "-g", "-o", "main", name])
         .arg(&driver)
+        .args(flags)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&built.stderr);
@@ -80,17 +88,19 @@ fn bhf(args: &[&str], path: &Path) -> Output {
 
 /// A run over the harness in `work`: its summary, its findings and what it said.
 fn fuzz(work: &Path) -> (serde_json::Value, Vec<PathBuf>, String) {
-    let seeds = ["40000", "50000", "60000"].map(|seed| ["--seed-input", seed]);
+    fuzz_from(work, &["40000", "50000", "60000"], "200")
+}
+
+/// The same from other `seeds`, for so many `iterations`.
+fn fuzz_from(
+    work: &Path,
+    seeds: &[&str],
+    iterations: &str,
+) -> (serde_json::Value, Vec<PathBuf>, String) {
     let mut args = vec!["fuzz", "--harness", "H-ABORT", "--engine", "builtin"];
-    args.extend(seeds.as_flattened());
-    args.extend([
-        "--rng-seed",
-        "5",
-        "--sandbox",
-        "none",
-        "--iterations",
-        "200",
-    ]);
+    args.extend(seeds.iter().flat_map(|seed| ["--seed-input", *seed]));
+    args.extend(["--rng-seed", "5", "--sandbox", "none"]);
+    args.extend(["--iterations", iterations]);
     let output = bhf(&args, work);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(0), "{stderr}");
@@ -203,4 +213,98 @@ fn without_a_sanitizers_runtime_the_aborts_are_one_finding() {
     let stateful = &summary["execution"]["stateful_crashes"];
     assert!(stateful.is_null(), "{stateful}: {stderr}");
     assert!(!stderr.contains("did not repeat"), "{stderr}");
+}
+
+/// Throws one of three exceptions, none of which gets past `parse_records`: the
+/// frames of each `abort()` are the same.
+const THROWS: &str = r#"
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+struct BadHeader : std::runtime_error { using std::runtime_error::runtime_error; };
+struct BadLength : std::runtime_error { using std::runtime_error::runtime_error; };
+struct BadName : std::runtime_error { using std::runtime_error::runtime_error; };
+static volatile int seen;
+__attribute__((noinline)) static void header(int at) { seen += at; throw BadHeader("header"); }
+__attribute__((noinline)) static void length(int at) { seen += at; throw BadLength("length"); }
+__attribute__((noinline)) static void name(int at) { seen += at; throw BadName("name"); }
+__attribute__((noinline)) static void parse_records(const uint8_t *data) noexcept {
+    if (data[0] % 4 == 0) header(data[1]);
+    if (data[0] % 4 == 1) length(data[1]);
+    if (data[0] % 4 == 2) name(data[1]);
+}
+extern "C" int bhf_run_one(const uint8_t *data, size_t size) {
+    if (size >= 4) parse_records(data);
+    return 0;
+}
+"#;
+
+/// Only what the C++ runtime writes before it aborts tells one uncaught exception from
+/// another, whether the input is a seed, which runs alone, or one that the loop made.
+#[test]
+fn each_exception_that_ends_the_target_in_one_place_is_a_finding() {
+    if !clang_runs() {
+        return;
+    }
+    let root = TestDir::new("exceptions");
+    for seeds in [&["40000", "50000", "60000"][..], &["40000"]] {
+        let work = root.join(format!("work-{}", seeds.len()));
+        build_cpp(&work, THROWS, &["-fsanitize=address", COVERAGE]);
+        let (_, findings, stderr) = fuzz_from(&work, seeds, "300");
+        let exception = |finding: &PathBuf| {
+            let record = record(finding);
+            assert_eq!(record["rule_id"], "BHF-231", "{record:#}");
+            // The report of the abort has the names of the functions.
+            let log = fs::read_to_string(finding.join("sanitizer.log")).unwrap();
+            assert!(log.contains("in parse_records"), "{log}");
+            record["exception"]["check"].as_str().unwrap().to_owned()
+        };
+        let mut thrown: Vec<_> = findings.iter().map(exception).collect();
+        thrown.sort();
+        assert_eq!(thrown, ["BadHeader", "BadLength", "BadName"], "{stderr}");
+    }
+}
+
+/// Everything that this target has to say goes through one function, which is so deep
+/// that the calls that end in its `abort()` do not tell an assertion from a crash.
+const LOGS: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+static volatile int seen;
+#define DEEP(name, next) \
+    __attribute__((noinline)) static void name(const char *what) { next(what); seen++; }
+__attribute__((noinline)) static void dump_and_exit(const char *what) {
+    fprintf(stderr, "%s\n", what);
+    abort();
+}
+DEEP(fail, dump_and_exit)
+DEEP(send_to_log, fail)
+DEEP(flush, send_to_log)
+DEEP(log_fatal, flush)
+__attribute__((noinline)) static void check(int kind) {
+    static const char *const messages[] = {
+        "Assertion `kind < 3' failed.", "Assertion `kind != 2' failed.", "the free list is broken"};
+    if (kind < 3) log_fatal(messages[kind]);
+    seen++;
+}
+int bhf_run_one(const uint8_t *data, size_t size) {
+    if (size >= 4) check(data[0] % 4);
+    return 0;
+}
+"#;
+
+#[test]
+fn a_crash_by_the_calls_of_a_failed_assertion_is_a_finding() {
+    if !clang_runs() {
+        return;
+    }
+    let root = TestDir::new("logs");
+    let work = root.join("work");
+    build(&work, LOGS, &["-fsanitize=address", COVERAGE]);
+    let (_, findings, stderr) = fuzz_from(&work, &["40000", "70000"], "600");
+    assert_eq!(findings.len(), 1, "{stderr}");
+    let log = fs::read_to_string(findings[0].join("sanitizer.log")).unwrap();
+    assert!(log.contains("the free list is broken"), "{log}");
 }
