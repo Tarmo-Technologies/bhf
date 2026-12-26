@@ -402,7 +402,7 @@ jobs:
         # a documentation page (license_audit_subcommand_exits_zero_for_current_repo
         # reads THIRD_PARTY.md through license_policy) and fails when this
         # filter misses one.
-        run: cargo nextest run --locked -p bhf -p bhf-daemon -p lang_profile --lib --test 'm19_*' --test offline_dist_scripts --test release_bundle_manifest --test custom_harness_flow --test auto_exit_codes_docs --test cli_md_common_flow --test collector_help --test command_help_cli --test fuzz_grammar_help --no-fail-fast --profile ci -E 'binary(/^m19_/) | binary(=offline_dist_scripts) | binary(=release_bundle_manifest) | binary(=auto_exit_codes_docs) | binary(=cli_md_common_flow) | binary(=collector_help) | binary(=command_help_cli) | binary(=fuzz_grammar_help) | (binary(=custom_harness_flow) & test(/::the_guides_do_not_repeat_retired_claims$|::the_sanitizer_guide_says_which_emulated_children_name_each_key_once$/)) | (kind(lib) & test(/::the_docs_list_every_config_key$|::the_docs_list_only_config_keys_that_exist$|::the_config_help_lists_every_config_key$|::the_help_and_docs_list_every_cross_lane$|::auto_md_lists_every_default_skip$|::vulnerability_coverage_names_the_lanes_with_and_without_sink_oracles$|::the_shipped_board_profile_template_loads$|::the_daemon_docs_list_the_tools_tools_list_advertises$|::the_readme_names_the_report_only_dialects$|::license_audit_subcommand_exits_zero_for_current_repo$/))'
+        run: cargo nextest run --locked -p bhf -p bhf-daemon -p lang_profile --lib --test 'm19_*' --test offline_dist_scripts --test release_bundle_manifest --test custom_harness_flow --test auto_exit_codes_docs --test cli_md_common_flow --test collector_help --test command_help_cli --test fuzz_grammar_help --no-fail-fast --profile ci -E 'binary(/^m19_/) | binary(=offline_dist_scripts) | binary(=release_bundle_manifest) | binary(=auto_exit_codes_docs) | binary(=cli_md_common_flow) | binary(=collector_help) | binary(=command_help_cli) | binary(=fuzz_grammar_help) | (binary(=custom_harness_flow) & test(/::the_guides_do_not_repeat_retired_claims$|::the_sanitizer_guide_says_which_emulated_children_name_each_key_once$/)) | (kind(lib) & test(/::the_docs_list_every_config_key$|::the_docs_list_only_config_keys_that_exist$|::the_config_help_lists_every_config_key$|::the_help_and_docs_list_every_cross_lane$|::auto_md_lists_every_default_skip$|::vulnerability_coverage_names_the_lanes_with_and_without_sink_oracles$|::the_shipped_board_profile_template_loads$|::the_daemon_docs_list_the_tools_tools_list_advertises$|::the_readme_names_the_report_only_dialects$|::the_example_for_windows_is_read_as_its_page_says$|::license_audit_subcommand_exits_zero_for_current_repo$/))'
 
       - name: Summarize the nextest report
         if: ${{ always() }}
@@ -868,12 +868,13 @@ jobs:
         run: rustup toolchain install nightly --profile minimal
 
       # The integration suites of the native Windows paths: the clang and
-      # MSVC harness lanes, Visual Studio import, quoted build inputs, spaced
-      # paths, capsules, explain, cartography and provenance, plus every
-      # integration test of the other crates. A test that only holds on Unix
-      # is cfg-gated in the source. bhf's other integration suites run on
-      # Linux (build-test's smoke subset per change, all of them nightly);
-      # build_recovery builds a release bhf of its own and stays off this job.
+      # MSVC harness lanes, the Visual Studio and VS Code imports, quoted
+      # build inputs, spaced paths, capsules, explain, cartography and
+      # provenance, plus every integration test of the other crates. A test
+      # that only holds on Unix is cfg-gated in the source. bhf's other
+      # integration suites run on Linux (build-test's smoke subset per
+      # change, all of them nightly); build_recovery builds a release bhf of
+      # its own and stays off this job.
       # winafl_engine's end-to-end WinAFL campaigns need WinAFL and DynamoRIO,
       # which this runner does not install: they are #[ignore]d (and listed as
       # ignored), so here it runs the refusal that names them and the x86
@@ -884,7 +885,7 @@ jobs:
         run: |
           cargo test --locked --workspace --exclude bhf --test '*' --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p bhf --no-fail-fast --test auto_msbuild_import --test auto_force_win32 --test auto_makefile_injection --test auto_spaced_paths --test auto_force_params --test auto_peripheral_sequence --test capsule_cli --test capsule_lanes_cli --test cartography_cli --test explain_cli --test provenance_cli --test sanitizer_set_validation --test winafl_engine --test fork_server_slow_start
+          cargo test --locked -p bhf --no-fail-fast --test auto_msbuild_import --test auto_vscode_import --test auto_force_win32 --test auto_makefile_injection --test auto_spaced_paths --test auto_force_params --test auto_peripheral_sequence --test capsule_cli --test capsule_lanes_cli --test cartography_cli --test explain_cli --test provenance_cli --test sanitizer_set_validation --test winafl_engine --test fork_server_slow_start
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # BHF_REQUIRE_TOOLS=1 fails a test whose toolchain is missing instead of

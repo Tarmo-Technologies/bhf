@@ -94,6 +94,45 @@ fn a_cmake_probe_leaves_the_tree_as_it_was() {
     assert!(text.contains("widget.c"), "{text}");
 }
 
+/// A preset names the directory of the developers' libraries, which are not
+/// instrumented and stay theirs.
+#[test]
+fn a_preset_leads_no_cmake_probe_into_the_tree() {
+    if !have("cmake") || !have("make") || !have("clang") {
+        eprintln!("skipping: cmake, make or clang unavailable");
+        return;
+    }
+    let dir = TestDir::new("probe-cmake-preset");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("out/lib")).unwrap();
+    std::fs::write(tree.join("out/lib/libwidget.a"), "the developers' own").unwrap();
+    std::fs::write(
+        tree.join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.10)\nproject(widget C)\n\
+         add_library(widget STATIC widget.c)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("CMakePresets.json"),
+        r#"{"version": 3, "configurePresets": [{
+            "name": "dev", "binaryDir": "${sourceDir}/out",
+            "cacheVariables": {"CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/out/lib"}
+        }]}"#,
+    )
+    .unwrap();
+    std::fs::write(tree.join("widget.c"), WIDGET_C).unwrap();
+    let before = snapshot(&tree);
+    let work = dir.join("work");
+    let log = probe(&tree, &work);
+
+    assert!(
+        snapshot(&tree) == before,
+        "the probe wrote into the tree:\n{log}"
+    );
+    let library = support::probe_dir_in(&work).join("libwidget.a");
+    assert!(library.is_file(), "{}:\n{log}", library.display());
+}
+
 #[test]
 fn a_make_probe_builds_a_copy_and_leaves_the_tree_as_it_was() {
     if !have("make") || !have("clang") {

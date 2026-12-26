@@ -441,6 +441,7 @@ fn a_pass_goes_on_once_its_reruns_are_done() {
     assert!(elapsed > 3.5, "{elapsed} s of 4: {summary:#}");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_empty_input_runs_in_a_fresh_process_once_per_pass() {
     use std::os::unix::fs::PermissionsExt;

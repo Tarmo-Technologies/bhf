@@ -1566,22 +1566,10 @@ fn build_cpp_context_common(
     // C++11/14/17 translation units, so it's the safer floor. `uses_span` is kept
     // for the <span> include but no longer gates the standard.
     let _ = uses_span;
-    // The baked default is gnu++20; `--cxx-std` (published by `auto` as
-    // BHF_CXX_STD) overrides it, and even without an override the Makefile's
-    // CXX_STD is overridable at build time by the dialect ladder.
-    // SECURITY: `cxx_standard` is spliced into `CXX_STD ?= <value>` and expanded into
-    // the `-std=$(CXX_STD)` recipe that make runs through /bin/sh. BOTH sources here are
-    // attacker-reachable from a scanned tree — `BHF_CXX_STD` carries the auto-loaded
-    // `.bhf.toml`'s `cxx-std`, and `build_context.cxx_standard` carries a `-std=` recovered
-    // from the tree's own `compile_commands.json`. A value that is not a bare dialect name
-    // is dropped for the built-in default rather than trusted.
-    let cxx_standard = std::env::var("BHF_CXX_STD")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| build_context.cxx_standard.clone())
-        .filter(|s| crate::build_safety::is_cxx_standard_token(s))
-        .unwrap_or_else(|| "gnu++20".to_owned());
+    // Even without an override the Makefile's CXX_STD is overridable at build time
+    // by the dialect ladder.
+    let cxx_standard =
+        crate::build_safety::harness_cxx_standard(build_context.cxx_standard.as_deref());
 
     // Qualify unqualified std names in the result type too (the harness lacks
     // the target's `using std::map;` etc.): `R = obj.foo()` declared as
@@ -2131,7 +2119,8 @@ fn split_cpp_build_context_flags(flags: &[String]) -> CppBuildContextRender {
             cxx_standard =
                 Some(value.to_owned()).filter(|v| crate::build_safety::is_cxx_standard_token(v));
         } else if let Some(value) = flag.strip_prefix(BUILD_CONTEXT_COMPILER_PREFIX) {
-            compiler = Some(value.to_owned()).filter(|v| crate::build_safety::is_compiler_token(v));
+            let named = Some(value).filter(|v| crate::build_safety::is_compiler_token(v));
+            compiler = named.map(linking_driver);
         } else {
             // Quoted whole when it needs quoting, a quoted string-macro define
             // (`-DREVISION_ID="lib-1.2.3"`) included: the compiler receives its
@@ -2151,6 +2140,16 @@ fn split_cpp_build_context_flags(flags: &[String]) -> CppBuildContextRender {
         dropped: crate::build_safety::make_metadata_value(&dropped),
         cxx_standard,
         compiler,
+    }
+}
+
+/// The compiler that links a C++ harness when a compile database names
+/// `compiler` for its source: the C driver compiles C++ too, by the name of the
+/// file, and links it without the C++ library.
+fn linking_driver(compiler: &str) -> String {
+    match crate::compiler_family::driver_from_name(compiler) {
+        Some(driver) if !driver.cxx => crate::compiler_family::cxx_driver_for(compiler),
+        _ => compiler.to_owned(),
     }
 }
 
@@ -4002,6 +4001,25 @@ mod tests {
             );
         }
         fs::remove_dir_all(&out).ok();
+    }
+
+    /// A compile database may name the C driver for a C++ source. That compiles
+    /// it, by the name of the file, and links no C++ library.
+    #[test]
+    fn a_cpp_harness_is_linked_by_a_cpp_driver() {
+        for (recovered, cxx) in [
+            ("clang", "clang++"),
+            (
+                "/opt/bin/aarch64-linux-gnu-gcc-12",
+                "/opt/bin/aarch64-linux-gnu-g++-12",
+            ),
+            ("g++", "g++"),
+            ("/usr/bin/c++", "/usr/bin/c++"),
+        ] {
+            let flag = format!("{BUILD_CONTEXT_COMPILER_PREFIX}{recovered}");
+            let context = split_cpp_build_context_flags(&[flag]);
+            assert_eq!(context.compiler.as_deref(), Some(cxx));
+        }
     }
 
     #[test]

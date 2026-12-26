@@ -4002,7 +4002,7 @@ fn follow_includes(
 
 /// The `#include` / `#import` names in `text`, each with whether it is quoted
 /// (`"x.h"`) rather than angled (`<x.h>`).
-fn include_directives(text: &str) -> Vec<(&str, bool)> {
+pub(crate) fn include_directives(text: &str) -> Vec<(&str, bool)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.trim_start().strip_prefix('#')?.trim_start();

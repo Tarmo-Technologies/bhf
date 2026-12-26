@@ -766,6 +766,7 @@ impl Seen<'_> {
     }
 
     /// Whether the driver said that it stops at an input that raised an event.
+    #[cfg(target_os = "linux")]
     fn counts_events(&self) -> bool {
         word(&self.0.read("seen"), 28) == 1
     }

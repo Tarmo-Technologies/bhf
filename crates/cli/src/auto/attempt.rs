@@ -973,6 +973,16 @@ impl Outcome {
         }
     }
 
+    /// Whether there is a harness that runs.
+    pub(super) fn is_built(&self) -> bool {
+        matches!(
+            self,
+            Outcome::BuiltAndFuzzed { .. }
+                | Outcome::Built { .. }
+                | Outcome::BuiltNotEntered { .. }
+        )
+    }
+
     pub fn attempt_trace(&self) -> AttemptTrace {
         let repair_details = |repairs: &[Repair], retries: usize| {
             (retries > 0 || !repairs.is_empty(), repairs.len())
@@ -1757,66 +1767,18 @@ fn attempt_unclassified(
             // record in its dir is an earlier attempt's (an interrupted run a
             // `--resume` continues), not this one's.
             crate::auto::lanes::clear(&harness_dir);
-            AttemptResult {
+            let failed = AttemptResult {
                 candidate: candidate.clone(),
                 outcome,
                 harness_dir,
-            }
+            };
+            or_direct_harness(failed, work_dir, decl_index, options, progress)?
         }
-        None => run_attempt(
-            candidate,
-            work_dir,
-            decl_index,
-            options.clone(),
-            progress,
-            false,
-        )?,
-    };
-    let result = if matches!(result.outcome, Outcome::FailedBuild { .. })
-        && auto_sequence_candidate(
-            candidate,
-            Some(&decl_index.c_type_defs),
-            &decl_index.c_tree_lifecycle,
-        ) {
-        let (sequence_retries, sequence_errors) = match &result.outcome {
-            Outcome::FailedBuild {
-                retries,
-                last_errors,
-                ..
-            } => (*retries, format!("{last_errors:?}")),
-            _ => unreachable!("guarded by FailedBuild"),
-        };
-        let mut direct = run_attempt(candidate, work_dir, decl_index, options, progress, true)?;
-        // This is a BUILD-time degradation, distinct from generation's own
-        // sequence->direct fallback. Preserve it after the direct attempt
-        // regenerates the directory; otherwise the final metadata erases the
-        // fact that the deeper stateful harness could not be linked.
-        let fallback = serde_json::json!({
-            "schema_version": 1,
-            "from": "sequence",
-            "to": "direct",
-            "phase": "build",
-            "retries": sequence_retries,
-            "reason": sequence_errors,
-        });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&fallback) {
-            let _ = crate::auto::report::atomic_write(
-                &direct.harness_dir.join("generation-fallback.json"),
-                &bytes,
-            );
-        }
-        if matches!(
-            direct.outcome,
-            Outcome::BuiltAndFuzzed { .. }
-                | Outcome::Built { .. }
-                | Outcome::BuiltNotEntered { .. }
-        ) {
-            return Ok(direct);
-        }
-        retain_sequence_failure(&result.outcome, &mut direct.outcome);
-        direct
-    } else {
-        result
+        None => crate::auto::settings_fallback::attempt(candidate, work_dir, || {
+            let options = || options.clone();
+            let result = run_attempt(candidate, work_dir, decl_index, options(), progress, false)?;
+            or_direct_harness(result, work_dir, decl_index, options(), progress)
+        })?,
     };
     // Remember an exhausted cascade so the next target in this source inherits
     // the verdict instead of rediscovering it. Only failures that describe the
@@ -1967,6 +1929,57 @@ fn attempt_unclassified(
         }
     }
     Ok(result)
+}
+
+/// `result`, or when it is a sequence harness that does not build, that of a
+/// direct one: a single target call and a constructed receiver compile far more
+/// often.
+fn or_direct_harness(
+    result: AttemptResult,
+    work_dir: &Path,
+    decl_index: &DeclarationIndex,
+    options: AttemptOptions,
+    progress: &dyn crate::auto::progress::ProgressSink,
+) -> Result<AttemptResult> {
+    let candidate = &result.candidate;
+    let Outcome::FailedBuild {
+        retries,
+        last_errors,
+        ..
+    } = &result.outcome
+    else {
+        return Ok(result);
+    };
+    if !auto_sequence_candidate(
+        candidate,
+        Some(&decl_index.c_type_defs),
+        &decl_index.c_tree_lifecycle,
+    ) {
+        return Ok(result);
+    }
+    let mut direct = run_attempt(candidate, work_dir, decl_index, options, progress, true)?;
+    // This is a BUILD-time degradation, distinct from generation's own
+    // sequence->direct fallback. Preserve it after the direct attempt
+    // regenerates the directory; otherwise the final metadata erases the
+    // fact that the deeper stateful harness could not be linked.
+    let fallback = serde_json::json!({
+        "schema_version": 1,
+        "from": "sequence",
+        "to": "direct",
+        "phase": "build",
+        "retries": retries,
+        "reason": format!("{last_errors:?}"),
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&fallback) {
+        let _ = crate::auto::report::atomic_write(
+            &direct.harness_dir.join("generation-fallback.json"),
+            &bytes,
+        );
+    }
+    if !direct.outcome.is_built() {
+        retain_sequence_failure(&result.outcome, &mut direct.outcome);
+    }
+    Ok(direct)
 }
 
 fn retain_sequence_failure(sequence: &Outcome, direct: &mut Outcome) {

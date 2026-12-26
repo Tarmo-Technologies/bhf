@@ -1675,6 +1675,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/jsonc.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/lanes.rs",
       "license": "Apache-2.0"
     },
@@ -1835,6 +1839,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/settings_fallback.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/shim_path.rs",
       "license": "Apache-2.0"
     },
@@ -1844,6 +1852,10 @@
     },
     {
       "path": "crates/cli/src/auto/sink_subjects.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/source_macros.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1868,6 +1880,66 @@
     },
     {
       "path": "crates/cli/src/auto/vcs_recovery.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/arguments.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/builds.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/cmake.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/database.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/flags.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/headers.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/libraries.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/mod.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/presets.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/properties.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/shell.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/tasks.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/tree.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/variables.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/workspace.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2128,6 +2200,14 @@
     },
     {
       "path": "crates/cli/src/generate_harness.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/compile_db.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/editor_flags.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2596,6 +2676,10 @@
     },
     {
       "path": "crates/cli/tests/auto_closure_failure_memo.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_cmake_configuration.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3136,6 +3220,10 @@
     },
     {
       "path": "crates/cli/tests/auto_unsafe_search_build_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_vscode_import.rs",
       "license": "Apache-2.0"
     },
     {
@@ -7012,6 +7100,14 @@
     },
     {
       "path": "tests/fixtures/static_scan/weak.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/fixtures/vscode_workspace/src/checksum.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/fixtures/vscode_workspace/src/frame.c",
       "license": "Apache-2.0"
     },
     {

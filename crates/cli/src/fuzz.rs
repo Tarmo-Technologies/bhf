@@ -5328,7 +5328,7 @@ const COV_SEEN_ENV: &str = "BHF_COV_SEEN_SHM";
 const COV_SEEN_FILE: &str = "coverage_seen.shm";
 /// Where in it the classes of hit counts begin, a byte for each edge.
 const COV_SEEN_CLASSES: usize = 4096;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const COV_SEEN_WRITTEN: u32 = 1;
 #[cfg(any(unix, windows))]
 const COV_SEEN_NOTHING_NEW: u32 = 2;

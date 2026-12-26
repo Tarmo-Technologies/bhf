@@ -15,6 +15,8 @@ use crate::auto::replays::{Lanes, NotReplayed, Replays};
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
 use crate::auto::sanitizer_replay::{ReplayBounds, ReplayLane};
 use crate::auto::source_names::SourceNames;
+use crate::auto::vscode::cmake::CONFIGURATIONS_ENV;
+use crate::auto::vscode::Settings;
 use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -138,10 +140,11 @@ pub struct AutoArgs {
     /// a key, spelled as the flag: per-target-time, max-targets, jobs, rss-limit-mb,
     /// max-work-dir-mb, max-corpus-mb, cxx-std, max-len, timeout, deadline, grammar,
     /// extra-include, extra-source, exclude-path, cxx-expected-exception, seed-file, seed-dir, sanitizers,
-    /// nonblocking, engine, languages, project, ada-deps, passes, force, rust-private, build-command,
-    /// run-untrusted, unsafe-search-and-run-build-commands, probe-build,
+    /// nonblocking, engine, languages, project, ada-deps, passes, force, rust-private, vscode-config,
+    /// build-command, run-untrusted, unsafe-search-and-run-build-commands, probe-build,
     /// msbuild-evaluate, winafl-path, dynamorio-path (`seed-mining = false` is
-    /// --no-seed-mining). The toolchain flags (--cc, --cxx, --cflags, --cxxflags,
+    /// --no-seed-mining, `vscode-import = false` is --no-vscode-import). The
+    /// toolchain flags (--cc, --cxx, --cflags, --cxxflags,
     /// --ldflags, --define, --toolchain-include, --sysroot, --target-triple,
     /// --runner, --runner-arg, --ada-*, --probe-backend) are keys of a
     /// `[toolchain]` / `[toolchain.ada]` table, the same table `bhf build --config`
@@ -595,6 +598,25 @@ pub struct AutoArgs {
     /// an explicit --config.
     #[arg(long = "msbuild-evaluate")]
     pub msbuild_evaluate: bool,
+
+    /// Configuration of the VS Code workspace to build with: one that
+    /// `.vscode/c_cpp_properties.json` names, or a configure preset of
+    /// `CMakePresets.json`. Default: the configuration for this system
+    /// (`Win32`, `Linux`, `Mac`), else the last, and the first preset that can
+    /// be used here. A name that is in neither file is an error. Config key
+    /// `vscode-config`.
+    #[arg(long = "vscode-config", value_name = "NAME")]
+    pub vscode_config: Option<String>,
+
+    /// Do not read the compile settings of VS Code
+    /// (`.vscode/c_cpp_properties.json`, `tasks.json`, `settings.json` and
+    /// `*.code-workspace` files) or CMake presets. By default bhf reads them,
+    /// running nothing: they describe the build of a source nothing else
+    /// describes, and add what a CMake, Make or other build file leaves out. A
+    /// compile database or a Visual Studio solution goes before them. Config
+    /// key `vscode-import = false`.
+    #[arg(long = "no-vscode-import")]
+    pub no_vscode_import: bool,
 
     /// Dependency scan: discover, build each target as far as it goes
     /// (stubbing what is missing) and write the missing-dependency list
@@ -1794,6 +1816,20 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
          LD_PRELOAD hooks. Build-time stubbing remains active."
     );
 
+    // What VS Code builds the tree with. How the developers of a CMake project
+    // configure it serves the probe of its build and the reading of its
+    // `CMakeLists.txt`.
+    let vscode_settings = match args.no_vscode_import {
+        true => None,
+        false => Some(Settings::open(&path, &work, args.vscode_config.as_deref())?),
+    };
+    if let Some(settings) = &vscode_settings {
+        let configurations = work.join("auto/vscode/cmake.json");
+        if settings.write_cmake(&configurations)? {
+            std::env::set_var(CONFIGURATIONS_ENV, &configurations);
+        }
+    }
+
     // `--run-untrusted` is the umbrella consent gate: it implies `--probe-build`
     // (CMake/Make) and additionally runs an Ada build probe (alr/gprbuild).
     // `--build-command` is its own trigger: an explicit command to intercept.
@@ -1853,6 +1889,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             default_msbuild_import(&path, &work, &msbuild_request, args.msbuild_evaluate)
         {
             std::env::set_var(crate::generate_harness::PROJECT_COMPILE_DB_ENV, &db);
+        }
+    }
+    // The sources and headers that no database has by then are the ones the
+    // settings of VS Code have something to say of.
+    if let Some(settings) = &vscode_settings {
+        let db = work.join("auto/vscode/compile_commands.json");
+        if settings.write_database(&db)? {
+            std::env::set_var(crate::generate_harness::EDITOR_COMPILE_DB_ENV, &db);
         }
     }
 
@@ -2652,6 +2696,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     }
     if args.msbuild_evaluate {
         build_knobs.push_str("|msbuild_evaluate");
+    }
+    // The settings of an editor change for many reasons, so their effect on
+    // the compile commands counts and not the files.
+    let imported = imported_settings_digest();
+    if !imported.is_empty() {
+        build_knobs.push_str(&format!("|imported={imported}"));
     }
     let current_build_fp = crate::auto::discovery::build_context_fingerprint(&path, &build_knobs);
     let build_ctx_file = crate::auto::layout::reports_dir(&work).join("build-context.fingerprint");
@@ -4011,13 +4061,39 @@ fn emit_campaign_sbom(root: &Path, work: &Path) {
 /// in-crate flag all match. The flag is folded in because `discovery` changes the
 /// candidate set according to it (#83): a cache built with the flag OFF must not
 /// be reused once it is ON (it would suppress the new private targets), nor the
-/// reverse. The flag is read once per run and reflected here.
+/// reverse. The flag is read once per run and reflected here. So is what gives
+/// the sources their macros, which decide which preprocessor branches discovery
+/// reads, and is not in the tree digest: the digest of the compile databases
+/// bhf's project imports wrote (`imported`), and the `compiler`.
 fn discovery_cache_fingerprint(
     tree_digest: &str,
     preprocess: crate::auto::discovery::PreprocessMode,
     incrate_private: bool,
+    imported: &str,
+    compiler: &str,
 ) -> String {
-    format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}")
+    let mut fingerprint = format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}");
+    if !imported.is_empty() {
+        fingerprint.push_str(&format!("-db:{imported}"));
+    }
+    fingerprint.push_str(&format!("-cc:{compiler}"));
+    fingerprint
+}
+
+/// A digest of what this run's project imports wrote: compile databases, and
+/// how CMake projects are configured. Empty without any.
+fn imported_settings_digest() -> String {
+    use crate::generate_harness::{EDITOR_COMPILE_DB_ENV, PROJECT_COMPILE_DB_ENV};
+    [
+        PROJECT_COMPILE_DB_ENV,
+        EDITOR_COMPILE_DB_ENV,
+        CONFIGURATIONS_ENV,
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|file| crate::replay::sha256_file(Path::new(&file)))
+    .collect::<Vec<_>>()
+    .join("-")
 }
 
 fn discover_or_reuse(
@@ -4048,7 +4124,13 @@ fn discover_or_reuse(
     // discovery excludes). The flag is read once here and reflected in the cache
     // key — a warm cache is only reused when the flag matches.
     let incrate_private = crate::auto::rust_build::incrate_private_enabled();
-    let fingerprint = discovery_cache_fingerprint(&tree_digest, preprocess, incrate_private);
+    let fingerprint = discovery_cache_fingerprint(
+        &tree_digest,
+        preprocess,
+        incrate_private,
+        &imported_settings_digest(),
+        &crate::auto::source_macros::compiler_identity(),
+    );
     crate::auto::discovery::bhfprof("auto:fingerprint", _tf);
     // Persist the source identity SEPARATELY from the ranked-list cache, and do it
     // before discovery runs.
@@ -6181,7 +6263,7 @@ fn summarize_repairs(repairs: &[crate::auto::repair::Repair]) -> Option<String> 
     Some(parts.join(", "))
 }
 
-fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
+pub(super) fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
     use build_classifier::BuildErrorKind::*;
     match err {
         MissingHeader { path } => format!("missing header '{path}'"),
@@ -8224,22 +8306,25 @@ mod tests {
         // once it is ON (which would suppress the new private targets) and vice
         // versa. Same inputs → stable key.
         use crate::auto::discovery::PreprocessMode;
-        let off = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false);
-        let on = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, true);
+        let fingerprint = discovery_cache_fingerprint;
+        let auto = PreprocessMode::Auto;
+        let off = fingerprint("treedigest", auto, false, "", "clang");
+        let on = fingerprint("treedigest", auto, true, "", "clang");
         assert_ne!(off, on, "the flag must be part of the cache identity");
         assert_eq!(
             off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false),
+            fingerprint("treedigest", auto, false, "", "clang"),
             "the fingerprint is stable for identical inputs"
         );
-        // The preprocess mode and tree digest still participate.
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Never, false)
-        );
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("other", PreprocessMode::Auto, false)
-        );
+        // The preprocess mode and tree digest still participate, and what the
+        // macros of the sources come from.
+        for other in [
+            fingerprint("treedigest", PreprocessMode::Never, false, "", "clang"),
+            fingerprint("other", auto, false, "", "clang"),
+            fingerprint("treedigest", auto, false, "1f", "clang"),
+            fingerprint("treedigest", auto, false, "", "gcc"),
+        ] {
+            assert_ne!(off, other);
+        }
     }
 }
