@@ -7859,8 +7859,8 @@ fn run_builtin_with_progress(
                 }
                 ended => {
                     // A crash is looked into all the same.
-                    let cancel = Some(interrupt::flag())
-                        .filter(|_| !matches!(ended, ForkOutcome::Crashed(_)));
+                    let has_crashed = matches!(ended, ForkOutcome::Crashed(_));
+                    let cancel = (!has_crashed).then_some(interrupt::flag());
                     server_ended = true;
                     // What the process recorded before it ended is not what the
                     // input does on its own.

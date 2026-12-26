@@ -600,7 +600,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_is_stopped_on_the_callers_word() {
-        let has_said = std::env::temp_dir().join(format!("bhf-has-said-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let has_said = dir.path().join("said");
         let script = format!(
             "echo said; : > '{}'; sleep 30 & sleep 30",
             has_said.display()
@@ -610,7 +611,6 @@ mod tests {
             has_said.exists()
         });
         let took = started.elapsed();
-        let _ = std::fs::remove_file(&has_said);
         let stopped = stopped.unwrap();
         assert!(stopped.stopped && !stopped.timed_out && !stopped.status.success());
         assert_eq!(stopped.stdout.bytes, b"said\n");

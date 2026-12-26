@@ -6284,7 +6284,7 @@ mod tests {
         whole.sort();
         let scan = ("scan_it".to_owned(), neon);
         assert_eq!(whole, [("parse_it".to_owned(), None), scan.clone()]);
-        assert_eq!(guards("src/neon"), [scan.clone()]);
+        assert_eq!(guards("src/neon"), std::slice::from_ref(&scan));
         assert_eq!(guards("src/neon/scan.c"), [scan]);
         assert_eq!(guards("src/parse.c"), [("parse_it".to_owned(), None)]);
     }
