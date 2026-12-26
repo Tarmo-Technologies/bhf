@@ -241,7 +241,7 @@ fn read_to_end(mut pipe: impl Read, shared: &Shared, mut sink: Option<Box<dyn Wr
 }
 
 /// The part of a stream that is kept.
-struct Kept {
+pub struct Kept {
     head: Vec<u8>,
     head_limit: usize,
     tail: VecDeque<u8>,
@@ -250,7 +250,8 @@ struct Kept {
 }
 
 impl Kept {
-    fn new(keep: Keep) -> Self {
+    /// Nothing so far of a stream, of which `keep` says how much to keep.
+    pub fn new(keep: Keep) -> Self {
         let (head_limit, tail_limit) = match keep {
             Keep::Head(limit) => (limit, 0),
             Keep::Ends(limit) => (limit / 2, limit - limit / 2),
@@ -264,7 +265,8 @@ impl Kept {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    /// Add the next `bytes` of the stream.
+    pub fn push(&mut self, bytes: &[u8]) {
         let room = self.head_limit - self.head.len();
         let (head, rest) = bytes.split_at(bytes.len().min(room));
         self.head.extend_from_slice(head);
@@ -275,7 +277,8 @@ impl Kept {
             .extend(&rest[rest.len().saturating_sub(self.tail_limit)..]);
     }
 
-    fn take(&mut self) -> Captured {
+    /// Take what was kept, and leave nothing.
+    pub fn take(&mut self) -> Captured {
         let mut bytes = std::mem::take(&mut self.head);
         if self.truncated && self.tail_limit > 0 {
             bytes.extend_from_slice(TRUNCATED);

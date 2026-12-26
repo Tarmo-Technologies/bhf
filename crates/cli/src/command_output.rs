@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// The last line of the stderr of a subprocess that was killed at its bound.
 pub(crate) const TIMED_OUT: &str = "bhf: subprocess exceeded its wall-clock timeout";
 
-fn max_stream_bytes() -> usize {
+/// How much of what a subprocess prints is kept.
+pub(crate) fn max_stream_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
         "BHF_MAX_SUBPROCESS_OUTPUT_BYTES",
         1024,

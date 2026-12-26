@@ -4,13 +4,16 @@
 
 use super::command::{Action, CompileCommand, LinkWord, Unit};
 use super::store::Store;
+use crate::command_output::max_stream_bytes;
 use harness_gen::compiler_family::{family_from_name, CompilerFamily};
+use replay_min::capture::{output_within, ChildOutput, Keep, Kept};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 pub(super) struct Launcher<'a> {
     /// The name the compiler was called by.
@@ -21,7 +24,7 @@ pub(super) struct Launcher<'a> {
     scratch: tempfile::TempDir,
     /// What the compiles said, held back until none of them can fail in a way
     /// that hands the whole command to the compiler.
-    said: Vec<u8>,
+    said: Kept,
 }
 
 impl<'a> Launcher<'a> {
@@ -42,7 +45,7 @@ impl<'a> Launcher<'a> {
             cwd,
             store,
             scratch: tempfile::Builder::new().prefix("").tempdir_in(scratch)?,
-            said: Vec::new(),
+            said: Kept::new(Keep::Ends(max_stream_bytes())),
         })
     }
 
@@ -83,7 +86,7 @@ impl<'a> Launcher<'a> {
             let object = self.object_path(index, unit);
             let keys = self.store.keys(&command.flags, unit);
             if let Some(said) = self.store.take(&keys, &object) {
-                self.said.extend(said.into_bytes());
+                self.said.push(said.as_bytes());
                 continue;
             }
             let code = self.compile(command, unit, &object)?;
@@ -110,7 +113,7 @@ impl<'a> Launcher<'a> {
             kept = self.store.take(&keys, object);
         }
         if let Some(said) = kept {
-            self.said.extend(said.into_bytes());
+            self.said.push(said.as_bytes());
             return Ok(0);
         }
 
@@ -136,14 +139,16 @@ impl<'a> Launcher<'a> {
         } else {
             compiler.args([Path::new("-c"), Path::new("-o"), object]);
         }
-        let output = compiler.output()?;
-        io::stdout().write_all(&output.stdout)?;
-        self.said.extend(&output.stderr);
-        if output.status.success() {
+        let output = output_of(&mut compiler)?;
+        io::stdout().write_all(&output.stdout.bytes)?;
+        let said = output.stderr;
+        self.said.push(&said.bytes);
+        // An object is kept with all that was said about it.
+        if output.status.success() && !said.truncated {
             // One that cannot be kept still links.
             let _ = self
                 .store
-                .keep(&keys, object, &depfile, &output.stderr, started);
+                .keep(&keys, object, &depfile, &said.bytes, started);
         }
         Ok(exit_code(output.status))
     }
@@ -180,8 +185,20 @@ impl<'a> Launcher<'a> {
     }
 
     fn say(&mut self) -> io::Result<()> {
-        io::stderr().write_all(&std::mem::take(&mut self.said))
+        io::stderr().write_all(&self.said.take().bytes)
     }
+}
+
+/// Run `compiler` to its end and keep as much of what it prints as of the output
+/// of any other program: a source can make it print without end.
+fn output_of(compiler: &mut Command) -> io::Result<ChildOutput> {
+    let child = compiler
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let keep = Keep::Ends(max_stream_bytes());
+    output_within(child, Duration::MAX, keep, false)
 }
 
 fn exit_code(status: ExitStatus) -> i32 {

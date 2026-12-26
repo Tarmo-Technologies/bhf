@@ -308,6 +308,41 @@ fn a_build_says_what_the_compiler_says() {
     }
 }
 
+/// A source can make the compiler print without end. bhf keeps the two ends of
+/// what a build says, and so does the launcher, for all the units of a command.
+#[test]
+fn what_the_compiles_of_a_command_say_has_a_bound() {
+    let Some(sweep) = Sweep::new("says too much") else {
+        return;
+    };
+    const BOUND: usize = 64 * 1024;
+    let noise = format!("#pragma GCC warning \"{}\"\n", "noise ".repeat(200)).repeat(100);
+    sweep.write("h/main.c", MAIN);
+    for (source, function) in [("part.c", "part"), ("more.c", "more")] {
+        let text = format!("{noise}int {function}(void) {{ int {function}_unused; return 4; }}\n");
+        sweep.write(&format!("src/{source}"), &text);
+    }
+    let sources = ["src/part.c", "src/more.c"].map(|s| sweep.root.join(s).display().to_string());
+    let args = ["-Wall", "-o", "main", "main.c", &sources[0], &sources[1]];
+    for again in [false, true] {
+        let output = sweep
+            .clang("h", &args, true)
+            .env("BHF_MAX_SUBPROCESS_OUTPUT_BYTES", BOUND.to_string())
+            .output()
+            .unwrap();
+        let said = stderr(&output);
+        assert!(output.status.success(), "{said}");
+        assert_eq!(sweep.exit_code("h"), 4);
+        assert!(said.len() < BOUND + 1024, "{} bytes", said.len());
+        assert!(said.contains("output truncated"), "again: {again}");
+        // The start of what the first one said, and the end of the last.
+        assert!(said.lines().next().unwrap().contains("part.c:1:"));
+        assert!(said.contains("more_unused"));
+        // What it said is not known, so it cannot be said again.
+        assert_eq!(sweep.compiles("/part.c"), 1, "again: {again}");
+    }
+}
+
 /// The repairs of each harness write the macros a source lacks to a header in
 /// the harness directory, which is forced into every source.
 #[test]
