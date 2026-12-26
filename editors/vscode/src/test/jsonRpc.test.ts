@@ -64,6 +64,15 @@ test("FrameDecoder rejects noninteger and unsafe content lengths", () => {
   );
 });
 
+test("a daemon that no longer reads fails the request, not the extension", async () => {
+  const client = new StdioJsonRpcClient(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"]);
+  const answer = client.request("findings");
+  const { child } = client as unknown as { child: childProcess.ChildProcessWithoutNullStreams };
+  child.stdin.destroy(new Error("write EPIPE"));
+  await assert.rejects(answer, /EPIPE/);
+  await assert.rejects(client.request("findings"), /disposed/);
+});
+
 test("the daemon gets no window of its own on Windows", (t) => {
   const spawn = t.mock.method(childProcess, "spawn");
   new StdioJsonRpcClient(process.execPath, ["-e", ""]).dispose();

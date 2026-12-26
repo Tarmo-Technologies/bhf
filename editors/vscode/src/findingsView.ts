@@ -5,7 +5,7 @@ import fs from "node:fs";
 import * as vscode from "vscode";
 
 import { readConfig, localFolders, type ExtensionConfig } from "./configuration";
-import { readFindings } from "./findingFiles";
+import { readFindings, readFuzzedFunction } from "./findingFiles";
 import {
   codeLensDescriptors,
   diagnosticDescriptors,
@@ -36,6 +36,8 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
   private readonly diagnostics = vscode.languages.createDiagnosticCollection("bhf");
   private readonly lensesChanged = new vscode.EventEmitter<void>();
   private readonly loaded = new Map<string, LoadedFolder>();
+  /** The latest load of each folder; the settings of an earlier one can be out of date. */
+  private readonly loads = new Map<string, Promise<void>>();
   private readonly clients = new Map<string, StdioJsonRpcClient>();
 
   readonly onDidChangeCodeLenses = this.lensesChanged.event;
@@ -57,9 +59,12 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
     this.show();
   }
 
-  async refreshFolder(folder: vscode.WorkspaceFolder): Promise<void> {
+  /** Loads the findings of one folder; returns how many of them have no place in a source file. */
+  async refreshFolder(folder: vscode.WorkspaceFolder): Promise<number> {
     await this.load(folder);
     this.show();
+    const { findings, problems } = this.loaded.get(keyOf(folder)) ?? { findings: [], problems: [] };
+    return findings.length - problems.length;
   }
 
   /** Whether any open folder had a findings directory at the last refresh. */
@@ -95,11 +100,29 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
     this.clients.clear();
   }
 
-  private async load(folder: vscode.WorkspaceFolder): Promise<void> {
+  /** Reads the findings of a folder. A load that is overtaken by another one leaves the result to it. */
+  private load(folder: vscode.WorkspaceFolder): Promise<void> {
+    const key = keyOf(folder);
+    const load = this.read(folder).then((loaded): Promise<void> | undefined => {
+      const latest = this.loads.get(key);
+      if (latest !== load) {
+        return latest;
+      }
+      if (loaded) {
+        this.loaded.set(key, loaded);
+      } else {
+        this.loaded.delete(key);
+      }
+    });
+    this.loads.set(key, load);
+    return load;
+  }
+
+  /** The findings of a folder; undefined when it has no directory for them. */
+  private async read(folder: vscode.WorkspaceFolder): Promise<LoadedFolder | undefined> {
     const config = readConfig(folder);
     if (!fs.existsSync(config.findingsDir)) {
-      this.loaded.delete(keyOf(folder));
-      return;
+      return undefined;
     }
     try {
       const findings = (await this.askDaemon(config)) ?? (await readFindings(config.findingsDir));
@@ -107,11 +130,13 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
       const problems = diagnosticDescriptors(findings, {
         root,
         realRoot: fs.realpathSync.native(root),
-        exists: fs.existsSync,
+        exists: isFile,
+        fuzzedBy: (harness) => readFuzzedFunction(config.findingsDir, harness),
       });
-      this.loaded.set(keyOf(folder), { folder, findings, problems });
+      return { folder, findings, problems };
     } catch (error) {
       vscode.window.showErrorMessage(`BHF could not read the findings: ${errorMessage(error)}`);
+      return this.loaded.get(keyOf(folder));
     }
   }
 
@@ -131,10 +156,13 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
       return findings;
     } catch (error) {
       client.dispose();
-      this.clients.delete(key);
-      vscode.window.showWarningMessage(
-        `bhf-daemon failed, so the findings were read without it: ${errorMessage(error)}`,
-      );
+      // Another one is there, or none, when the daemon was stopped on purpose.
+      if (this.clients.get(key) === client) {
+        this.clients.delete(key);
+        vscode.window.showWarningMessage(
+          `bhf-daemon failed, so the findings were read without it: ${errorMessage(error)}`,
+        );
+      }
       return undefined;
     }
   }
@@ -154,6 +182,14 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
       this.diagnostics.set(vscode.Uri.file(file), diagnostics);
     });
     this.lensesChanged.fire();
+  }
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
   }
 }
 

@@ -6,6 +6,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import Module from "node:module";
 import path from "node:path";
 
@@ -67,11 +68,32 @@ class Uri {
   }
 }
 
+/** The state of a file in the editor, for tests on saving it. */
+interface Editing {
+  isDirty?: boolean;
+  /** The user closes the question of whether to overwrite the file. */
+  refusesToSave?: boolean;
+}
+
 class TextDocument {
+  isDirty: boolean;
+
   constructor(
     readonly uri: Uri,
     private readonly text: string,
-  ) {}
+    private readonly editing: Editing,
+  ) {
+    this.isDirty = editing.isDirty ?? false;
+  }
+
+  async save(): Promise<boolean> {
+    if (this.editing.refusesToSave) {
+      return false;
+    }
+    writeFileSync(this.uri.fsPath, this.text);
+    this.isDirty = false;
+    return true;
+  }
 
   getText({ start, end }: Range): string {
     return this.text.slice(this.offsetAt(start), this.offsetAt(end));
@@ -148,23 +170,40 @@ class Terminal {
   }
 }
 
-interface Execution {
-  task: Task;
-  terminate(): void;
+class Execution {
+  child?: ChildProcess;
+  isClosed = false;
+
+  constructor(readonly task: Task) {}
+
+  /** Closes the terminal. */
+  terminate(): void {
+    this.isClosed = true;
+    this.child?.kill("SIGHUP");
+  }
 }
 
 export interface Message {
   level: string;
   text: string;
   actions: string[];
+  /** Whether the editor waits for the answer. */
+  isModal?: true;
 }
 
 const startProcess = new EventEmitter<{ execution: Execution; processId: number }>();
 const endProcess = new EventEmitter<{ execution: Execution; exitCode: number | undefined }>();
 const endTask = new EventEmitter<{ execution: Execution }>();
-const never = new EventEmitter<unknown>();
 const grantTrust = new EventEmitter<void>();
+const changeSettings = new EventEmitter<{ affectsConfiguration(section: string): boolean }>();
+const changeFolders = new EventEmitter<void>();
 const waiting: ((message: Message) => void)[] = [];
+
+/**
+ * The tasks that have not ended, by their definition. The editor tells tasks
+ * apart by it alone, so it hands out one that never started for the next one.
+ */
+const executions = new Map<string, Execution>();
 
 /** What a test sets up and looks at. */
 export const editor = {
@@ -179,7 +218,11 @@ export const editor = {
   unread: [] as Message[],
   /** Tells of the start of a task only when its process has ended, as a busy editor may. */
   tellsLate: false,
-  executions: [] as Execution[],
+  /** What the editor waits for before it starts the process of a task. */
+  readiness: Promise.resolve() as Promise<unknown>,
+  get executions(): Execution[] {
+    return [...executions.values()];
+  },
   started: [] as Task[],
   terminals: [] as Terminal[],
   commands: new Map<string, (...args: any[]) => unknown>(),
@@ -195,16 +238,28 @@ export const editor = {
     }));
   },
 
+  /** Closes the folders that are open and opens others, while the extension runs. */
+  reopen(...directories: string[]): void {
+    editor.open(...directories);
+    changeFolders.fire();
+  },
+
+  /** Changes settings of the section while the extension runs. */
+  configure(settings: Record<string, unknown>, section = "bhf"): void {
+    Object.assign(editor.settings, settings);
+    changeSettings.fire({ affectsConfiguration: (name) => name === section });
+  },
+
   trust(): void {
     editor.isTrusted = true;
     grantTrust.fire();
   },
 
   /** Puts the cursor at the first place in the text that says `at`. */
-  edit(file: string, text: string, at: string): void {
+  edit(file: string, text: string, at: string, editing: Editing = {}): void {
     const before = text.slice(0, text.indexOf(at)).split("\n");
     const active = new Position(before.length - 1, before[before.length - 1].length);
-    const document = new TextDocument(Uri.file(file), text);
+    const document = new TextDocument(Uri.file(file), text, editing);
     editor.activeTextEditor = { document, selection: { active } };
   },
 
@@ -226,12 +281,14 @@ export const editor = {
       symbols: undefined,
       answer: () => undefined,
       tellsLate: false,
+      readiness: Promise.resolve(),
       unread: [],
       started: [],
       terminals: [],
       executedCommands: [],
     });
     editor.diagnostics.clear();
+    executions.clear();
   },
 };
 
@@ -247,8 +304,13 @@ export async function until(condition: () => boolean): Promise<void> {
 }
 
 function show(level: string) {
-  return async (text: string, ...actions: string[]): Promise<string | undefined> => {
-    const message = { level, text, actions };
+  return async (
+    text: string,
+    ...rest: (string | { modal: boolean })[]
+  ): Promise<string | undefined> => {
+    const actions = rest.filter((item) => typeof item === "string");
+    const isModal = rest.some((item) => typeof item !== "string" && item.modal);
+    const message: Message = { level, text, actions, ...(isModal && { isModal }) };
     const reader = waiting.shift();
     if (reader) {
       reader(message);
@@ -260,18 +322,32 @@ function show(level: string) {
 }
 
 async function executeTask(task: Task): Promise<Execution> {
+  const key = JSON.stringify(task.definition);
+  const execution = executions.get(key) ?? new Execution(task);
+  executions.set(key, execution);
+  editor.started.push(task);
+  const args = task.execution.args.join();
+  if (args.includes("${config:")) {
+    // The editor tells the user that it cannot replace the variable, and the extension nothing.
+    return execution;
+  }
+  void editor.readiness.then(() => {
+    if (args.includes("${input:")) {
+      // The user has closed the question for the value.
+      executions.delete(key);
+      endTask.fire({ execution });
+    } else {
+      launch(task, execution, key);
+    }
+  });
+  return execution;
+}
+
+function launch(task: Task, execution: Execution, key: string): void {
   const { process: program, args, options } = task.execution;
   const child = spawn(program, args, { cwd: options.cwd, stdio: ["pipe", "ignore", "ignore"] });
-  let closed = false;
-  const execution = {
-    task,
-    terminate: () => {
-      closed = true;
-      child.kill("SIGHUP");
-    },
-  };
+  execution.child = child;
   const begin = () => {
-    editor.executions.push(execution);
     editor.terminals.push(new Terminal(child));
     startProcess.fire({ execution, processId: child.pid ?? 0 });
   };
@@ -283,14 +359,12 @@ async function executeTask(task: Task): Promise<Execution> {
     if (tellsLate) {
       begin();
     }
-    editor.executions.splice(editor.executions.indexOf(execution), 1);
+    executions.delete(key);
     // The editor reports a process that a signal ended with exit code 0.
-    endProcess.fire({ execution, exitCode: closed ? undefined : (code ?? 0) });
+    endProcess.fire({ execution, exitCode: execution.isClosed ? undefined : (code ?? 0) });
     endTask.fire({ execution });
   });
   child.on("error", () => undefined);
-  editor.started.push(task);
-  return execution;
 }
 
 const vscode = {
@@ -358,9 +432,13 @@ const vscode = {
     get isTrusted() {
       return editor.isTrusted;
     },
+    fs: {
+      delete: async (uri: Uri, { recursive }: { recursive: boolean }) =>
+        rmSync(uri.fsPath, { recursive }),
+    },
     onDidGrantWorkspaceTrust: grantTrust.event,
-    onDidChangeConfiguration: never.event,
-    onDidChangeWorkspaceFolders: never.event,
+    onDidChangeConfiguration: changeSettings.event,
+    onDidChangeWorkspaceFolders: changeFolders.event,
   },
 };
 

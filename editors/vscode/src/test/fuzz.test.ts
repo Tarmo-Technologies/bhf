@@ -160,6 +160,7 @@ const end: RunEnd = {
   after: [],
   hasReport: true,
   areShown: true,
+  withoutPlace: 0,
 };
 
 test("the message at the end counts the new findings and offers the report", () => {
@@ -182,6 +183,21 @@ test("findings that the Problems panel does not show are not left unexplained", 
   assert.match(text, /: 1 finding\. The Problems panel shows .* bhf\.findingsDir/);
   assert.deepEqual(actions, ["Open Report", "Open Settings"]);
   assert.equal(endMessage({ ...end, areShown: false }).text, endMessage(end).text);
+});
+
+test("findings without a place are said to be in the report only", () => {
+  const after = ["F-1", "F-2", "F-3"];
+  const some = endMessage({ ...end, after, withoutPlace: 1 });
+  assert.match(some.text, /: 3 findings\. 1 of them has no place .* only the report shows it\.$/);
+  assert.deepEqual(some.actions, ["Open Report", "Show Problems"]);
+
+  const none = endMessage({ ...end, after, withoutPlace: 3 });
+  assert.match(none.text, /: 3 findings\. 3 of them have no place .* only the report shows them\.$/);
+  assert.deepEqual(none.actions, ["Open Report"]);
+
+  const only = endMessage({ ...end, after: ["F-1"], withoutPlace: 1 });
+  assert.match(only.text, /: 1 finding\. It has no place .* only the report shows it\.$/);
+  assert.deepEqual(only.actions, ["Open Report"]);
 });
 
 test("a run that was stopped says so and keeps what it found", () => {

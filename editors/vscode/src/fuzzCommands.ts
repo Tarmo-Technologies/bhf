@@ -5,10 +5,19 @@ import path from "node:path";
 
 import * as vscode from "vscode";
 
-import { localFolders } from "./configuration";
+import { localFolders, readConfig } from "./configuration";
 import type { FuzzRuns } from "./fuzzRuns";
-import { functionWord, isFuzzable } from "./languages";
-import { functionFiles, targetFiles, targetsAtCursor } from "./targets";
+import { functionWord, isFuzzable, targetNames } from "./languages";
+import {
+  buildListProcess,
+  displayName,
+  exactTarget,
+  findListed,
+  parseListing,
+  type ListedFunction,
+} from "./listing";
+import { requireBhf, runToEnd } from "./processes";
+import { functionAtCursor, functionFiles, targetFiles } from "./targets";
 
 /** How long a language extension may take to name the functions of a file. */
 const SYMBOLS_TIMEOUT_MS = 5000;
@@ -63,28 +72,52 @@ export async function fuzzFunction(runs: Runs): Promise<void> {
     return;
   }
   const { document } = active;
+  // bhf reads the file from the disk, and what formats it on saving can move the cursor.
+  if (document.isDirty && !(await document.save())) {
+    return;
+  }
   const position = active.selection.active;
   const root = sources.folder.uri.fsPath;
   const file = path.relative(root, sources.files[0]);
   const word = document.getWordRangeAtPosition(position, functionWord(file));
-  const targets = targetsAtCursor({
+  const fn = functionAtCursor({
     file,
     position,
     symbols: await symbolsOf(document.uri),
     word: word && document.getText(word),
     textBefore: () => document.getText(new vscode.Range(0, 0, position.line, position.character)),
   });
-  if (targets.length === 0) {
+  if (!fn) {
     vscode.window.showWarningMessage(
       "Put the cursor in the function that you want to fuzz, or on its name.",
     );
     return;
   }
+  const cliPath = await requireBhf(readConfig(sources.folder));
+  if (!cliPath) {
+    return;
+  }
+  const names = targetNames(file, fn);
+  const listed = await listFunctions(cliPath, file, sources.folder);
+  const found = findListed(fn, listed);
   await runs.start(sources.folder, {
-    what: targets[0],
-    files: functionFiles(file, existsIn(root)),
-    targets,
+    what: found ? displayName(found, names[0]) : names[0],
+    files: functionFiles(file, found !== undefined, existsIn(root)),
+    targets: found ? [exactTarget(found, listed)] : names,
   });
+}
+
+/** What bhf finds in the file; nothing when it fails, as the run then says why. */
+async function listFunctions(
+  cliPath: string,
+  file: string,
+  folder: vscode.WorkspaceFolder,
+): Promise<ListedFunction[]> {
+  try {
+    return parseListing(await runToEnd(buildListProcess(cliPath, file), folder));
+  } catch {
+    return [];
+  }
 }
 
 /** The files among `uris` that one run can fuzz; undefined, with a message, when there are none. */

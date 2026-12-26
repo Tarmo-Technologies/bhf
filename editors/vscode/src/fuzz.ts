@@ -2,7 +2,7 @@
 
 import path from "node:path";
 
-import { literal, type ProcessCommand } from "./commands";
+import { fileOperand, literal, type ProcessCommand } from "./commands";
 import type { MessageAction, UserMessage } from "./messages";
 import { pathWithin, type Paths } from "./paths";
 
@@ -46,6 +46,8 @@ export interface RunEnd {
   hasReport: boolean;
   /** Whether the Problems panel shows the findings of this work directory. */
   areShown: boolean;
+  /** How many of these the panel leaves out, as they have no place in a source file. */
+  withoutPlace: number;
 }
 
 /** Runs `bhf auto` on the current directory; every setting is an argument of its own. */
@@ -58,9 +60,7 @@ export function buildFuzzProcess(selection: FuzzSelection, config: FuzzConfig): 
     ["--sanitizers", stringList("bhf.sanitizers", config.sanitizers).join(",")],
     ["--jobs", config.jobs],
     ["--vscode-config", config.vscodeConfig],
-    ...selection.files
-      .map(literal)
-      .map((file) => ["--target-file", file.startsWith("-") ? `./${file}` : file]),
+    ...selection.files.map((file) => ["--target-file", fileOperand(literal(file))]),
     ...selection.targets.map((target) => ["--target", literal(target)]),
   ];
   const args = options.filter(([, value]) => value !== null && value !== "").flat().map(String);
@@ -175,7 +175,20 @@ export function endMessage(end: RunEnd): UserMessage {
       actions: [...report, "Open Settings"],
     };
   }
-  return { level: "information", text, actions: [...report, "Show Problems"] };
+  if (end.withoutPlace === 0) {
+    return { level: "information", text, actions: [...report, "Show Problems"] };
+  }
+  return {
+    level: "information",
+    text: `${text} ${explainMissing(end)}`,
+    actions: end.withoutPlace < end.after.length ? [...report, "Show Problems"] : report,
+  };
+}
+
+function explainMissing({ after, withoutPlace }: RunEnd): string {
+  const which = after.length === 1 ? "It" : `${withoutPlace} of them`;
+  const [have, them] = withoutPlace === 1 ? ["has", "it"] : ["have", "them"];
+  return `${which} ${have} no place in a source file, so only the report shows ${them}.`;
 }
 
 function countFindings({ before, after }: RunEnd): string {

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { chmodSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
 import { editor } from "./fakeVscode";
 import { FakeDaemon, project } from "./fakeBhf";
 import * as vscode from "vscode";
+import type { BhfFinding } from "../findings";
 import { FindingsView } from "../findingsView";
 
 let view: FindingsView;
@@ -22,8 +23,16 @@ afterEach(() => view.dispose());
 
 /** A project whose work directory holds one finding, at a line of a file. */
 function projectWithFinding(id: string, file: string, line: number): string {
-  const finding = { id, exception: { handler: { file, line, col: 1 } } };
-  return project({ [`bhf_work/results/findings/${id}/finding.json`]: JSON.stringify(finding) });
+  return projectWith({ [file]: "" }, { id, exception: { handler: { file, line, col: 1 } } });
+}
+
+/** A project with the files, whose work directory holds the findings. */
+function projectWith(files: Record<string, string>, ...findings: BhfFinding[]): string {
+  const records = findings.map((finding) => [
+    `bhf_work/results/findings/${finding.id}/finding.json`,
+    JSON.stringify(finding),
+  ]);
+  return project({ ...files, ...Object.fromEntries(records) });
 }
 
 function lensesIn(file: string): vscode.CodeLens[] {
@@ -55,6 +64,15 @@ test("an action above a finding names the folder that the finding is in", async 
   assert.equal(replay.command?.command, "bhf.replayFinding");
   const [id, folder] = replay.command?.arguments ?? [];
   assert.equal(view.find(id, folder)?.folder, editor.folders[1]);
+});
+
+test("there is no action above a finding in a workspace that is not trusted", async () => {
+  editor.isTrusted = false;
+  const root = projectWithFinding("F-0000-aa", "a.c", 1);
+  editor.open(root);
+  await view.refresh();
+  assert.equal(shown().length, 1);
+  assert.deepEqual(lensesIn(path.join(root, "a.c")), []);
 });
 
 test("the findings of a closed folder or a deleted directory go away", async () => {
@@ -102,7 +120,7 @@ test("without a daemon the same findings are read from their files", async () =>
   editor.settings = { daemonPath: "bhf-daemon-that-is-not-installed" };
   await view.refresh();
   assert.deepEqual(shown(), withDaemon);
-  assert.equal(lensesIn(path.join(root, "src/one.c")).length, 2);
+  assert.equal(lensesIn(path.join(root, "src/one.c")).length, 3);
   assert.deepEqual(editor.unread, []);
 });
 
@@ -147,9 +165,72 @@ test("a daemon that does not answer is given up after 30 seconds", { timeout: 10
   assert.match((await editor.message()).text, /bhf-daemon.*did not answer in 30 seconds/);
 });
 
+test("of two loads at the same time the later one counts, whichever ends first", async () => {
+  const root = projectWithFinding("F-0000-aa", "a.c", 1);
+  const other = path.join(root, "other/results/findings/F-MEM-0000");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(path.join(other, "finding.json"), "{}");
+  editor.open(root);
+  const slow = new FakeDaemon({ answersAfter: 300 }).program;
+  for (const [first, second] of [[slow, "none"], ["none", slow]]) {
+    editor.settings = { daemonPath: first };
+    const overtaken = view.refreshFolder(editor.folders[0] as unknown as vscode.WorkspaceFolder);
+    editor.settings = { daemonPath: second, workDir: "other" };
+    const latest = view.refresh();
+    assert.equal(await overtaken, 1);
+    await latest;
+    assert.deepEqual(shown(), []);
+    view.dispose();
+    view = new FindingsView();
+  }
+});
+
+test("a finding without a place is shown at the function that its harness fuzzes", async () => {
+  const table = { harness_id: "H-C0007-5B40C859", name: "make_table", line: 7 };
+  const files = { "src/table.c": "", "notes.txt": "" };
+  const root = projectWith(
+    files,
+    { id: "F-DIFF-0000", harness_id: "H-C0007-5B40C859", target: { source_path: "H-C0007", line: 0 } },
+    { id: "F-JSINK-0000", harness_id: "H-J0002-00000000" },
+    { id: "F-MEM-0000", harness_id: "H-C0007-5B40C859" },
+    { id: "F-MEM-0001", harness_id: "../harnesses/H-C0007-5B40C859" },
+    { id: "F-MEM-0002", harness_id: "H-LIST" },
+    { id: "F-MEM-0003", harness_id: 5 } as unknown as BhfFinding,
+  );
+  const harnesses = path.join(root, "bhf_work/harnesses");
+  for (const [id, record] of Object.entries({
+    "H-C0007-5B40C859": { ...table, source_path: path.join(root, "src/table.c") },
+    "H-LIST": [],
+  })) {
+    mkdirSync(path.join(harnesses, id), { recursive: true });
+    writeFileSync(path.join(harnesses, id, "result.json"), JSON.stringify(record));
+  }
+  editor.open(root);
+  const line = `${path.join(root, "src/table.c")}:7`;
+  for (const daemonPath of [new FakeDaemon().program, "none"]) {
+    editor.settings = { daemonPath };
+    const withoutPlace = await view.refreshFolder(
+      editor.folders[0] as unknown as vscode.WorkspaceFolder,
+    );
+    assert.equal(withoutPlace, 4);
+    assert.deepEqual(shown(), [`${line} F-DIFF-0000 1`, `${line} F-MEM-0000 1`]);
+  }
+});
+
+test("a directory is not the source of a finding", async () => {
+  const root = projectWith({ "a.c": "", "src/b.c": "" }, {
+    id: "F-0000-aa",
+    exception: { handler: { file: "src", line: 1 } },
+    target: { source_path: "a.c", line: 4 },
+  });
+  editor.open(root);
+  await view.refresh();
+  assert.deepEqual(shown(), [`${path.join(root, "a.c")}:4 F-0000-aa 1`]);
+});
+
 test("a folder opened through a symbolic link shows findings in the files that it opens", async () => {
   const link = path.join(project(), "link");
-  const real = project();
+  const real = project({ "a.c": "" });
   const finding = { id: "F-0000-aa", target: { source_path: path.join(real, "a.c"), line: 4 } };
   symlinkSync(
     project({ "bhf_work/results/findings/F-0000-aa/finding.json": JSON.stringify(finding) }),

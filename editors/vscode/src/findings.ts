@@ -12,8 +12,14 @@ export interface BhfFinding {
   signature?: string;
   exception?: FindingException;
   actionability?: FindingActionability;
-  /** The function that was fuzzed. */
-  target?: { source_path?: string; line?: number };
+  harness_id?: string;
+  /** The function that was fuzzed; `location` is the place that a source analyzer reports. */
+  target?: {
+    source_path?: string;
+    line?: number;
+    location?: { path?: string; line?: number };
+    harness_id?: string;
+  };
   generated_repro_ada?: string;
   replay?: {
     command?: string;
@@ -29,6 +35,9 @@ export interface FindingException {
   explicit_raise?: FindingLocation;
   /** Where the report of a sanitizer says that it happened. */
   location?: { file?: string; line?: number; column?: number };
+  /** Where the runtime of COBOL or Ada says that it happened. */
+  source_file?: string;
+  source_line?: number;
 }
 
 export interface FindingLocation {
@@ -44,7 +53,8 @@ export interface FindingActionability {
   /** What kind of error it is, in words. */
   cwe_name?: string;
   fix_location?: FindingLocation & { path?: string; reason?: string };
-  sink?: FindingLocation;
+  /** The function that failed, with its class and package in Java. */
+  sink?: FindingLocation & { function?: string };
 }
 
 export interface TextPosition {
@@ -116,6 +126,7 @@ export function codeLensDescriptors(
       if (finding.generated_repro_ada) {
         actions.push({ title: "Open repro.adb", command: "bhf.openReproducer" });
       }
+      actions.push({ title: "Delete", command: "bhf.deleteFinding" });
       return actions.map((action) => ({ ...action, findingId: finding.id, range }));
     });
 }

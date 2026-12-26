@@ -29,6 +29,11 @@ export function literal(value: string): string {
   return value;
 }
 
+/** The name of a file as an argument that bhf does not take for an option. */
+export function fileOperand(file: string): string {
+  return file.startsWith("-") ? `./${file}` : file;
+}
+
 export function buildReplayProcess(
   finding: BhfFinding,
   config: CommandConfig,
@@ -74,7 +79,11 @@ export function resolveReproducerPath(
   return path.resolve(config.findingsDir, artifact);
 }
 
-function findingPath(finding: BhfFinding, config: CommandConfig): string {
+/** The directory of a finding, whose ID comes from a file and has to be a mere name. */
+export function findingPath(
+  finding: BhfFinding,
+  config: Pick<CommandConfig, "findingsDir">,
+): string {
   if (
     !finding.id ||
     finding.id === "." ||

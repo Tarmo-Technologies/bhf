@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import fs from "node:fs";
+import path from "node:path";
+
 import * as vscode from "vscode";
 
 import {
   buildMinimizeProcess,
   buildReplayProcess,
+  findingPath,
   resolveReproducerPath,
   type CommandConfig,
   type ProcessCommand,
 } from "./commands";
 import { localFolders, readConfig } from "./configuration";
+import { functionWithoutProgram, programOf } from "./findingFiles";
 import type { BhfFinding } from "./findings";
 import { FindingsView, type LoadedFinding } from "./findingsView";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "./fuzzCommands";
 import { FuzzRuns } from "./fuzzRuns";
-import { errorMessage } from "./messages";
+import { displayName } from "./listing";
+import { errorMessage, show } from "./messages";
+import { editorPath, type FuzzedFunction } from "./places";
 import { requireBhf, requireTrust, startTask } from "./processes";
 
 type Command = (...args: any[]) => Promise<void>;
@@ -33,16 +40,19 @@ export function activate(context: vscode.ExtensionContext): void {
     "bhf.refreshFindings": () => refreshFindings(view),
     "bhf.replayFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
-        runProcessAction(loaded, "Replay", buildReplayProcess),
+        runProcessAction(runs, loaded, "Replay", buildReplayProcess),
       ),
     ),
     "bhf.minimizeFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
-        runProcessAction(loaded, "Minimize", buildMinimizeProcess),
+        runProcessAction(runs, loaded, "Minimize", buildMinimizeProcess),
       ),
     ),
     "bhf.openReproducer": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, openReproducer),
+    ),
+    "bhf.deleteFinding": ifTrusted((findingId: string, folder?: string) =>
+      withFinding(view, findingId, folder, (loaded) => deleteFinding(view, loaded)),
     ),
   };
 
@@ -110,11 +120,20 @@ async function withFinding(
 }
 
 async function runProcessAction(
-  { folder, finding }: LoadedFinding,
+  runs: FuzzRuns,
+  loaded: LoadedFinding,
   action: string,
   buildCommand: (finding: BhfFinding, config: CommandConfig) => ProcessCommand,
 ): Promise<void> {
+  const { folder, finding } = loaded;
   const config = readConfig(folder);
+  const orphaned = config.harnessPath.trim()
+    ? undefined
+    : functionWithoutProgram(config.findingsDir, finding);
+  const harnessPath = orphaned ? programOf(config.findingsDir, orphaned) : config.harnessPath;
+  if (orphaned && !harnessPath) {
+    return offerNewProgram(runs, loaded, orphaned, action);
+  }
   const cliPath = await requireBhf(config);
   if (!cliPath) {
     return;
@@ -123,9 +142,51 @@ async function runProcessAction(
     definition: { type: "bhf", action: action.toLowerCase(), findingId: finding.id },
     folder,
     name: `BHF ${action} ${finding.id}`,
-    command: buildCommand(finding, { ...config, cliPath }),
+    command: buildCommand(finding, { ...config, cliPath, harnessPath: harnessPath ?? "" }),
     presentation: { panel: vscode.TaskPanelKind.New },
   });
+}
+
+/** Offers the run that builds the program of a finding again. */
+async function offerNewProgram(
+  runs: FuzzRuns,
+  { folder, finding }: LoadedFinding,
+  fuzzed: FuzzedFunction,
+  action: string,
+): Promise<void> {
+  const root = folder.uri.fsPath;
+  const name = String(fuzzed.name);
+  const source = editorPath(String(fuzzed.source_path), {
+    root,
+    realRoot: fs.realpathSync.native(root),
+  });
+  const file = path.relative(root, source);
+  const what = displayName({ name, line: 0 }, file);
+  const answer = await show({
+    level: "warning",
+    text: `A later run of BHF has removed the program of ${finding.id}. Fuzz ${what} again to build it, then choose ${action} again.`,
+    actions: ["Fuzz Again"],
+  });
+  if (answer) {
+    await runs.start(folder, { what, files: [file], targets: [`::${name}`] });
+  }
+}
+
+/** Deletes the directory of a finding, for one that is fixed: a run keeps the findings before it. */
+async function deleteFinding(
+  view: FindingsView,
+  { folder, finding }: LoadedFinding,
+): Promise<void> {
+  const directory = findingPath(finding, readConfig(folder));
+  const answer = await vscode.window.showWarningMessage(
+    `Delete ${finding.id} with its input and its logs?`,
+    { modal: true },
+    "Delete",
+  );
+  if (answer) {
+    await vscode.workspace.fs.delete(vscode.Uri.file(directory), { recursive: true });
+    await view.refreshFolder(folder);
+  }
 }
 
 async function openReproducer({ folder, finding }: LoadedFinding): Promise<void> {

@@ -3,14 +3,30 @@
 import type { SymbolKind } from "vscode";
 
 import type { TextPosition, TextRange } from "./findings";
-import { targetNames, type NamedFunction } from "./languages";
+import type { NamedFunction } from "./languages";
 
 /** The part of the editor's `DocumentSymbol` that the search for a function needs. */
 export interface SourceSymbol {
   name: string;
   kind: number;
   range: TextRange;
+  /** Where its name is. */
+  selectionRange: TextRange;
   children: readonly SourceSymbol[];
+}
+
+/** Lines of a file, counted from 0, with the last one. */
+export interface LineRange {
+  first: number;
+  last: number;
+}
+
+/** The function at the cursor, as far as the editor and the text tell. */
+export interface FunctionAtCursor extends NamedFunction {
+  /** The lines of the function, or that of the word at the cursor. */
+  lines: LineRange;
+  /** The lines from its start to its name; missing when only a word at the cursor is known. */
+  head?: LineRange;
 }
 
 export interface CursorContext {
@@ -44,17 +60,12 @@ const FUNCTIONS = new Set<number>([Kind.Method, Kind.Constructor, Kind.Function,
 const TYPES = new Set<number>([Kind.Class, Kind.Enum, Kind.Interface, Kind.Object, Kind.Struct]);
 const GROUPS = new Set<number>([Kind.File, Kind.Module, Kind.Namespace, Kind.Package]);
 
-/**
- * The `--target` values for the function at the cursor: the one around it, else
- * the one whose name the cursor is on. Empty when there is neither.
- */
-export function targetsAtCursor(context: CursorContext): string[] {
-  const { file, position, symbols, word } = context;
-  const fn = functionAround(file, symbols ?? [], position) ?? (word ? { name: word } : undefined);
-  if (!fn) {
-    return [];
-  }
-  return targetNames(file, { ...fn, namespace: phpNamespace(file, context.textBefore) });
+/** The function around the cursor, else the one whose name the cursor may be on. */
+export function functionAtCursor(context: CursorContext): FunctionAtCursor | undefined {
+  const { position, word } = context;
+  const lines = { first: position.line, last: position.line };
+  const fn = functionAround(context) ?? (word ? { name: word, lines } : undefined);
+  return fn && { ...fn, namespace: fn.namespace ?? phpNamespace(context) };
 }
 
 /**
@@ -68,19 +79,27 @@ export function targetFiles(file: string, exists: (file: string) => boolean): st
 
 /**
  * The files to look for a function of `file` in. A header may only declare it,
- * and `bhf auto` lists it where it is defined, so no file is named for one.
+ * and `bhf auto` lists it where it is defined, so a header is named only for a
+ * function that is listed there.
  */
-export function functionFiles(file: string, exists: (file: string) => boolean): string[] {
-  return /\.(h|hh|hpp|hxx)$/i.test(file) ? [] : targetFiles(file, exists);
+export function functionFiles(
+  file: string,
+  isListed: boolean,
+  exists: (file: string) => boolean,
+): string[] {
+  const mayOnlyDeclare = /\.(h|hh|hpp|hxx)$/i.test(file) && !isListed;
+  return mayOnlyDeclare ? [] : targetFiles(file, exists);
 }
 
-function functionAround(
-  file: string,
-  symbols: readonly SourceSymbol[],
-  position: TextPosition,
-): NamedFunction | undefined {
-  const around = symbolsAround(symbols, position)
-    .map(({ name, kind }) => ({ name: plainName(name), kind }))
+function functionAround(context: CursorContext): FunctionAtCursor | undefined {
+  const { file, symbols, position } = context;
+  const around = symbolsAround(symbols ?? [], position)
+    .map(({ name, kind, range, selectionRange }) => ({
+      name: plainName(name),
+      kind,
+      range,
+      selectionRange,
+    }))
     .filter(({ name }) => name);
   // Only the outer one of nested functions can be called from a harness.
   const fn =
@@ -89,10 +108,38 @@ function functionAround(
   if (!fn) {
     return undefined;
   }
-  const owners = around
-    .slice(0, around.indexOf(fn))
-    .filter(({ kind }) => TYPES.has(kind) || (kind === Kind.Module && /\.rb$/i.test(file)));
-  return { name: fn.name, owner: owners.at(-1)?.name };
+  const outside = around.slice(0, around.indexOf(fn));
+  const owners = outside.filter(
+    ({ kind }) => TYPES.has(kind) || (kind === Kind.Module && /\.rb$/i.test(file)),
+  );
+  const first = fn.range.start.line;
+  return {
+    name: fn.name,
+    owner: owners.at(-1)?.name,
+    namespace: cppNamespace(context, outside.filter(({ kind }) => kind === Kind.Namespace)),
+    lines: { first, last: fn.range.end.line },
+    head: { first, last: fn.selectionRange.end.line },
+  };
+}
+
+/**
+ * The C++ namespaces around a function as bhf has them: it does not see those
+ * that a macro opens, and leaves out those without a name.
+ */
+function cppNamespace(
+  { file, textBefore }: CursorContext,
+  namespaces: readonly Pick<SourceSymbol, "name" | "range">[],
+): string | undefined {
+  if (!/\.(h|hh|hpp|hxx|cc|cpp|cxx)$/i.test(file) || namespaces.length === 0) {
+    return undefined;
+  }
+  const text = textBefore().split("\n");
+  const isWritten = ({ line, character }: TextPosition) =>
+    /^(inline\s+)?namespace\b/.test(text[line].slice(character));
+  return namespaces
+    .filter(({ name, range }) => /^\w+(::\w+)*$/.test(name) && isWritten(range.start))
+    .map(({ name }) => name)
+    .join("::");
 }
 
 /** The symbols that contain the position, from the outside in. */
@@ -116,7 +163,7 @@ function plainName(shown: string): string {
   return (operator ? operator[0] : name.replace(/[<(].*$/s, "")).trim();
 }
 
-function phpNamespace(file: string, textBefore: () => string): string | undefined {
+function phpNamespace({ file, textBefore }: CursorContext): string | undefined {
   if (!/\.php$/i.test(file)) {
     return undefined;
   }

@@ -42,17 +42,19 @@ export async function startTask(request: TaskRequest): Promise<void> {
   await vscode.tasks.executeTask(task);
 }
 
-/** Runs a short command in the folder, without a terminal, until it ends. */
+/** Runs a short command in the folder, without a terminal, and returns what it printed. */
 export async function runToEnd(
   { executable, args }: ProcessCommand,
   folder: vscode.WorkspaceFolder,
-): Promise<void> {
+): Promise<string> {
   assertTrusted();
-  await promisify(execFile)(executable, args, {
+  const { stdout } = await promisify(execFile)(executable, args, {
     cwd: folder.uri.fsPath,
     timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
     windowsHide: true,
   });
+  return stdout;
 }
 
 /** A client for the program, which is an absolute path. */

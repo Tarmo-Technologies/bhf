@@ -7,7 +7,7 @@ export interface NamedFunction {
   name: string;
   /** The class, struct or module that the function is a member of. */
   owner?: string;
-  /** The PHP namespace that the function is declared in. */
+  /** The namespace that the function is declared in, for PHP and C++. */
   namespace?: string;
 }
 
@@ -36,7 +36,9 @@ const LANGUAGES: Language[] = [
   {
     extensions: [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"],
     word: /~?[A-Za-z_]\w*(?:::~?[A-Za-z_]\w*)*/,
-    targets: ({ name, owner }) => [member(name, "::", owner)],
+    targets: ({ name, owner, namespace }) => [
+      [namespace, member(name, "::", owner)].filter(Boolean).join("::"),
+    ],
   },
   {
     extensions: [".cs", ".py"],
