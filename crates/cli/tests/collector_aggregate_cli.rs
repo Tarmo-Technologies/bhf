@@ -99,12 +99,18 @@ fn one_system_sink_gives_at_most_one_aggregate_finding() {
     }
     let work = TestDir::new("collector-aggregate");
     let seed = build_tool(&work);
+    // The shim's own notes on a long log: neither a killed run's stay for this
+    // one, nor this one's for the user.
+    let seen = work.join("runtrace.jsonl.seen");
+    std::fs::write(&seen, b"left behind").unwrap();
     let out = fuzz_tool(
         &work,
         &seed,
         &["--runtime-oracles", "on", "--collector", "auto"],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(work.join("runtrace.jsonl").is_file(), "{stderr}");
+    assert!(!seen.exists());
     let collector = findings(&work, "COL-", &stderr);
     let process = collector
         .iter()

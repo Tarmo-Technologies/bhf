@@ -872,9 +872,8 @@ pub(crate) fn recorded_rss_limit_mb(raw: &Value) -> Option<usize> {
 /// resident set passes it, as the fuzz loop's `--rss-limit-mb` watchdog does,
 /// and the run reports that out-of-memory crash.
 ///
-/// A run whose MSan runtime could not start (see
-/// [`crate::auto::msan::msan_could_not_start`]), or that firejail did not start
-/// at all, never ran the testcase, and is run again.
+/// A run that ended before its harness started ([`never_started`]) never ran
+/// the testcase, and is made again.
 pub(crate) fn run_c_harness(
     runner: &HarnessRunner,
     input: CInput,
@@ -886,13 +885,19 @@ pub(crate) fn run_c_harness(
     let mut attempt = 1;
     loop {
         let run = run_c_harness_once(runner, input, testcase_path, timeout, env, rss_limit_mb)?;
-        let started =
-            !crate::auto::msan::msan_could_not_start(&run.stderr) && !firejail_gave_up(&run.stderr);
-        if started || attempt == crate::auto::msan::MSAN_START_ATTEMPTS {
+        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS || !never_started(&run.stderr) {
             return Ok(run);
         }
         attempt += 1;
     }
+}
+
+/// Whether a run ended before its harness started, by what it wrote: MSan's
+/// runtime found its memory taken
+/// ([`crate::auto::msan::msan_could_not_start`]), or firejail gave up. The next
+/// try may do better.
+pub(crate) fn never_started(stderr: &[u8]) -> bool {
+    crate::auto::msan::msan_could_not_start(stderr) || firejail_gave_up(stderr)
 }
 
 /// Whether firejail ended before it started the harness. It compares each of

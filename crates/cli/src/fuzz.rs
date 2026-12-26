@@ -1794,6 +1794,8 @@ struct PreparedFuzzRun {
     _local_extent_map: Option<shared_map::SharedMapFile>,
     /// Keeps what the run has seen ([`COV_SEEN_ENV`]) for the driver to read.
     _local_seen_map: Option<shared_map::SharedMapFile>,
+    /// The runtrace log of a run whose caller armed none.
+    _own_runtrace_log: Option<crate::auto::runtrace::RunLog>,
     cmplog_log: Option<PathBuf>,
     grammar_file: Option<PathBuf>,
     frame_file: Option<PathBuf>,
@@ -4650,6 +4652,7 @@ fn prepare_with_runner(
     // Without them, `--collector auto` on Linux is the runtrace adapter, which
     // reads the same log: arm the shim for it alone, and keep the runtime
     // oracles' findings off, as `--runtime-oracles off` asks.
+    let mut own_runtrace_log = None;
     let mut runtrace_oracles = extra_env.iter().any(|(k, _)| k == "BHF_RUNTRACE_LOG");
     if !runtrace_oracles {
         let mode_label = args.mode.to_string().to_ascii_lowercase();
@@ -4672,8 +4675,8 @@ fn prepare_with_runner(
         };
         if let Some(shim) = shim {
             let oracle_log = work_dir.join("runtrace.jsonl");
-            let _ = std::fs::write(&oracle_log, b"");
             extra_env.extend(shim.env_pairs(&oracle_log));
+            own_runtrace_log = Some(crate::auto::runtrace::RunLog::begin(oracle_log));
         }
     }
     // The shim records comparisons (`BHF_CMPLOG`) only in the harness's image,
@@ -4910,6 +4913,7 @@ fn prepare_with_runner(
         _local_count_map: local_count_map,
         _local_extent_map: local_extent_map,
         _local_seen_map: local_seen_map,
+        _own_runtrace_log: own_runtrace_log,
         cmplog_log: args.cmplog_log,
         grammar_file: args.grammar_file,
         frame_file: args.frame_file,
@@ -10519,10 +10523,9 @@ fn signal_for_stack(_child: &mut std::process::Child, _grace: Duration) {}
 
 /// Run `harness_path <input_path>` with a wall-clock timeout. On
 /// timeout, kill the process and return a synthetic exit status plus
-/// a marker on stderr so the caller can distinguish hang-vs-crash. A run
-/// whose MSan runtime could not start (see
-/// [`crate::auto::msan::msan_could_not_start`]) never ran the input, and is
-/// run again.
+/// a marker on stderr so the caller can distinguish hang-vs-crash. A run that
+/// ended before its harness started ([`crate::replay::never_started`]) says
+/// nothing of the input, and is made again.
 #[allow(clippy::too_many_arguments)]
 fn run_with_timeout(
     harness_path: &Path,
@@ -10547,7 +10550,7 @@ fn run_with_timeout(
             tweaks,
         )?;
         if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::auto::msan::msan_could_not_start(&output.stderr)
+            || !crate::replay::never_started(&output.stderr)
         {
             return Ok(output);
         }
@@ -12226,12 +12229,17 @@ fn native_target_exe(harness: &Path) -> Option<PathBuf> {
     std::path::absolute(harness).ok()
 }
 
+/// The runtrace log of a run whose events nothing reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// The directory of the `BHF_RUNTRACE_LOG` path in `extra_env`, if set, so
 /// it can be bound into the sandbox for the harness to write runtrace events.
+/// The null device needs no directory: a sandbox has its own, and binding the
+/// host's `/dev` would undo that.
 fn runtrace_log_dir(extra_env: &[(String, String)]) -> Option<PathBuf> {
     extra_env
         .iter()
-        .find(|(key, _)| key == "BHF_RUNTRACE_LOG")
+        .find(|(key, value)| key == "BHF_RUNTRACE_LOG" && value != NULL_DEVICE)
         .and_then(|(_, value)| Path::new(value).parent().map(Path::to_path_buf))
 }
 
@@ -14680,13 +14688,12 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
         "BHF_CMPLOG",
         "BHF_CMP_EVIDENCE",
     ];
-    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     extra_env
         .iter()
         .filter(|(key, _)| !SHARED_WITH_THE_FORK_SERVER.contains(&key.as_str()))
         .map(|(key, value)| {
             if key == "BHF_RUNTRACE_LOG" {
-                (key.clone(), null_device.to_owned())
+                (key.clone(), NULL_DEVICE.to_owned())
             } else {
                 (key.clone(), value.clone())
             }
@@ -15092,9 +15099,9 @@ impl Drop for StartedHarness {
 /// through (#345), as `prepare` set it up: its runner and its environment,
 /// which is the run's with each channel a build writes for itself (the
 /// observation record, the edge and hit-count maps, stack depth, comparison
-/// progress, target entry and the runtrace log) on a file of its own, and
-/// without the channels only the fuzzed build feeds (CmpLog capture, value
-/// profile, comparison evidence).
+/// progress and target entry) on a file of its own, without the channels only
+/// the fuzzed build feeds (CmpLog capture, value profile, comparison
+/// evidence), and with a runtrace log that goes nowhere.
 struct DifferentialPlan {
     harness_a: PathBuf,
     runner: replay_min::HarnessRunner,
@@ -15114,7 +15121,6 @@ const DIFFERENTIAL_OWN_CHANNELS: &[&str] = &[
     "BHF_STACK_DEPTH_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_TARGET_ENTRY_SHM",
-    "BHF_RUNTRACE_LOG",
 ];
 
 /// The channels only the fuzzed build of a differential run feeds, and the
@@ -15188,9 +15194,9 @@ type HarnessEnv = Vec<(String, String)>;
 
 /// The second build's environment, from the fuzzed build's `env`: each of
 /// [`DIFFERENTIAL_OWN_CHANNELS`] on a new file `create` makes (as large as
-/// the fuzzed build's map; an empty log), none of
-/// [`DIFFERENTIAL_PRIMARY_CHANNELS`], and everything else as it is. Returns
-/// the files with it.
+/// the fuzzed build's map), none of [`DIFFERENTIAL_PRIMARY_CHANNELS`], no
+/// runtrace log, whose events only the fuzzed build is asked for, and
+/// everything else as it is. Returns the files with it.
 fn differential_peer_env<M>(
     env: &[(String, String)],
     mut create: impl FnMut(usize) -> Result<(M, String), String>,
@@ -15202,16 +15208,17 @@ fn differential_peer_env<M>(
             continue;
         }
         if !DIFFERENTIAL_OWN_CHANNELS.contains(&key.as_str()) {
-            peer.push((key.clone(), value.clone()));
+            let value = if key == "BHF_RUNTRACE_LOG" {
+                NULL_DEVICE
+            } else {
+                value
+            };
+            peer.push((key.clone(), value.to_owned()));
             continue;
         }
-        let bytes = if key == "BHF_RUNTRACE_LOG" {
-            0
-        } else {
-            fs::metadata(value)
-                .map_err(|error| format!("--differential-harness: read {key} {value}: {error}"))?
-                .len() as usize
-        };
+        let bytes = fs::metadata(value)
+            .map_err(|error| format!("--differential-harness: read {key} {value}: {error}"))?
+            .len() as usize;
         let (file, path) = create(bytes)?;
         files.push(file);
         peer.push((key.clone(), path));
@@ -15837,6 +15844,32 @@ mod exec_wait_tests {
         fs::write(&path, body).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// Firejail ends before it starts the harness when something else on the
+    /// host is mounted at the wrong moment: that says nothing of the input.
+    #[test]
+    fn a_harness_that_the_sandbox_did_not_start_is_run_again() {
+        let work = scratch_dir("gave-up");
+        let harness = script(
+            &work,
+            "#!/bin/sh\nif mkdir \"$0.tried\" 2>/dev/null; then\n\
+             echo 'Access error: uid 1000, last mount name:/ dir:/m type:overlay' >&2\n\
+             echo 'Error: proc 7 cannot sync with peer: unexpected EOF' >&2\n\
+             exit 1\nfi\nexit 7\n",
+        );
+        let output = run_with_timeout(
+            &harness,
+            Path::new("/dev/null"),
+            Duration::from_secs(10),
+            &[],
+            &work,
+            0,
+            None,
+            SpawnTweaks::default(),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(7));
     }
 
     /// A framed harness that takes longer than the old fixed 2 s to send its
@@ -16696,17 +16729,18 @@ mod differential_peer_env_tests {
                 "ASAN_OPTIONS"
             ]
         );
-        // Maps as large as the fuzzed build's; the log starts empty.
-        assert_eq!(made, [16, 64, 0]);
-        assert_eq!(files, [1, 2, 3]);
-        for ((key, value), (_, own)) in peer.iter().zip(&env) {
-            if key == "ASAN_OPTIONS" {
-                assert_eq!(value, "abort_on_error=1");
-            } else {
-                assert_ne!(value, own, "{key}");
-                assert!(value.contains("peer-"), "{key}: {value}");
-            }
-        }
+        // Maps as large as the fuzzed build's. Nothing reads the second
+        // build's log, so it writes none.
+        assert_eq!(made, [16, 64]);
+        assert_eq!(files, [1, 2]);
+        let value = |name: &str| {
+            let of = peer.iter().find(|(key, _)| key == name);
+            of.unwrap().1.clone()
+        };
+        assert!(value("BHF_DIFF_SHM").ends_with("peer-0"));
+        assert!(value("BHF_COV_SHM").ends_with("peer-1"));
+        assert_eq!(value("BHF_RUNTRACE_LOG"), super::NULL_DEVICE);
+        assert_eq!(value("ASAN_OPTIONS"), "abort_on_error=1");
         // A channel the fuzzed build has no file for cannot be mirrored.
         let missing = vec![(
             "BHF_COV_CNT_SHM".to_owned(),
@@ -18942,6 +18976,22 @@ mod framed_input_tests {
         let declared = u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize;
         assert_eq!(declared, input.len());
         assert_eq!(&out[4..], input);
+    }
+}
+
+#[cfg(test)]
+mod runtrace_log_dir_tests {
+    /// The sandbox shows the harness its log's directory, but not the host's
+    /// `/dev` for a log that goes nowhere.
+    #[test]
+    fn only_a_log_that_is_read_has_a_directory() {
+        let of = |log: &str| {
+            let env = [("BHF_RUNTRACE_LOG".to_owned(), log.to_owned())];
+            super::runtrace_log_dir(&env)
+        };
+        assert_eq!(of("/work/run/log.jsonl"), Some("/work/run".into()));
+        assert_eq!(of(super::NULL_DEVICE), None);
+        assert_eq!(super::runtrace_log_dir(&[]), None);
     }
 }
 

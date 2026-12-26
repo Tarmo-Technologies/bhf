@@ -239,6 +239,26 @@ pub fn remove_seen_table(log: &Path) {
     let _ = std::fs::remove_file(table);
 }
 
+/// The log of one run: empty when the run begins, and without the shim's table
+/// ([`remove_seen_table`]) once it has ended. The table of an earlier run that
+/// was killed goes when this one begins, or the shim would leave out of the
+/// log what that run had seen.
+pub struct RunLog(std::path::PathBuf);
+
+impl RunLog {
+    pub fn begin(log: std::path::PathBuf) -> Self {
+        let _ = std::fs::write(&log, b"");
+        remove_seen_table(&log);
+        Self(log)
+    }
+}
+
+impl Drop for RunLog {
+    fn drop(&mut self) {
+        remove_seen_table(&self.0);
+    }
+}
+
 pub fn parse_str(text: &str) -> Vec<RuntraceEvent> {
     text.lines().filter_map(parse_event).collect()
 }
