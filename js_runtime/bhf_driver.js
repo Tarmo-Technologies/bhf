@@ -631,16 +631,23 @@ function loadRunOne() {
     };
   }
   if (argKind === 'path') {
+    let dir = null;
+    const remove = () => {
+      if (dir !== null) fs.rmSync(dir, { recursive: true, force: true });
+      dir = null;
+    };
+    // The target can end the process, and so can a finding, before its call returns.
+    process.on('exit', remove);
     return async (buf) => {
       // An expert feeds file parsers by materializing the bytes, not by treating
       // arbitrary bytes as a filename. Create the resource before the entry
       // checkpoint so setup failure can never masquerade as target execution.
-      const dir = inputDirectory(buf);
+      dir = inputDirectory(buf);
       try {
         markTargetEntry();
         return await bound(path.join(dir, 'input'));
       } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        remove();
       }
     };
   }
