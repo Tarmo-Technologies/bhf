@@ -7086,6 +7086,39 @@ mod tests {
         fs::remove_dir_all(&out).ok();
     }
 
+    /// `C_STD=gnu89` is the standard of every binary the Makefile can build: a
+    /// lane without it rejects the source that the others fuzz, or makes another
+    /// program of it.
+    #[cfg(unix)]
+    #[test]
+    fn every_binary_is_built_with_the_language_standard() {
+        if !std::process::Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("c_standard");
+        let mut args = direct_args("parse_record", out.clone());
+        args.c_runtime_include = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../c_runtime")
+            .canonicalize()
+            .expect("c_runtime dir");
+        generate_c_direct_harness(args).unwrap();
+        let makefile = fs::read_to_string(out.join("Makefile")).unwrap();
+        let binaries = makefile
+            .lines()
+            .find_map(|line| line.strip_prefix("BHF_BINARIES = "))
+            .expect("the list of binaries");
+        for binary in binaries.split(' ') {
+            let link = dry_run_link(&out, binary, binary, &[("C_STD", "gnu89")]);
+            assert!(link.contains(" -std=gnu89 "), "{binary}: {link}");
+        }
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// A clang harness built for Linux counts its own edges, and is linked so
     /// that the driver sees every way a run can end before it read them. One
     /// for another platform, or built by a clang without `stack-depth`, calls
