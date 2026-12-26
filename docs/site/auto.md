@@ -279,6 +279,8 @@ bhf clean bhf_work --compact
 
 At startup, `auto` also removes the private Cargo target trees older releases left behind, and at the end of a run it compacts scratch data. The work-directory ceiling (`--max-work-dir-mb`, 4096 MiB by default) counts allocated filesystem blocks, does not follow symlinks, and stops admitting new targets instead of deleting evidence. `auto` measures the whole directory once the harness and corpus directories of the targets finished since the last measurement fill half of the room that was left, and at the latest after 100 targets. Targets already running finish, so parallel runs can overshoot it by their final artifacts. The report records when the ceiling stopped the campaign; `--max-work-dir-mb 0` disables it.
 
+On Linux, `auto` keeps the objects that its C and C++ harness builds compile in `<work>/object-cache` while it runs ([how](c-cpp.md#builds)). They take at most 512 MiB, and at most an eighth of the ceiling. They count towards the ceiling, and `auto` removes them before they would make it stop the sweep. The end of the run removes them too. A run that was cut off leaves them for the `--resume` that continues it, and `bhf clean --compact` removes them.
+
 ## Harness setup
 
 In every lane, a generated harness records a checkpoint immediately before it calls the selected target. A harness that decodes input, loads a module or runs setup and never reaches that call is reported as `built_not_entered`, not as a fuzzed target. Target ranking reads identifier tokens: it puts public parsers, decoders, whole-artifact entry points and stateful execution surfaces first and moves debug and reporting helpers down (see [Target Ranking](target-ranking.md)).

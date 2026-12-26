@@ -2291,6 +2291,22 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/object_cache.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/command.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/launcher.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/store.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/offline_symbolize.rs",
       "license": "Apache-2.0"
     },
@@ -3079,6 +3095,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_object_reuse.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_peripheral_sequence.rs",
       "license": "Apache-2.0"
     },
@@ -3728,6 +3748,10 @@
     },
     {
       "path": "crates/cli/tests/model_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/object_cache.rs",
       "license": "Apache-2.0"
     },
     {

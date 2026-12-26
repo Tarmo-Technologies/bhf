@@ -3290,6 +3290,7 @@ pub(crate) fn apply_c_family_make_env(
         }
         (effective.cc, effective.cxx)
     };
+    crate::object_cache::add_to(cmd, &cc, &cxx);
     // The Makefile picks its instrumentation flags from the compiler that
     // runs. Probe each compiler once per process and hand make the answer, so
     // the Makefile need not ask again; an unknown compiler leaves the

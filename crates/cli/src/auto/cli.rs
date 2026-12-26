@@ -1514,6 +1514,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             work.display(),
         );
     }
+    let _objects = crate::object_cache::open(&work, output_budget.max_bytes());
     if let Err(error) = crate::support_report::write_auto_context(&work, &args, work_state) {
         bhfeprintln!("warning: could not checkpoint privacy-safe support context: {error}");
     }
