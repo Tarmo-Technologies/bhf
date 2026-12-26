@@ -214,12 +214,28 @@ def bhf_handle_error(err)
   bhf_report_finding(cwe, "#{cls}: #{err.message}", err) if cwe
 end
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#301): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
+# When bhf preloads the runtrace shim (#301), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+BHF_SHIM_INPUT_ROOM = 16 << 20
+BHF_SHIM_INPUT =
+  begin
+    fd = ENV['BHF_SHIM_INPUT_FD'] and IO.for_fd(Integer(fd), 'r+b', autoclose: false)
+  rescue ArgumentError, SystemCallError
+    nil
+  end
+$bhf_shim_inputs = 0
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
 BHF_SHIM_INPUT_FILE =
-  ENV['BHF_SHIM_INPUT_FILE'].to_s.empty? ? nil : "#{ENV['BHF_SHIM_INPUT_FILE']}.#{Process.pid}"
+  if BHF_SHIM_INPUT.nil? && !ENV['BHF_SHIM_INPUT_FILE'].to_s.empty?
+    "#{ENV['BHF_SHIM_INPUT_FILE']}.#{Process.pid}"
+  end
 BHF_SHIM_INPUT_PID = Process.pid
 if BHF_SHIM_INPUT_FILE
   at_exit do
@@ -232,8 +248,15 @@ if BHF_SHIM_INPUT_FILE
 end
 
 def bhf_publish_input(data)
-  return unless BHF_SHIM_INPUT_FILE
-  File.binwrite(BHF_SHIM_INPUT_FILE, data)
+  if BHF_SHIM_INPUT
+    $bhf_shim_inputs += 1
+    data = data.byteslice(0, BHF_SHIM_INPUT_ROOM - 8)
+    place = (1 + $bhf_shim_inputs % 2) * BHF_SHIM_INPUT_ROOM
+    BHF_SHIM_INPUT.pwrite([data.bytesize].pack('Q') << data, place)
+    BHF_SHIM_INPUT.pwrite([$bhf_shim_inputs].pack('Q'), 0)
+  elsif BHF_SHIM_INPUT_FILE
+    File.binwrite(BHF_SHIM_INPUT_FILE, data)
+  end
 rescue SystemCallError
   nil
 end

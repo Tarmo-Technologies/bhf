@@ -118,7 +118,12 @@ impl SessionServer {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let log = dir.join("service-runtrace.jsonl");
         let input = dir.join("service-input.bin");
-        std::fs::write(&input, b"").map_err(|e| format!("create {}: {e}", input.display()))?;
+        // An empty log: an earlier campaign may have left a long one, to which
+        // the shim would add only what that campaign did not see.
+        for file in [&log, &input] {
+            std::fs::write(file, b"").map_err(|e| format!("create {}: {e}", file.display()))?;
+        }
+        crate::auto::runtrace::remove_seen_table(&log);
         let mut env = oracles.env_pairs(&log);
         env.push((
             "BHF_SHIM_INPUT_FILE".to_owned(),
@@ -336,6 +341,9 @@ impl SessionServer {
 impl Drop for SessionServer {
     fn drop(&mut self) {
         self.stop();
+        if let Some(runtrace) = &self.runtrace {
+            crate::auto::runtrace::remove_seen_table(&runtrace.log);
+        }
     }
 }
 

@@ -16,13 +16,13 @@ pub enum Mode {
     /// open() etc. succeed) but every read() returns EOF on first
     /// call. Catches the "external world is absent" code paths.
     Empty,
-    /// Pass 2. Each faked resource gets its own RNG, seeded by
-    /// (harness_id, resource_name, fuzz_seed). Reads serve
-    /// pseudo-random bytes, gradually exhausted.
+    /// Pass 2. Each faked resource holds a pseudo-random stream of
+    /// its own, seeded by its name and `BHF_RUNTRACE_SEED`.
     Rng,
-    /// Pass 3. Reads pull bytes from the fuzz-input shared memfd
-    /// so the fuzzer's coverage feedback learns to route bytes
-    /// to fake resources that gate interesting code paths.
+    /// Pass 3. Each faked resource holds the current input, from a
+    /// byte its name chooses, so the fuzzer's coverage feedback
+    /// learns to route bytes to fake resources that gate
+    /// interesting code paths.
     FuzzDriven,
 }
 

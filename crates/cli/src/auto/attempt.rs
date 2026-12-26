@@ -322,69 +322,6 @@ pub(crate) fn auto_iteration_cap(explicit: Option<usize>) -> usize {
 /// The most bytes of records the per-target cmplog snapshot holds.
 pub(crate) const MAX_CMPLOG_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The lines of a log, one at a time, none held longer than its turn. A line
-/// longer than [`BoundedLines::MAX_LINE_BYTES`] is no record of bhf's: it is
-/// passed over without being read into memory.
-struct BoundedLines<R> {
-    reader: std::io::BufReader<R>,
-    line: Vec<u8>,
-}
-
-impl<R: std::io::Read> BoundedLines<R> {
-    /// Far above a record's size (an event line is a few hundred bytes).
-    const MAX_LINE_BYTES: u64 = 1024 * 1024;
-
-    fn new(source: R) -> Self {
-        Self {
-            reader: std::io::BufReader::new(source),
-            line: Vec::new(),
-        }
-    }
-
-    /// The next line, without its line ending; `None` at the end of the log,
-    /// or where it cannot be read.
-    fn next_line(&mut self) -> Option<&[u8]> {
-        use std::io::{BufRead, Read};
-        loop {
-            self.line.clear();
-            let read = (&mut self.reader)
-                .take(Self::MAX_LINE_BYTES)
-                .read_until(b'\n', &mut self.line)
-                .ok()?;
-            if read == 0 {
-                return None;
-            }
-            if self.line.last() != Some(&b'\n') && read as u64 == Self::MAX_LINE_BYTES {
-                // Too long to be a record: skip to the end of the line.
-                loop {
-                    let buffered = self.reader.fill_buf().ok()?;
-                    if buffered.is_empty() {
-                        return None;
-                    }
-                    match buffered.iter().position(|byte| *byte == b'\n') {
-                        Some(newline) => {
-                            self.reader.consume(newline + 1);
-                            break;
-                        }
-                        None => {
-                            let skipped = buffered.len();
-                            self.reader.consume(skipped);
-                        }
-                    }
-                }
-                continue;
-            }
-            if self.line.last() == Some(&b'\n') {
-                self.line.pop();
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-            }
-            return Some(&self.line);
-        }
-    }
-}
-
 /// #378: append the `{"e":"cmplog",...}` records from a pass's runtrace log to
 /// the per-target cmplog snapshot, so comparison operands accumulate across
 /// passes and feed the next pass's mutator (libFuzzer-style cmplog/RedQueen).
@@ -406,7 +343,7 @@ pub(crate) fn append_cmplog_records(runtrace_log: &std::path::Path, snapshot: &s
     let mut records = String::new();
     // The log is read a line at a time: every process of a pass appends to
     // it, and one of a long pass does not fit in memory with room to spare.
-    let mut lines = BoundedLines::new(log);
+    let mut lines = crate::auto::bounded_lines::BoundedLines::new(log);
     while let Some(line) = lines.next_line() {
         let Ok(line) = std::str::from_utf8(line) else {
             continue;
@@ -5830,6 +5767,7 @@ fn run_fuzz_with_runtrace(
     if gated_launcher {
         remove_published_inputs(harness_dir);
     }
+    crate::auto::runtrace::remove_seen_table(&runtrace_log);
     let events = if runtrace_log.is_file() {
         crate::auto::runtrace::parse_log(&runtrace_log).unwrap_or_default()
     } else {

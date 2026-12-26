@@ -420,7 +420,7 @@ clang -fsanitize=address -fsanitize-coverage=trace-pc-guard \
   echo_server.c /path/to/bhf/c_runtime/bhf_service_cov.c -o build/echo_server
 ```
 
-With `--runtime-oracles on` (or `auto`) the service runs under the runtrace shim. Before each session bhf writes the bytes the session carries (its byte and TLV field values) where the shim matches sinks against its input. After the session, bhf evaluates the events the service logged during it, so what the service does before it serves is no session's. A command, path, library or query built from those bytes is a finding of that session, once per rule and sink API for the campaign (BHF-431 and BHF-304 for a command, for instance), with `session.json` and `session_meta.json`. `bhf replay` runs the service under the shim again and looks for the same hit. Without `--session-server-cmd` there is no process to trace, and `--runtime-oracles` is refused.
+With `--runtime-oracles on` (or `auto`) the service runs under the runtrace shim. Before each session bhf writes the bytes the session carries (its byte and TLV field values) where the shim matches sinks against its input. The service's events are in `<work_dir>/session_server/service-runtrace.jsonl`, which every campaign starts anew. After the session, bhf evaluates the events the service logged during it, so what the service does before it serves is no session's. A command, path, library or query built from those bytes is a finding of that session, once per rule and sink API for the campaign (BHF-431 and BHF-304 for a command, for instance), with `session.json` and `session_meta.json`. `bhf replay` runs the service under the shim again and looks for the same hit. Without `--session-server-cmd` there is no process to trace, and `--runtime-oracles` is refused.
 
 GCC builds use `-fsanitize-coverage=trace-pc`. The summary's `coverage_edges` counts the service's edges. Its `coverage_source` is `service`, or `uninstrumented_service` for a service that never wrote the map, `target` for a `transport:` backend that reported edges, and otherwise `none`.
 
@@ -563,7 +563,7 @@ Runtrace events promote to these oracle findings:
 | `dlopen` of a bare, relative, parent-directory, temporary-directory or other non-system library path | BHF-413 `dynamic-library-load-runtime` |
 | a successful `unlink`, `unlinkat` or `remove` of a path with a parent-directory segment | BHF-414 `file-deletion-runtime` |
 | a native C/C++ assertion failure the shim observed | BHF-415 `native-assertion-contract`, with expression and source evidence |
-| an open of a path that carried byte-origin taint from the fuzz input and was never opened untainted in the run | BHF-405 `path-controlled-open-runtime`, with a `taint_path` string (`fuzz_input[offset..] → open(path)`) |
+| an open of a path that carried byte-origin taint from the fuzz input and was never opened, nor looked for in vain, untainted in the run | BHF-405 `path-controlled-open-runtime`, with a `taint_path` string (`fuzz_input[offset..] → open(path)`) |
 
 BHF-405 findings come from matching across executions: once per run, not per input, and capped per harness.
 

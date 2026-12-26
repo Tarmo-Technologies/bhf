@@ -335,15 +335,29 @@ local function hang_watchdog()
   os.exit(FINDING_HALT)
 end
 
--- The file the runtrace shim reads the current input from, when bhf preloads
--- it (#301): the shim cannot see this process's bytes otherwise, so a sink the
--- target reached could not be traced back to the input. One per process, since
--- bhf runs fresh processes beside this one; Lua has no getpid, so the pid is
--- /proc/self/stat's first field.
+-- When bhf preloads the runtrace shim (#301), the shim has to know the input
+-- that runs: it cannot see this process's bytes otherwise, so a sink the target
+-- reached could not be traced back to them. It makes a file in memory for them
+-- and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+-- of the current input. At 16 MiB it has the last input with an even number, at
+-- 32 MiB the last one with an odd number, each after its length. The number is
+-- written last, so that it never names an input that is only half there.
+local SHIM_INPUT_ROOM = 16 << 20
+local pack, substring = string.pack, string.sub
+local shim_input = nil
+local shim_inputs = 0
+if os.getenv("BHF_SHIM_INPUT_FD") then
+  shim_input = io.open("/proc/self/fd/" .. os.getenv("BHF_SHIM_INPUT_FD"), "r+b")
+  if shim_input then shim_input:setvbuf("no") end
+end
+
+-- A shim that makes no such file reads the input from one on disk: one per
+-- process, since bhf runs fresh processes beside this one. Lua has no getpid,
+-- so the pid is /proc/self/stat's first field.
 local shim_input_file = nil
 do
   local base = os.getenv("BHF_SHIM_INPUT_FILE")
-  if base and base ~= "" then
+  if not shim_input and base and base ~= "" then
     local stat = io.open("/proc/self/stat", "r")
     local pid = stat and stat:read("n")
     if stat then stat:close() end
@@ -352,6 +366,14 @@ do
 end
 
 local function publish_input(data)
+  if shim_input then
+    shim_inputs = shim_inputs + 1
+    shim_input:seek("set", (1 + shim_inputs % 2) * SHIM_INPUT_ROOM)
+    shim_input:write(pack("=s8", substring(data, 1, SHIM_INPUT_ROOM - 8)))
+    shim_input:seek("set", 0)
+    shim_input:write(pack("=I8", shim_inputs))
+    return
+  end
   if not shim_input_file then return end
   local f = io.open(shim_input_file, "wb")
   if f then

@@ -93,12 +93,25 @@ sub arm_hang_report {
     }
 }
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#300): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
+# When bhf preloads the runtrace shim (#300), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+my $SHIM_INPUT_ROOM = 16 << 20;
+my $SHIM_INPUT;
+if (defined $ENV{BHF_SHIM_INPUT_FD}) {
+    open($SHIM_INPUT, '+<&=', $ENV{BHF_SHIM_INPUT_FD}) or undef $SHIM_INPUT;
+    binmode($SHIM_INPUT) if defined $SHIM_INPUT;
+}
+my $shim_inputs = 0;
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
 my $SHIM_INPUT_FILE =
-    (defined $ENV{BHF_SHIM_INPUT_FILE} && length $ENV{BHF_SHIM_INPUT_FILE})
+    (!defined $SHIM_INPUT && defined $ENV{BHF_SHIM_INPUT_FILE} && length $ENV{BHF_SHIM_INPUT_FILE})
     ? "$ENV{BHF_SHIM_INPUT_FILE}.$$"
     : undef;
 my $SHIM_INPUT_PID = $$;
@@ -106,6 +119,15 @@ END { unlink $SHIM_INPUT_FILE if defined $SHIM_INPUT_FILE && $$ == $SHIM_INPUT_P
 
 sub publish_input {
     my ($data) = @_;
+    if (defined $SHIM_INPUT) {
+        $shim_inputs++;
+        $data = substr($data, 0, $SHIM_INPUT_ROOM - 8);
+        sysseek($SHIM_INPUT, (1 + $shim_inputs % 2) * $SHIM_INPUT_ROOM, 0);
+        syswrite($SHIM_INPUT, pack('Q', length $data) . $data);
+        sysseek($SHIM_INPUT, 0, 0);
+        syswrite($SHIM_INPUT, pack('Q', $shim_inputs));
+        return;
+    }
     return if !defined $SHIM_INPUT_FILE;
     open(my $fh, '>:raw', $SHIM_INPUT_FILE) or return;
     print $fh $data;

@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::auto::sink_subjects::{Candidate, SinkSubjects};
+
 #[derive(Debug, Clone, PartialEq, Eq, std::hash::Hash, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuntraceEvent {
@@ -126,6 +128,9 @@ pub enum RuntraceEvent {
         message: String,
         source: String,
     },
+    /// What the execution did after this is not in the log, so nothing before
+    /// belongs together with anything behind it.
+    LogCut,
     /// Unknown event variant in the log (forward compat).
     Unknown { raw: String },
     /// The target asked for `names` more names in events of the kind `of`
@@ -136,32 +141,49 @@ pub enum RuntraceEvent {
 
 /// Parse a runtrace JSONL log into events. Lines that fail to
 /// parse are returned as `RuntraceEvent::Unknown` so the consumer
-/// can surface them without dropping signal. A log above the parse
-/// cap is read up to the last line that ends within it.
+/// can surface them without dropping signal; the comparisons between
+/// the events are left out.
+///
+/// One process keeps its log below the limit, but the logs of several
+/// workers can be joined into one. A log with more events than the limit
+/// is read up to it, and a warning says so.
 pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
-    let max_parse_bytes = crate::resource_limits::dynamic_bytes(
+    let limit = crate::resource_limits::dynamic_bytes(
         "BHF_MAX_RUNTRACE_PARSE_BYTES",
         512,
         16 * crate::resource_limits::MIB,
         16 * crate::resource_limits::MIB,
         256 * crate::resource_limits::MIB,
-    ) as u64;
-    let file = std::fs::File::open(path)
+    );
+    let log = std::fs::File::open(path)
         .with_context(|| format!("open runtrace log {}", path.display()))?;
-    read_events(file, max_parse_bytes)
-        .with_context(|| format!("read runtrace log {}", path.display()))
+    let (events, whole) = read_events(log, limit);
+    if !whole {
+        bhfeprintln!(
+            "bhf: warning: {} holds more than {limit} bytes of events; those behind that are not looked at (BHF_MAX_RUNTRACE_PARSE_BYTES sets the limit)",
+            path.display()
+        );
+    }
+    Ok(events)
 }
 
-fn read_events(log: impl std::io::Read, max_bytes: u64) -> std::io::Result<Vec<RuntraceEvent>> {
-    use std::io::Read;
-
-    let mut bytes = Vec::new();
-    log.take(max_bytes).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == max_bytes {
-        let whole_lines = bytes.iter().rposition(|byte| *byte == b'\n');
-        bytes.truncate(whole_lines.map_or(0, |end| end + 1));
+/// The events of `log`, up to `limit` bytes of them, and whether that is all.
+fn read_events(log: impl std::io::Read, limit: usize) -> (Vec<RuntraceEvent>, bool) {
+    let mut lines = crate::auto::bounded_lines::BoundedLines::new(log);
+    let mut events = Vec::new();
+    let mut left = limit;
+    while let Some(line) = lines.next_line() {
+        if line.starts_with(b"{\"e\":\"cmplog\"") {
+            continue;
+        }
+        let Some(rest) = left.checked_sub(line.len() + 1) else {
+            events.push(RuntraceEvent::LogCut);
+            return (events, false);
+        };
+        left = rest;
+        events.extend(parse_event(&String::from_utf8_lossy(line)));
     }
-    Ok(parse_str(&String::from_utf8_lossy(&bytes)))
+    (events, true)
 }
 
 /// The event of the line the runtrace shim writes when it first opens a log
@@ -209,22 +231,29 @@ pub fn log_shows_shim_loaded(path: &Path) -> bool {
     }
 }
 
+/// Remove the table the shim keeps beside a long log (`runtrace.jsonl.seen`) of
+/// what the log holds: only the processes that write the log use it.
+pub fn remove_seen_table(log: &Path) {
+    let mut table = log.as_os_str().to_owned();
+    table.push(".seen");
+    let _ = std::fs::remove_file(table);
+}
+
 pub fn parse_str(text: &str) -> Vec<RuntraceEvent> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || is_shim_loaded_line(line) {
-            continue;
-        }
-        match parse_line(line) {
-            Some(ev) if should_keep_event(&ev) => out.push(ev),
-            Some(_) => {}
-            None => out.push(RuntraceEvent::Unknown {
-                raw: line.to_owned(),
-            }),
-        }
+    text.lines().filter_map(parse_event).collect()
+}
+
+/// The event of one line of the log; `None` for a line that says nothing about
+/// the target.
+fn parse_event(line: &str) -> Option<RuntraceEvent> {
+    let line = line.trim();
+    if line.is_empty() || is_shim_loaded_line(line) {
+        return None;
     }
-    out
+    let event = parse_line(line).unwrap_or_else(|| RuntraceEvent::Unknown {
+        raw: line.to_owned(),
+    });
+    should_keep_event(&event).then_some(event)
 }
 
 pub(crate) fn is_internal_env_name(name: &str) -> bool {
@@ -323,9 +352,33 @@ fn should_keep_event(event: &RuntraceEvent) -> bool {
     }
 }
 
+/// Keep the first of each event that repeats, and what the oracles need to
+/// tell which events belong together: the `close` of every open that is kept,
+/// since descriptors are used again and the same `close` ends one open after
+/// another, and where the log is cut.
 pub fn dedupe_in_place(events: &mut Vec<RuntraceEvent>) {
     let mut seen = std::collections::HashSet::new();
-    events.retain(|event| seen.insert(event.clone()));
+    let mut open = BTreeSet::new();
+    let mut after_cut = false;
+    events.retain(|event| {
+        let first = seen.insert(event.clone());
+        let keep = match event {
+            RuntraceEvent::LogCut => {
+                open.clear();
+                !after_cut
+            }
+            RuntraceEvent::FileClosed { fd } => open.remove(fd) || first,
+            RuntraceEvent::FileOpened { fd, .. } if first => {
+                open.insert(*fd);
+                true
+            }
+            _ => first,
+        };
+        if keep {
+            after_cut = matches!(event, RuntraceEvent::LogCut);
+        }
+        keep
+    });
 }
 
 pub fn oracle_hits_from_events(
@@ -408,6 +461,10 @@ pub enum SinkClass {
     SqlQuery,
 }
 
+impl SinkClass {
+    const COUNT: usize = Self::SqlQuery as usize + 1;
+}
+
 /// A dangerous sink confirmed fuzz-controlled across a run (#422), ready for
 /// oracle emission. `input` is a representative testcase that drove the tainted
 /// sink, attached to the finding. `subject` is the tainted value that reached
@@ -419,14 +476,6 @@ pub struct ConfirmedSink {
     pub subject: String,
     pub taint_offset: u32,
     pub input: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-struct SinkStat {
-    api: String,
-    taint_offset: Option<u32>,
-    untainted_seen: bool,
-    representative_input: Vec<u8>,
 }
 
 /// Project a runtrace event onto a single-execution sink observation
@@ -441,6 +490,12 @@ fn sink_observation(event: &RuntraceEvent) -> Option<(SinkClass, &str, &str, Opt
             taint_offset,
             ..
         } => Some((SinkClass::OpenPath, syscall, path, *taint_offset)),
+        // A lookup shows only which paths are the target's own.
+        RuntraceEvent::FileMissing {
+            syscall,
+            taint_offset: Some(_),
+            ..
+        } if is_lookup(syscall) => None,
         RuntraceEvent::FileMissing {
             syscall,
             path,
@@ -506,8 +561,12 @@ fn sink_observation(event: &RuntraceEvent) -> Option<(SinkClass, &str, &str, Opt
 /// without disturbing the live tracker it keeps folding into.
 #[derive(Debug, Clone)]
 pub struct SinkTaintTracker {
-    entries: BTreeMap<(SinkClass, String), SinkStat>,
+    classes: BTreeMap<SinkClass, SinkSubjects>,
+    /// The shell commands with shell syntax that ran untainted, and their API.
+    constant_commands: BTreeMap<String, String>,
     dropped_entries: usize,
+    /// For how many subjects a class has room, so that one that gets another
+    /// subject from every input does not take it from the others.
     entry_limit: usize,
     subject_bytes: usize,
     representative_input_bytes: usize,
@@ -534,7 +593,7 @@ fn sink_tracker_limits() -> (usize, usize, usize) {
         .saturating_add(representative_input_bytes)
         .saturating_add(512)
         .max(1);
-    let derived_entries = (budget / estimated_entry_bytes).clamp(1024, 65_536);
+    let derived_entries = (budget / estimated_entry_bytes).clamp(1024, 65_536) / SinkClass::COUNT;
     let entry_limit =
         crate::resource_limits::env_usize("BHF_MAX_SINK_SUBJECTS").unwrap_or(derived_entries);
     (entry_limit, subject_bytes, representative_input_bytes)
@@ -544,7 +603,8 @@ impl Default for SinkTaintTracker {
     fn default() -> Self {
         let (entry_limit, subject_bytes, representative_input_bytes) = sink_tracker_limits();
         Self {
-            entries: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            constant_commands: BTreeMap::new(),
             dropped_entries: 0,
             entry_limit,
             subject_bytes,
@@ -553,15 +613,20 @@ impl Default for SinkTaintTracker {
     }
 }
 
-fn bounded_sink_subject(subject: &str, max_bytes: usize) -> String {
-    if subject.len() <= max_bytes {
-        return subject.to_owned();
-    }
-    let mut end = max_bytes;
+fn bounded_sink_subject(subject: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(subject.len());
     while !subject.is_char_boundary(end) {
         end -= 1;
     }
-    subject[..end].to_owned()
+    &subject[..end]
+}
+
+/// Whether `command` is one a shell runs (`system`, `popen`) with syntax only a
+/// shell gives a meaning.
+fn is_shell_command_with_syntax(class: SinkClass, api: &str, command: &str) -> bool {
+    class == SinkClass::ProcessExec
+        && matches!(api, "system" | "popen")
+        && finding_rules::oracle_registry::has_shell_metacharacters(command)
 }
 
 impl SinkTaintTracker {
@@ -572,79 +637,64 @@ impl SinkTaintTracker {
             let Some((class, api, subject, taint)) = sink_observation(event) else {
                 continue;
             };
-            let key = (class, bounded_sink_subject(subject, self.subject_bytes));
-            if !self.entries.contains_key(&key) && self.entries.len() >= self.entry_limit {
-                self.dropped_entries = self.dropped_entries.saturating_add(1);
+            let subject = bounded_sink_subject(subject, self.subject_bytes);
+            let subjects = self.classes.entry(class).or_default();
+            let Some(taint_offset) = taint else {
+                if subjects.note_constant(subject)
+                    && self.constant_commands.len() < self.entry_limit
+                    && is_shell_command_with_syntax(class, api, subject)
+                {
+                    let command = subject.to_owned();
+                    self.constant_commands.insert(command, api.to_owned());
+                }
                 continue;
-            }
-            let stat = self.entries.entry(key).or_insert_with(|| SinkStat {
-                api: api.to_owned(),
-                taint_offset: None,
-                untainted_seen: false,
-                representative_input: Vec::new(),
-            });
-            match taint {
-                Some(offset) => {
-                    if stat.taint_offset.is_none() {
-                        stat.taint_offset = Some(offset);
-                        // A sink seen untainted is never confirmed: it needs
-                        // no input to show for it.
-                        if !stat.untainted_seen {
-                            stat.representative_input =
-                                input[..input.len().min(self.representative_input_bytes)].to_vec();
-                        }
-                        stat.api = api.to_owned();
-                    }
-                }
-                None => {
-                    stat.untainted_seen = true;
-                    stat.representative_input = Vec::new();
-                }
-            }
+            };
+            let input = &input[..input.len().min(self.representative_input_bytes)];
+            let candidate = || Candidate {
+                taint_offset,
+                input: input.to_vec(),
+            };
+            self.dropped_entries +=
+                subjects.note_tainted(api, subject, self.entry_limit, candidate);
         }
     }
 
     /// Sinks confirmed fuzz-controlled: tainted at least once, never seen
-    /// untainted. Deterministically ordered by `(class, subject)`.
+    /// untainted. In a fixed order: one of each class and API, then the next of
+    /// each, so that a caller that takes only some leaves none of them out.
     pub fn confirmed(&self) -> Vec<ConfirmedSink> {
-        self.entries
-            .iter()
-            .filter_map(|((class, subject), stat)| {
-                let taint_offset = stat.taint_offset?;
-                if stat.untainted_seen {
-                    return None;
-                }
-                Some(ConfirmedSink {
-                    class: *class,
-                    api: stat.api.clone(),
-                    subject: subject.clone(),
-                    taint_offset,
-                    input: stat.representative_input.clone(),
-                })
-            })
-            .collect()
+        self.clone().into_confirmed()
     }
 
-    /// Consume the tracker and move retained evidence into the result. Production
-    /// calls this once at campaign end so large representative inputs are not
-    /// duplicated at peak RSS merely to emit findings.
+    /// As [`confirmed`](Self::confirmed), moving the retained evidence into the
+    /// result. Production calls this once at campaign end so large
+    /// representative inputs are not duplicated at peak RSS merely to emit
+    /// findings.
     pub fn into_confirmed(self) -> Vec<ConfirmedSink> {
-        self.entries
+        let mut sinks: Vec<_> = self
+            .classes
             .into_iter()
-            .filter_map(|((class, subject), stat)| {
-                let taint_offset = stat.taint_offset?;
-                if stat.untainted_seen {
-                    return None;
-                }
-                Some(ConfirmedSink {
-                    class,
-                    api: stat.api,
-                    subject,
-                    taint_offset,
-                    input: stat.representative_input,
-                })
+            .flat_map(|(class, subjects)| {
+                let by_api = subjects.into_candidates().into_iter();
+                by_api.map(move |(api, candidates)| (class, api, candidates.into_iter()))
             })
-            .collect()
+            .collect();
+        let mut confirmed = Vec::new();
+        while !sinks.is_empty() {
+            sinks.retain_mut(|(class, api, candidates)| {
+                let next = candidates.next();
+                let more = next.is_some();
+                confirmed.extend(next.map(|(subject, candidate)| ConfirmedSink {
+                    class: *class,
+                    api: api.clone(),
+                    subject,
+                    taint_offset: candidate.taint_offset,
+                    input: candidate.input,
+                }));
+                more
+            });
+        }
+        confirmed
     }
 
     /// The shell commands (`system`/`popen`) the run executed that hold
@@ -653,22 +703,18 @@ impl SinkTaintTracker {
     /// which the command-injection heuristic (BHF-304) does not report. As
     /// `(api, command)`, ordered by command.
     pub fn constant_shell_commands(&self) -> Vec<(&str, &str)> {
-        self.entries
+        self.constant_commands
             .iter()
-            .filter(|((class, command), stat)| {
-                *class == SinkClass::ProcessExec
-                    && matches!(stat.api.as_str(), "system" | "popen")
-                    && stat.untainted_seen
-                    && finding_rules::oracle_registry::has_shell_metacharacters(command)
-            })
-            .map(|((_, command), stat)| (stat.api.as_str(), command.as_str()))
+            .map(|(command, api)| (api.as_str(), command.as_str()))
             .collect()
     }
 
+    /// How many tainted subjects had no room.
     pub fn dropped_entries(&self) -> usize {
         self.dropped_entries
     }
 
+    /// For how many tainted subjects each class of sinks has room.
     pub fn entry_limit(&self) -> usize {
         self.entry_limit
     }
@@ -679,12 +725,12 @@ impl SinkTaintTracker {
     /// echoed into one input, or any hit the #59 path withholds) is absent from
     /// the gate, so the adapter will never present it as taint-confirmed.
     pub fn collector_gate(&self) -> CollectorTaintGate {
+        let confirmed = self.classes.iter().flat_map(|(class, subjects)| {
+            let confirmed = subjects.confirmed();
+            confirmed.map(|subject| (*class, subject.clone()))
+        });
         CollectorTaintGate {
-            confirmed: self
-                .confirmed()
-                .into_iter()
-                .map(|c| (c.class, c.subject))
-                .collect(),
+            confirmed: confirmed.collect(),
             subject_bytes: self.subject_bytes,
         }
     }
@@ -732,7 +778,8 @@ impl CollectorTaintGate {
     fn confirmed_taint(&self, event: &RuntraceEvent) -> Option<u32> {
         let (class, _api, subject, taint) = sink_observation(event)?;
         let offset = taint?;
-        let key = (class, bounded_sink_subject(subject, self.subject_bytes));
+        let subject = bounded_sink_subject(subject, self.subject_bytes);
+        let key = (class, subject.to_owned());
         self.confirmed.contains(&key).then_some(offset)
     }
 }
@@ -812,6 +859,7 @@ fn toctou_runtime_events(
                     }
                 }
             }
+            RuntraceEvent::LogCut => checked.clear(),
             _ => {}
         }
     }
@@ -925,6 +973,7 @@ fn oracle_runtime_event(
         | RuntraceEvent::LibraryLoad { .. }
         | RuntraceEvent::SqlQuery { .. }
         | RuntraceEvent::DestructiveFsOp { .. }
+        | RuntraceEvent::LogCut
         | RuntraceEvent::Unknown { .. }
         | RuntraceEvent::NamesLeftOut { .. } => None,
     }
@@ -1039,6 +1088,8 @@ fn resource_leak_runtime_events(
             RuntraceEvent::FileClosed { fd } => {
                 opened.remove(fd);
             }
+            // What is still open may be closed in the part that is missing.
+            RuntraceEvent::LogCut => opened.clear(),
             _ => {}
         }
     }
@@ -1087,6 +1138,14 @@ fn parse_taint_offset(obj: &serde_json::Map<String, Value>) -> Option<u32> {
         .and_then(|offset| u32::try_from(offset).ok())
 }
 
+/// The calls that ask about a path and open nothing.
+fn is_lookup(syscall: &str) -> bool {
+    matches!(
+        syscall,
+        "stat" | "access" | "faccessat" | "readlink" | "readlinkat"
+    )
+}
+
 fn parse_line(line: &str) -> Option<RuntraceEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let obj = v.as_object()?;
@@ -1121,12 +1180,12 @@ fn parse_line(line: &str) -> Option<RuntraceEvent> {
                 })
             }
         }
-        "stat" | "access" | "faccessat" | "readlink" | "readlinkat" => {
+        _ if is_lookup(kind) => {
             let path = obj.get("p").and_then(Value::as_str)?.to_owned();
             Some(RuntraceEvent::FileMissing {
                 syscall: kind.to_owned(),
                 path,
-                taint_offset: None,
+                taint_offset: parse_taint_offset(obj),
             })
         }
         "path_check" => {
@@ -1147,6 +1206,7 @@ fn parse_line(line: &str) -> Option<RuntraceEvent> {
                 None
             }
         }
+        "log_cut" => Some(RuntraceEvent::LogCut),
         "unlink" | "unlinkat" | "remove" => {
             let result = obj.get("r").and_then(Value::as_i64).unwrap_or(-1);
             if result == 0 {
@@ -1461,6 +1521,7 @@ pub fn to_collector_event(
         | RuntraceEvent::FormatString { .. }
         | RuntraceEvent::RuntimeCheck { .. }
         | RuntraceEvent::SqlQuery { .. }
+        | RuntraceEvent::LogCut
         | RuntraceEvent::Unknown { .. }
         | RuntraceEvent::NamesLeftOut { .. } => return None,
     };
@@ -1582,6 +1643,19 @@ mod tests {
     }
 
     #[test]
+    fn the_shims_table_is_removed_and_the_log_beside_it_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runtrace.jsonl");
+        for name in ["runtrace.jsonl", "runtrace.jsonl.seen"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        remove_seen_table(&log);
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(left, [log]);
+    }
+
+    #[test]
     fn only_the_shim_load_marker_shows_the_shim_loaded() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runtrace.jsonl");
@@ -1611,43 +1685,99 @@ mod tests {
 
     #[test]
     fn sink_tracker_bounds_distinct_subjects_and_representative_inputs() {
-        let mut tracker = SinkTaintTracker {
-            entries: BTreeMap::new(),
-            dropped_entries: 0,
+        let small = SinkTaintTracker {
             entry_limit: 4,
             subject_bytes: 16,
             representative_input_bytes: 8,
+            ..SinkTaintTracker::default()
         };
+        let mut tracker = small.clone();
         for index in 0..=tracker.entry_limit {
-            tracker.observe(
-                &[RuntraceEvent::FileMissing {
-                    syscall: "open".to_owned(),
-                    path: format!("/tmp/{index}"),
-                    taint_offset: Some(0),
-                }],
-                b"x",
-            );
+            tracker.observe(&[opened("open", format!("/tmp/{index}"), Some(0))], b"x");
         }
-
-        assert_eq!(tracker.entries.len(), tracker.entry_limit);
+        assert_eq!(tracker.confirmed().len(), tracker.entry_limit);
         assert_eq!(tracker.dropped_entries(), 1);
 
-        let mut representative = SinkTaintTracker {
-            entries: BTreeMap::new(),
-            dropped_entries: 0,
-            entry_limit: 4,
-            subject_bytes: 16,
-            representative_input_bytes: 8,
-        };
-        representative.observe(
-            &[RuntraceEvent::FileMissing {
-                syscall: "open".to_owned(),
-                path: "/tmp/large".to_owned(),
-                taint_offset: Some(0),
-            }],
-            &vec![b'x'; representative.representative_input_bytes + 1],
-        );
+        let mut representative = small;
+        let large = opened("open", "/tmp/a-large-subject".to_owned(), Some(0));
+        representative.observe(&[large], &[b'x'; 9]);
+        assert_eq!(representative.confirmed()[0].subject, "/tmp/a-large-sub");
         assert_eq!(representative.confirmed()[0].input.len(), 8);
+    }
+
+    fn opened(api: &str, path: String, taint_offset: Option<u32>) -> RuntraceEvent {
+        RuntraceEvent::FileMissing {
+            syscall: api.to_owned(),
+            path,
+            taint_offset,
+        }
+    }
+
+    /// A tracker for which `open` was given more subjects than there is room
+    /// for, and `system` and `fopen` one each after that.
+    fn tracker_after_a_noisy_open(taint_offset: Option<u32>) -> SinkTaintTracker {
+        let mut tracker = SinkTaintTracker::default();
+        for n in 0..=tracker.entry_limit() {
+            tracker.observe(&[opened("open", format!("/spool/{n}"), taint_offset)], b"x");
+        }
+        let late = [
+            RuntraceEvent::CommandExecuted {
+                api: "system".to_owned(),
+                command: "rm late".to_owned(),
+                taint_offset: Some(0),
+            },
+            opened("fopen", "/from/input".to_owned(), Some(0)),
+        ];
+        tracker.observe(&late, b"rm late /from/input");
+        tracker
+    }
+
+    fn sinks(confirmed: &[ConfirmedSink]) -> BTreeSet<(SinkClass, &str)> {
+        let sinks = confirmed.iter().map(|sink| (sink.class, sink.api.as_str()));
+        sinks.collect()
+    }
+
+    /// A target that opens another file for every input fills what the tracker
+    /// keeps, with names of its own as well as with names from the input. A
+    /// sink of another class, or another API, still has room.
+    #[test]
+    fn a_noisy_sink_leaves_room_for_the_others() {
+        let late = [
+            (SinkClass::OpenPath, "fopen"),
+            (SinkClass::ProcessExec, "system"),
+        ];
+        let constants = tracker_after_a_noisy_open(None).into_confirmed();
+        assert_eq!(sinks(&constants), BTreeSet::from(late));
+        let tainted = tracker_after_a_noisy_open(Some(0)).into_confirmed();
+        let open = (SinkClass::OpenPath, "open");
+        assert_eq!(sinks(&tainted), BTreeSet::from([open, late[0], late[1]]));
+    }
+
+    /// The engine emits a limited number of the confirmed sinks, and one
+    /// finding for each API.
+    #[test]
+    fn the_confirmed_sinks_start_with_one_of_each_api() {
+        let confirmed = tracker_after_a_noisy_open(Some(0)).into_confirmed();
+        assert_eq!(sinks(&confirmed[..3]).len(), 3);
+    }
+
+    /// A subject the target used without the input holding it is a constant,
+    /// however many came before it, and whenever the input repeats it.
+    #[test]
+    fn a_subject_seen_untainted_is_never_confirmed() {
+        let mut tracker = tracker_after_a_noisy_open(Some(0));
+        let constants = 2 * tracker.entry_limit();
+        for taint_offset in [None, Some(0)] {
+            for n in 0..constants {
+                let path = format!("/spool/{n}");
+                tracker.observe(&[opened("open", path, taint_offset)], b"x");
+            }
+        }
+        let late = [
+            (SinkClass::OpenPath, "fopen"),
+            (SinkClass::ProcessExec, "system"),
+        ];
+        assert_eq!(sinks(&tracker.into_confirmed()), BTreeSet::from(late));
     }
 
     #[test]
@@ -2045,20 +2175,6 @@ mod tests {
         ));
     }
 
-    /// A log above the parse cap gives the events of the lines within it: a
-    /// target that logs a lot would otherwise look like one that logs nothing.
-    #[test]
-    fn a_log_above_the_parse_cap_is_read_up_to_it() {
-        let line = "{\"e\":\"getenv\",\"n\":\"ACME\",\"r\":null}\n";
-        let log = line.repeat(3);
-        let count = |max: usize| read_events(log.as_bytes(), max as u64).unwrap().len();
-        assert_eq!(count(log.len() + 1), 3);
-        assert_eq!(count(log.len()), 3);
-        assert_eq!(count(log.len() - 1), 2);
-        assert_eq!(count(line.len() + 5), 1);
-        assert_eq!(count(line.len() - 1), 0);
-    }
-
     #[test]
     fn unknown_event_kind_preserved_as_raw() {
         let log = r#"{"e":"future_event","x":1}"#;
@@ -2110,6 +2226,52 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A log with more events than the limit is read up to it, and a file still
+    /// open there is no leak. The comparisons between the events do not count.
+    #[test]
+    fn a_log_over_the_limit_is_read_up_to_it() {
+        let open = "{\"e\":\"open\",\"p\":\"/srv/a\",\"r\":3,\"n\":0,\"d\":3}\n";
+        let close = "{\"e\":\"close\",\"d\":3,\"r\":0}\n";
+        let compared = "{\"e\":\"cmplog\",\"k\":\"memcmp\",\"a\":\"41\",\"b\":\"42\"}\n";
+        let log = [&compared.repeat(100), open, close, compared, open, close].concat();
+        let size = 2 * (open.len() + close.len());
+
+        let (all, whole) = read_events(log.as_bytes(), size);
+        assert!(whole);
+        assert_eq!(all, parse_str(&[open, close, open, close].concat()));
+
+        let (some, whole) = read_events(log.as_bytes(), size - 1);
+        assert!(!whole);
+        assert_eq!(some[..3], all[..3]);
+        assert_eq!(some[3..], [RuntraceEvent::LogCut]);
+        assert_eq!(oracle_hits_from_events(&some), []);
+    }
+
+    /// Files used one after another get the same descriptor, so the `close` of
+    /// the second is a repeated event, and the second is no leak for that.
+    #[test]
+    fn dedupe_in_place_keeps_the_close_of_every_open() {
+        let open = |path: &str| RuntraceEvent::FileOpened {
+            syscall: "open".to_owned(),
+            fd: 3,
+            path: path.to_owned(),
+            taint_offset: None,
+        };
+        let close = || RuntraceEvent::FileClosed { fd: 3 };
+        let used = vec![open("/srv/a.conf"), close(), open("/srv/b.conf"), close()];
+
+        let mut events = [used.clone(), used.clone()].concat();
+        dedupe_in_place(&mut events);
+        assert_eq!(events, used, "what repeats as a whole is dropped");
+        assert_eq!(oracle_hits_from_events(&events), []);
+
+        events.extend([open("/srv/leaked.conf"), open("/srv/c.conf"), close()]);
+        dedupe_in_place(&mut events);
+        let hits = oracle_hits_from_events(&events);
+        let leaks: Vec<_> = hits.iter().map(|hit| hit.evidence_value("path")).collect();
+        assert_eq!(leaks, [Some("/srv/leaked.conf")]);
     }
 
     #[test]
@@ -2178,6 +2340,26 @@ mod tests {
         );
     }
 
+    /// A target that looks for a file before it opens it has used no constant
+    /// with that, and a lookup alone opens nothing.
+    #[test]
+    fn a_lookup_of_a_path_from_the_input_neither_hides_its_open_nor_counts_as_one() {
+        let confirmed = |lines: &[&str]| -> Vec<String> {
+            let mut tracker = SinkTaintTracker::default();
+            tracker.observe(&parse_str(&lines.join("\n")), b"/srv/from-input");
+            let confirmed = tracker.into_confirmed().into_iter();
+            confirmed.map(|sink| sink.api).collect()
+        };
+        let open = r#"{"e":"open","p":"/srv/from-input","d":3,"r":3,"u":1,"o":0}"#;
+        for lookup in ["stat", "access", "faccessat", "readlink", "readlinkat"] {
+            let of_a_constant = format!(r#"{{"e":"{lookup}","p":"/srv/from-input","r":-1,"n":2}}"#);
+            let of_the_input = of_a_constant.replace("}", r#","u":1,"o":0}"#);
+            assert_eq!(confirmed(&[&of_the_input, open]), ["open"], "{lookup}");
+            assert!(confirmed(&[&of_the_input]).is_empty(), "{lookup} alone");
+            assert!(confirmed(&[&of_a_constant, open]).is_empty(), "{lookup}");
+        }
+    }
+
     #[test]
     fn sink_tracker_suppresses_path_also_seen_untainted() {
         // A program constant the auto-dictionary echoes into one input
@@ -2207,16 +2389,7 @@ mod tests {
             tracker.confirmed().is_empty(),
             "a path also opened untainted must be suppressed (program constant)"
         );
-        // A sink that cannot be confirmed keeps no input, whichever of the
-        // two it was seen as first.
-        let held = |tracker: &SinkTaintTracker| -> usize {
-            tracker
-                .entries
-                .values()
-                .map(|stat| stat.representative_input.len())
-                .sum()
-        };
-        assert_eq!(held(&tracker), 0);
+        // Whichever of the two it was seen as first.
         let mut untainted_first = SinkTaintTracker::default();
         for taint_offset in [None, Some(7)] {
             untainted_first.observe(
@@ -2229,7 +2402,6 @@ mod tests {
             );
         }
         assert!(untainted_first.confirmed().is_empty());
-        assert_eq!(held(&untainted_first), 0);
     }
 
     #[test]
@@ -2893,6 +3065,38 @@ mod tests {
         ]);
 
         assert!(hits.is_empty());
+    }
+
+    /// Where the log leaves out the rest of an execution, a file whose `close`
+    /// may be in that rest is no leak, and a path checked before is not the
+    /// one opened after. What came before the cut still counts.
+    #[test]
+    fn what_a_cut_log_leaves_out_makes_no_finding() {
+        let mut events = parse_str(concat!(
+            "{\"e\":\"open\",\"p\":\"/srv/leaked\",\"r\":3,\"n\":0,\"d\":3}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/closed-later\",\"r\":3,\"n\":0,\"d\":3}\n",
+            "{\"e\":\"path_check\",\"a\":\"access\",\"p\":\"/srv/first\"}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/first\",\"r\":4,\"n\":0,\"d\":4}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"path_check\",\"a\":\"access\",\"p\":\"/srv/second\"}\n",
+            "{\"e\":\"log_cut\"}\n",
+            "{\"e\":\"open\",\"p\":\"/srv/second\",\"r\":4,\"n\":0,\"d\":4}\n",
+            "{\"e\":\"log_cut\"}\n",
+        ));
+        let findings = |events: &[RuntraceEvent]| -> Vec<(String, String)> {
+            oracle_hits_from_events(events)
+                .iter()
+                .map(|hit| {
+                    let path = hit.evidence_value("path").unwrap_or_default();
+                    (hit.rule_id.to_string(), path.to_owned())
+                })
+                .collect()
+        };
+        let leak = [("BHF-306".to_owned(), "/srv/leaked".to_owned())];
+        assert_eq!(findings(&events), leak);
+        dedupe_in_place(&mut events);
+        assert_eq!(findings(&events), leak, "without repeated events");
     }
 
     #[test]

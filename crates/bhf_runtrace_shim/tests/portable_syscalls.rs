@@ -43,6 +43,14 @@ const PORTABLE_SYSCALLS: &[&str] = &[
     // x86_64 (230) and aarch64 (115, checked in libc 0.2.191): an absolute
     // sleep before the real function is resolved (#342).
     "SYS_clock_nanosleep",
+    // x86_64 (35, 24) and aarch64 (101, 124, checked in libc 0.2.191): the
+    // wait for another thread that logs an event, which the scheduler hooks
+    // must not take for the target's.
+    "SYS_nanosleep",
+    "SYS_sched_yield",
+    // x86_64 (17) and aarch64 (67, checked in libc 0.2.191): how much of the
+    // log is events, read by a hook without ordering the target's threads.
+    "SYS_pread64",
 ];
 
 #[test]

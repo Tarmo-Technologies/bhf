@@ -8,6 +8,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -114,10 +115,24 @@ fn fuzz(root: &Path, name: &str, service: &Path) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn finding(work: &Path, id: &str) -> (PathBuf, serde_json::Value) {
-    let dir = work.join("results/findings").join(id);
-    let record = serde_json::from_slice(&std::fs::read(dir.join("finding.json")).unwrap()).unwrap();
-    (dir, record)
+/// The directory and the record of each finding `summary` names.
+fn findings(work: &Path, summary: &serde_json::Value) -> Vec<(PathBuf, serde_json::Value)> {
+    let ids = summary["findings"].as_array().unwrap().iter();
+    ids.map(|id| {
+        let dir = work.join("results/findings").join(id.as_str().unwrap());
+        let record = std::fs::read(dir.join("finding.json")).unwrap();
+        (dir, serde_json::from_slice(&record).unwrap())
+    })
+    .collect()
+}
+
+fn rules(records: &[(PathBuf, serde_json::Value)]) -> Vec<&str> {
+    let mut rules: Vec<&str> = records
+        .iter()
+        .map(|(_, record)| record["rule_id"].as_str().unwrap())
+        .collect();
+    rules.sort();
+    rules
 }
 
 #[test]
@@ -128,24 +143,10 @@ fn a_command_injection_in_the_service_is_a_finding_of_the_session_that_caused_it
         return;
     };
     let summary = fuzz(root.path(), "shell", &shell);
-    let ids: Vec<&str> = summary["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|id| id.as_str().unwrap())
-        .collect();
     // The one system() sink, once per rule however many sessions reached it:
     // a controlled command (BHF-431) holding shell syntax (BHF-304).
-    let records: Vec<(PathBuf, serde_json::Value)> = ids
-        .iter()
-        .map(|id| finding(&root.join("shell"), id))
-        .collect();
-    let mut rules: Vec<&str> = records
-        .iter()
-        .map(|(_, record)| record["rule_id"].as_str().unwrap())
-        .collect();
-    rules.sort();
-    assert_eq!(rules, ["BHF-304", "BHF-431"], "{summary:#}");
+    let records = findings(&root.join("shell"), &summary);
+    assert_eq!(rules(&records), ["BHF-304", "BHF-431"], "{summary:#}");
     let (dir, record) = records
         .iter()
         .find(|(_, record)| record["rule_id"] == "BHF-431")
@@ -193,4 +194,45 @@ fn a_clean_service_and_its_start_up_give_no_finding() {
     let runtrace =
         std::fs::read_to_string(root.join("clean/session_server/service-runtrace.jsonl")).unwrap();
     assert!(runtrace.contains(r#""e":"insecure_mkdir""#), "{runtrace}");
+}
+
+/// Once the service's log is long the shim logs only what the log has nothing
+/// like yet, and at some size nothing more. A campaign has to see the sinks that
+/// one before it in the same work directory saw.
+#[test]
+fn a_campaign_finds_what_an_earlier_one_in_the_work_directory_found() {
+    let root = TestDir::new("session-runtime-oracles-again");
+    let Some(shell) = build_service(root.path(), false) else {
+        eprintln!("skipping: no clang");
+        return;
+    };
+    // A start-up that opens thousands of files makes the log long at once.
+    let service = root.join("busy-service");
+    let script = format!(
+        "#!/bin/sh\n\
+         awk 'BEGIN {{ for (; n < 6000; n++) getline line < sprintf(\"/bhf-absent/%01500d\", n) }}'\n\
+         exec {} \"$@\"\n",
+        shell.display()
+    );
+    std::fs::write(&service, script).unwrap();
+    std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("busy/session_server/service-runtrace.jsonl");
+    // A campaign of hours left a log no more fits in.
+    let event = "{\"e\":\"getenv\",\"n\":\"HOME\",\"r\":null}\n";
+    let full = event.repeat((15 << 20) / event.len() + 1);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, ["{\"e\":\"shim_loaded\"}\n", &full].concat()).unwrap();
+    for campaign in ["first", "second"] {
+        let summary = fuzz(root.path(), "busy", &service);
+        let records = findings(&root.join("busy"), &summary);
+        assert_eq!(
+            rules(&records),
+            ["BHF-304", "BHF-431"],
+            "the {campaign} campaign: {summary:#}"
+        );
+        let bytes = std::fs::metadata(&log).unwrap().len();
+        assert!(bytes > 8 << 20, "a log of {bytes} bytes is not long");
+    }
+    // What the shim keeps beside a long log is of no use without the service.
+    assert!(!log.with_extension("jsonl.seen").exists());
 }

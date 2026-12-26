@@ -6,21 +6,21 @@
 //!
 //! * **Record** — when `BHF_ENVCAP_RECORD=<path>` is set, every
 //!   [`crate::fakes::data::fill_bytes`] appends `<resource_hex>:<bytes_hex>` for
-//!   what it served. The append is signal-safe: the fd is opened ONCE, the write is
-//!   a direct `write(2)` of a stack buffer, no allocation on the hot path (the same
-//!   discipline the JSONL runtrace writer uses).
+//!   what it served. The append is signal-safe: direct system calls on a stack
+//!   buffer, no allocation (the same discipline the JSONL runtrace writer uses).
 //! * **Replay** — when `BHF_ENVCAP_REPLAY=<path>` points at a recorded capsule,
 //!   `fill_bytes` serves the EXACT recorded bytes for a resource instead of the pass
 //!   mode's generated content, so the faked world is byte-identical to the recorded
-//!   run regardless of pass mode / RNG seed. The capsule is parsed once at first use
-//!   (an init-time allocation, exactly like the fuzz-input memfd loader), after which
-//!   lookups are allocation-free.
+//!   run regardless of pass mode / RNG seed. The capsule is parsed once, as the shim
+//!   is loaded, after which lookups are allocation-free.
 //!
 //! Together these let `bhf env-capsule` bundle a self-contained, replayable
 //! virtualized environment for a finding.
 
 use crate::reentrancy::HookGuard;
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStringExt;
 use std::sync::OnceLock;
 
 /// Cap recorded bytes per resource (a `fill_bytes` serves at most one memfd
@@ -29,31 +29,24 @@ const MAX_RECORD: usize = 16 * 1024;
 
 // ── record ───────────────────────────────────────────────────────────────────
 
-static RECORD_FD: OnceLock<i32> = OnceLock::new();
-
-fn record_fd() -> i32 {
-    *RECORD_FD.get_or_init(|| {
-        let Some(path) = std::env::var_os("BHF_ENVCAP_RECORD") else {
-            return -1;
-        };
-        let mut cpath = path.as_encoded_bytes().to_vec();
-        cpath.push(0);
-        // SAFETY: cpath is NUL-terminated; O_CLOEXEC keeps the fd out of children.
-        unsafe {
-            libc::open(
-                cpath.as_ptr() as *const libc::c_char,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
-                0o644,
-            )
-        }
+/// The file to record in, wherever the target changes its directory to.
+pub(crate) fn record_path() -> Option<&'static CStr> {
+    static PATH: OnceLock<Option<CString>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::path::absolute(std::env::var_os("BHF_ENVCAP_RECORD")?).ok()?;
+        CString::new(path.into_os_string().into_vec()).ok()
     })
+    .as_deref()
 }
 
-/// Record the bytes served for `resource_name`. Signal-safe: opens once, writes a
-/// stack buffer via `write(2)`, no heap allocation on the hot path.
+/// Record the bytes served for `resource_name`. Signal-safe: system calls on a
+/// stack buffer, no heap allocation. The file is open for no longer: a target
+/// may close every descriptor it finds, and get its number for another file.
 pub fn record_fill(resource_name: &[u8], bytes: &[u8]) {
-    let fd = record_fd();
-    if fd < 0 || resource_name.is_empty() || bytes.is_empty() {
+    let Some(path) = record_path() else {
+        return;
+    };
+    if resource_name.is_empty() || bytes.is_empty() {
         return;
     }
     // A reentrancy guard keeps a resource that opens during our own hook path from
@@ -61,13 +54,20 @@ pub fn record_fill(resource_name: &[u8], bytes: &[u8]) {
     let Some(_g) = HookGuard::acquire() else {
         return;
     };
-    let saved = unsafe { *libc::__errno_location() };
+    let _errno = crate::jsonl::ErrnoKept::now();
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC;
+    // SAFETY: the path is NUL-terminated.
+    let fd = unsafe { libc::open(path.as_ptr(), flags, 0o644) };
+    if fd < 0 {
+        return;
+    }
     write_hex(fd, resource_name);
     write_all(fd, b":");
     let n = bytes.len().min(MAX_RECORD);
     write_hex(fd, &bytes[..n]);
     write_all(fd, b"\n");
-    unsafe { *libc::__errno_location() = saved };
+    // SAFETY: this function's own descriptor.
+    unsafe { libc::close(fd) };
 }
 
 fn write_all(fd: i32, mut buf: &[u8]) {
@@ -100,7 +100,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 static REPLAY_MAP: OnceLock<Option<HashMap<Vec<u8>, Vec<u8>>>> = OnceLock::new();
 
-fn replay_map() -> Option<&'static HashMap<Vec<u8>, Vec<u8>>> {
+pub(crate) fn replay_map() -> Option<&'static HashMap<Vec<u8>, Vec<u8>>> {
     REPLAY_MAP
         .get_or_init(|| {
             let path = std::env::var_os("BHF_ENVCAP_REPLAY")?;
@@ -123,10 +123,7 @@ pub fn replay_fill(resource_name: &[u8], out: &mut [u8]) -> Option<usize> {
     if recorded.is_empty() {
         return Some(0);
     }
-    let len = recorded.len();
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = recorded[i % len];
-    }
+    crate::fakes::data::repeat_into(out, recorded, 0);
     Some(out.len())
 }
 

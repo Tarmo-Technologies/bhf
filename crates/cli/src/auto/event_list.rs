@@ -40,8 +40,9 @@ struct Seen {
 }
 
 impl EventList {
-    /// Add what a pass recorded.
-    pub fn add(&mut self, events: Vec<RuntraceEvent>) {
+    /// Add what a pass recorded. Where its log was cut is nothing the target did.
+    pub fn add(&mut self, mut events: Vec<RuntraceEvent>) {
+        events.retain(|event| *event != RuntraceEvent::LogCut);
         for event in events {
             let place = self.seen.len();
             self.seen
@@ -161,7 +162,7 @@ fn named(event: &RuntraceEvent) -> Option<(&'static str, &str)> {
         E::FormatString { format, .. } => ("format_string", format),
         E::RuntimeCheck { message, .. } => ("runtime_check", message),
         E::Unknown { raw } => ("unknown", raw),
-        E::FileClosed { .. } | E::NamesLeftOut { .. } => return None,
+        E::FileClosed { .. } | E::LogCut | E::NamesLeftOut { .. } => return None,
     })
 }
 
@@ -188,7 +189,7 @@ mod tests {
     }
 
     /// Few names are all listed, in the order they were first seen, each once
-    /// per call and whether the input held it.
+    /// per call and whether the input held it. Where a log was cut is not.
     #[test]
     fn a_few_names_are_all_listed_in_order() {
         let mut list = EventList::default();
@@ -198,6 +199,7 @@ mod tests {
         ]);
         list.add(vec![
             missing("/etc/a.conf", Some(40)),
+            RuntraceEvent::LogCut,
             missing("/etc/b.conf", None),
             missing("/etc/a.conf", None),
         ]);

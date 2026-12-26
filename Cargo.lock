@@ -274,8 +274,11 @@ name = "bhf_runtrace_shim"
 version = "0.6.1"
 dependencies = [
  "cc",
+ "finding_rules",
  "libc",
+ "memchr",
  "runtrace_manifest",
+ "serde_json",
  "tempfile",
 ]
 

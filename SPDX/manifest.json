@@ -1103,6 +1103,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/event_key.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/execution_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/fakes/data.rs",
       "license": "Apache-2.0"
     },
@@ -1116,6 +1124,14 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/src/fakes/fuzz_input.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fakes/input_file.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fakes/input_pages.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1136,6 +1152,14 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/src/fakes/reporting.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fd_set.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fork.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1223,11 +1247,31 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/hooks/sysv_shm.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/jsonl.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/bhf_runtrace_shim/src/lib.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/log_size.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/msan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/msan.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/own_lock.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1247,7 +1291,27 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/search.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/seen.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/shape.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/symbolizer.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/tsan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/tsan.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1259,6 +1323,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/descriptor_reuse.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/desocket.rs",
       "license": "Apache-2.0"
     },
@@ -1267,7 +1335,23 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/fork_at_first_use.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/input_in_use.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/ioctl_control_plane.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/long_run_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/memory_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1287,7 +1371,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/per_input_state.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/portable_syscalls.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/published_input.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/recorded_environment.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1304,6 +1400,18 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/shm_virtualization.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/support/mod.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/taint_search_cost.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/thread_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1408,6 +1516,10 @@
     },
     {
       "path": "crates/cli/src/auto/blocker_histogram.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/bounded_lines.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1720,6 +1832,10 @@
     },
     {
       "path": "crates/cli/src/auto/sink_oracle.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/sink_subjects.rs",
       "license": "Apache-2.0"
     },
     {

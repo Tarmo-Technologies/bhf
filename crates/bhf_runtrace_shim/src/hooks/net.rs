@@ -19,6 +19,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::policy::should_audit_endpoint;
 use crate::reentrancy::HookGuard;
@@ -36,10 +37,6 @@ fn restore_errno(saved: i32) {
     unsafe { *libc::__errno_location() = saved };
 }
 
-/// Minimum run of fuzz-input-derived bytes a destination must contain before it
-/// is treated as taint (#422). Matches the floor the other sink hooks use.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Emit a `net_egress` sink event for a network destination reached during a
 /// fuzz execution, tagged with byte-origin taint when a contiguous run of the
 /// destination came from the current fuzz input. Emitted on every egress to a
@@ -51,12 +48,11 @@ fn emit_egress(api: &[u8], dest: &[u8]) {
         return;
     }
     let mut b = Builder::new(b"net_egress");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"d", dest);
-    if let Some((offset, _len)) = crate::fakes::fuzz_input::input_derived_run(dest, TAINT_MIN_LEN) {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(SinkClass::NetworkEgress, || {
+        crate::fakes::fuzz_input::input_derived_run(dest)
+    });
     b.emit();
 }
 
@@ -469,7 +465,11 @@ unsafe fn accept_again(fd: libc::c_int) -> libc::c_int {
 /// server is now done with it, make each faked listener readable again, so an
 /// edge-triggered event loop calls `accept` (which ends the run).
 pub(crate) fn desocket_closed(fd: libc::c_int) {
-    if !desocket_enabled() || fd < 0 || SERVED_FD.load(Ordering::Relaxed) != fd {
+    if !desocket_enabled() || fd < 0 {
+        return;
+    }
+    crate::fakes::input_file::follow();
+    if SERVED_FD.load(Ordering::Relaxed) != fd {
         return;
     }
     unsafe {
@@ -673,6 +673,7 @@ unsafe fn desocket_accept(
         return None;
     }
     let listener = find(fd).filter(|faked| faked.kind == Kind::Listener)?;
+    crate::fakes::input_file::follow();
     if SERVED.swap(true, Ordering::Relaxed) {
         return Some(accept_again(fd));
     }

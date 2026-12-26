@@ -558,6 +558,7 @@ impl AskedAtRunTime {
                 | E::DestructiveFsOp { .. }
                 | E::FormatString { .. }
                 | E::RuntimeCheck { .. }
+                | E::LogCut
                 | E::Unknown { .. } => continue,
             };
             names.add(name, target, place);

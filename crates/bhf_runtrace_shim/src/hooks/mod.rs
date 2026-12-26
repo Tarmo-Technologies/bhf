@@ -21,3 +21,4 @@ pub mod proc;
 pub mod rtos;
 pub mod sched;
 pub mod sql;
+pub mod sysv_shm;

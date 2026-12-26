@@ -60,18 +60,13 @@ const SUPPRESSED_VARS: &[&[u8]] = &[
 
 fn should_log(name: &[u8]) -> bool {
     let _own = crate::reentrancy::OwnWork::enter();
-    if name.is_empty() {
-        return false;
-    }
-    for prefix in SUPPRESSED_VARS {
-        if name == *prefix {
-            return false;
-        }
-        if name.starts_with(prefix) && prefix.ends_with(b"_") {
-            return false;
-        }
-    }
-    true
+    // Every read of a variable comes here, so the first byte is looked at
+    // before the names are compared.
+    let is_suppressed = |var: &&[u8]| {
+        name.first() == var.first()
+            && (name == *var || var.ends_with(b"_") && name.starts_with(var))
+    };
+    !name.is_empty() && !SUPPRESSED_VARS.iter().any(is_suppressed)
 }
 
 unsafe fn log_env_read(event_name: &[u8], name: *const libc::c_char, result: *mut libc::c_char) {

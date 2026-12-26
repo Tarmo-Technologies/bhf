@@ -28,8 +28,8 @@ fn dir_with_trailing_slash(path: &[u8]) -> Option<&[u8]> {
 /// Caching is load-bearing for correctness, not just speed: `env::var_os`
 /// routes through the hooked `getenv`, so resolving this on every audited
 /// path would re-enter the shim repeatedly. The `OnceLock` bounds that to
-/// the first audited path per process.
-fn owned_dir_prefix() -> Option<&'static [u8]> {
+/// one call per process, when the shim is loaded.
+pub fn owned_dir_prefix() -> Option<&'static [u8]> {
     static PREFIX: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     PREFIX
         .get_or_init(|| {
