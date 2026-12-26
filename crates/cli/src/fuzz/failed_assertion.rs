@@ -5,10 +5,13 @@
 //! It ends the process with an `abort()` then, as in a crash, and only what it
 //! says tells the two apart. bhf does not hear that from the persistent process,
 //! whose stderr goes nowhere, but for the report of a sanitizer's runtime. The run
-//! of the input alone says it.
+//! of the input alone says it. The report has the calls that led to the assertion,
+//! so the next time that it fails there no such run is needed.
 
-use super::{crash_of, HarnessRun};
+use super::{crash_of, HarnessRun, InLoopSymbolization};
+use std::collections::HashSet;
 use std::process::Output;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Whether the persistent process, which left `crash` on an input, ended with the
 /// assertion that failed when the input ran `alone`.
@@ -31,6 +34,40 @@ pub(super) fn ended(crash: &Output, alone: &HarnessRun) -> bool {
         // Without a sanitizer there is the signal, and no more.
         _ => true,
     }
+}
+
+/// The calls that led to the assertions a run saw fail.
+#[derive(Debug, Default)]
+pub(super) struct Known(Mutex<HashSet<String>>);
+
+impl Known {
+    /// How many are remembered.
+    const MOST: usize = 4096;
+
+    /// An assertion failed when the persistent process left `crash`.
+    pub(super) fn add(&self, crash: &Output) {
+        let mut known = self.locked();
+        if known.len() < Self::MOST {
+            known.extend(calls_to_abort(crash));
+        }
+    }
+
+    /// Whether `crash` is what one of them leaves.
+    pub(super) fn left(&self, crash: &Output) -> bool {
+        let known = self.locked();
+        !known.is_empty() && calls_to_abort(crash).is_some_and(|calls| known.contains(&calls))
+    }
+
+    fn locked(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// `None` when the process ended in another way, or no sanitizer reported it.
+fn calls_to_abort(crash: &Output) -> Option<String> {
+    let stderr = String::from_utf8_lossy(&crash.stderr);
+    let report = corpus::parse_sanitizer_report(&stderr).filter(corpus::abort::is_abort)?;
+    InLoopSymbolization::signature(&report, Some(&stderr))
 }
 
 #[cfg(all(test, unix))]
@@ -62,6 +99,11 @@ mod tests {
         }
     }
 
+    const OVERFLOW: &str = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+         WRITE of size 9 at 0x1 thread T0\n\
+         \x20   #0 0x6484d9d669bb  (/w/main+0x1059bb)\n\
+         \x20   #1 0x6484d9d8c3a4  (/w/main+0x12c3a4)\n\n";
+
     #[test]
     fn a_process_that_ended_with_the_assertion_did_not_crash() {
         let alone = |frames| HarnessRun::rejection(&format!("{FAILED}{}", aborted(frames)));
@@ -70,10 +112,7 @@ mod tests {
         assert!(ended(&crash, &alone(&["0x1059bb", "0x12d001"])));
         assert!(!ended(&crash, &alone(&["0x1060aa", "0x12c3a4"])));
 
-        let overflow = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
-             WRITE of size 9 at 0x1 thread T0\n\
-             \x20   #0 0x6484d9d669bb  (/w/main+0x1059bb)\n\n";
-        assert!(!ended(&left(1 << 8, overflow), &alone(&["0x1059bb"])));
+        assert!(!ended(&left(1 << 8, OVERFLOW), &alone(&["0x1059bb"])));
 
         // The input alone is rejected in another way, or not at all.
         assert!(!ended(&crash, &HarnessRun::rejection("bad header\n")));
@@ -87,5 +126,36 @@ mod tests {
         assert!(ended(&left(6, ""), &alone));
         assert!(!ended(&left(11, ""), &alone));
         assert!(!ended(&left(6, ""), &HarnessRun::default()));
+    }
+
+    /// By every call that led to it: a function that prints any message and aborts
+    /// says something else to each of its callers.
+    #[test]
+    fn an_assertion_is_known_by_the_calls_that_led_to_it() {
+        let known = Known::default();
+        let failed = left(1 << 8, &aborted(&["0x1059bb", "0x12c3a4"]));
+        assert!(!known.left(&failed));
+        known.add(&failed);
+        assert!(known.left(&failed));
+        for other in [&["0x1059bb", "0x12d001"][..], &["0x1059bb"], &["0x1060aa"]] {
+            assert!(!known.left(&left(1 << 8, &aborted(other))), "{other:?}");
+        }
+
+        // What is no report of an `abort()` is not told from another by its calls.
+        for crash in [left(1 << 8, OVERFLOW), left(6, "")] {
+            known.add(&crash);
+            assert!(!known.left(&crash), "{crash:?}");
+        }
+    }
+
+    #[test]
+    fn no_more_than_so_many_assertions_are_remembered() {
+        let known = Known::default();
+        let failed = |call: usize| left(1 << 8, &aborted(&[&format!("{:#x}", 0x1000 + call)]));
+        for call in 0..=Known::MOST {
+            known.add(&failed(call));
+        }
+        assert!(known.left(&failed(Known::MOST - 1)));
+        assert!(!known.left(&failed(Known::MOST)));
     }
 }

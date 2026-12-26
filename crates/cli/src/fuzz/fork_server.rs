@@ -8,13 +8,14 @@
 //! runs again in another fork, alone, and the process that goes on is one more:
 //! none of that takes a start of the harness, which for a target that crashes
 //! often was most of the run's time. An input on which the target calls
-//! `exit()` has run, and only the process is another one afterwards.
+//! `exit()` has run, and only the process is another one afterwards. So has one
+//! that fails an assertion, once a run alone has said that this is what it does.
 //!
 //! Any other harness is started for the loop ([`StartedHarness`]), and again
 //! each time it ends.
 
 use super::stateful_crash::Recent;
-use super::{leak_check_asked_for, zygote, HarnessRun, StartedHarness};
+use super::{failed_assertion, leak_check_asked_for, zygote, HarnessRun, StartedHarness};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -59,6 +60,9 @@ pub(super) struct Ends {
     exited: AtomicUsize,
     timed_out: AtomicUsize,
     died: AtomicUsize,
+    /// The assertions seen to fail. One that fails again ends the process as an
+    /// `exit()` does.
+    pub(super) assertions: failed_assertion::Known,
 }
 
 /// [`Ends`], for the run's summary.
@@ -309,20 +313,9 @@ impl ForkServer {
                 kept_memory,
                 ..HarnessRun::default()
             })),
-            zygote::Fed::Exited(status) => {
-                self.ends.exited.fetch_add(1, Ordering::Relaxed);
-                if self.in_step {
-                    return ForkOutcome::Died;
-                }
-                // The next one is forked while the caller looks at this run.
-                if let Process::Forked(process) = &mut self.process {
-                    process.start_over();
-                    self.process_is_new();
-                }
-                ForkOutcome::Ran(Box::new(HarnessRun {
-                    rejected: !status.success(),
-                    ..HarnessRun::default()
-                }))
+            zygote::Fed::Exited(status) => return self.exited(status.success()),
+            zygote::Fed::Crashed(output) if self.ends.assertions.left(&output) => {
+                return self.exited(false)
             }
             // A sanitizer ends the process so, and its report is lost when
             // the target closed the descriptor it goes to.
@@ -336,6 +329,24 @@ impl ForkServer {
             zygote::Fed::TooBig | zygote::Fed::Gone => ForkOutcome::Died,
         };
         self.counted(outcome)
+    }
+
+    /// The target ended the process: the input has run, and is rejected unless that
+    /// was a `success`.
+    fn exited(&mut self, success: bool) -> ForkOutcome {
+        self.ends.exited.fetch_add(1, Ordering::Relaxed);
+        if self.in_step {
+            return ForkOutcome::Died;
+        }
+        // The next one is forked while the caller looks at this run.
+        if let Process::Forked(process) = &mut self.process {
+            process.start_over();
+            self.process_is_new();
+        }
+        ForkOutcome::Ran(Box::new(HarnessRun {
+            rejected: !success,
+            ..HarnessRun::default()
+        }))
     }
 
     /// `outcome`, with an end of the process counted.

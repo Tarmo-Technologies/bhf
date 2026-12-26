@@ -7686,7 +7686,9 @@ fn run_builtin_with_progress(
         };
         executions += 1;
         // The target rejects it whichever process runs it.
-        crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run));
+        if let Some(crash) = crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run)) {
+            prepared.process_ends.assertions.add(&crash);
+        }
         // What it left in the runtrace log, before anything else runs: those that
         // ran ahead of it in its round left nothing there.
         let runtrace_events = runtrace_cursor.read_new_events();
@@ -7960,6 +7962,10 @@ fn run_builtin_with_progress(
                 run.stderr.as_deref(),
                 lineage.of(&input, parents)
             );
+            if let Some(crash) = &crash_of_server {
+                let alone = (report, run.stderr.as_deref());
+                in_loop_symbolization.crashed_as(crash, alone, &sanitizer_dedup);
+            }
         }
 
         for hit in crate::auto::runtrace::oracle_hits_for_harness(
@@ -11483,6 +11489,47 @@ impl InLoopSymbolization {
             Some(key) if settled(key, dedup) => InLoopCrash::Duplicate,
             _ => InLoopCrash::Symbolize(signature),
         }
+    }
+
+    /// The persistent process left `crash` on an input that crashed `alone` too, with
+    /// this report and stderr: the next one that looks like `crash` is counted as that.
+    /// Its own signature can be another, since what is below the target on the stack is
+    /// the driver, which runs an input alone from another place.
+    fn crashed_as(
+        &mut self,
+        crash: &std::process::Output,
+        alone: (&corpus::SanitizerReport, Option<&str>),
+        dedup: &SanitizerClusterDedup,
+    ) {
+        let (reported, stderr) = alone;
+        let left = String::from_utf8_lossy(&crash.stderr);
+        let Some(report) = corpus::parse_sanitizer_report(&left) else {
+            return;
+        };
+        // Of an `abort()` the persistent process says less: what a runtime wrote
+        // before it goes nowhere.
+        let is_alike = corpus::abort::is_abort(&report)
+            || (report.rule_id, &report.kind) == (reported.rule_id, &reported.kind);
+        if !is_alike || !Self::same_place(&left, stderr.unwrap_or_default()) {
+            return;
+        }
+        let key = match Self::signature(reported, stderr) {
+            Some(alone) => self.keys.get(&alone).cloned().unwrap_or(alone),
+            None => dedup.key(reported),
+        };
+        if let Some(signature) = Self::signature(&report, Some(&left)) {
+            self.symbolized(signature, key);
+        }
+    }
+
+    /// Whether two unsymbolized reports have the same place, called from the same one.
+    fn same_place(one: &str, other: &str) -> bool {
+        let place = |stderr| {
+            let mut frames = corpus::sanitizer::unsymbolized_frames(stderr);
+            frames.truncate(stateful_crash::FRAMES);
+            frames
+        };
+        place(one) == place(other)
     }
 
     /// The re-run of `signature`'s input was reported under `key`.
@@ -19516,6 +19563,70 @@ mod auto_path_tests {
             dedup.unconfirmed(signature.clone());
         }
         assert!(symbolization.counted(&output(&other), &dedup).is_some());
+    }
+
+    /// The two stacks of one crash differ below the target's frames, where the
+    /// driver runs an input alone from another place than in the loop, and only the
+    /// run alone hears what a runtime says before it aborts.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_is_counted_by_what_the_persistent_process_leaves_of_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let stack = |kind: &str, frames: [&str; 3]| {
+            let (_, stderr) = unsymbolized(&frames);
+            stderr.replace("heap-buffer-overflow", kind)
+        };
+        let threw = "terminate called after throwing an instance of 'std::out_of_range'\n";
+        for (kind, said, function) in [
+            ("heap-buffer-overflow", "", "copy_record"),
+            ("ABRT", "", "give_up"),
+            ("ABRT", threw, "read_header"),
+        ] {
+            let mut dedup = SanitizerClusterDedup::new(Vec::new());
+            let mut symbolization = InLoopSymbolization::remembering(64);
+            let stderr = said.to_owned() + &stack(kind, ["0x12b1b2", "0x13f001", "0x15a000"]);
+            let alone = corpus::parse_sanitizer_report(&stderr).unwrap();
+            let left = stack(kind, ["0x12b1b2", "0x13f001", "0x15b000"]);
+            let InLoopCrash::Symbolize(signature) =
+                symbolization.classify(&alone, Some(&stderr), &mut dedup)
+            else {
+                panic!("a new signature is symbolized");
+            };
+            let key = dedup
+                .first_sighting(&sanitizer_report(alone.rule_id, vec![function]))
+                .unwrap();
+            symbolization.symbolized(signature, key.clone());
+            dedup.consumed(key.clone());
+            assert!(symbolization.counted(&output(&left), &dedup).is_none());
+
+            let alone = (&alone, Some(stderr.as_str()));
+            symbolization.crashed_as(&output(&left), alone, &dedup);
+            let run = symbolization.counted(&output(&left), &dedup).expect(kind);
+            assert_eq!(
+                symbolization.classify(
+                    run.sanitizer.as_ref().unwrap(),
+                    run.stderr.as_deref(),
+                    &mut dedup
+                ),
+                InLoopCrash::Duplicate
+            );
+            assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+
+            // Another crash of the process on that input is not what the input does.
+            for other in [
+                stack(kind, ["0x12b1b2", "0x140aa0", "0x15b000"]),
+                stack(kind, ["0x12b1c0", "0x13f001", "0x15b000"]),
+                stack("heap-use-after-free", ["0x12b1b2", "0x13f001", "0x15b000"]),
+            ] {
+                symbolization.crashed_as(&output(&other), alone, &dedup);
+                assert!(symbolization.counted(&output(&other), &dedup).is_none());
+            }
+        }
     }
 
     /// The read part of an event log is given back to the file system without

@@ -384,7 +384,7 @@ struct Name {
     is_abort: bool,
 }
 
-const FRAMES: usize = 2;
+pub(super) const FRAMES: usize = 2;
 
 /// `None` for an end that is no crash, as that of a failed assertion.
 fn name_of(crash: &Output) -> Option<Name> {

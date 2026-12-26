@@ -30,7 +30,7 @@ fn clang_runs() -> bool {
 /// as. `run` is the body of `bhf_run_one(data, size)`, for a size over 0.
 fn target(starts: &Path, start_up: &str, run: &str) -> String {
     format!(
-        "#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+        "#include <assert.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n#include <stdint.h>\n\
          #include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\
          static void *idle(void *arg) {{ for (;;) pause(); return arg; }}\n\
          __attribute__((constructor, no_sanitize(\"coverage\"))) static void started(void) {{\n\
@@ -251,6 +251,33 @@ fn an_exit_is_the_end_of_a_run() {
     let edges = |pass: &Pass| pass.summary["coverage"]["edges"].as_u64();
     assert!(edges(&forked) >= Some(8), "{:#}", forked.summary);
     assert_eq!(edges(&forked), edges(&started));
+}
+
+/// An input on which an assertion fails is rejected, and once a run alone has said
+/// that this is why the process ends there, the next one takes no such run. The crash
+/// of an input next to those is still a finding.
+#[test]
+fn a_failed_assertion_is_the_end_of_a_run() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run =
+        "if (size > 1 && data[0] == 'R' && data[1] == '0') return past_the_end(data, size);\n\
+               assert(data[0] != 'R');";
+    let args = ["--iterations", "1500"];
+    let forked = pass("assert", "", run, &["R1", "xy"], &args, With::Forks);
+    assert_eq!(forked.found, only("BHF-201", "past_the_end"));
+    let ends = &forked.summary["execution"]["process_ends"];
+    assert!(ends["exited"].as_u64() > Some(200), "{ends}");
+    // The first failure on each path that the driver calls the target by, and what
+    // is run again of the crash.
+    assert!(ends["crashed"].as_u64() < Some(40), "{ends}");
+    assert!(
+        forked.summary["execution"]["stateful_crashes"].is_null(),
+        "{:#}",
+        forked.summary
+    );
 }
 
 /// A target that closes the descriptors it did not open, as a daemon does, still
