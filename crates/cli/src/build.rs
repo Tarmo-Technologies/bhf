@@ -2734,11 +2734,70 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
     extra_ldflags: Option<&str>,
 ) -> std::process::Output {
     let harness_dir = crate::auto::layout::harness_dir(work_dir, harness_id);
+    let mut cmd = harness_make(
+        &harness_dir,
+        extra_sources,
+        extra_includes,
+        compiler,
+        cxx_std,
+        extra_ldflags,
+    );
+    cmd.arg(make_target.unwrap_or("main"));
+    let output = crate::command_output::output_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(30 * 60),
+    )
+    .unwrap_or_else(|error| make_spawn_failure(&error));
+    if cfg!(windows) && output.status.success() {
+        stage_sanitizer_runtime(work_dir, &harness_dir, std::env::var_os("PATH").as_deref());
+    }
+    output
+}
+
+/// Run `make <args>`, which builds a lane of the harness in `harness_dir` from
+/// the parts of its fuzzed build, `recorded`: the Makefile names neither the
+/// sources and headers that repairs found nor the language standard that worked.
+/// A harness without a record is built from its Makefile alone.
+pub(crate) fn make_lane(
+    harness_dir: &Path,
+    recorded: Option<&crate::auto::coverage_replay::RecordedBuild>,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = match recorded {
+        Some(recorded) => harness_make(
+            harness_dir,
+            &recorded.extra_sources,
+            &recorded.extra_includes,
+            None,
+            recorded.standard.as_deref(),
+            None,
+        ),
+        None => {
+            let mut cmd = std::process::Command::new("make");
+            cmd.current_dir(harness_dir);
+            cmd
+        }
+    };
+    cmd.args(args);
+    crate::command_output::output_with_timeout(&mut cmd, timeout)
+}
+
+/// `make` in the directory of a harness, with what its build takes beyond the
+/// Makefile.
+fn harness_make(
+    harness_dir: &Path,
+    extra_sources: &[PathBuf],
+    extra_includes: &[PathBuf],
+    compiler: Option<&CFamilyCompilerOverride>,
+    standard: Option<&str>,
+    extra_ldflags: Option<&str>,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("make");
-    cmd.current_dir(&harness_dir);
+    cmd.current_dir(harness_dir);
     let is_cpp = harness_dir.join("main.cpp").is_file();
     let prepared_extra_sources = match crate::generate_harness::prepare_repair_per_tu_context(
-        &harness_dir,
+        harness_dir,
         extra_sources,
         is_cpp,
     ) {
@@ -2755,21 +2814,20 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
             extra_sources.to_vec()
         }
     };
-    cmd.arg(make_target.unwrap_or("main"));
     // Override the language standard for the legacy-dialect ladder. A make
     // command-line assignment wins over the Makefile's `?=` default. The two
     // Makefiles carry different variables, so route by which harness this is:
     // `CXX_STD` names a bare standard (`gnu++14`) that the C++ template splices
     // into `-std=`, and `C_STD` does the same on the C side, where it is empty by
     // default so an ordinary build carries no `-std` at all.
-    if let Some(std) = cxx_std {
+    if let Some(std) = standard {
         cmd.arg(if is_cpp {
             format!("CXX_STD={std}")
         } else {
             format!("C_STD={std}")
         });
     }
-    let force_includes = repair_force_includes(&harness_dir);
+    let force_includes = repair_force_includes(harness_dir);
     apply_c_family_make_env(
         &mut cmd,
         &prepared_extra_sources,
@@ -2780,15 +2838,7 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
     if let Some(extra_ldflags) = extra_ldflags.filter(|value| !value.trim().is_empty()) {
         append_command_env_flags(&mut cmd, "AUTO_EXTRA_LDFLAGS", extra_ldflags);
     }
-    let output = crate::command_output::output_with_timeout(
-        &mut cmd,
-        std::time::Duration::from_secs(30 * 60),
-    )
-    .unwrap_or_else(|error| make_spawn_failure(&error));
-    if cfg!(windows) && output.status.success() {
-        stage_sanitizer_runtime(work_dir, &harness_dir, std::env::var_os("PATH").as_deref());
-    }
-    output
+    cmd
 }
 
 /// The result of a `make` that could not be started (not installed, or not
@@ -3079,6 +3129,7 @@ pub(crate) fn try_run_c_make_winafl_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     try_run_c_make_build_with_target(
         work_dir,
@@ -3087,7 +3138,7 @@ pub(crate) fn try_run_c_make_winafl_build_with_extras(
         extra_includes,
         None,
         Some("winafl"),
-        None,
+        standard,
     )
 }
 
@@ -3102,6 +3153,7 @@ pub(crate) fn try_run_c_make_afl_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     let (target, _staged) = afl_make_target_and_artifact();
     try_run_c_make_build_with_target_and_ldflags(
@@ -3111,7 +3163,7 @@ pub(crate) fn try_run_c_make_afl_build_with_extras(
         extra_includes,
         None,
         target,
-        None,
+        standard,
         lane_ldflags(work_dir, harness_id).as_deref(),
     )
 }
@@ -3146,6 +3198,7 @@ pub(crate) fn try_run_c_make_afl_cmplog_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     try_run_c_make_build_with_target_and_ldflags(
         work_dir,
@@ -3154,7 +3207,7 @@ pub(crate) fn try_run_c_make_afl_cmplog_build_with_extras(
         extra_includes,
         None,
         Some("afl_cmplog"),
-        None,
+        standard,
         lane_ldflags(work_dir, harness_id).as_deref(),
     )
 }

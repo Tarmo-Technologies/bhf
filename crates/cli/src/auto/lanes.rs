@@ -14,7 +14,7 @@
 //! target `--resume` reloaded from an earlier run is reported as that run's.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,23 @@ impl LaneStatus {
             }),
             recorded_at: None,
         }
+    }
+
+    /// This lane, of which `libraries` that the fuzzed build links were left
+    /// out.
+    pub(crate) fn without(mut self, libraries: &[PathBuf]) -> Self {
+        let names: Vec<_> = libraries
+            .iter()
+            .filter_map(|library| library.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect();
+        if let Some(reason) = self.reason.as_mut().filter(|_| !names.is_empty()) {
+            reason.push_str(&format!(
+                " (left out, as not built with this sanitizer: {})",
+                names.join(", ")
+            ));
+        }
+        self
     }
 
     /// Whether this lane was recorded before `run_started_at` (an RFC 3339

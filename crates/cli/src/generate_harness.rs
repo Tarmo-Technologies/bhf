@@ -11177,7 +11177,7 @@ fn defines_a_main(text: &str) -> bool {
     })
 }
 
-fn is_c_family_source(path: &Path) -> bool {
+pub(crate) fn is_c_family_source(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {

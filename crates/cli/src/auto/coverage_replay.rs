@@ -221,6 +221,22 @@ pub(crate) fn persist_build_recipe(harness_dir: &Path, build: &RecipeBuild) {
     }
 }
 
+/// Record a build with `extra_sources`, as C of the standard gnu89.
+#[cfg(all(test, unix))]
+pub(crate) fn record_test_build(work_dir: &Path, harness_dir: &Path, extra_sources: &[PathBuf]) {
+    let build = RecipeBuild {
+        work_dir,
+        extra_sources,
+        extra_includes: &[],
+        standard: Some("gnu89".to_owned()),
+        native: true,
+        cpp: false,
+        compiler_family: None,
+        recorded_by: "auto",
+    };
+    persist_build_recipe(harness_dir, &build);
+}
+
 pub(crate) fn clear_build_recipe(harness_dir: &Path) {
     let _ = std::fs::remove_file(harness_dir.join(BUILD_RECIPE_FILE));
 }
@@ -229,6 +245,37 @@ fn read_build_recipe(harness_dir: &Path) -> Option<CoverageBuildRecipe> {
     let bytes = std::fs::read(harness_dir.join(BUILD_RECIPE_FILE)).ok()?;
     let recipe: CoverageBuildRecipe = serde_json::from_slice(&bytes).ok()?;
     ((1..=BUILD_RECIPE_SCHEMA).contains(&recipe.schema_version) && recipe.native).then_some(recipe)
+}
+
+/// The parts of a harness's fuzzed build that its Makefile does not name.
+#[derive(Debug, Default)]
+pub(crate) struct RecordedBuild {
+    /// The files that repairs added: sources, and libraries of the project.
+    pub(crate) extra_sources: Vec<PathBuf>,
+    pub(crate) extra_includes: Vec<PathBuf>,
+    pub(crate) standard: Option<String>,
+}
+
+impl RecordedBuild {
+    /// Leave out the libraries, and return them.
+    pub(crate) fn leave_out_libraries(&mut self) -> Vec<PathBuf> {
+        let (sources, libraries) = std::mem::take(&mut self.extra_sources)
+            .into_iter()
+            .partition(|path| crate::generate_harness::is_c_family_source(path));
+        self.extra_sources = sources;
+        libraries
+    }
+}
+
+/// The recorded fuzzed build of the harness in `harness_dir`: none for one that
+/// was not built here, or for another platform.
+pub(crate) fn recorded_build(harness_dir: &Path) -> Option<RecordedBuild> {
+    let recipe = read_build_recipe(harness_dir)?;
+    Some(RecordedBuild {
+        extra_sources: recipe.extra_sources,
+        extra_includes: recipe.extra_includes,
+        standard: recipe.standard,
+    })
 }
 
 fn write_coverage_diagnostic(hdir: &Path, message: &str) {
