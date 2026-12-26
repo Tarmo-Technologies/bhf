@@ -466,8 +466,9 @@ function compares(x) { const s = x ? KEY : 'other'
   s === 'keyword' && names.push('is')
   map.has(s) === false && names.push('has')
   return[s]=='keyword', [s == KEY, KEY !== s, x * 1000 < 4500, -300 === x, s.startsWith('keyw'), s?.endsWith('word'), map.get(x * 100), typeof s === 'string', (x > 4 ? null : map).get('alpha')] }
+function evals(x) { if (x > 300) return 1; return x > 2 ? eval('x === 3 || null.y') : new Function('x', 'return x.y.z')(x) }
 const owners = [(x) => map.none.get('alpha'), (x) => o.n.includes('abc'), (x) => o.a(0).includes(x), (x) => (x ? null : undefined).has('alpha'), (x) => o['n'].get('alpha'), (x) => o[x].get('alpha'), (x) => map.none?.a.get(x) === undefined && map.none?.a === KEY, (x) => o.missing() === 'keyword', (x) => names[x ? 'no' : 'none'](x === KEY)];
-const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep, compares };
+const table = { noBlock, dangling, chain, noSemicolon, cases, noDefault, empty, labels, caught, named, strict, gen, regex, templates, chained, call, assign, deep, compares, evals };
 exports.run = async function run(data) {
   const log = [];
   const note = (name, f) => {
@@ -540,6 +541,41 @@ module.exports = { run: () => { console.log(typeof __bhf_hits === 'object' && __
     let (with, counted) = javascript_error(&dir, target, &maps, Some(&edge_map(&dir)));
     assert_eq!(with, without);
     assert_eq!((&*uncounted, &*counted), ("false\n", "true\n"));
+}
+
+/// A target can put its input into a message. The report has it as it is, whatever it
+/// looks like, and is there at once: it is part of the time that the input has.
+#[test]
+fn a_javascript_error_with_a_long_message_is_told_of_at_once() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-long-message");
+    for piece in [
+        "x",
+        "word ",
+        "\\n",
+        " ",
+        "(",
+        "1:1:",
+        ":1:1)",
+        "    at f (/a/b.js:1:1)\\n",
+        "    at :1:1) (",
+    ] {
+        let target = format!(
+            "exports.run = () => {{ throw new Error('unexpected ' + '{piece}'.repeat({})); }};\n",
+            (1 << 16) / piece.len()
+        );
+        let began = std::time::Instant::now();
+        let (with, _) = javascript_error(&dir, &target, &[], Some(&edge_map(&dir)));
+        let took = began.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{piece:?}: {took:?}"
+        );
+        let (without, _) = javascript_error(&dir, &target, &[], None);
+        assert!(with == without, "{piece:?} is not as it was");
+    }
 }
 
 /// Either way that a branch goes has an edge the other has not, however the source
@@ -782,7 +818,7 @@ fn a_python_target_tells_what_it_compares() {
         return;
     }
     let dir = TestDir::new("driver-python-comparisons");
-    let shapes: [(&str, &[u8], &[u8]); 27] = [
+    let shapes: [(&str, &[u8], &[u8]); 28] = [
         ("return data[:4] == b'\\x89FRM'", b"move", b"\x89FRM"),
         ("return b'\\x89FRM' != data[:4]", b"\x89FRM", b"move"),
         ("return word == 'snapshot'", b"move", b"snapshot"),
@@ -829,6 +865,11 @@ fn a_python_target_tells_what_it_compares() {
             "match {'kind': word}:\n        case {'kind': 'k'}: return 1",
             b"move",
             b"k",
+        ),
+        (
+            "match {-1: word}:\n        case {-1: 'minus'}: return 1",
+            b"move",
+            b"minus",
         ),
         (
             "match size:\n        case Kind.HELLO: return 1",
@@ -880,6 +921,35 @@ def bhf_run_one(data):
             "{shape}: {pairs:?}"
         );
     }
+}
+
+/// `bhf auto .` puts its work directory, and with it the driver, into the directory of
+/// the target. The driver is no part of the target there either.
+#[test]
+fn the_python_driver_is_no_part_of_the_target_that_it_is_in() {
+    if !python_records() {
+        return;
+    }
+    let dir = TestDir::new("driver-python-inside");
+    let place = dir.join("bhf_work");
+    std::fs::create_dir(&place).unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python_runtime");
+    for file in ["bhf_driver.py", "bhf_cov.py", "bhf_cmp.py"] {
+        std::fs::copy(runtime.join(file), place.join(file)).unwrap();
+    }
+    let inside = Lane {
+        driver: String::leak(place.join("bhf_driver.py").to_str().unwrap().to_owned()),
+        ..PYTHON
+    };
+    let mut seen = Vec::new();
+    for lane in [&PYTHON, &inside] {
+        let (mut driver, ring) = start_recording(lane, &dir, PYTHON.two_ways);
+        let pairs = compared(&mut driver, &ring, b"b", true);
+        driver.run(b"a");
+        seen.push((pairs, edges(&dir.join("coverage.shm"))));
+    }
+    assert_eq!(seen[0].0, [(b"b".to_vec(), b"a".to_vec())].into());
+    assert_eq!(seen[0], seen[1]);
 }
 
 /// A target does the same when its comparisons are recorded: what it compares in
@@ -1208,4 +1278,59 @@ exports.run = (file) => {
         assert_eq!(file.starts_with("/dev/shm/bhf-js-"), in_memory, "{file}");
         assert!(!Path::new(file).parent().unwrap().exists(), "{file}");
     }
+}
+
+/// The files of a process that was killed, as one that hangs is, go when the next one
+/// starts. Those of one that is at work stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_input_file_of_a_killed_javascript_process_goes_with_the_next() {
+    if !JAVASCRIPT.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-js-killed");
+    let target = "\
+const fs = require('fs');
+exports.run = (file) => {
+  fs.mkdirSync(`${file}.d/inner`, { recursive: true });
+  fs.writeFileSync(`${file}.d/inner/beside`, 'beside');
+  fs.writeFileSync(`${__dirname}/${process.pid}.new`, file);
+  fs.renameSync(`${__dirname}/${process.pid}.new`, `${__dirname}/${process.pid}`);
+  const never = new Int32Array(new SharedArrayBuffer(4));
+  if (fs.readFileSync(file, 'utf8') === 'hang') Atomics.wait(never, 0, 0, 60000);
+};
+";
+    let start = |input: &[u8]| {
+        let mut child = JAVASCRIPT
+            .command(&dir, target)
+            .env("BHF_FRAMED", "1")
+            .env("BHF_JS_ARG", "path")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let mut driver = Driver(child);
+        driver.give(input);
+        let told = dir.join(driver.0.id().to_string());
+        for _ in 0..1000 {
+            if let Ok(file) = std::fs::read_to_string(&told) {
+                return (driver, PathBuf::from(file));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the target has no input");
+    };
+    let (mut killed, left) = start(b"hang");
+    let (mut at_work, held) = start(b"hang");
+    killed.0.kill().unwrap();
+    killed.0.wait().unwrap();
+    assert!(left.exists());
+    let (_next, _) = start(b"x");
+    assert!(!left.parent().unwrap().exists(), "{left:?}");
+    assert!(held.exists(), "{held:?}");
+    at_work.0.kill().unwrap();
+    at_work.0.wait().unwrap();
+    let (_last, _) = start(b"x");
+    assert!(!held.parent().unwrap().exists(), "{held:?}");
 }

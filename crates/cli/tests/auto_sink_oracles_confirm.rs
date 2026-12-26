@@ -371,3 +371,43 @@ fn auto_parameterized_query_reports_no_bhf441() {
         findings
     );
 }
+
+// ---- A loader's file, which bhf puts into memory, and the files beside it ----
+
+const LOADER: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int load_image_file(const char *filename) {
+    char line[32] = {0}, name[256];
+    FILE *file;
+    int fd;
+    if (access(filename, R_OK) != 0) return -1;
+    file = fopen(filename, "r");
+    if (!file) return -1;
+    if (!fgets(line, sizeof line, file)) line[0] = 0;
+    fclose(file);
+    snprintf(name, sizeof name, "%s.part", filename);
+    fd = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd >= 0) close(fd);
+    return line[0] == 'I';
+}
+"#;
+
+/// The check before the open, and the file with a name that others can guess: both are
+/// in the directory that the driver has for the target's input.
+#[test]
+fn auto_watches_what_a_loader_does_with_its_file() {
+    if !support::libfuzzer_toolchain_available("loader") {
+        eprintln!("skipping: clang+libfuzzer toolchain unavailable");
+        return;
+    }
+    let findings = build_and_fuzz("loader", LOADER);
+    let rules: Vec<&str> = findings
+        .iter()
+        .filter_map(|finding| finding["rule_id"].as_str())
+        .collect();
+    for rule in ["BHF-418", "BHF-417"] {
+        assert!(rules.contains(&rule), "no {rule} in {rules:?}");
+    }
+}

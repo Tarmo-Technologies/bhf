@@ -3127,7 +3127,7 @@ mod tests {
             "/home/u/campaign-work/work/mpack/fuzz_inputs/input-1545529-99.bin",
             "/tmp/bhf_inwZay20",
             "/dev/shm/bhf_in-1000-000/0000002a",
-            "/dev/shm/bhf-input-0.bin",
+            "/dev/shm/bhf-input-0/input.bin",
             "/tmp/bhf/fake_env/ACME_HOME",
             "/tmp/bhf-attempt-foo-3",
             "/home/u/work/build/H-1/coverage.shm",

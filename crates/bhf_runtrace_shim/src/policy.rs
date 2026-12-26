@@ -96,12 +96,13 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
         return false;
     }
     // Real-system filesystems — let the target read /proc/self/maps,
-    // /sys/fs/cgroup/*, /dev/urandom, etc. without spamming the log.
+    // /sys/fs/cgroup/*, /dev/urandom, etc. without spamming the log. What is
+    // in /dev/shm is no device but a file, as in /tmp.
     if path.starts_with(b"/proc/")
         || path == b"/proc"
         || path.starts_with(b"/sys/")
         || path == b"/sys"
-        || path.starts_with(b"/dev/")
+        || (path.starts_with(b"/dev/") && !path.starts_with(b"/dev/shm/"))
         || path == b"/dev"
     {
         return false;
@@ -186,6 +187,24 @@ mod tests {
     #[test]
     fn real_missing_path_audited() {
         assert!(should_audit_path(b"/etc/myconfig.conf"));
+    }
+
+    /// The C driver has the input file of a target that takes a path there: what the
+    /// target does with it, and looks for beside it, is the target's doing.
+    #[test]
+    fn a_file_in_shared_memory_is_audited_and_a_device_is_not() {
+        for file in [
+            b"/dev/shm/bhf_in-1000-000/00000001".as_slice(),
+            b"/dev/shm/bhf_in-1000-000/00000001.idx",
+            b"/dev/shm/acme.lock",
+        ] {
+            let name = String::from_utf8_lossy(file);
+            assert!(should_audit_path(file), "{name}");
+        }
+        for device in [b"/dev/urandom".as_slice(), b"/dev/shm", b"/dev/shmem"] {
+            let name = String::from_utf8_lossy(device);
+            assert!(!should_audit_path(device), "{name}");
+        }
     }
 
     #[test]

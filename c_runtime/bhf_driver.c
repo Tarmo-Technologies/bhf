@@ -1585,15 +1585,15 @@ BHF_NOCOV static void bhf_close_own(int fd) { syscall(SYS_close, fd); }
 /* The files of a target that takes the path of one, in memory where the host has
  * a place for that: a file on a disk takes longer to make than most targets take
  * to read it. A process has a directory of its own for them, and a lock on it for
- * as long as it lives. What one that died left there goes when the next takes the
- * directory over: the input it died in, and what the target wrote beside others.
- * Each input has a name of its own, since a target can remember by name what it
- * has read. */
+ * as long as it lives. What the target leaves in there goes when its input is
+ * done, and what a process that died in one leaves when the next takes the
+ * directory over. Each input has a name of its own, since a target can remember
+ * by name what it has read. */
 static char bhf_files_dir[40];
 static pid_t bhf_files_pid = 0;
 static unsigned bhf_files_made = 0;
-/* How many inputs what the target writes beside them stays for. */
-#define BHF_FILES_KEPT 1024u
+/* Whether the input under way has one. */
+static int bhf_files_used = 0;
 BHF_NOCOV static int bhf_files_take(const char *root) {
     unsigned n;
     for (n = 0; n < 256; n++) {
@@ -1611,30 +1611,69 @@ BHF_NOCOV static int bhf_files_take(const char *root) {
     }
     return 0;
 }
-/* Remove what is in there but the files of the last `keep` names. */
-BHF_NOCOV static void bhf_files_empty(unsigned keep) {
-    union {
+/* Remove what is in the directory `dir`: that of the inputs, `top`, or one in it.
+ * To empty one in it moves those that are in there up, where their turn comes, so
+ * that a tree of any depth takes no more stack and descriptors than a flat one.
+ * How many of those in `top` were emptied. */
+BHF_NOCOV static unsigned bhf_files_unlink(int top, int dir) {
+    static union {
         uint64_t aligned;
         char bytes[4096];
-    } list;
-    int dir = bhf_open_own(bhf_files_dir, O_RDONLY | O_DIRECTORY);
+    } lists[2];
+    static unsigned moved = 0;
+    char *list = lists[dir != top].bytes;
+    unsigned emptied = 0;
     long size, at;
-    if (dir < 0) return;
-    while ((size = syscall(SYS_getdents64, dir, &list, sizeof list)) > 0) {
+    while ((size = syscall(SYS_getdents64, dir, list, sizeof lists[0].bytes)) > 0) {
         for (at = 0; at < size;) {
             /* An entry: 16 bytes, its length, a byte for its kind, the name. */
-            const char *name = list.bytes + at + 19;
+            const char *name = list + at + 19;
+            char up[16];
             unsigned short length;
-            memcpy(&length, list.bytes + at + 16, sizeof length);
+            int inner;
+            memcpy(&length, list + at + 16, sizeof length);
             at += length;
-            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-            if (bhf_files_made - 1u - (unsigned)strtoul(name, NULL, 16) < keep) continue;
-            if (syscall(SYS_unlinkat, dir, name, 0) != 0)
-                syscall(SYS_unlinkat, dir, name, AT_REMOVEDIR);
+            if (!strcmp(name, ".") || !strcmp(name, "..")
+                || syscall(SYS_unlinkat, dir, name, 0) == 0
+                || syscall(SYS_unlinkat, dir, name, AT_REMOVEDIR) == 0)
+                continue;
+            /* A target can give a directory a mode that keeps its owner out. */
+            syscall(SYS_fchmodat, dir, name, 0700);
+            if (dir != top) {
+                snprintf(up, sizeof up, "up-%08x", moved++);
+#ifdef SYS_renameat
+                syscall(SYS_renameat, dir, name, top, up);
+#else
+                syscall(SYS_renameat2, dir, name, top, up, 0);
+#endif
+                continue;
+            }
+            inner = (int)syscall(SYS_openat, top, name,
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (inner < 0) continue;
+            bhf_files_unlink(top, inner);
+            bhf_close_own(inner);
+            emptied += syscall(SYS_unlinkat, top, name, AT_REMOVEDIR) == 0;
         }
     }
-    bhf_close_own(dir);
+    return emptied;
 }
+BHF_NOCOV static void bhf_files_empty(void) {
+    unsigned rounds, emptied = 1;
+    /* Each goes one directory deeper. A process that the target left running can
+     * make new ones for ever. */
+    for (rounds = 0; emptied && rounds < 4096; rounds++) {
+        int top = bhf_open_own(bhf_files_dir, O_RDONLY | O_DIRECTORY);
+        if (top < 0) return;
+        emptied = bhf_files_unlink(top, top);
+        bhf_close_own(top);
+    }
+}
+/* The input is done. */
+#define BHF_FILES_END() do { \
+    if (bhf_files_used) bhf_files_empty(); \
+    bhf_files_used = 0; \
+} while (0)
 /* A new file of these bytes, and its name in the `room` bytes at `path`: what
  * bhf_make_tempfile (bhf_decode.h) has where a harness is built with this driver.
  * NULL when it cannot be made. */
@@ -1645,11 +1684,9 @@ BHF_NOCOV const char *bhf_driver_tempfile(const uint8_t *data, size_t size, char
     if (bhf_files_pid != bhf_pid()) {
         if (!bhf_files_take("/dev/shm") && !bhf_files_take("/tmp")) return NULL;
         bhf_files_pid = bhf_pid();
-        bhf_files_empty(0);
-    } else if (bhf_files_made % BHF_FILES_KEPT == 0) {
-        /* A call can take the paths of several files. */
-        bhf_files_empty(16);
+        bhf_files_empty();
     }
+    bhf_files_used = 1;
     snprintf(path, room, "%s/%08x", bhf_files_dir, bhf_files_made++);
     fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return NULL;
@@ -1834,6 +1871,7 @@ BHF_NOCOV static void bhf_ends_install(void) {
 #define bhf_pid getpid
 #define bhf_open_own bhf_open
 #define bhf_close_own bhf_close
+#define BHF_FILES_END() ((void)0)
 #endif
 
 BHF_NOCOV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {
@@ -2570,6 +2608,7 @@ BHF_NOCOV BHF_NOINLINE static void bhf_run_one_bytes(const uint8_t *data, size_t
     bhf_input_running = 1;
     rc = bhf_run_one(data, size);
     bhf_input_running = 0;
+    BHF_FILES_END();
     bhf_cmp_on &= BHF_CMP_ON_EVIDENCE;
     bhf_diff_end(rc);
     BHF_STACK_END();

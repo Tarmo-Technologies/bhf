@@ -7,8 +7,9 @@ BHF_COV_BITS = 1<<16) and records what the target runs in it. Pure stdlib — no
 coverage.py, no Atheris, no native helper.
 
 Where the interpreter has sys.monitoring (PEP 669, 3.12+), a byte of the map is a
-line that ran or a way that a branch went. Python stops reporting each of them
-once it has, so code that has run before runs at its own speed.
+line that ran or a way that a branch went. Python stops reporting a line once it ran
+and a branch once it went both ways, so most code that has run before runs at its
+own speed.
 
 Else sys.settrace reports every line, and a byte is an edge from one line to the
 next. The edge hash MUST match the C driver / Coverage.java:
@@ -198,10 +199,18 @@ def _block_id(filename, lineno):
 _file_blocks = {}
 
 
+# Where bhf's own files are, the harness it writes among them. They are no part of
+# the target, but can be in its directory: `bhf auto` puts the work directory where
+# it is started.
+_OWN_FILES = os.path.join(os.path.dirname(os.path.abspath(note_line.__code__.co_filename)), "")
+
+
 def _file_lines(filename, prefix):
     """The line -> block table of `filename`, made at its first line event;
     None for a file that is not traced."""
     if prefix is not None and not filename.startswith(prefix):
+        return None
+    if filename.startswith(_OWN_FILES):
         return None
     lines = _file_blocks[filename] = {}
     return lines
