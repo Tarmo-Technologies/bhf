@@ -5351,6 +5351,17 @@ fn is_recording_launcher(harness: &Path) -> bool {
     has_launcher_marker(harness, &["PY", "JS", "JVM"])
 }
 
+/// Give a campaign that has only the empty input another of bhf's own start
+/// inputs. The empty one runs in a process of its own, where no comparison is
+/// recorded (#400), and a target in the languages of [`is_recording_launcher`]
+/// compares a slice of its input without a look at the length first: until the
+/// comparison holds, no other input has an edge which the empty one has not.
+fn start_beside_the_empty_input(harness: &Path, seeds: &mut Vec<Vec<u8>>) {
+    if is_recording_launcher(harness) && seeds.iter().all(Vec::is_empty) {
+        seeds.push(b"A".to_vec());
+    }
+}
+
 fn has_launcher_marker(harness: &Path, languages: &[&str]) -> bool {
     read_bounded_marker_text(harness, true).is_some_and(|text| {
         languages
@@ -6448,13 +6459,7 @@ fn run_builtin_with_progress(
     // comparisons suggest (#400).
     let (cmplog_log, cmplog_summary) =
         load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds);
-    // The empty input runs in a process of its own, where no comparison is
-    // recorded (#400). A target in these languages compares a slice of its
-    // input without a look at the length first, so that no other input has an
-    // edge which that one has not, until the comparison holds.
-    if is_recording_launcher(&prepared.harness_path) && prepared.seeds.iter().all(Vec::is_empty) {
-        prepared.seeds.push(b"\n".to_vec());
-    }
+    start_beside_the_empty_input(&prepared.harness_path, &mut prepared.seeds);
     // Move (rather than clone) seeds into the pool. Large structured seeds used
     // to remain duplicated in `prepared.seeds` for the full campaign.
     let initial_seed_count = prepared.seeds.len();
@@ -13682,6 +13687,34 @@ const DRAIN_LOOK: Duration = Duration::from_millis(50);
 /// ([`FreshReruns::drain_estimate`]) needs what is left.
 fn fresh_rerun_drain_window(budget: Duration) -> Duration {
     (budget / FRESH_RERUN_DRAIN_SHARE).max(budget.min(FRESH_RERUN_DRAIN_FLOOR))
+}
+
+/// A campaign without seeds has an input whose comparisons its driver records. It is
+/// bhf's own, so that no finding is said to come from a seed of the user's.
+#[cfg(test)]
+#[test]
+fn a_campaign_without_seeds_starts_with_an_input_that_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("main");
+    for (language, records) in [("PY", true), ("JS", true), ("JVM", true), ("LUA", false)] {
+        fs::write(&launcher, format!("#!/bin/sh\n# BHF_{language}_LAUNCHER\n")).unwrap();
+        let started_from = |seeds: &[&[u8]]| {
+            let mut seeds: Vec<Vec<u8>> = seeds.iter().map(|seed| seed.to_vec()).collect();
+            start_beside_the_empty_input(&launcher, &mut seeds);
+            seeds
+        };
+        let seeds = started_from(&[b""]);
+        let recorded: Vec<&[u8]> = seeds
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|seed| !seed.is_empty())
+            .collect();
+        assert_eq!(recorded.len(), usize::from(records), "{language}");
+        assert!(recorded
+            .iter()
+            .all(|seed| crate::auto::attempt::BOOTSTRAP_SEEDS.contains(seed)));
+        assert_eq!(started_from(&[b"", b"seed"]).len(), 2, "{language}");
+    }
 }
 
 #[cfg(test)]
