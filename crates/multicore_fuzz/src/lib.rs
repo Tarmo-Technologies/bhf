@@ -1156,7 +1156,8 @@ pub fn sanitizer_options_key(s: Sanitizer) -> &'static str {
 /// The runtime keys bhf must set on every armed `<SAN>_OPTIONS`:
 /// `abort_on_error`/`halt_on_error` turn a sanitizer report into a fault the
 /// engine saves as a finding (instead of a printed-and-ignored warning), and
-/// `detect_leaks` arms LSan. These MUST win over any operator value.
+/// `detect_leaks` arms LSan. `handle_abort` has an `abort()` of the target
+/// reported with its stack. These MUST win over any operator value.
 ///
 /// `symbolize=0` deliberately does NOT belong here. AFL++ v4 refuses to start
 /// when it inherits a custom `ASAN_OPTIONS` without it, so the afl-fuzz
@@ -1165,7 +1166,8 @@ pub fn sanitizer_options_key(s: Sanitizer) -> &'static str {
 /// join a crash to the static finding at the same line. Setting it globally to
 /// appease AFL silently downgraded every fuzz-confirmed static finding to
 /// `fuzz_exercised`, which is the one result bhf exists to produce.
-const REQUIRED_SANITIZER_OPTIONS: &str = "abort_on_error=1:halt_on_error=1:detect_leaks=1";
+const REQUIRED_SANITIZER_OPTIONS: &str =
+    "abort_on_error=1:halt_on_error=1:handle_abort=1:detect_leaks=1";
 
 /// UBSan keys bhf requires on top of [`REQUIRED_SANITIZER_OPTIONS`] (the
 /// stack of each report and the failed check's name), and the merge of an
@@ -1400,7 +1402,12 @@ mod tests {
              {REQUIRED_SANITIZER_OPTIONS}"
         );
         // The keys that make a sanitizer report a saved finding stay required.
-        for key in ["abort_on_error=1", "halt_on_error=1", "detect_leaks=1"] {
+        for key in [
+            "abort_on_error=1",
+            "halt_on_error=1",
+            "detect_leaks=1",
+            corpus::sanitizer_options::REPORT_ABORTS,
+        ] {
             assert!(
                 REQUIRED_SANITIZER_OPTIONS.contains(key),
                 "{key} is required"

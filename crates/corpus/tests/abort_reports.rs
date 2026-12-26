@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the end of a process that called `abort()` comes to. The reports are
+//! those clang 18 builds of a small program print on Linux with
+//! `handle_abort=1` (paths shortened).
+
+use corpus::finding::{sanitizer_dedupe_key_scoped, sanitizer_signature};
+use corpus::sanitizer::{hang_frames, parse_sanitizer_report, unsymbolized_frames};
+use corpus::FindingEmitter;
+
+/// The report `runtime` prints for an `abort()` called by `caller`, a line per
+/// frame above it, with those of libc that lead there.
+fn aborted(runtime: &str, before: &str, in_libc: &[&str], caller: &str) -> String {
+    let mut frames = vec![
+        "__pthread_kill_implementation nptl/pthread_kill.c:44:76",
+        "__pthread_kill_internal nptl/pthread_kill.c:78:10",
+        "pthread_kill nptl/pthread_kill.c:89:10",
+        "raise signal/../sysdeps/posix/raise.c:26:13",
+        "abort stdlib/abort.c:79:7",
+    ];
+    frames.extend(in_libc);
+    frames.push(caller);
+    frames.extend([
+        "parse_record /src/widget/records.c:21:14",
+        "main /src/c_runtime/bhf_driver.c:3341:15",
+        "__libc_start_main csu/../csu/libc-start.c:360:3",
+    ]);
+    let frames: String = frames
+        .iter()
+        .enumerate()
+        .map(|(n, frame)| format!("    #{n} 0x7fe93c29e92c in {frame}\n"))
+        .collect();
+    format!(
+        "{before}{runtime}:DEADLYSIGNAL\n\
+         ==3545747==ERROR: {runtime}: ABRT on unknown address 0x03e800361a93 \
+         (pc 0x7fe93c29e92c bp 0x7ffef31d0380 sp 0x7ffef31d0340 T0)\n\
+         {frames}\n\
+         {runtime} can not provide additional info.\n\
+         SUMMARY: {runtime}: ABRT nptl/pthread_kill.c:44:76 in __pthread_kill_implementation\n\
+         ==3545747==ABORTING\n"
+    )
+}
+
+fn silent(caller: &str) -> String {
+    aborted("AddressSanitizer", "", &[], caller)
+}
+
+const IN_ASSERT: &[&str] = &[
+    "__assert_fail_base assert/assert.c:96:3",
+    "__assert_fail assert/assert.c:105:3",
+];
+const FAILED: &str = "main: records.c:13: int check(int): Assertion `size == 5' failed.\n";
+
+/// An abort that nothing was said about is a crash by SIGABRT, as one without a
+/// report is, with the stack of the target's own call.
+#[test]
+fn a_silent_abort_is_a_fatal_signal_with_the_stack_of_its_caller() {
+    for runtime in [
+        "AddressSanitizer",
+        "HWAddressSanitizer",
+        "UndefinedBehaviorSanitizer",
+        "MemorySanitizer",
+        "ThreadSanitizer",
+    ] {
+        let stderr = aborted(runtime, "", &[], "read_blob /src/widget/records.c:7:47");
+        let report = parse_sanitizer_report(&stderr).expect(runtime);
+        assert_eq!(report.sanitizer, None, "{runtime}");
+        assert_eq!(report.kind, "fatal-signal");
+        assert_eq!(report.rule_id, "BHF-210");
+        assert_eq!(report.check.as_deref(), Some("SIGABRT"));
+        assert!(
+            report.message.starts_with("harness crashed with SIGABRT"),
+            "{}",
+            report.message
+        );
+        // Of an abort, the report's address and place are those of a kill().
+        assert_eq!(report.location, None);
+        assert_eq!(report.access, None);
+        let functions: Vec<&str> = report.stack.iter().map(|f| f.function.as_str()).collect();
+        assert_eq!(functions[..2], ["read_blob", "parse_record"], "{runtime}");
+        assert_eq!(report.stack[0].line, Some(7));
+    }
+}
+
+/// A libc without debug information: its frames name no file.
+#[test]
+fn the_frames_of_a_libc_without_sources_are_left_out_too() {
+    let stderr = "==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e800361a93 (pc 0x7f T0)\n\
+                  \x20   #0 0x7fe93c29e92c in pthread_kill (/lib/x86_64-linux-gnu/libc.so.6+0x9e92c)\n\
+                  \x20   #1 0x7fe93c2452ad in gsignal (/lib/x86_64-linux-gnu/libc.so.6+0x452ad)\n\
+                  \x20   #2 0x7fe93c2288fe in abort (/lib/x86_64-linux-gnu/libc.so.6+0x288fe)\n\
+                  \x20   #3 0x7fe93c2297b5 in __fortify_fail (/lib/x86_64-linux-gnu/libc.so.6+0x297b5)\n\
+                  \x20   #4 0x6127ff491850 in __list_check /src/widget/list.c:7:47\n\
+                  \x20   #5 0x6127ff4919e8 in main /src/widget/records.c:11:14\n";
+    let report = parse_sanitizer_report(stderr).unwrap();
+    let functions: Vec<&str> = report.stack.iter().map(|f| f.function.as_str()).collect();
+    assert_eq!(functions, ["__list_check", "main"]);
+}
+
+#[test]
+fn aborts_at_two_places_are_two_findings_and_at_one_place_one() {
+    let of = |caller: &str| parse_sanitizer_report(&silent(caller)).unwrap();
+    let blob = of("read_blob /src/widget/records.c:7:47");
+    let name = of("read_name /src/widget/records.c:8:47");
+    let another_run = parse_sanitizer_report(
+        &silent("read_blob /src/widget/records.c:7:47")
+            .replace("0x03e800361a93", "0x03e800007777")
+            .replace("0x7fe93c29e92c", "0x71321589e92c"),
+    )
+    .unwrap();
+    for scope in ["", "H-C0001"] {
+        let key = |report| sanitizer_dedupe_key_scoped(report, scope);
+        assert_ne!(key(&blob), key(&name));
+        assert_eq!(key(&blob), key(&another_run));
+    }
+    assert_ne!(sanitizer_signature(&blob), sanitizer_signature(&name));
+    assert_eq!(
+        sanitizer_signature(&blob),
+        sanitizer_signature(&another_run)
+    );
+}
+
+/// The finding of such an abort says where the target gave up.
+#[test]
+fn the_finding_of_an_abort_has_its_signal_its_stack_and_its_log() {
+    let stderr = silent("read_blob /src/widget/records.c:7:47");
+    let report = parse_sanitizer_report(&stderr).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let id = FindingEmitter::new(work.path().to_path_buf())
+        .emit_sanitizer_crash_with_log(b"seed", &report, Some(stderr.as_bytes()))
+        .unwrap();
+    let dir = work.path().join("results/findings").join(&id.0);
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("finding.json")).unwrap()).unwrap();
+    assert_eq!(record["rule_id"], "BHF-210");
+    let exception = &record["exception"];
+    assert_eq!(exception["name"], "FATAL_SIGNAL");
+    assert_eq!(exception["signal"], "SIGABRT");
+    assert!(exception.get("sanitizer").is_none(), "{exception}");
+    assert_eq!(exception["stack"][0]["function"], "read_blob");
+    assert_eq!(record["cluster_fallback"], false);
+    assert_eq!(
+        record["actionability"]["sink"]["function"], "read_blob",
+        "{record:#}"
+    );
+    let log = std::fs::read_to_string(dir.join("sanitizer.log")).unwrap();
+    assert!(log.contains("in read_blob"), "{log}");
+}
+
+/// An earlier release that ran with `handle_abort=1`, as in the container image,
+/// recorded ASan's report as it was. The finding is still one with the same abort
+/// found now.
+#[test]
+fn an_abort_recorded_as_a_report_of_asan_groups_with_the_same_abort_found_now() {
+    let stderr = silent("read_blob /src/widget/records.c:7:47");
+    let now = parse_sanitizer_report(&stderr).unwrap();
+    let whole = hang_frames(&stderr);
+    assert!(whole.len() > now.stack.len());
+    let earlier = |rule_id| corpus::SanitizerReport {
+        sanitizer: Some(corpus::Sanitizer::AddressSanitizer),
+        kind: "ABRT".to_owned(),
+        rule_id,
+        stack: whole.clone(),
+        message: "ERROR: AddressSanitizer: ABRT on unknown address 0x03e80008584b".to_owned(),
+        ..Default::default()
+    };
+    let work = tempfile::tempdir().unwrap();
+    let emitter = FindingEmitter::new(work.path().to_path_buf());
+    let record = |report: &corpus::SanitizerReport| -> serde_json::Value {
+        let id = emitter.emit_sanitizer_crash(b"seed", report).unwrap();
+        let path = work.path().join("results/findings").join(&id.0);
+        serde_json::from_slice(&std::fs::read(path.join("finding.json")).unwrap()).unwrap()
+    };
+    let now_record = record(&now);
+    let key_of = corpus::cluster::legacy_fallback_cluster_key;
+    for rule_id in ["BHF-210", "BHF-201"] {
+        let earlier = record(&earlier(rule_id));
+        assert_ne!(earlier["cluster_key_full"], now_record["cluster_key_full"]);
+        let rekeyed = key_of(&earlier).expect(rule_id);
+        assert_eq!(rekeyed.full, now_record["cluster_key_full"], "{rule_id}");
+        assert!(corpus::sanitizer::rule_matches(rule_id, &now), "{rule_id}");
+    }
+    assert_eq!(key_of(&now_record), None);
+    assert_eq!(
+        corpus::sanitizer::legacy_kind(&now).as_deref(),
+        Some("ABRT")
+    );
+}
+
+/// With an assertion it cannot meet, the target rejects its input.
+#[test]
+fn an_abort_after_a_failed_assertion_is_no_report() {
+    let caller = "check /src/widget/records.c:13:3";
+    let failed = |before: &str| aborted("AddressSanitizer", before, IN_ASSERT, caller);
+    assert_eq!(parse_sanitizer_report(&failed(FAILED)), None);
+    let own = "records.c:13: ASSERT FAILED: size == 5\n";
+    assert_eq!(parse_sanitizer_report(&failed(own)), None);
+    // The word of the target counts, not a name on the stack.
+    let caller = "assertion_failed /src/widget/records.c:13:3";
+    assert!(parse_sanitizer_report(&silent(caller)).is_some());
+}
+
+/// A runtime that reports a failure of its own and then aborts has said what
+/// the finding is; it is the one found without the abort's report.
+#[test]
+fn the_report_of_a_runtime_before_the_abort_is_the_finding() {
+    let reports = [
+        "thread 'main' panicked at src/lib.rs:9:5:\nindex out of bounds: the len is 1 but the index is 5\n",
+        "terminate called after throwing an instance of 'std::runtime_error'\n  what():  bad header\n",
+        "libc++abi: terminating due to uncaught exception of type std::out_of_range: vector\n",
+        "== bhf python finding: KeyError: 'name'\n",
+    ];
+    for said in reports {
+        let alone = parse_sanitizer_report(said).expect(said);
+        let caller = "decode /src/widget/records.c:7:47";
+        let with_abort = aborted("AddressSanitizer", said, &[], caller);
+        assert_eq!(parse_sanitizer_report(&with_abort), Some(alone), "{said}");
+    }
+}
+
+/// glibc aborts when it finds memory overrun. That is a crash, whatever else the
+/// target printed, and the finding has its words.
+#[test]
+fn what_glibc_aborts_for_is_a_crash_in_its_words() {
+    for words in [
+        "*** buffer overflow detected ***: terminated",
+        "*** stack smashing detected ***: terminated",
+        "malloc(): corrupted top size",
+        "free(): invalid pointer",
+        "double free or corruption (out)",
+        "corrupted size vs. prev_size",
+    ] {
+        let said = format!("debug: assertion of the last record failed, going on\n{words}\n");
+        let caller = "read_blob /src/widget/records.c:9:5";
+        let in_libc = ["__libc_message_impl libio/../sysdeps/posix/libc_fatal.c:155:5"];
+        let stderr = aborted("AddressSanitizer", &said, &in_libc, caller);
+        let report = parse_sanitizer_report(&stderr).expect(words);
+        assert_eq!(report.kind, "fatal-signal");
+        assert_eq!(report.check.as_deref(), Some("SIGABRT"));
+        assert_eq!(
+            report.message,
+            format!("harness crashed with SIGABRT: {words}")
+        );
+        assert_eq!(report.stack[0].function, "read_blob");
+        assert!(!corpus::abort::is_rejection(&stderr), "{words}");
+    }
+}
+
+/// An abort without its symbols: the frames of libc on top are the same for
+/// every assertion, and are no part of what tells two apart.
+#[test]
+fn the_unsymbolized_frames_of_an_abort_begin_at_its_caller() {
+    let report = "a: a.c:13: int main(int, char **): Assertion `size == 5' failed.\n\
+        AddressSanitizer:DEADLYSIGNAL\n\
+        =================================================================\n\
+        ==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e800361a80 (pc 0x7132 T0)\n\
+        \x20   #0 0x71321589e92c  (/lib/x86_64-linux-gnu/libc.so.6+0x9e92c) (BuildId: f4b9)\n\
+        \x20   #1 0x7132158452ad  (/lib/x86_64-linux-gnu/libc.so.6+0x452ad) (BuildId: f4b9)\n\
+        \x20   #2 0x7132158288fe  (/lib/x86_64-linux-gnu/libc.so.6+0x288fe) (BuildId: f4b9)\n\
+        \x20   #3 0x71321582881a  (/lib/x86_64-linux-gnu/libc.so.6+0x2881a) (BuildId: f4b9)\n\
+        \x20   #4 0x71321583b516  (/lib/x86_64-linux-gnu/libc.so.6+0x3b516) (BuildId: f4b9)\n\
+        \x20   #5 0x6484d9d669bb  (/work/build/H/main+0x1059bb) (BuildId: 93f6)\n\
+        \x20   #6 0x71321582a1c9  (/lib/x86_64-linux-gnu/libc.so.6+0x2a1c9) (BuildId: f4b9)\n\
+        \x20   #7 0x6484d9c8d3a4  (/work/build/H/main+0x2c3a4) (BuildId: 93f6)\n\
+        \n\
+        SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x9e92c)\n";
+    assert_eq!(
+        unsymbolized_frames(report),
+        ["main+0x1059bb", "libc.so.6+0x2a1c9", "main+0x2c3a4"]
+    );
+    // An access that faults in libc is at its place there.
+    let fault = report.replace("ABRT on", "SEGV on");
+    assert_eq!(unsymbolized_frames(&fault).len(), 8);
+    // As is a signal that no frame of the target led to.
+    let from_outside: String = report
+        .lines()
+        .filter(|line| !line.contains("/work/build/H/main"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(unsymbolized_frames(&from_outside)[0], "libc.so.6+0x9e92c");
+}
+
+/// bhf stops a process that hangs with SIGABRT for its stack, which is where it
+/// hangs, in libc or not.
+#[test]
+fn the_stack_of_a_hang_is_whole() {
+    let stderr = "UndefinedBehaviorSanitizer:DEADLYSIGNAL\n\
+        ==9==ERROR: UndefinedBehaviorSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T9)\n\
+        \x20   #0 0x7fe93c29e92c in __GI___poll io/../sysdeps/unix/sysv/linux/poll.c:29:10\n\
+        \x20   #1 0x6127ff491850 in wait_for_peer /src/widget/net.c:7:47\n\
+        \x20   #2 0x6127ff4919e8 in main /src/widget/records.c:11:14\n\n";
+    let functions = |frames: Vec<corpus::sanitizer::StackFrame>| -> Vec<String> {
+        frames.into_iter().map(|frame| frame.function).collect()
+    };
+    assert_eq!(
+        functions(hang_frames(stderr)),
+        ["__GI___poll", "wait_for_peer", "main"]
+    );
+    assert_eq!(
+        functions(hang_frames(&stderr.replace("UndefinedBehavior", "Address"))),
+        ["__GI___poll", "wait_for_peer", "main"]
+    );
+    // One that printed a message with the words of an assertion too.
+    assert_eq!(hang_frames(&format!("{FAILED}{stderr}")).len(), 3);
+}

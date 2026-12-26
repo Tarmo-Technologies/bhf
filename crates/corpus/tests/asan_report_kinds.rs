@@ -50,7 +50,6 @@ const OUT_OF_MEMORY: &str = "out of memory: allocator is trying to allocate 0x80
 const BUS: &str =
     "BUS on unknown address (pc 0x5f49148f3be0 bp 0x7ffce2784dd0 sp 0x7ffce2784d00 T0)";
 const ILL: &str = "ILL on unknown address 0x59cc5b476b04 (pc 0x59cc5b476b04 bp 0x7ffc9ec74580 sp 0x7ffc9ec744a0 T0)";
-const ABRT: &str = "ABRT on unknown address 0x03e80008584b (pc 0x7ef107c9ebec bp 0x7ffd77bf13d0 sp 0x7ffd77bf1390 T0)";
 const TRAP: &str = "TRAP on unknown address 0x000000000000 (pc 0x5fffbf064b23 bp 0x7ffeee189bd0 sp 0x7ffeee189b00 T0)";
 
 /// `(report, kind, rule)` for every report kind that has a rule of its own.
@@ -123,15 +122,6 @@ fn reports() -> Vec<(String, &'static str, &'static str)> {
         (
             linux(ILL, "copy_at", "ILL /src/widget/records.c:9:60 in copy_at"),
             "ILL",
-            "BHF-210",
-        ),
-        (
-            linux(
-                ABRT,
-                "__pthread_kill_implementation",
-                "ABRT nptl/pthread_kill.c:44:76 in __pthread_kill_implementation",
-            ),
-            "ABRT",
             "BHF-210",
         ),
         (

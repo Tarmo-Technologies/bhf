@@ -13,15 +13,6 @@ pub(crate) struct FatalSignal {
     pub(crate) name: String,
 }
 
-#[cfg(unix)]
-fn has_abort_rejection_diagnostic(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    (lower.contains("assertion") && lower.contains("failed"))
-        || lower.contains("assert failed")
-        || lower.contains("panicked at")
-        || lower.contains("panic:")
-}
-
 /// What sanitizer runtimes print when they cannot start on this host: the
 /// process dies before `main`, whatever the input. Each is a problem of the
 /// host or the build, never of the target.
@@ -73,7 +64,7 @@ pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Optio
     }
 
     let signal = status.signal()?;
-    if signal == 6 && has_abort_rejection_diagnostic(stderr) {
+    if signal == 6 && corpus::abort::is_rejection(stderr) {
         return None;
     }
     let name = match signal {
@@ -124,6 +115,9 @@ mod tests {
     fn diagnosed_abort_is_an_input_rejection() {
         assert_eq!(classify(&by_signal(6), "Assertion failed."), None);
         assert_eq!(classify(&by_signal(6), "thread panicked at source"), None);
+        // It is glibc that gives up here, not the target.
+        let heap = "debug: assertion of the last record failed\nfree(): invalid pointer\n";
+        assert!(classify(&by_signal(6), heap).is_some());
     }
 
     #[test]

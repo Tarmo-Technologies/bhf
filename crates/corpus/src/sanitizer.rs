@@ -8,6 +8,8 @@
 // from the existing rule catalog (BHF-201..BHF-208), and returns the top-5
 // frames so the caller can attach them to the finding.
 
+use crate::abort::{self, Abort};
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SanitizerReport {
     /// The sanitizer that produced this report, or `None` when the crash was
@@ -242,7 +244,22 @@ impl Sanitizer {
     }
 }
 
+/// The kind of a crash by a signal that no sanitizer reports as an error.
+pub const FATAL_SIGNAL_KIND: &str = "fatal-signal";
+
+/// The report in `stderr`: a sanitizer's, or that of a language's runtime or of
+/// bhf's driver for it. An `abort()` that a sanitizer's runtime reported is what
+/// [`crate::abort`] makes of it.
 pub fn parse_sanitizer_report(stderr: &str) -> Option<SanitizerReport> {
+    match Abort::find(stderr) {
+        Some(abort) => abort.judged(),
+        None => parse_runtime_report(stderr),
+    }
+}
+
+/// [`parse_sanitizer_report`] of what a process wrote before it aborted, or wrote
+/// at all if it did not.
+pub(crate) fn parse_runtime_report(stderr: &str) -> Option<SanitizerReport> {
     parse_asan(stderr)
         .or_else(|| parse_hwasan(stderr))
         .or_else(|| parse_ubsan(stderr))
@@ -733,8 +750,8 @@ pub const HANG_MARKER: &str = "== bhf hang:";
 
 /// The stack a hung process gave when bhf stopped it: an interpreted lane's
 /// driver frames after [`HANG_MARKER`], the Go runtime's goroutine dump on
-/// SIGABRT (without the runtime and harness frames), else the stack of the
-/// sanitizer report SIGABRT produced (`handle_abort=1`).
+/// SIGABRT (without the runtime and harness frames), else the whole stack of
+/// the sanitizer report SIGABRT produced (`handle_abort=1`).
 pub fn hang_frames(stderr: &str) -> Vec<StackFrame> {
     if stderr.contains(HANG_MARKER) {
         return parse_bhf_frames(stderr);
@@ -747,9 +764,12 @@ pub fn hang_frames(stderr: &str) -> Vec<StackFrame> {
         frames.truncate(5);
         return frames;
     }
-    parse_sanitizer_report(stderr)
-        .map(|report| report.stack)
-        .unwrap_or_default()
+    match Abort::find(stderr) {
+        Some(abort) => abort.stack(),
+        None => parse_runtime_report(stderr)
+            .map(|report| report.stack)
+            .unwrap_or_default(),
+    }
 }
 
 /// The frames an interpreted lane's driver prints under its finding line, one
@@ -1414,7 +1434,7 @@ fn asan_rule(kind: &str) -> &'static str {
         | "pvalloc-overflow"
         | "out-of-memory"
         | "rss-limit-exceeded" => "BHF-209",
-        // Any other deadly signal (`BUS`, `ILL`, `ABRT`, `TRAP`; on Windows
+        // Any other deadly signal (`BUS`, `ILL`, `TRAP`; on Windows
         // `illegal-instruction`, `breakpoint`, ...) and every kind with no rule
         // of its own.
         _ => "BHF-210",
@@ -1725,6 +1745,12 @@ struct AsanStacks {
     free: Vec<StackFrame>,
 }
 
+/// The stack of the faulting access of an ASan report, or of another report of
+/// that form, from its `ERROR:` line on.
+pub(crate) fn asan_crash_stack(report: &str) -> Vec<StackFrame> {
+    split_asan_stacks(report).crash
+}
+
 /// Split an ASan report into its crash, allocation and free stacks. The crash
 /// stack ends at the first blank line after it or at the address description;
 /// every later stack belongs to the section header above it.
@@ -1887,9 +1913,11 @@ fn faults_in_null_page(access: &MemoryAccess) -> bool {
 /// Windows access violation or in-page error, a stack overflow, an arithmetic
 /// exception or other deadly signal, an overlapping copy, a refused
 /// allocation, ...) the catch-all heap-overflow rule BHF-201
-/// ([`earlier_asan_catch_all`]). `None` when the rule did not change.
+/// ([`earlier_asan_catch_all`]), an `abort()` that ASan reported among them.
+/// `None` when the rule did not change.
 pub fn legacy_rule_id(report: &SanitizerReport) -> Option<&'static str> {
     let legacy = match report.sanitizer {
+        None if abort::is_abort(report) => "BHF-201",
         Some(Sanitizer::UndefinedBehaviorSanitizer) => {
             let after = report
                 .message
@@ -1939,9 +1967,13 @@ fn earlier_asan_catch_all(kind: &str) -> bool {
 /// from today's. Earlier releases took an ASan report's kind from the first
 /// word of its `ERROR:` line, so a class ASan names with a phrase was that
 /// word (`out` for `out of memory`, `calloc`, `requested`), and a class
-/// followed by a colon kept it (`memcpy-param-overlap:`). `None` when the
-/// kind did not change.
+/// followed by a colon kept it (`memcpy-param-overlap:`). An `abort()` that ASan
+/// reported, as one does with `handle_abort=1` among the user's own options, had
+/// the kind of that report, `ABRT`. `None` when the kind did not change.
 pub fn legacy_kind(report: &SanitizerReport) -> Option<String> {
+    if abort::is_abort(report) {
+        return Some(abort::REPORTED_KIND.to_owned());
+    }
     if !is_asan_banner(report) {
         return None;
     }
@@ -2120,15 +2152,19 @@ fn quoted(text: &str) -> Option<String> {
 /// `#0 0x55d0c3a1b2c4  (/work/build/H/main+0x12b1b2)` gives `main+0x12b1b2`,
 /// the module's file name and the offset in it, which ASLR does not move.
 /// The frames from the report's `ERROR:` or `runtime error:` line up to the
-/// blank line after them; empty when the report's frames were symbolized.
+/// blank line after them; empty when the report's frames were symbolized. Those
+/// of an `abort()` begin where it was called, past the frames of libc.
 /// What tells two crashes apart before either is symbolized.
 pub fn unsymbolized_frames(stderr: &str) -> Vec<String> {
     let mut frames = Vec::new();
     let mut in_report = false;
+    let mut aborted = false;
     for line in stderr.lines() {
         let trimmed = line.trim();
         if !in_report {
-            in_report = line.contains("ERROR: ") || line.contains("runtime error:");
+            let error = line.find("ERROR: ");
+            in_report = error.is_some() || line.contains("runtime error:");
+            aborted = error.is_some_and(|at| abort::opens_report(&line[at..]));
             continue;
         }
         if trimmed.starts_with("SUMMARY:") || (trimmed.is_empty() && !frames.is_empty()) {
@@ -2140,6 +2176,9 @@ pub fn unsymbolized_frames(stderr: &str) -> Vec<String> {
             // A symbolized frame: this report needs no symbolizing.
             return Vec::new();
         }
+    }
+    if aborted {
+        frames = abort::from_its_caller(frames);
     }
     frames
 }

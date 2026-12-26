@@ -16,14 +16,22 @@ use serde_json::Value;
 /// check's name, as the fuzz loop records it.
 pub const UBSAN_REPORT_OPTIONS: &str = "print_stacktrace=1:report_error_type=1";
 
+/// The key that has a sanitizer's runtime report an `abort()` of the target, with
+/// its stack. What such a report comes to is [`crate::abort`]'s to say.
+pub const REPORT_ABORTS: &str = "handle_abort=1";
+
 /// The `ASAN_OPTIONS` keys bhf requires: the first report halts the run
 /// (`abort_on_error=1`, or `abort_on_error=0` for an `emulated` child, whose
 /// abort would make qemu-user dump its own address space), and it is
 /// symbolized (`symbolize=1`, so the location a replay compares is not erased
-/// by an inherited `symbolize=0`). A `leak` finding adds `detect_leaks=1`;
-/// leak detection is never turned off.
+/// by an inherited `symbolize=0`), and an `abort()` is reported
+/// ([`REPORT_ABORTS`]). A `leak` finding adds `detect_leaks=1`; leak detection
+/// is never turned off.
 pub fn asan_required(leak: bool, emulated: bool) -> String {
-    let mut options = format!("{}:halt_on_error=1:symbolize=1", abort_on_error(emulated));
+    let mut options = format!(
+        "{}:halt_on_error=1:symbolize=1:{REPORT_ABORTS}",
+        abort_on_error(emulated)
+    );
     if leak {
         options.push_str(":detect_leaks=1");
     }
@@ -32,10 +40,11 @@ pub fn asan_required(leak: bool, emulated: bool) -> String {
 
 /// The `UBSAN_OPTIONS` keys bhf requires: the first report halts the run as a
 /// crash (see [`asan_required`] for `emulated`), symbolized, with its stack
-/// and check name ([`UBSAN_REPORT_OPTIONS`]).
+/// and check name ([`UBSAN_REPORT_OPTIONS`]), and an `abort()` is reported where
+/// UBSan's is the only runtime.
 pub fn ubsan_required(emulated: bool) -> String {
     format!(
-        "{}:halt_on_error=1:symbolize=1:{UBSAN_REPORT_OPTIONS}",
+        "{}:halt_on_error=1:symbolize=1:{REPORT_ABORTS}:{UBSAN_REPORT_OPTIONS}",
         abort_on_error(emulated)
     )
 }
@@ -101,23 +110,26 @@ mod tests {
             assert_eq!(keys.len(), unique.len(), "{options}");
             assert!(options.contains("symbolize=1"), "{options}");
             assert!(options.contains("halt_on_error=1"), "{options}");
+            assert!(options.contains("handle_abort=1"), "{options}");
             assert!(!options.contains("detect_leaks=0"), "{options}");
         }
         assert_eq!(
             asan_required(false, false),
-            "abort_on_error=1:halt_on_error=1:symbolize=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1"
         );
         assert_eq!(
             asan_required(true, false),
-            "abort_on_error=1:halt_on_error=1:symbolize=1:detect_leaks=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1:detect_leaks=1"
         );
         assert_eq!(
             ubsan_required(false),
-            "abort_on_error=1:halt_on_error=1:symbolize=1:print_stacktrace=1:report_error_type=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1:\
+             print_stacktrace=1:report_error_type=1"
         );
         assert_eq!(
             ubsan_required(true),
-            "abort_on_error=0:halt_on_error=1:symbolize=1:print_stacktrace=1:report_error_type=1"
+            "abort_on_error=0:halt_on_error=1:symbolize=1:handle_abort=1:\
+             print_stacktrace=1:report_error_type=1"
         );
     }
 

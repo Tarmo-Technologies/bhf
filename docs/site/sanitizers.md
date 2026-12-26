@@ -55,13 +55,13 @@ Without `--sanitizers`, `bhf auto` also replays each corpus through MemorySaniti
 
 With an operator's compiler (`CC`/`CXX`, `--cc`/`--cxx`, `[toolchain]`), `--sanitizers` first links a trivial program with the requested sanitizers and runs it: with `CC` for every harness, and with `CXX` (as C++) for a C++ harness. A compiler that cannot link it (gcc has no MemorySanitizer), or whose runtime links but aborts before `main` on this host (GCC's ThreadSanitizer under a kernel with high-entropy ASLR prints `FATAL: ThreadSanitizer: unexpected memory mapping`), is replaced, and bhf prints a note naming the variable, the compiler and the runtime's message. A failing `CC` sends the C and C++ harnesses to clang/clang++; a failing `CXX` sends the C++ harnesses to clang++ and leaves `CC` building their C units. A C-only sweep never runs `CXX`. The environment's `CFLAGS` (for `CC`) and `CXXFLAGS` (for `CXX`) are written for the compiler bhf replaced, so they stay out of the clang builds, and the note says so when they are set.
 
-A SIGABRT with a recognizable assertion or panic message counts as the target rejecting the input. A SIGABRT with no such message is saved as a crash.
+A SIGABRT with a recognizable assertion or panic message counts as the target rejecting the input. A SIGABRT with no such message is saved as a crash, BHF-210. With ASan or UBSan the crash has its stack and its `sanitizer.log`, since bhf runs the target with `handle_abort=1`, and calls of `abort()` at two places are two findings. So it is in any build that clang instruments for coverage, which has UBSan's runtime. When the C or C++ runtime gave up (`free(): invalid pointer`, `*** buffer overflow detected ***: terminated`), it is a crash whatever else the target printed, and its message is in the finding. A runtime that reports a failure of its own before it aborts, such as an uncaught C++ exception, has said what the finding is.
 
 A run whose sanitizer runtime could not start (that `FATAL` line, an AddressSanitizer shadow-mapping failure, a runtime that is not first in the library list) is never a finding. The first fuzz pass that sees it ends the target with an error naming the line and the compiler the harness was built with, and no further pass runs. The target's outcome is `sanitizer_runtime_unavailable` (`summary.sanitizer_runtime_unavailable` in `run.json`, "Not fuzzed (sanitizer runtime cannot start on this host)" in the summary). bhf treats it as an environment problem: it is left out of the bug report and tried again by `--resume`. Build with a compiler whose runtime starts on the host (clang), or pick the sanitizers with `--sanitizers`, which runs the check above first.
 
 ## Tuning sanitizers with `<SAN>_OPTIONS`
 
-To cut false positives and keep detection on, set the sanitizer's own runtime options in the environment. bhf **merges** your inherited `<SAN>_OPTIONS` with the keys it requires (`abort_on_error`, `halt_on_error`, `detect_leaks`). Your keys are kept and bhf's go last, so bhf's win: `halt_on_error=1` stops the run at the first report, so a UBSan or LSan report is a saved crash rather than a printed warning. A child that runs under an emulator gets `abort_on_error=0` (see below).
+To cut false positives and keep detection on, set the sanitizer's own runtime options in the environment. bhf **merges** your inherited `<SAN>_OPTIONS` with the keys it requires (`abort_on_error`, `halt_on_error`, `handle_abort`, `detect_leaks`). Your keys are kept and bhf's go last, so bhf's win: `halt_on_error=1` stops the run at the first report, so a UBSan or LSan report is a saved crash rather than a printed warning. A child that runs under an emulator gets `abort_on_error=0` (see below).
 
 The builtin engine's own executions also append `symbolize=0:abort_on_error=0`: the sanitizer exits non-zero after its report, and bhf re-runs each new crash symbolized in a fresh process with the replay keys below. That report becomes the finding. `BHF_IN_LOOP_SYMBOLIZE=1` symbolizes in the loop instead (see the [CLI reference](cli.md)).
 
@@ -69,7 +69,7 @@ ASan's defaults are for a program that runs once, and cost a loop that runs thou
 
 Minimization, `bhf replay`, `bhf report --backfill` and the generated `replay.py` run C/C++ harnesses with these `ASAN_OPTIONS` and `UBSAN_OPTIONS` keys:
 
-- `abort_on_error=1:halt_on_error=1:symbolize=1`, after the inherited value, so an inherited value cannot turn a report into a clean exit, and an inherited `symbolize=0` cannot erase the frames a replay compares;
+- `abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1`, after the inherited value, so an inherited value cannot turn a report into a clean exit, an inherited `symbolize=0` cannot erase the frames a replay compares, and an `abort()` of the target is reported with its stack;
 - `detect_leaks=1` for a leak finding (bhf never sets `detect_leaks=0`);
 - for UBSan, also `print_stacktrace=1` and `report_error_type=1`, so UBSan prints the stack of each report and names the failed check (`missing-return`, `invalid-shift-exponent`, ...) on its `SUMMARY:` line.
 
@@ -152,7 +152,7 @@ Each AddressSanitizer report kind has its own rule too. The kind is read from th
 | `stack-use-after-return`, `stack-use-after-scope` | BHF-211 | CWE-562 / CWE-825 |
 | `FPE` (Windows: `int-divide-by-zero`, `flt-divide-by-zero`) | BHF-222 | CWE-369 |
 | `memcpy-param-overlap`, `strcpy-param-overlap` and the other `*-param-overlap` copies | BHF-229 | CWE-475 |
-| `BUS`, `ILL`, `ABRT`, `TRAP` (Windows: `illegal-instruction`, `breakpoint`, ...) and any other kind | BHF-210 | CWE-119 |
+| `BUS`, `ILL`, `TRAP` (Windows: `illegal-instruction`, `breakpoint`, ...) and any other kind | BHF-210 | CWE-119 |
 
 A kind bhf has no rule for, including one a newer compiler-rt adds, is a reachable crash (BHF-210), never a heap overflow.
 
@@ -204,7 +204,7 @@ bhf reads the report of a crash, never its core, so its driver has the kernel du
 
 ### Crashes that take more than one input
 
-An input can crash the process because of what inputs before it left there: one that closed a session which this one uses, one that overran a buffer without a word. Run on its own it does nothing, and since a finding is one input and what it does, there is none. On Linux bhf looks for the others then. It has a new process run the last thousand or two of the inputs that the one that crashed had run, and, if that does not crash the same way, the queue before those, since an input that changes what the target keeps has usually shown something new. Then it leaves out as many as it can: first those before the last one it takes, then those between. That takes up to 2 s for each crash, told apart by the rule, the kind and the place, and at most eight in a pass.
+An input can crash the process because of what inputs before it left there: one that closed a session which this one uses, one that overran a buffer without a word. Run on its own it does nothing, and since a finding is one input and what it does, there is none. On Linux bhf looks for the others then. It has a new process run the last thousand or two of the inputs that the one that crashed had run, and, if that does not crash the same way, the queue before those, since an input that changes what the target keeps has usually shown something new. Then it leaves out as many as it can: first those before the last one it takes, then those between. That takes up to 2 s for each crash, told apart by the rule, the kind and the place, and at most eight in a pass. An assertion that fails only after other inputs is the target's word on what it was given, as in a run of one input, and is left out.
 
 What is left is in `fuzz_runs/<harness>-stateful/<id>/`: the inputs in their order, `1.bin` and on, and the report in `report.txt`. bhf prints the command that repeats the crash. A harness with bhf's C/C++ driver takes any number of inputs, and runs them one after another in one process, under a debugger too:
 

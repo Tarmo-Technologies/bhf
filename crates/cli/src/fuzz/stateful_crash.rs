@@ -13,8 +13,8 @@
 //! one after another when it is given all of them.
 
 use super::{
-    crash_input_key, ensure_harness_scratch, fatal_signal_report, is_input_rejection,
-    run_with_timeout, ForkServer, PreparedFuzzRun, SpawnTweaks,
+    crash_input_key, crash_of, ensure_harness_scratch, run_with_timeout, ForkServer,
+    PreparedFuzzRun, SpawnTweaks,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -140,6 +140,8 @@ pub(super) struct Sequence {
 pub(super) struct Crashes {
     pub(super) summary: StatefulCrashes,
     looked_into: HashSet<String>,
+    /// The signatures of those that were a failed assertion.
+    assertions: HashSet<String>,
 }
 
 impl Crashes {
@@ -154,8 +156,10 @@ impl Crashes {
         kept: impl Iterator<Item = &'i [u8]>,
         end: Option<Instant>,
     ) -> Option<Sequence> {
-        // A failed assertion is the target's word on its input, here as elsewhere.
         let name = name_of(crash)?;
+        if self.assertions.contains(&name.signature) {
+            return None;
+        }
         self.summary.seen += 1;
         if self.looked_into.len() == MOST {
             return None;
@@ -217,7 +221,18 @@ impl Crashes {
                 return;
             }
         };
-        let by_hand = run_all(run, &files)
+        let by_hand = run_all(run, &files);
+        // A failed assertion is the target's word on its input, here as elsewhere,
+        // and the process that crashed is not heard to say it.
+        if name.is_abort && by_hand.as_ref().is_some_and(says_that_an_assertion_failed) {
+            let _ = fs::remove_dir_all(&place);
+            // That of the harness, when nothing else is in it.
+            let _ = place.parent().map(fs::remove_dir);
+            self.summary.seen -= 1;
+            self.assertions.insert(name.signature);
+            return;
+        }
+        let by_hand = by_hand
             .filter(|output| name_of(output).is_some_and(|by_hand| by_hand.kind == name.kind));
         let what = format!(
             "{} ({}) takes {} inputs in one process, so it is no finding",
@@ -366,6 +381,7 @@ struct Name {
     rule_id: String,
     kind: String,
     signature: String,
+    is_abort: bool,
 }
 
 const FRAMES: usize = 2;
@@ -376,11 +392,7 @@ fn name_of(crash: &Output) -> Option<Name> {
         return None;
     }
     let stderr = String::from_utf8_lossy(&crash.stderr);
-    let report = match corpus::parse_sanitizer_report(&stderr) {
-        Some(report) => report,
-        None if is_input_rejection(&crash.status, &stderr) => return None,
-        None => fatal_signal_report(&crash.status, &stderr),
-    };
+    let report = crash_of(&crash.status, &stderr)?;
     let mut frames = corpus::sanitizer::unsymbolized_frames(&stderr);
     if frames.is_empty() {
         let symbolized = report.stack.iter();
@@ -396,9 +408,14 @@ fn name_of(crash: &Output) -> Option<Name> {
     );
     Some(Name {
         rule_id: report.rule_id.to_owned(),
+        is_abort: corpus::abort::is_abort(&report),
         kind: report.kind,
         signature,
     })
+}
+
+fn says_that_an_assertion_failed(end: &Output) -> bool {
+    !end.status.success() && corpus::abort::is_rejection(&String::from_utf8_lossy(&end.stderr))
 }
 
 /// Where the inputs of the crashes of a harness's runs are.

@@ -942,6 +942,65 @@ mod tests {
         assert_eq!(comparison.differing_fields(), "kind");
     }
 
+    /// Earlier releases recorded an `abort()` without its stack, or, where the
+    /// user's options had ASan report it, as an error of ASan's.
+    #[test]
+    fn an_abort_that_an_earlier_release_recorded_is_the_one_replayed_with_its_stack() {
+        let aborted_in = |caller: &str| {
+            format!(
+                "==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T0)\n\
+                 \x20   #0 0x7f01 in raise signal/../sysdeps/posix/raise.c:26:13\n\
+                 \x20   #1 0x7f02 in abort stdlib/abort.c:79:7\n\
+                 \x20   #2 0x5501 in {caller}\n\
+                 \x20   #3 0x5502 in main /w/harnesses/H-1/main.c:90:3\n\n"
+            )
+        };
+        let replayed = |caller: &str| corpus::parse_sanitizer_report(&aborted_in(caller)).unwrap();
+        let (blob, name) = (
+            "read_blob /src/widget/records.c:7:47",
+            "read_name /src/widget/records.c:8:47",
+        );
+        let without_a_stack = json!({
+            "rule_id": "BHF-210",
+            "exception": {
+                "name": "FATAL_SIGNAL",
+                "check": "SIGABRT",
+                "signal": "SIGABRT",
+                "message": "harness crashed with SIGABRT and no sanitizer report — a reachable crash",
+                "stack": [],
+            },
+        });
+        // It says nothing of the place, as before.
+        for (same_binary, verdict) in [
+            (Some(true), Verdict::Match),
+            (Some(false), Verdict::Unverified),
+            (None, Verdict::Unverified),
+        ] {
+            let comparison = compare_with(&without_a_stack, &replayed(blob), same_binary);
+            assert_eq!(comparison.verdict(), verdict, "{comparison:?}");
+        }
+        let mut another_signal = without_a_stack.clone();
+        another_signal["exception"]["signal"] = json!("SIGILL");
+        let comparison = compare_with(&another_signal, &replayed(blob), Some(true));
+        assert_eq!(comparison.differing_fields(), "signal");
+
+        for rule_id in ["BHF-201", "BHF-210"] {
+            let by_asan = json!({
+                "rule_id": rule_id,
+                "exception": {
+                    "name": "ASAN_ABRT",
+                    "sanitizer": "asan",
+                    "message": "ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T0)",
+                    "stack": corpus::sanitizer::hang_frames(&aborted_in(blob)),
+                },
+            });
+            let comparison = compare(&by_asan, &replayed(blob));
+            assert_eq!(comparison.verdict(), Verdict::Match, "{comparison:?}");
+            let comparison = compare(&by_asan, &replayed(name));
+            assert_eq!(comparison.differing_fields(), "sink", "{comparison:?}");
+        }
+    }
+
     /// A record holding only a rule (written by hand or by an old release)
     /// matches on the rule alone.
     #[test]

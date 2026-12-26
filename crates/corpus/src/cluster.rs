@@ -877,23 +877,26 @@ fn earlier_frameless_report(
 /// catch-all heap-overflow rule, BHF-201, which this release gives a rule of
 /// its own (a stack overflow, an arithmetic exception or other deadly signal,
 /// an overlapping copy, a refused allocation, ...;
-/// [`crate::sanitizer::legacy_rule_id`]). Parsed again from its stored
-/// message, it takes this release's rule and kind, so the finding groups with
-/// the same crash found now. A Windows access violation or in-page error,
+/// [`crate::sanitizer::legacy_rule_id`]), or as an `abort()` that ASan
+/// reported (`ASAN_ABRT`), which is a fatal signal now. Parsed again from its
+/// stored message, it takes this release's rule and kind, so the finding groups
+/// with the same crash found now. A Windows access violation or in-page error,
 /// whose rule depends on the access the record stores, keeps its key.
 fn earlier_rule_report(
     raw: &serde_json::Value,
     exception: &serde_json::Value,
 ) -> Option<SanitizerReport> {
     use serde_json::Value;
-    if raw.get("rule_id").and_then(Value::as_str) != Some("BHF-201") {
+    let aborted = exception.get("name").and_then(Value::as_str) == Some("ASAN_ABRT");
+    if raw.get("rule_id").and_then(Value::as_str) != Some("BHF-201") && !aborted {
         return None;
     }
     let message = exception.get("message").and_then(Value::as_str)?;
     let report = crate::sanitizer::parse_sanitizer_report(message)?;
-    (report.sanitizer == Some(Sanitizer::AddressSanitizer)
-        && !crate::sanitizer::is_memory_fault_kind(&report.kind)
-        && crate::sanitizer::legacy_rule_id(&report) == Some("BHF-201"))
+    (aborted
+        || (report.sanitizer == Some(Sanitizer::AddressSanitizer)
+            && !crate::sanitizer::is_memory_fault_kind(&report.kind)
+            && crate::sanitizer::legacy_rule_id(&report) == Some("BHF-201")))
     .then_some(report)
 }
 

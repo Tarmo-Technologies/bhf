@@ -32,6 +32,7 @@ mod children;
 mod collector_replay;
 mod comparisons;
 mod extension_stage;
+mod failed_assertion;
 mod fork_server;
 mod heap_watch;
 mod honggfuzz;
@@ -1846,7 +1847,8 @@ struct HarnessRun {
     /// recognized in its stderr. The C/C++ fuzz path uses this to emit
     /// findings without an Ada event log.
     sanitizer: Option<corpus::SanitizerReport>,
-    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`.
+    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`, or
+    /// of one that ended with a failed assertion ([`failed_assertion`]).
     stderr: Option<String>,
     /// #15: the target REJECTED this input (diagnosed assertion/panic or a non-zero error
     /// return on malformed bytes) — a clean no-finding run that the pass skips and
@@ -1860,6 +1862,17 @@ struct HarnessRun {
     /// It ran in the persistent process, and left more blocks on the heap than
     /// it found there ([`heap_watch`]).
     kept_memory: bool,
+}
+
+impl HarnessRun {
+    /// That of an input the target rejects, which wrote `stderr`.
+    fn rejection(stderr: &str) -> Self {
+        Self {
+            rejected: true,
+            stderr: corpus::abort::is_rejection(stderr).then(|| stderr.to_owned()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Classify a non-success harness exit (called only when `!status.success()` and
@@ -1951,16 +1964,19 @@ pub(crate) fn fatal_signal_report(
 ) -> corpus::SanitizerReport {
     let crash = crate::fatal_signal::classify(status, stderr)
         .expect("fatal_signal_report requires a classified fatal signal");
+    let why = corpus::abort::runtime_words(stderr)
+        .filter(|_| crash.name == corpus::abort::SIGNAL)
+        .map_or_else(
+            || " and no sanitizer report — a reachable crash".to_owned(),
+            |words| format!(": {words}"),
+        );
     // Funnel through the shared crash-report builder so the host-signal lane and
     // the HDF-2 transport-fault lane produce one finding shape with a catalog
     // `rule_id` (see `crate::transport_fault`).
     let mut report = crate::transport_fault::crash_report(
         crate::fatal_signal::RULE_ID,
-        "fatal-signal".to_owned(),
-        format!(
-            "harness crashed with {} and no sanitizer report — a reachable crash",
-            crash.name
-        ),
+        corpus::sanitizer::FATAL_SIGNAL_KIND.to_owned(),
+        format!("harness crashed with {}{why}", crash.name),
     );
     report.pc_offset = fatal_signal_pc_offset(stderr, &crash.name);
     // The signal is the check that failed: it is part of the signature and of
@@ -1970,6 +1986,18 @@ pub(crate) fn fatal_signal_report(
         report.check = Some(crash.name.clone());
     }
     report
+}
+
+/// The crash that a process ended in, which left `status` and wrote `stderr`: the
+/// one it reported, or a fatal signal. `None` when it ended without one, as it does
+/// when the target rejects its input.
+pub(crate) fn crash_of(
+    status: &std::process::ExitStatus,
+    stderr: &str,
+) -> Option<corpus::SanitizerReport> {
+    corpus::parse_sanitizer_report(stderr).or_else(|| {
+        (!is_input_rejection(status, stderr)).then(|| fatal_signal_report(status, stderr))
+    })
 }
 
 /// The faulting instruction's offset in the executable from the line bhf's
@@ -7657,6 +7685,8 @@ fn run_builtin_with_progress(
             run
         };
         executions += 1;
+        // The target rejects it whichever process runs it.
+        crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run));
         // What it left in the runtrace log, before anything else runs: those that
         // ran ahead of it in its round left nothing there.
         let runtrace_events = runtrace_cursor.read_new_events();
@@ -9279,7 +9309,7 @@ fn confirm_external_hang(
                 let output = collected_child_output(status, stderr_reader);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let _ = fs::remove_file(&input_file);
-                return Ok(match corpus::parse_sanitizer_report(&stderr) {
+                return Ok(match crash_of(&output.status, &stderr) {
                     Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
                     None => HangConfirmation::Finished,
                 });
@@ -9471,12 +9501,7 @@ impl<'a> ExternalIngest<'a> {
         // that is not the target rejecting the input is a reachable crash: a
         // COBOL program's libcob runtime reports its own errors and faults
         // (#302).
-        let report = corpus::parse_sanitizer_report(&stderr).or_else(|| {
-            (crate::fatal_signal::classify(&replayed.status, &stderr).is_some()
-                && !is_input_rejection(&replayed.status, &stderr))
-            .then(|| fatal_signal_report(&replayed.status, &stderr))
-        });
-        let Some(report) = report else {
+        let Some(report) = crash_of(&replayed.status, &stderr) else {
             return Ok(());
         };
         let key = self.dedup.key(&report);
@@ -9798,7 +9823,8 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
         // v4 aborts in pre-flight on a custom `ASAN_OPTIONS` without it ("Custom
         // ASAN_OPTIONS set without symbolize=0 - please fix!", afl-fuzz-init.c), so
         // this is the one child that needs the opposite setting. Merging keeps every
-        // other key the operator or the builtin path supplied.
+        // other key the operator or the builtin path supplied. It reads no report of
+        // an `abort()` either, whose signal it sees.
         for key in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] {
             let inherited = prepared
                 .extra_env
@@ -9808,7 +9834,10 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
                 .or_else(|| std::env::var(key).ok());
             afl_cmd.env(
                 key,
-                multicore_fuzz::merge_sanitizer_options(inherited.as_deref(), "symbolize=0"),
+                multicore_fuzz::merge_sanitizer_options(
+                    inherited.as_deref(),
+                    "symbolize=0:handle_abort=0",
+                ),
             );
         }
         // Issue #45: point `-Q`/`-O` at a non-PATH AFL++ build and scope binary-only
@@ -10956,10 +10985,7 @@ fn single_input_outcome(
         // like a timeout — a clean no-finding run flagged `rejected` so the pass
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
-            return Ok(HarnessRun {
-                rejected: true,
-                ..HarnessRun::default()
-            });
+            return Ok(HarnessRun::rejection(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
         // report is still a reachable crash on THIS input — record it as a BHF-210
@@ -12700,10 +12726,7 @@ fn run_harness_with_protocol(
         // past the bad input instead of aborting.
         let _ = fs::remove_file(&events_path);
         if is_input_rejection(&status, &stderr) {
-            return Ok(HarnessRun {
-                rejected: true,
-                ..HarnessRun::default()
-            });
+            return Ok(HarnessRun::rejection(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no report is a
         // reachable crash on this input — record it as a BHF-210 finding (surfaces
@@ -12981,12 +13004,14 @@ fn confirm_hang(
         },
     );
     let _ = fs::remove_file(&input_path);
-    let stderr = String::from_utf8_lossy(&output?.stderr).into_owned();
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Stopped at the limit, or a driver reported its target still running.
     let hung = stderr.contains("exceeded per-input timeout")
         || stderr.contains(corpus::sanitizer::HANG_MARKER);
     if !hung {
-        return Ok(match corpus::parse_sanitizer_report(&stderr) {
+        let run = single_input_outcome(runner, &output, Duration::ZERO, limit, None)?;
+        return Ok(match run.sanitizer {
             Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
             None => HangConfirmation::Finished,
         });
@@ -16688,6 +16713,11 @@ mod signal_classification_tests {
     #[test]
     fn fatal_signal_reports_of_different_signals_have_different_identities() {
         let abort = super::fatal_signal_report(&ExitStatus::from_raw(6), "");
+        let heap = "free(): invalid pointer";
+        assert_eq!(
+            super::fatal_signal_report(&ExitStatus::from_raw(6), heap).message,
+            format!("harness crashed with SIGABRT: {heap}")
+        );
         let illegal = super::fatal_signal_report(&ExitStatus::from_raw(4), "");
         assert_eq!(abort.check.as_deref(), Some("SIGABRT"));
         assert_eq!(illegal.check.as_deref(), Some("SIGILL"));
@@ -19206,13 +19236,14 @@ mod fuzz_child_env_tests {
             [
                 (
                     "ASAN_OPTIONS".to_owned(),
-                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1"
+                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1:\
+                     handle_abort=1"
                         .to_owned()
                 ),
                 (
                     "UBSAN_OPTIONS".to_owned(),
                     "suppressions=/dev/null:abort_on_error=1:halt_on_error=1:symbolize=1:\
-                     print_stacktrace=1:report_error_type=1"
+                     handle_abort=1:print_stacktrace=1:report_error_type=1"
                         .to_owned()
                 ),
             ]
@@ -19221,7 +19252,7 @@ mod fuzz_child_env_tests {
         assert_eq!(leak[0].1, asan_required(true, false));
         assert_eq!(
             leak[0].1,
-            "abort_on_error=1:halt_on_error=1:symbolize=1:detect_leaks=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1:detect_leaks=1"
         );
     }
 
@@ -19238,7 +19269,7 @@ mod fuzz_child_env_tests {
         };
         assert_eq!(
             value("ASAN_OPTIONS"),
-            "abort_on_error=0:halt_on_error=1:symbolize=1"
+            "abort_on_error=0:halt_on_error=1:symbolize=1:handle_abort=1"
         );
         let ubsan = value("UBSAN_OPTIONS");
         let aborts: Vec<&str> = ubsan
@@ -20071,6 +20102,76 @@ mod auto_path_tests {
         .expect("a diagnosed assertion must be a rejection, not a pass-aborting error");
         assert!(run.sanitizer.is_none());
         assert!(run.rejected);
+    }
+
+    /// A sanitizer that reports an `abort()` ends the process with a status of its
+    /// own, whatever the abort was for.
+    #[test]
+    #[cfg(unix)]
+    fn an_abort_that_a_sanitizer_reports_is_judged_by_what_was_said_before() {
+        let work = tmpdir();
+        let run = |name: &str, said: &str| {
+            let script = format!(
+                "#!/bin/sh\ncat >&2 <<'END'\n{said}\
+                 ==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T0)\n\
+                 \x20   #0 0x7f01 in abort stdlib/abort.c:79:7\n\
+                 \x20   #1 0x5501 in read_blob /src/widget/records.c:7:47\n\nEND\nexit 1\n"
+            );
+            let harness = write_script(&work, name, &script);
+            run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(harness),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap()
+        };
+        let silent = run("silent.sh", "");
+        let crash = silent.sanitizer.expect("a crash");
+        assert_eq!(
+            (crash.rule_id, crash.check.as_deref()),
+            ("BHF-210", Some("SIGABRT"))
+        );
+        assert_eq!(crash.stack[0].function, "read_blob");
+        assert!(silent.stderr.is_some_and(|log| log.contains("read_blob")));
+
+        let failed = "main: records.c:7: read_blob: Assertion `size == 5' failed.\n";
+        let rejected = run("assert.sh", failed);
+        assert!(rejected.sanitizer.is_none());
+        assert!(rejected.rejected);
+        assert!(rejected.stderr.is_some_and(|said| said.contains(failed)));
+    }
+
+    /// An input that ran out of its time is run again with more, and can crash
+    /// then by a signal that nothing reports.
+    #[test]
+    #[cfg(unix)]
+    fn a_hang_that_ends_in_a_signal_is_a_crash() {
+        let work = tmpdir();
+        let confirmed = |name: &str, body: &str| {
+            let harness = write_script(&work, name, body);
+            let runner = replay_min::HarnessRunner::direct(harness.clone());
+            let time = Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let by_the_loop = confirm_hang(&runner, &work, b"x", &[], time, 0, None).unwrap();
+            let feed = TraceInput::ArgvFile;
+            let of_afl =
+                confirm_external_hang(&harness, &work, b"x", &[], deadline, time, feed).unwrap();
+            [by_the_loop, of_afl].map(|confirmation| match confirmation {
+                HangConfirmation::Crashed(report, _) => report.check.unwrap(),
+                HangConfirmation::Finished => "finished".to_owned(),
+                _ => panic!("it does not hang"),
+            })
+        };
+        assert_eq!(
+            confirmed("segv.sh", "#!/bin/sh\nkill -SEGV $$\n"),
+            ["SIGSEGV", "SIGSEGV"]
+        );
+        let assertion = "#!/bin/sh\necho \"a.c:1: f: Assertion 'x' failed.\" >&2\nkill -ABRT $$\n";
+        assert_eq!(confirmed("assert.sh", assertion), ["finished", "finished"]);
     }
 
     #[test]
@@ -23727,6 +23828,52 @@ exit 0
                 assert_eq!(json["afl"]["no_affinity"], "no_free_core", "{json:#}");
             }
         }
+    }
+
+    /// afl-fuzz tells a crash by its signal, and refuses a sanitizer's options
+    /// that symbolize.
+    #[test]
+    #[cfg(unix)]
+    fn a_sanitizer_under_afl_fuzz_reports_no_abort() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        let dir = work_dir.join("build").join("H-AFLOPT");
+        write_c_libfuzzer_harness(&work_dir, "H-AFLOPT", "#!/bin/sh\nexit 0\n");
+        fs::copy(dir.join("main"), dir.join("main_afl")).unwrap();
+        let afl_dir = root.join("afl");
+        fs::create_dir_all(&afl_dir).unwrap();
+        let seen = afl_dir.join("options");
+        let script = afl_dir.join("afl-fuzz");
+        let body = format!("#!/bin/sh\necho \"$ASAN_OPTIONS\" > '{}'\n", seen.display());
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut prepared = prepare_afl_programmatic(
+            &work_dir,
+            "H-AFLOPT",
+            vec![b"seed".to_vec()],
+            Some(Duration::from_secs(1)),
+            &[],
+            actionability::RunMode::Reporting,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        prepared.afl_path = Some(afl_dir);
+        prepared.afl_max_len = None;
+        run_afl_plus_plus(prepared).expect("the AFL pass runs");
+        let options = fs::read_to_string(seen).unwrap();
+        let last = |key: &str| {
+            let values = options
+                .trim()
+                .split(':')
+                .filter_map(|item| item.split_once('='));
+            values.filter(|(name, _)| *name == key).last().unwrap().1
+        };
+        assert_eq!(last("abort_on_error"), "1", "{options}");
+        assert_eq!(last("symbolize"), "0", "{options}");
+        assert_eq!(last("handle_abort"), "0", "{options}");
     }
 
     /// #444, #275: afl-fuzz exits leaving the persistent child of its CmpLog

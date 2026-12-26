@@ -44,8 +44,10 @@ const STDERR_CAP: u64 = 256 * 1024;
 /// The size of the service's edge map: one byte per edge, as bhf_driver.c's.
 const COVERAGE_MAP_BYTES: usize = 1 << 16;
 /// The sanitizer options a service runs with unless the environment sets its
-/// own: report and exit on the first error, with no leak check at exit.
-const DEFAULT_ASAN_OPTIONS: &str = "halt_on_error=1:abort_on_error=0:detect_leaks=0:symbolize=1";
+/// own: report and exit on the first error, an `abort()` too, with no leak check
+/// at exit.
+const DEFAULT_ASAN_OPTIONS: &str =
+    "halt_on_error=1:abort_on_error=0:handle_abort=1:detect_leaks=0:symbolize=1";
 
 /// A service that exited while bhf ran it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -767,8 +767,9 @@ pub struct AutoArgs {
     /// `address,undefined`. Each harness is compiled and linked with exactly
     /// that `-fsanitize=` set (plus coverage instrumentation), and every fuzz
     /// pass runs with the matching `<SAN>_OPTIONS`
-    /// (`abort_on_error=1:halt_on_error=1:detect_leaks=1`), so a UBSan or LSan
-    /// report is a crash the engine saves, as with `bhf fuzz --sanitizers`.
+    /// (`abort_on_error=1:halt_on_error=1:handle_abort=1:detect_leaks=1`), so
+    /// a UBSan or LSan report is a crash the engine saves, as with `bhf fuzz
+    /// --sanitizers`.
     /// `asan`, `ubsan` and `lsan` combine; `msan` and `tsan` each go alone. On
     /// an AArch64 host, `hwasan` (HWAddressSanitizer) takes ASan's place: it
     /// finds the same memory errors with pointer tags; it is refused beside

@@ -1524,8 +1524,12 @@ pub(crate) fn sanitizer_signature(stderr: &str, status: &ExitStatus) -> Option<S
 /// capsule, names the class `now` names. Earlier releases took the first word
 /// after `AddressSanitizer: ` anywhere in the output: a leak's byte count from
 /// its summary line, a class with its trailing colon, or the first word of a
-/// class ASan names with a phrase (`attempting`, `out`, `calloc`).
+/// class ASan names with a phrase (`attempting`, `out`, `calloc`). An `abort()`
+/// that ASan reported had its report's kind, `ABRT`.
 pub(crate) fn is_earlier_signature(earlier: &str, now: &str) -> bool {
+    if earlier == "BHF-210:ABRT" {
+        return matches!(now, "BHF-210:fatal-signal" | "AddressSanitizer:ABRT");
+    }
     let Some(old) = earlier.strip_prefix("AddressSanitizer:") else {
         return false;
     };
@@ -1552,21 +1556,6 @@ pub(crate) fn is_earlier_signature(earlier: &str, now: &str) -> bool {
 /// else the sanitizer class, else a fatal signal.
 pub(crate) fn report_signature(stderr: &str, status: &ExitStatus) -> Option<String> {
     if let Some(report) = corpus::sanitizer::parse_sanitizer_report(stderr) {
-        // A runtime that reports its own failure and then aborts (a Rust
-        // panic) also trips ASan's deadly-signal report, which the replay arms
-        // (`handle_abort=1`) and the fuzz loop does not: the runtime's report
-        // is the finding.
-        if matches!(report.kind.as_str(), "ABRT" | "SIGABRT") {
-            let before_signal = stderr
-                .find("ERROR: AddressSanitizer: ABRT")
-                .map(|at| &stderr[..at])
-                .unwrap_or(stderr);
-            if let Some(runtime) = corpus::sanitizer::parse_sanitizer_report(before_signal)
-                .filter(|runtime| runtime.kind != report.kind)
-            {
-                return Some(format!("{}:{}", runtime.rule_id, runtime.kind));
-            }
-        }
         return Some(format!("{}:{}", report.rule_id, report.kind));
     }
     sanitizer_signature(stderr, status)

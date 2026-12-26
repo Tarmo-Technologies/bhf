@@ -1836,13 +1836,17 @@ fn replay_crashed(report: &[u8], status: &std::process::ExitStatus) -> bool {
 
 /// The environment of a capture replay: the fuzz child's sanitizer options
 /// without symbolization or leak checks (no report is read; `emulated`, a
-/// run under the harness's emulator, does not abort on a report either), and
-/// the runtime mode and injected environment the finding recorded.
+/// run under the harness's emulator, does not abort on a report either) or
+/// the report of an `abort()`, which is a fatal signal alone to
+/// [`replay_crashed`], and the runtime mode and injected environment the
+/// finding recorded.
 fn replay_env(raw: &Value, emulated: bool) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for (key, value) in crate::fuzz::sanitizer_child_env_for(false, emulated) {
-        let value =
-            multicore_fuzz::merge_sanitizer_options(Some(&value), "symbolize=0:detect_leaks=0");
+        let value = multicore_fuzz::merge_sanitizer_options(
+            Some(&value),
+            "symbolize=0:detect_leaks=0:handle_abort=0",
+        );
         env.push((key, value));
     }
     let runtime_mode = raw.get("runtime_mode");
