@@ -19,6 +19,7 @@
 - After a sweep, the reports say which corpora were not replayed, why, and what they are unmeasured for: `summary.corpora_not_replayed` in `run.json`, a line in `run.md`, in `summary.txt` and in the summary of `bhf ci`, and `corpora_not_replayed` in `--ci-json`. `summary.unobservable_classes` counts the targets that a replay left out, and a target's fidelity record lists only the sanitizers whose build replayed its corpus. The MSan, TSan, RealtimeSanitizer and CFI builds are among a harness's lanes with their first error.
 
 ### Changed
+- The container images install from the 20261226T000000Z Ubuntu archive snapshot (#468), whose glibc, expat and liberror-perl have the fixes the image scan asks for.
 - The builtin engine finds more in the same time and runs several times as many executions ([record](docs/validation/2026-12-25-engine-speed-and-coverage.md)). On Linux, with clang:
   - Harnesses count edges inline (`inline-8bit-counters`) and take the stack depth from the compiler, in maps as large as the target needs (up to 16 MiB), so that the edges of a large target no longer share cells. The driver tells by itself that an input showed nothing new and leaves the maps alone, and the calls of the comparison hooks are taken out of the running code except while an input's comparisons are recorded.
   - Inputs are made several at a time and run one after another in the harness until one shows something, in place of one round trip each (`execution.run_ahead` in the run summary; `BHF_RUN_AHEAD=0` turns it off).
