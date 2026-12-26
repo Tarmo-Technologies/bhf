@@ -172,63 +172,27 @@ const SUGGESTION_BUDGET: usize = 16 * 1024 * 1024;
 /// pick of its likeliest ones.
 const KEPT_PAST_BUDGET: usize = 64;
 
-/// Who has an entry of the pool in a campaign of several workers
-/// (`--workers`). Trying a replacement twice runs the same input twice, whichever
-/// worker does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Holder {
-    /// This run found it, or it is the only one that was given it, and tries all
-    /// of its replacements.
-    #[default]
-    Itself,
-    /// Every worker started with it, and tries its part of them.
-    Everyone,
-    /// It came from the worker that found it, which tries them all.
-    AnotherWorker,
-}
-
 /// The memory the pool's [`Suggested`] replacements take, held to
-/// [`SUGGESTION_BUDGET`], and which of them this run tries.
+/// [`SUGGESTION_BUDGET`].
 #[derive(Debug)]
 pub(super) struct SuggestionBudget {
     held: usize,
     most: usize,
-    /// Which worker of the campaign this run is, of how many.
-    worker: (u32, u32),
 }
 
 impl Default for SuggestionBudget {
     fn default() -> Self {
-        Self::of(SUGGESTION_BUDGET, (0, 1))
+        Self::of(SUGGESTION_BUDGET)
     }
 }
 
 impl SuggestionBudget {
-    /// That of a run, which may be a worker of a campaign.
-    pub(super) fn for_run() -> Self {
-        let number = |name| std::env::var(name).ok()?.trim().parse::<u32>().ok();
-        let worker = number(multicore_fuzz::WORKER_ID_ENV)
-            .zip(number(multicore_fuzz::WORKER_COUNT_ENV))
-            .filter(|(worker, workers)| worker < workers);
-        Self::of(SUGGESTION_BUDGET, worker.unwrap_or((0, 1)))
+    fn of(most: usize) -> Self {
+        Self { held: 0, most }
     }
 
-    fn of(most: usize, worker: (u32, u32)) -> Self {
-        Self {
-            held: 0,
-            most,
-            worker,
-        }
-    }
-
-    /// Take in the replacements suggested for one entry, which `holder` has.
-    pub(super) fn admit(&mut self, mut splices: Splices, holder: Holder) -> Suggested {
-        let (worker, workers) = self.worker;
-        match holder {
-            Holder::Everyone if workers > 1 => splices.keep_part(worker, workers),
-            Holder::AnotherWorker => return Suggested::Tried,
-            Holder::Everyone | Holder::Itself => {}
-        }
+    /// Take in the replacements suggested for one entry.
+    pub(super) fn admit(&mut self, mut splices: Splices) -> Suggested {
         if splices.is_empty() {
             return Suggested::Tried;
         }
@@ -449,7 +413,7 @@ mod tests {
     fn an_entry_is_through_with_its_replacements_after_the_last() {
         let input: Vec<u8> = (0..100).collect();
         let mut budget = SuggestionBudget::default();
-        let mut suggested = budget.admit(many(&input), Holder::Itself);
+        let mut suggested = budget.admit(many(&input));
         assert_eq!(suggested.left(), (99, 0));
         assert!(budget.next(&mut suggested, &input, false).is_none());
         let mut children = std::collections::HashSet::new();
@@ -459,38 +423,7 @@ mod tests {
         }
         assert_eq!(children.len(), 99);
         assert!(matches!(suggested, Suggested::Tried));
-        let none = budget.admit(Splices::default(), Holder::Itself);
-        assert!(matches!(none, Suggested::Tried));
-    }
-
-    /// What every worker has is divided among them, and what one of them found is
-    /// its own to try.
-    #[test]
-    fn the_workers_of_a_campaign_try_a_replacement_once() {
-        let input: Vec<u8> = (0..100).collect();
-        let tries = |worker, holder| {
-            let mut budget = SuggestionBudget::of(SUGGESTION_BUDGET, worker);
-            let mut suggested = budget.admit(many(&input), holder);
-            let children: Vec<Vec<u8>> =
-                std::iter::from_fn(|| budget.next(&mut suggested, &input, true)).collect();
-            assert_eq!(budget.held, 0);
-            children
-        };
-        for holder in [Holder::Itself, Holder::Everyone] {
-            assert_eq!(tries((0, 1), holder).len(), 99);
-        }
-        let mut all: Vec<Vec<u8>> = (0..3)
-            .flat_map(|worker| {
-                assert!(tries((worker, 3), Holder::AnotherWorker).is_empty());
-                assert_eq!(tries((worker, 3), Holder::Itself).len(), 99);
-                tries((worker, 3), Holder::Everyone)
-            })
-            .collect();
-        all.sort();
-        all.dedup();
-        assert_eq!(all.len(), 99);
-        let each = tries((0, 3), Holder::Everyone).len();
-        assert!((15..60).contains(&each), "{each}");
+        assert!(matches!(budget.admit(Splices::default()), Suggested::Tried));
     }
 
     /// A pool of many entries does not hold every replacement of each.
@@ -498,10 +431,8 @@ mod tests {
     fn the_replacements_of_a_large_pool_stay_within_their_memory() {
         let input: Vec<u8> = (0..250).collect();
         let one = many(&input).footprint();
-        let mut budget = SuggestionBudget::of(10 * one, (0, 1));
-        let mut pool: Vec<Suggested> = (0..100)
-            .map(|_| budget.admit(many(&input), Holder::Itself))
-            .collect();
+        let mut budget = SuggestionBudget::of(10 * one);
+        let mut pool: Vec<Suggested> = (0..100).map(|_| budget.admit(many(&input))).collect();
         assert!(pool[..10].iter().all(|entry| entry.left().0 == 249));
         assert!(pool[10..]
             .iter()

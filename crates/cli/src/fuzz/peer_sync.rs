@@ -35,7 +35,7 @@ pub(crate) const SYNC_INTERVAL_ENV: &str = multicore_fuzz::SYNC_INTERVAL_ENV;
 const SYNC_OFFSET_ENV: &str = multicore_fuzz::SYNC_OFFSET_ENV;
 
 /// The worker id the orchestrator sets, which names its sync directory.
-const WORKER_ID_ENV: &str = multicore_fuzz::WORKER_ID_ENV;
+const WORKER_ID_ENV: &str = "BHF_WORKER_ID";
 
 /// Each worker's log of the entries it imported, in its work dir: one line
 /// per entry, `<ms since the pass started> <peer> <sha256>`.

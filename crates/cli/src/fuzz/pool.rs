@@ -17,14 +17,14 @@
 //! - Whether it is the way to an edge: of those that hit it, the one that is
 //!   quick and short. As the run goes on it finds a quicker or a shorter way to
 //!   most of what an early entry reached, and an entry that is the way to
-//!   nothing any more has a tenth of its weight. 1.4% more edges on the same
+//!   nothing any more has a tenth of its weight. 1.5% more edges on the same
 //!   six.
 //!
 //! In a run whose budget is a number of executions (`--iterations` with no
 //! `--time`) a slow child costs what a quick one does, and the time is left
 //! out: such a run is the same each time for the same `--rng-seed`.
 
-use super::comparisons::{Holder, Suggested, SuggestionBudget};
+use super::comparisons::{Suggested, SuggestionBudget};
 use super::CorpusLimits;
 use fuzz_engine_builtin::MutationRng;
 use std::time::Duration;
@@ -48,8 +48,6 @@ pub(super) struct PoolEntry {
     pub(super) bytes: Vec<u8>,
     /// #400: what is left to try of the replacements its comparisons suggest.
     pub(super) suggested: Suggested,
-    /// Which workers of a campaign have it.
-    pub(super) holder: Holder,
     /// The spans of the entry's decoded scalar arguments (#299), from the
     /// harness's `arg-layout.json`; `None` until first selected.
     pub(super) typed_spans: Option<Vec<fuzz_engine_builtin::TypedSpan>>,
@@ -82,10 +80,7 @@ struct Standing {
 impl PoolEntry {
     /// An input the run starts from.
     pub(super) fn seed(bytes: Vec<u8>) -> Self {
-        Self {
-            holder: Holder::Everyone,
-            ..Self::kept(bytes, 1, None)
-        }
+        Self::kept(bytes, 1, None)
     }
 
     /// An input the run keeps, that showed `energy` of what is new and took
@@ -94,7 +89,6 @@ impl PoolEntry {
         Self {
             bytes,
             suggested: Suggested::Unknown,
-            holder: Holder::Itself,
             typed_spans: None,
             tree: None,
             standing: Standing {
@@ -819,8 +813,7 @@ mod tests {
                 a: b"crash",
                 b: b"other",
             };
-            let splices = cmplog::Splices::of([record], b"crash", 1);
-            pool[0].suggested = suggestions.admit(splices, Holder::Itself);
+            pool[0].suggested = suggestions.admit(cmplog::Splices::of([record], b"crash", 1));
             assert_eq!(pool[0].suggested.left(), (1, 0));
             pool.retire(b"crash", &mut suggestions);
             assert!(matches!(pool[0].suggested, Suggested::Tried));

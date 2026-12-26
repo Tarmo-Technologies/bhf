@@ -34,10 +34,6 @@ pub const SYNC_DIR: &str = "sync";
 /// starts from it, and leaves what it holds out of the worker's own.
 pub const SHARED_QUEUE_ENV: &str = "BHF_SHARED_CORPUS_DIR";
 
-/// Which worker of the campaign one is, from 0 on, and how many there are.
-pub const WORKER_ID_ENV: &str = "BHF_WORKER_ID";
-pub const WORKER_COUNT_ENV: &str = "BHF_WORKER_COUNT";
-
 /// The variable that gives each worker the sync directory.
 pub const SYNC_DIR_ENV: &str = "BHF_SYNC_DIR";
 
@@ -455,8 +451,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
             .arg(&config.harness_id)
             .arg("--rng-seed")
             .arg((config.rng_seed ^ u64::from(worker_id)).to_string())
-            .env(WORKER_ID_ENV, worker_id.to_string())
-            .env(WORKER_COUNT_ENV, workers.to_string())
+            .env("BHF_WORKER_ID", worker_id.to_string())
             .env(SHARED_QUEUE_ENV, &shared_queue)
             .env("BHF_CAMPAIGN_DIR", &campaign_dir)
             .env(SYNC_DIR_ENV, &sync_dir)
@@ -2218,7 +2213,6 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             "#!/bin/sh\nset -eu\nworker_dir=\"$2\"\n\
              printf '%s\\n' \"$@\" > \"$worker_dir/argv.txt\"\n\
              printf '%s' \"$BHF_SHARED_CORPUS_DIR\" > \"$worker_dir/queue.txt\"\n\
-             printf '%s' \"$BHF_WORKER_ID of $BHF_WORKER_COUNT\" > \"$worker_dir/who.txt\"\n\
              ls \"$worker_dir/corpus/H-CPY\" > \"$worker_dir/held.txt\" || true\n\
              cp \"$worker_dir/corpus/H-CPY/lineage.jsonl\" \"$worker_dir/seen-lineage\" 2>/dev/null || true\n\
              cp \"$worker_dir/auto/seeds.json\" \"$worker_dir/seen-seeds\" 2>/dev/null || true\n",
@@ -2295,10 +2289,6 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
                     "{argv:?}"
                 );
             }
-            assert_eq!(
-                std::fs::read_to_string(dir.join("who.txt")).unwrap(),
-                format!("{worker} of 2")
-            );
         }
 
         // The parent drops both: the workers lose their copies.
