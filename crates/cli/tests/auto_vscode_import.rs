@@ -398,6 +398,11 @@ fn a_configuration_is_chosen_by_name_and_the_import_can_be_turned_off() {
         stderr.contains("(found: Embedded, Linux, Mac, Win32)"),
         "{stderr}"
     );
+    // A setting that `bhf auto` refuses, and no build that failed.
+    let refused = workspace.auto(&["--vscode-config", "embedded"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("(found: Embedded"), "{stderr}");
 }
 
 /// A Visual Studio solution, and a compile database, are the build itself: the

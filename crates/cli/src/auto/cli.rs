@@ -1823,7 +1823,13 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // `CMakeLists.txt`.
     let vscode_settings = match args.no_vscode_import {
         true => None,
-        false => Some(Settings::open(&path, &work, args.vscode_config.as_deref())?),
+        false => match Settings::open(&path, &work, args.vscode_config.as_deref()) {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                bhfeprintln!("error: {error:#}");
+                return Ok(2);
+            }
+        },
     };
     if let Some(settings) = &vscode_settings {
         let configurations = work.join("auto/vscode/cmake.json");
