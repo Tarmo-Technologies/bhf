@@ -156,7 +156,7 @@ pub(crate) fn release_group(slot: usize) {
     platform::GROUPS[slot].store(0, Ordering::SeqCst);
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn holds_group(pgid: i32) -> bool {
     platform::GROUPS
         .iter()
