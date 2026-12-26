@@ -20885,14 +20885,12 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             std::env::split_paths(&path).filter(|dir| !dir.join("sh.exe").is_file()),
         )
         .unwrap();
-        let by_cmd = "if not exist context_objs mkdir context_objs";
-        // With no `sh.exe` there, make runs cmd whatever shell it is told to.
-        let by_sh = if cfg!(windows) {
-            by_cmd
-        } else {
-            "mkdir -p context_objs"
-        };
-        for (shell, expected) in [("sh.exe", by_cmd), ("/bin/sh", by_sh)] {
+        let mut shells = vec![("sh.exe", "if not exist context_objs mkdir context_objs")];
+        // What a make on Windows takes for /bin/sh differs between its builds.
+        if cfg!(unix) {
+            shells.push(("/bin/sh", "mkdir -p context_objs"));
+        }
+        for (shell, expected) in shells {
             let output = std::process::Command::new("make")
                 .args(["-n", "context_objs/main_0.o", "context_objs/main_1.o"])
                 .arg(format!("SHELL={shell}"))
