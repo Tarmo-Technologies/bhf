@@ -410,11 +410,12 @@ BHF_NOCOV static int bhf_object_has(struct dl_phdr_info *info, size_t size, void
 BHF_NOCOV static void bhf_object_ask(struct bhf_object *object) {
     const IMAGE_NT_HEADERS *head;
     char path[MAX_PATH];
+    MEMORY_BASIC_INFORMATION memory;
     HMODULE module;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)object->at, &module))
-        return;
+    /* An image is at the base of its allocation. GetModuleHandleExA() is not in
+     * the import library of MinGW.org's gcc, which GnuCOBOL's harnesses use. */
+    if (!VirtualQuery((LPCVOID)object->at, &memory, sizeof memory) || memory.Type != MEM_IMAGE) return;
+    module = (HMODULE)memory.AllocationBase;
     head = (const IMAGE_NT_HEADERS *)((const char *)module
                                       + ((const IMAGE_DOS_HEADER *)module)->e_lfanew);
     object->load = (uintptr_t)module;
