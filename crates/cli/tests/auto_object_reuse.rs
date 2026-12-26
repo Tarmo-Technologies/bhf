@@ -138,6 +138,40 @@ fn a_sweep_compiles_a_source_once_for_all_of_its_targets() {
     );
 }
 
+/// A macro the build does not define is missing in every language standard.
+/// Each is asked, and none has code generated.
+#[test]
+fn a_standard_that_does_not_help_generates_no_code() {
+    if !support::libfuzzer_toolchain_available("other standard") {
+        eprintln!("skipping: clang+libfuzzer unavailable");
+        return;
+    }
+    let root = TestDir::new("other standard");
+    let (src, work, log) = (root.join("src"), root.join("work"), root.join("calls"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("parsers.c"),
+        "int parse_limited(const unsigned char *d, unsigned long n) {\n\
+         \x20   if (n < 2 || n > PARSER_LIMIT) return -1;\n\
+         \x20   return d[0] + d[1];\n\
+         }\n",
+    )
+    .unwrap();
+    let stderr = sweep(&root, &src, &log, &[]);
+    assert_eq!(
+        targets(&work)[0]["outcome"]["outcome"],
+        "built_and_fuzzed",
+        "stderr=\n{stderr}"
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    let (checks, builds): (Vec<&str>, Vec<&str>) = calls
+        .lines()
+        .filter(|call| call.contains("-std=gnu"))
+        .partition(|call| call.contains("-fsyntax-only"));
+    assert!(checks.len() >= 3, "{calls}");
+    assert!(builds.is_empty(), "{builds:#?}");
+}
+
 /// MemorySanitizer and ThreadSanitizer replay the corpus in builds of their
 /// own, which need the helper as much as the fuzzed build did.
 #[test]

@@ -7539,13 +7539,12 @@ fn try_build_c(
         };
         let mut best: Option<(&'static str, Vec<BuildErrorKind>)> = None;
         for std in ladder.iter().copied() {
-            let out = crate::build::try_run_c_make_build_with_target(
+            let out = try_other_build(
                 work_dir,
                 harness_id,
                 extra_sources,
                 extra_includes,
                 compiler,
-                None,
                 Some(std),
             );
             if build_succeeded(&out) {
@@ -7592,13 +7591,12 @@ fn try_build_c(
         && which::which("gcc").is_ok()
     {
         let alternate = gcc_fallback_override();
-        let out = crate::build::try_run_c_make_build_with_target(
+        let out = try_other_build(
             work_dir,
             harness_id,
             extra_sources,
             extra_includes,
             Some(&alternate),
-            None,
             chosen_std.as_deref(),
         );
         if build_succeeded(&out) {
@@ -7628,6 +7626,39 @@ fn try_build_c(
         }
     }
     BuildOutcome::Failed { errors }
+}
+
+/// Build a harness that failed to compile with another compiler or language
+/// standard. Most failures are ones that neither changes, so the sources are
+/// checked first, and code is generated only when the check finds no error.
+/// Returns the output of the failed check, or of the build.
+fn try_other_build(
+    work_dir: &Path,
+    harness_id: &str,
+    extra_sources: &[PathBuf],
+    extra_includes: &[PathBuf],
+    compiler: Option<&crate::build::CFamilyCompilerOverride>,
+    standard: Option<&str>,
+) -> std::process::Output {
+    let make = |target: Option<&str>| {
+        crate::build::try_run_c_make_build_with_target(
+            work_dir,
+            harness_id,
+            extra_sources,
+            extra_includes,
+            compiler,
+            target,
+            standard,
+        )
+    };
+    let check = make(Some("syntaxcheck"));
+    let found_errors = !check.status.success()
+        && !build_classifier::classify(&combined_build_output(&check)).is_empty();
+    if found_errors {
+        check
+    } else {
+        make(None)
+    }
 }
 
 /// The work-dir C++ compatibility fragment every C++ harness Makefile
