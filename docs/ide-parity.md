@@ -9,7 +9,7 @@ The VS Code extension (`editors/vscode/`) and the GNAT Studio plugin (`editors/g
 | Daemon path | `bhf.daemonPath` | `BHF/daemon-path` | Default `bhf-daemon` |
 | CLI path | `bhf.cliPath` | `BHF/cli-path` | Default `bhf` |
 | Fuzz the project, a file or a function | Commands and context menus | none | VS Code runs `bhf auto` as a task in a terminal; see [Fuzzing](vscode-thin-client.md#fuzzing). For GNAT Studio, run `bhf auto` in a terminal |
-| Findings directory | `bhf.findingsDir` | `BHF/findings-dir` | Default `bhf_work/results/findings` in VS Code, where a run in the workspace folder writes them, and `results/findings`, the place in a work directory, in GNAT Studio; a relative path resolves from the workspace or project root |
+| Findings directory | `bhf.findingsDir` | `BHF/findings-dir` | In VS Code it follows the work directory of the fuzz runs (`bhf.workDir`, default `bhf_work`) unless it is set. In GNAT Studio the default is `results/findings`, the place in a work directory. A relative path resolves from the workspace or project root |
 | Harness override | `bhf.harnessPath` | `BHF/harness-path` | Optional. Both editors build the replay arguments from the configured CLI and the finding ID, and ignore any command text stored in a finding |
 | Minimize strategy | `bhf.minimizeStrategy` | `BHF/minimize-strategy` | `bytes` (default) or `typed` |
 | Request deadline | none | `BHF/daemon-timeout-seconds` | GNAT Studio default 30 seconds; see [Daemon reliability](enterprise-daemon-reliability.md) |

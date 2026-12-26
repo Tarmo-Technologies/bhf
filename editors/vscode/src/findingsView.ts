@@ -90,14 +90,14 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
 
   private async load(folder: vscode.WorkspaceFolder): Promise<void> {
     const config = readConfig(folder);
-    if (!fs.existsSync(config.resolvedFindingsDir)) {
+    if (!fs.existsSync(config.findingsDir)) {
       this.loaded.delete(keyOf(folder));
       return;
     }
     try {
       const { findings } = await this.clientFor(config).request<{ findings?: BhfFinding[] }>(
         "findings",
-        { findings: config.resolvedFindingsDir },
+        { findings: config.findingsDir },
       );
       this.loaded.set(keyOf(folder), {
         folder,

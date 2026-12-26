@@ -4,15 +4,12 @@ import path from "node:path";
 
 import type { BhfFinding } from "./findings";
 
-/** Where `bhf auto` writes findings when it runs in the workspace folder. */
-export const DEFAULT_FINDINGS_DIR = "bhf_work/results/findings";
-
 export interface CommandConfig {
   cliPath: string;
+  /** Absolute path of the directory that the findings are in. */
   findingsDir: string;
   harnessPath: string;
   minimizeStrategy: "bytes" | "typed";
-  workspaceRoot: string;
 }
 
 export interface ProcessCommand {
@@ -62,17 +59,10 @@ export function resolveReproducerPath(
   if (path.isAbsolute(artifact)) {
     return path.normalize(artifact);
   }
-
-  const findingsRoot = path.isAbsolute(config.findingsDir)
-    ? config.findingsDir
-    : path.resolve(config.workspaceRoot, config.findingsDir);
-  return path.normalize(path.resolve(findingsRoot, artifact));
+  return path.resolve(config.findingsDir, artifact);
 }
 
 function findingPath(finding: BhfFinding, config: CommandConfig): string {
-  const findingsRoot = path.isAbsolute(config.findingsDir)
-    ? config.findingsDir
-    : path.resolve(config.workspaceRoot, config.findingsDir);
   if (
     !finding.id ||
     finding.id === "." ||
@@ -83,5 +73,5 @@ function findingPath(finding: BhfFinding, config: CommandConfig): string {
   ) {
     throw new Error("BHF finding has an invalid ID");
   }
-  return path.normalize(path.resolve(findingsRoot, finding.id));
+  return path.resolve(config.findingsDir, finding.id);
 }

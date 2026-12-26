@@ -8,7 +8,7 @@ The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project 
 
 | Command | What it does |
 |---|---|
-| `BHF: Fuzz Workspace` | Runs `bhf auto . --work-dir bhf_work` in the workspace folder. In a workspace with several folders it asks which one. |
+| `BHF: Fuzz Workspace` | Runs `bhf auto . --work-dir bhf_work` in the workspace folder, with the arguments that the [settings](#settings) add. In a workspace with several folders it asks which one. |
 | `BHF: Fuzz This File` | Adds `--target-file` for the file in the editor, or for the files selected in the explorer. |
 | `BHF: Fuzz Function at Cursor` | Adds `--target-file` and `--target` for the function that the cursor is in. |
 | `BHF: Stop Fuzzing` | Ends the run. |
@@ -19,11 +19,11 @@ The commands are in the command palette. The context menus of the editor and the
 
 **The function.** It is the function around the cursor, as the symbols of the file's language extension have it (the Outline view shows them). Without such an extension it is the word at the cursor, so put the cursor on the function's name. For a function inside a function it is the outer one, which can be called from outside. In a C or C++ header, which may only declare the function, no `--target-file` is given and bhf finds the function where it is defined. The subprograms of an Ada body are looked for in its specification too, where bhf lists them.
 
-**The end.** When the run ends, its findings are loaded, and a message says how many there are and how many of them are new. The message has buttons for the report (`results/INDEX.md` in the work directory) and for the Problems panel. When bhf built nothing, or refused to start, the message says that instead and has a button for the terminal.
+**The end.** When the run ends, its findings are loaded, and a message says how many there are and how many of them are new. The message has buttons for the report (`results/INDEX.md` in the work directory) and for the Problems panel. With `bhf.findingsDir` set to another directory, the panel does not show them, and the message says so. When bhf built nothing, or refused to start, the message says that instead and has a button for the terminal.
 
 **Stopping.** On Linux and macOS, `BHF: Stop Fuzzing` types `q` in the terminal: bhf finishes the targets it has started and writes its report. The message that says so has a button to stop at once; running the command again does the same. It types Ctrl-C then. On Windows, where bhf takes no keys, the command types Ctrl-C right away. A run that ends by Ctrl-C, or because its terminal is closed, has saved its findings but not its report, so the extension runs `bhf report` for it.
 
-**The work directory.** `bhf_work` in the workspace folder is where `bhf auto` puts its results when it runs there from a terminal, so runs from both add to the same results. bhf leaves the directory out when it looks for targets. The extension puts a `.gitignore` in it when it makes it, so that the files of a run do not show up in source control.
+**The work directory.** `bhf_work` in the workspace folder is where `bhf auto` puts its results when it runs there from a terminal, so runs from both add to the same results. `bhf.workDir` names another one. bhf leaves the directory of the run out when it looks for targets, so it can be in the folder, but it cannot be the folder itself or one above it. After a change of the setting, delete the old directory if it was in the folder and had another name than `bhf_work`: bhf reads the replay scripts in it as sources otherwise. Give each project its own directory: a run over other sources moves the results that it finds to `archived/`. The extension puts a `.gitignore` in a work directory that it makes in the folder, so that the files of a run do not show up in source control.
 
 ## Development
 
@@ -46,11 +46,21 @@ The extension contributes Ada file associations for `.adb`, `.ads`, and `.ada` f
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `bhf.daemonPath` | `bhf-daemon` | Daemon executable. |
 | `bhf.cliPath` | `bhf` | BHF CLI executable for fuzz runs and for the replay and minimize tasks. |
-| `bhf.findingsDir` | `bhf_work/results/findings` | Findings directory loaded through the daemon, relative to the workspace folder unless absolute. `bhf auto` writes findings to `<work-dir>/results/findings`, so the default has those of a run in the workspace folder. For a workspace opened on a work directory, set it to `results/findings`. |
+| `bhf.daemonPath` | `bhf-daemon` | Daemon executable. |
+| `bhf.perTargetTime` | empty (60) | Seconds to fuzz each function: `--per-target-time`. |
+| `bhf.campaignTime` | empty (no limit) | Seconds that a whole run may take: `--campaign-time`. When they are over, no new target is started. |
+| `bhf.engine` | empty (`builtin`) | Fuzz engine: `--engine`. `builtin`, `afl++`, `builtin,afl++` or, on Windows, `winafl`. |
+| `bhf.sanitizers` | empty (`asan` and `ubsan`) | List of sanitizers for C and C++ targets: `--sanitizers`. |
+| `bhf.jobs` | empty (half of the cores, at most 8) | Targets to build and fuzz at the same time: `--jobs`. |
+| `bhf.vscodeConfig` | empty (the one for this system) | Configuration to build with: `--vscode-config`. It names one in `.vscode/c_cpp_properties.json`, or a configure preset of `CMakePresets.json`; see [VS Code workspaces](site/c-cpp.md#vs-code-workspaces). |
+| `bhf.workDir` | `bhf_work` | Work directory of the runs: `--work-dir`. It is relative to the workspace folder unless absolute. |
+| `bhf.extraArgs` | none | List of more arguments for `bhf auto`, each one an item of its own, for example `["--include-dir", "tools"]`. |
+| `bhf.findingsDir` | empty (`results/findings` in the work directory) | Directory to load findings from, relative to the workspace folder unless absolute. Set it only to look at findings from elsewhere; for a workspace opened on a work directory it is `results/findings`. |
 | `bhf.harnessPath` | empty | Harness path passed as `--harness` to replay and minimize. |
 | `bhf.minimizeStrategy` | `bytes` | `bytes` or `typed`, passed as `--strategy` to minimize. |
+
+An empty setting passes nothing to `bhf auto`, which then takes the value from `.bhf.toml` in the folder ([Config file](site/auto.md#config-file)) or its own default, the one in parentheses. Each value is an argument of its own; nothing is put together to a command line. The settings can be different for each folder of a workspace.
 
 ## Actions
 

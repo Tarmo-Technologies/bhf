@@ -196,6 +196,37 @@ test("a run that the editor starts again is followed too", async () => {
   assert.deepEqual(refreshed, [folder, folder]);
 });
 
+test("the work directory comes from the settings", async () => {
+  const { bhf, root, folder } = setUp({ exit: 0, findings: ["F-0000-aa"] });
+  editor.settings.workDir = "out/fuzz";
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.match((await editor.message()).text, /: 1 finding\.$/);
+  assert.deepEqual(bhf.calls()[0].args, ["auto", ".", "--work-dir", "out/fuzz"]);
+  assert.ok(existsSync(path.join(root, "out/fuzz/.gitignore")));
+});
+
+test("a setting that cannot be used is named instead of starting a run", async () => {
+  const { bhf, folder } = setUp({ exit: 0 });
+  editor.answer = () => "Open Settings";
+  editor.settings.extraArgs = "--force --jobs 2";
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.match((await editor.message()).text, /bhf\.extraArgs/);
+  assert.equal(editor.executedCommands.length, 1);
+
+  delete editor.settings.extraArgs;
+  editor.settings.workDir = "..";
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.match((await editor.message()).text, /bhf\.workDir/);
+  assert.deepEqual(bhf.calls(), []);
+});
+
+test("findings that are not shown because of the settings are explained", async () => {
+  const { folder } = setUp({ exit: 0, findings: ["F-0000-aa"] });
+  editor.settings.findingsDir = "elsewhere";
+  await runs.start(folder, WHOLE_FOLDER);
+  assert.match((await editor.message()).text, /: 1 finding\. .*bhf\.findingsDir/);
+});
+
 test("tasks of other kinds are left alone", async () => {
   const { bhf, folder } = setUp({ exit: 0 });
   const replay = new vscode.Task(

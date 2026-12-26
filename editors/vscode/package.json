@@ -102,25 +102,126 @@
     "configuration": {
       "title": "BHF",
       "properties": {
-        "bhf.daemonPath": {
-          "type": "string",
-          "default": "bhf-daemon",
-          "description": "Path to the BHF daemon executable."
-        },
         "bhf.cliPath": {
           "type": "string",
           "default": "bhf",
           "description": "Path to the BHF CLI executable."
         },
+        "bhf.daemonPath": {
+          "type": "string",
+          "default": "bhf-daemon",
+          "description": "Path to the BHF daemon executable."
+        },
+        "bhf.perTargetTime": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Seconds to fuzz each function (--per-target-time). Empty: as .bhf.toml in the folder says, else 60."
+        },
+        "bhf.campaignTime": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Seconds that a whole run may take (--campaign-time): when they are over, no new target is started. Empty: no limit."
+        },
+        "bhf.engine": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "enum": [
+            "",
+            "builtin",
+            "afl++",
+            "builtin,afl++",
+            "winafl"
+          ],
+          "enumItemLabels": [
+            "Default",
+            "builtin",
+            "AFL++",
+            "builtin and AFL++",
+            "WinAFL"
+          ],
+          "enumDescriptions": [
+            "As .bhf.toml in the folder says, else builtin.",
+            "The coverage-guided engine that is part of BHF.",
+            "AFL++, for C, C++, COBOL, Fortran, Rust and Ada. It needs afl-fuzz and afl-clang-fast on the PATH.",
+            "Both, each for half of the time.",
+            "WinAFL, for C and C++ on Windows. It needs WinAFL and DynamoRIO."
+          ],
+          "description": "Fuzz engine (--engine)."
+        },
+        "bhf.sanitizers": {
+          "type": "array",
+          "default": [],
+          "uniqueItems": true,
+          "scope": "resource",
+          "items": {
+            "type": "string",
+            "enum": [
+              "asan",
+              "ubsan",
+              "lsan",
+              "msan",
+              "tsan",
+              "hwasan",
+              "cfi",
+              "realtime",
+              "none"
+            ]
+          },
+          "description": "Sanitizers for C and C++ targets (--sanitizers); on Windows these are asan and ubsan. Empty: as .bhf.toml in the folder says, else asan and ubsan."
+        },
+        "bhf.jobs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null,
+          "minimum": 1,
+          "scope": "resource",
+          "description": "Targets to build and fuzz at the same time (--jobs). Empty: as .bhf.toml in the folder says, else half of the processor cores, at most 8."
+        },
+        "bhf.vscodeConfig": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Configuration to build with (--vscode-config): the name of one in .vscode/c_cpp_properties.json, or of a configure preset in CMakePresets.json. Empty: as .bhf.toml in the folder says, else the one for this system."
+        },
+        "bhf.workDir": {
+          "type": "string",
+          "default": "bhf_work",
+          "scope": "resource",
+          "description": "Work directory for the results of runs (--work-dir), relative to the workspace folder unless absolute. BHF leaves it out when it looks for targets."
+        },
+        "bhf.extraArgs": {
+          "type": "array",
+          "default": [],
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "description": "More arguments for bhf auto, each one an item of its own, for example --include-dir and then tools."
+        },
         "bhf.findingsDir": {
           "type": "string",
-          "default": "bhf_work/results/findings",
-          "description": "Findings directory to load through the daemon, relative to the workspace root unless absolute. `bhf auto` writes findings to `<work-dir>/results/findings`."
+          "default": "",
+          "scope": "resource",
+          "description": "Directory to load findings from, relative to the workspace folder unless absolute. Empty: the findings in the work directory (results/findings in it)."
         },
         "bhf.harnessPath": {
           "type": "string",
           "default": "",
-          "description": "Optional harness path used by replay and minimize actions."
+          "description": "Optional harness path used by replay and minimize actions.",
+          "scope": "resource"
         },
         "bhf.minimizeStrategy": {
           "type": "string",
@@ -129,7 +230,8 @@
             "typed"
           ],
           "default": "bytes",
-          "description": "Minimization strategy used by the Minimize CodeLens action."
+          "description": "Minimization strategy used by the Minimize CodeLens action.",
+          "scope": "resource"
         }
       }
     }

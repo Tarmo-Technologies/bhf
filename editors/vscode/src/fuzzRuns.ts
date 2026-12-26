@@ -16,6 +16,7 @@ import {
   reportOf,
   stopKey,
   wasCutOff,
+  workDirProblem,
   type FuzzSelection,
   type UserMessage,
 } from "./fuzz";
@@ -71,9 +72,13 @@ export class FuzzRuns implements vscode.Disposable {
     const config = readConfig(folder);
     const workDir = path.resolve(root, config.workDir);
     try {
+      const { executable, args } = buildFuzzProcess(selection, config);
+      const problem = workDirProblem(root, workDir);
+      if (problem) {
+        throw new Error(problem);
+      }
       makeWorkDir(root, workDir);
       this.before = snapshot(workDir);
-      const { executable, args } = buildFuzzProcess(selection, config);
       const task = new vscode.Task(
         FUZZ_TASK,
         folder,
@@ -89,7 +94,13 @@ export class FuzzRuns implements vscode.Disposable {
       await vscode.tasks.executeTask(task);
     } catch (error) {
       this.before = undefined;
-      vscode.window.showErrorMessage(`BHF could not start fuzzing: ${errorMessage(error)}`);
+      const action = await vscode.window.showErrorMessage(
+        `BHF could not start fuzzing: ${errorMessage(error)}`,
+        "Open Settings",
+      );
+      if (action) {
+        await openSettings();
+      }
     }
   }
 
@@ -183,6 +194,7 @@ export class FuzzRuns implements vscode.Disposable {
         before: run.before.findings,
         after: snapshot(run.workDir).findings,
         hasReport: isReported(),
+        areShown: isSame(findingsOf(run.workDir), readConfig(run.folder).findingsDir),
       }),
     );
   }
@@ -201,6 +213,10 @@ function makeWorkDir(root: string, workDir: string): void {
   fs.writeFileSync(path.join(workDir, ".gitignore"), "*\n");
 }
 
+function isSame(one: string, other: string): boolean {
+  return path.relative(one, other) === "";
+}
+
 function snapshot(workDir: string): Snapshot {
   const findings = findingsOf(workDir);
   return {
@@ -212,7 +228,7 @@ function snapshot(workDir: string): Snapshot {
 }
 
 async function writeReport(run: FuzzRun): Promise<void> {
-  const { executable, args } = buildReportProcess(run);
+  const { executable, args } = buildReportProcess(run.cliPath, run.workDir);
   try {
     await promisify(execFile)(executable, args, {
       cwd: run.folder.uri.fsPath,
@@ -241,12 +257,16 @@ async function present(run: FuzzRun, message: UserMessage): Promise<void> {
       (await terminalOf(run))?.show();
       break;
     case "Open Settings":
-      await vscode.commands.executeCommand(
-        "workbench.action.openSettings",
-        "@ext:tarmo-technologies.bhf-vscode",
-      );
+      await openSettings();
       break;
   }
+}
+
+async function openSettings(): Promise<void> {
+  await vscode.commands.executeCommand(
+    "workbench.action.openSettings",
+    "@ext:tarmo-technologies.bhf-vscode",
+  );
 }
 
 async function openReport(report: vscode.Uri): Promise<void> {

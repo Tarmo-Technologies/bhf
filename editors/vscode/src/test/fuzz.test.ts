@@ -13,13 +13,26 @@ import {
   findingsOf,
   stopKey,
   wasCutOff,
+  workDirProblem,
+  type FuzzConfig,
   type RunEnd,
 } from "../fuzz";
 
-const config = { cliPath: "bhf", workDir: "bhf_work" };
+const config: FuzzConfig = {
+  cliPath: "bhf",
+  workDir: "bhf_work",
+  perTargetTime: null,
+  campaignTime: null,
+  engine: "",
+  sanitizers: [],
+  jobs: null,
+  vscodeConfig: "",
+  extraArgs: [],
+};
+const everything = { what: "demo", files: [], targets: [] };
 
 test("a workspace run is bhf auto on the folder with its work directory", () => {
-  assert.deepEqual(buildFuzzProcess({ what: "demo", files: [], targets: [] }, config), {
+  assert.deepEqual(buildFuzzProcess(everything, config), {
     executable: "bhf",
     args: ["auto", ".", "--work-dir", "bhf_work"],
   });
@@ -38,13 +51,66 @@ test("the files and functions of a run are arguments of their own", () => {
   ]);
 });
 
+test("each setting becomes arguments of its own, and an empty one none", () => {
+  const settings = {
+    ...config,
+    workDir: "/tmp/my work",
+    perTargetTime: 30,
+    campaignTime: 600,
+    engine: "builtin,afl++",
+    sanitizers: ["asan", "ubsan"],
+    jobs: 2,
+    vscodeConfig: "Win32 Debug",
+    extraArgs: ["--include-dir", "tools", "--languages=c,cpp", "a b; echo $HOME"],
+  };
+  assert.deepEqual(buildFuzzProcess({ ...everything, targets: ["parse"] }, settings).args, [
+    "auto", ".",
+    "--work-dir", "/tmp/my work",
+    "--per-target-time", "30",
+    "--campaign-time", "600",
+    "--engine", "builtin,afl++",
+    "--sanitizers", "asan,ubsan",
+    "--jobs", "2",
+    "--vscode-config", "Win32 Debug",
+    "--target", "parse",
+    "--include-dir", "tools", "--languages=c,cpp", "a b; echo $HOME",
+  ]);
+});
+
+test("a list setting that is one string is refused instead of taken apart", () => {
+  for (const name of ["extraArgs", "sanitizers"] as const) {
+    for (const value of ["--force --jobs 2", [1], null]) {
+      const settings = { ...config, [name]: value } as unknown as FuzzConfig;
+      assert.throws(() => buildFuzzProcess(everything, settings), new RegExp(`bhf\\.${name}`));
+    }
+  }
+});
+
+test("a work directory that holds the folder is refused, as bhf would scan its results", () => {
+  const refused = (paths: typeof path.posix, root: string, workDir: string) =>
+    workDirProblem(root, workDir, paths) !== undefined;
+
+  for (const workDir of ["/work/demo", "/work/demo/", "/work", "/"]) {
+    assert.ok(refused(path.posix, "/work/demo", workDir), workDir);
+  }
+  for (const workDir of ["/work/demo/bhf_work", "/work/demo-fuzz", "/tmp", "/work/other", "/work/demo/..x"]) {
+    assert.ok(!refused(path.posix, "/work/demo", workDir), workDir);
+  }
+  for (const workDir of ["c:\\Work\\Demo", "C:\\work", "C:\\"]) {
+    assert.ok(refused(path.win32, "c:\\work\\demo", workDir), workDir);
+  }
+  for (const workDir of ["C:\\work\\demo\\bhf_work", "D:\\fuzz", "\\\\server\\fuzz"]) {
+    assert.ok(!refused(path.win32, "c:\\work\\demo", workDir), workDir);
+  }
+});
+
 test("a file name that starts with a dash is not taken for an option", () => {
   const selection = { what: "-o.c", files: ["-o.c"], targets: [] };
   assert.deepEqual(buildFuzzProcess(selection, config).args.slice(-2), ["--target-file", "./-o.c"]);
 });
 
 test("the report of a run that was cut off comes from its work directory", () => {
-  assert.deepEqual(buildReportProcess({ cliPath: "/opt/bhf", workDir: "out dir" }), {
+  assert.deepEqual(buildReportProcess("/opt/bhf", "out dir"), {
     executable: "/opt/bhf",
     args: ["report", "--work-dir", "out dir"],
   });
@@ -84,6 +150,7 @@ const end: RunEnd = {
   before: [],
   after: [],
   hasReport: true,
+  areShown: true,
 };
 
 test("the message at the end counts the new findings and offers the report", () => {
@@ -101,6 +168,13 @@ test("the message at the end counts the new findings and offers the report", () 
   assert.deepEqual(endMessage({ ...end, hasReport: false }).actions, []);
 });
 
+test("findings that the Problems panel does not show are not left unexplained", () => {
+  const { text, actions } = endMessage({ ...end, after: ["F-1"], areShown: false });
+  assert.match(text, /: 1 finding\. The Problems panel shows .* bhf\.findingsDir/);
+  assert.deepEqual(actions, ["Open Report", "Open Settings"]);
+  assert.equal(endMessage({ ...end, areShown: false }).text, endMessage(end).text);
+});
+
 test("a run that was stopped says so and keeps what it found", () => {
   for (const exitCode of [0, 1, undefined, 3221225786]) {
     const message = endMessage({ ...end, exitCode, stopped: true, after: ["F-1"] });
@@ -113,17 +187,17 @@ test("a run that was stopped says so and keeps what it found", () => {
 test("each exit code of a failed run says what to do", () => {
   const nothingRan = endMessage({ ...end, exitCode: 1 });
   assert.equal(nothingRan.level, "warning");
-  assert.match(nothingRan.text, /could not build or run any target in src\/parse\.c.*report/);
-  assert.deepEqual(nothingRan.actions, ["Open Report", "Show Terminal"]);
+  assert.match(nothingRan.text, /could not build or run any target in src\/parse\.c.*terminal says/);
+  assert.deepEqual(nothingRan.actions, ["Show Terminal", "Open Report"]);
 
   const refused = endMessage({ ...end, exitCode: 2 });
   assert.equal(refused.level, "warning");
-  assert.match(refused.text, /found no target in src\/parse\.c.*refused.*terminal says/);
+  assert.match(refused.text, /no target for src\/parse\.c.*refused.*terminal says/);
   assert.deepEqual(refused.actions, ["Show Terminal", "Open Settings"]);
 
   const runtime = endMessage({ ...end, exitCode: 3 });
   assert.equal(runtime.level, "warning");
-  assert.match(runtime.text, /sanitizer/);
+  assert.match(runtime.text, /bhf\.sanitizers to none/);
 
   const crashed = endMessage({ ...end, exitCode: 101 });
   assert.equal(crashed.level, "error");
