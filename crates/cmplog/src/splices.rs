@@ -10,6 +10,7 @@
 
 use crate::ring::Record;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// The most replacements of one strength kept for one input.
 const MAX_SPLICES: usize = 2048;
@@ -105,6 +106,22 @@ impl Splices {
         self.values.shrink_to_fit();
         self.strong.shrink_to_fit();
         self.weak.shrink_to_fit();
+    }
+
+    /// Give up all but the part of the replacements that falls to `worker` of
+    /// `workers`, and the memory they take. Which part one is of goes by what it
+    /// does, so workers that ran the same input divide its replacements.
+    pub fn keep_part(&mut self, worker: u32, workers: u32) {
+        let falls_to_it = |splice: &Splice| {
+            let from = splice.value as usize;
+            let value = &self.values[from..from + usize::from(splice.new_len)];
+            let mut hasher = DefaultHasher::new();
+            (splice.offset, splice.old_len, value).hash(&mut hasher);
+            hasher.finish() % u64::from(workers.max(1)) == u64::from(worker)
+        };
+        self.strong.retain(falls_to_it);
+        self.weak.retain(falls_to_it);
+        self.truncate(usize::MAX);
     }
 
     /// How many are left of the replacements most likely to matter.
@@ -388,6 +405,40 @@ mod tests {
             strong(&mut splices, &little),
             [[9, 0xff, 0xff, 0xff, 0x7f, 9]]
         );
+    }
+
+    /// Each replacement falls to one of the workers, whatever order each has
+    /// them in.
+    #[test]
+    fn workers_divide_an_inputs_replacements() {
+        let input: Vec<u8> = (0..200).collect();
+        let pairs: Vec<([u8; 4], [u8; 4])> = (0..40u8)
+            .map(|n| ([n, n + 1, n + 2, n + 3], [n ^ 0x5a, 0x77, n, 0x11]))
+            .collect();
+        let of = |seed| {
+            let records = pairs.iter().map(|(a, b)| integer(a, b, true));
+            Splices::of(records, &input, seed)
+        };
+        let children = |mut splices: Splices| {
+            let mut all = strong(&mut splices, &input);
+            all.extend(weak(&mut splices, &input));
+            all
+        };
+        let whole: HashSet<Vec<u8>> = children(of(1)).into_iter().collect();
+        for workers in [1, 3] {
+            let mut union = HashSet::new();
+            for worker in 0..workers {
+                let mut part = of(7 + u64::from(worker));
+                let before = part.footprint();
+                part.keep_part(worker, workers);
+                assert!(part.len() * 4 > whole.len() / workers as usize * 3);
+                assert_eq!(part.footprint() < before * 2 / 3, workers > 1);
+                for child in children(part) {
+                    assert!(union.insert(child), "two workers try it");
+                }
+            }
+            assert_eq!(union, whole);
+        }
     }
 
     /// `if (length > 1000)` is passed by 1001, not by 1000; a 16-bit field is

@@ -422,8 +422,8 @@ mod tests {
             b,
         };
         let mut entry = PoolEntry::seed(bytes.to_vec());
-        entry.suggested =
-            SuggestionBudget::default().admit(cmplog::Splices::of([record], bytes, 1));
+        entry.suggested = SuggestionBudget::default()
+            .admit(cmplog::Splices::of([record], bytes, 1), entry.holder);
         entry
     }
 

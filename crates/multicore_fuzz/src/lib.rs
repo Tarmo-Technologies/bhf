@@ -34,6 +34,10 @@ pub const SYNC_DIR: &str = "sync";
 /// starts from it, and leaves what it holds out of the worker's own.
 pub const SHARED_QUEUE_ENV: &str = "BHF_SHARED_CORPUS_DIR";
 
+/// Which worker of the campaign one is, from 0 on, and how many there are.
+pub const WORKER_ID_ENV: &str = "BHF_WORKER_ID";
+pub const WORKER_COUNT_ENV: &str = "BHF_WORKER_COUNT";
+
 /// The variable that gives each worker the sync directory.
 pub const SYNC_DIR_ENV: &str = "BHF_SYNC_DIR";
 
@@ -451,7 +455,8 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
             .arg(&config.harness_id)
             .arg("--rng-seed")
             .arg((config.rng_seed ^ u64::from(worker_id)).to_string())
-            .env("BHF_WORKER_ID", worker_id.to_string())
+            .env(WORKER_ID_ENV, worker_id.to_string())
+            .env(WORKER_COUNT_ENV, workers.to_string())
             .env(SHARED_QUEUE_ENV, &shared_queue)
             .env("BHF_CAMPAIGN_DIR", &campaign_dir)
             .env(SYNC_DIR_ENV, &sync_dir)
@@ -472,7 +477,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         }
         if !config.time_budget.is_zero() {
             cmd.arg("--time")
-                .arg(format!("{}s", config.time_budget.as_secs()));
+                .arg(format!("{}ms", config.time_budget.as_millis()));
         }
         // The shared queue's entries are the campaign's, not seeds given to
         // the worker: it names their lineage from the campaign's records.
@@ -2213,6 +2218,7 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             "#!/bin/sh\nset -eu\nworker_dir=\"$2\"\n\
              printf '%s\\n' \"$@\" > \"$worker_dir/argv.txt\"\n\
              printf '%s' \"$BHF_SHARED_CORPUS_DIR\" > \"$worker_dir/queue.txt\"\n\
+             printf '%s' \"$BHF_WORKER_ID of $BHF_WORKER_COUNT\" > \"$worker_dir/who.txt\"\n\
              ls \"$worker_dir/corpus/H-CPY\" > \"$worker_dir/held.txt\" || true\n\
              cp \"$worker_dir/corpus/H-CPY/lineage.jsonl\" \"$worker_dir/seen-lineage\" 2>/dev/null || true\n\
              cp \"$worker_dir/auto/seeds.json\" \"$worker_dir/seen-seeds\" 2>/dev/null || true\n",
@@ -2222,7 +2228,7 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             harness_id: "H-CPY".to_owned(),
             workers: WorkerCount::Fixed(2),
             per_worker_iterations: Some(1),
-            time_budget: Duration::ZERO,
+            time_budget: Duration::from_millis(1_500),
             bhf_bin: script,
             per_worker_env: Vec::new(),
             extra_worker_args: Vec::new(),
@@ -2282,10 +2288,16 @@ if [ "$BHF_WORKER_ID" = 1 ]; then printf "held-b" > "$q/held-b.bin"; fi
             );
             assert!(!argv.iter().any(|arg| arg == "--seed-file"), "{argv:?}");
             let seed = (40 ^ worker).to_string();
-            assert!(
-                argv.windows(2)
-                    .any(|pair| pair[0] == "--rng-seed" && pair[1] == seed),
-                "{argv:?}"
+            for (flag, value) in [("--rng-seed", seed.as_str()), ("--time", "1500ms")] {
+                assert!(
+                    argv.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value),
+                    "{argv:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("who.txt")).unwrap(),
+                format!("{worker} of 2")
             );
         }
 

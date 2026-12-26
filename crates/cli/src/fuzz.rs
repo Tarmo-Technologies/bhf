@@ -51,7 +51,7 @@ mod zygote;
 use ahead::{Ahead, Made};
 use calibration::{Calibration, StabilitySummary, StuckProcesses};
 use children::{Makings, Materials};
-use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
+use comparisons::{CmpShmReader, Holder, Suggested, SuggestionBudget, BHF_CMP_BYTES};
 use fork_server::{ForkOutcome, ForkServer, ServerPlan};
 use heap_watch::HeapWatch;
 use input_length::InputLength;
@@ -6486,7 +6486,7 @@ fn run_builtin_with_progress(
             None => pool::Budget::Executions,
         },
     );
-    let mut suggestions = SuggestionBudget::default();
+    let mut suggestions = SuggestionBudget::for_run();
     let mut makings = Makings::default();
     // Whether the pool was said to be full.
     let mut pool_was_full = false;
@@ -7273,6 +7273,8 @@ fn run_builtin_with_progress(
         let mut is_seed = false;
         // How a child of a pool entry was made.
         let mut making = None;
+        // Which workers of a campaign have it.
+        let mut holder = Holder::Itself;
         // The derivation tree of a grammar-made child (#329).
         let mut input_tree = None;
         // `--frame`: whether this input is a frame already.
@@ -7291,6 +7293,9 @@ fn run_builtin_with_progress(
             }
             _ => None,
         };
+        if imported.is_some() {
+            holder = Holder::AnotherWorker;
+        }
         // Then an input SymCC solved, once the seeds have run.
         let imported = imported.or_else(|| match symcc_stage.as_mut() {
             Some(stage) if iteration >= initial_seed_count && saved_input.is_none() => {
@@ -7306,9 +7311,13 @@ fn run_builtin_with_progress(
         });
         let input = if let Some(saved) = saved_input.as_mut() {
             parents = crate::fuzz_lineage::InputParents::Saved;
-            // Every other worker has it too.
-            if let Some(sync) = peer_sync.as_mut() {
-                sync.knows(&saved.bytes);
+            // Every other worker has it too, but for one that was left
+            // unchecked, which one worker is given.
+            if !saved.cleared {
+                holder = Holder::Everyone;
+                if let Some(sync) = peer_sync.as_mut() {
+                    sync.knows(&saved.bytes);
+                }
             }
             std::mem::take(&mut saved.bytes)
         } else if let Some(imported) = imported {
@@ -7316,6 +7325,7 @@ fn run_builtin_with_progress(
             imported
         } else if iteration < initial_seed_count {
             is_seed = true;
+            holder = Holder::Everyone;
             pool[iteration].bytes.clone()
         } else {
             // The children made ahead, and once those have run, the next ones.
@@ -7360,7 +7370,8 @@ fn run_builtin_with_progress(
                     entry.suggested = if stopped {
                         Suggested::Tried
                     } else {
-                        suggestions.admit(ring.splices(&entry.bytes, rng.next_u64()))
+                        let splices = ring.splices(&entry.bytes, rng.next_u64());
+                        suggestions.admit(splices, entry.holder)
                     };
                     learn_tokens = true;
                     sink_taint.observe(&runtrace_cursor.read_new_events(), &entry.bytes);
@@ -8082,7 +8093,7 @@ fn run_builtin_with_progress(
                 corpus_new = corpus_new.saturating_sub(usize::from(saved_input.is_none()));
             }
             if let Some(splices) = rechecked.suggested.filter(|_| keep) {
-                suggested = suggestions.admit(splices);
+                suggested = suggestions.admit(splices, holder);
             }
             learn_tokens = true;
             if rechecked.stopped {
@@ -8216,6 +8227,7 @@ fn run_builtin_with_progress(
                 .filter(|tree| grammar.as_ref().is_some_and(|g| g.sentence(tree) == input));
             let mut entry = PoolEntry::kept(input, input_energy, time);
             entry.suggested = suggested;
+            entry.holder = holder;
             entry.tree = tree;
             if !pool.has_room_for(&entry) {
                 entry.tree = None;
