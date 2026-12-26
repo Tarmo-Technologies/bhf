@@ -358,7 +358,7 @@ bhf has a VS Code extension that starts these runs from the editor and shows eac
 
 3. Open the folder of the project (`code C:\src\frames`) and confirm that you trust its authors. A run builds and executes the project's code, so the commands are off in Restricted Mode.
 4. Press Ctrl+Shift+P and choose `BHF: Fuzz Workspace`. To fuzz less, right-click a source file and choose `BHF: Fuzz This File`, or put the cursor in a function and choose `BHF: Fuzz Function at Cursor`. The run is a `bhf auto` with the settings in `.vscode`, as above, and shows its progress in a terminal of its own.
-5. When the run ends, a message says how many findings there are. `Show Problems` opens the Problems panel, where a click on a finding leads to its line, with the actions `Replay this finding` and `Minimize` above it. `Open Report` opens the report of the run.
+5. When the run ends, a message says how many findings there are. `Show Problems` opens the Problems panel, where a click on a finding leads to its line, with the actions `Replay this finding`, `Minimize` and `Delete` above it. `Open Report` opens the report of the run.
 
 Search the settings (Ctrl+,) for `bhf` to change how it fuzzes, or put them in `.vscode\settings.json` of the project:
 

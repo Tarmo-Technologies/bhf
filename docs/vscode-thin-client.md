@@ -2,7 +2,7 @@
 
 # VS Code Thin Client
 
-The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project with `bhf auto` in a terminal of the editor, and shows each finding as a problem at its line, with CodeLens actions to replay and minimize it. It needs the `bhf` program ([Install](site/install.md)); `bhf-daemon` is optional.
+The BHF VS Code extension lives in `editors/vscode`. It fuzzes the open project with `bhf auto` in a terminal of the editor, and shows each finding as a problem at its line, with CodeLens actions to replay, minimize and delete it. It needs the `bhf` program ([Install](site/install.md)); `bhf-daemon` is optional.
 
 ## Installation
 
