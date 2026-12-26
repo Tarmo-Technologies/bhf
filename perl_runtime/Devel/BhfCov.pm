@@ -5,6 +5,13 @@ our $COV_BITS = 1 << 16;
 our $MASK = $COV_BITS - 1;
 my $map = "\0" x $COV_BITS;
 my $prev = 0;
+# The map's file, opened once: the engine reads the one file for as long as
+# this process runs. The processes of a run share it, so each writes only the
+# edges it hit, and each of them once.
+my $map_fh;
+# The edges that are not in the file yet, and one that this process put there.
+my @new;
+my $written;
 my $prefix = $ENV{BHF_TRACE_PREFIX} // '';
 # Covered "file:line" set for negative fuzz-confirmation (see bhf_cov.py).
 my %covered;
@@ -37,10 +44,10 @@ sub record {
     }
     my $idx = ($prev ^ $block) & $MASK;
     my $v = vec($map, $idx, 8);
+    push @new, $idx if !$v;
     vec($map, $idx, 8) = $v + 1 if $v != 0xFF;
     $prev = $block >> 1;
 }
-sub reset_prev { $prev = 0; }
 # How many files' lines are kept (the traced ones that have run).
 sub files_kept { return scalar keys %files; }
 sub dump_covered_lines {
@@ -66,19 +73,36 @@ sub dump_covered_lines {
     rename("$path.tmp", $path);
     $covered_dumped = $n;
 }
-# The map's file, opened once: the engine reads the one file for as long as
-# this process runs, and opening and closing it for every input was half of
-# what a flush cost.
-my $map_fh;
+# Before an input: when the engine has cleared the file, to see what this input
+# hits, no edge is in it any more.
+sub begin_input {
+    $prev = 0;
+    return if !defined $written;
+    sysseek($map_fh, $written, 0);
+    my $byte = '';
+    sysread($map_fh, $byte, 1);
+    return if $byte ne "\0";
+    $map = "\0" x $COV_BITS;
+    @new = ();
+}
+sub open_map {
+    my $path = $ENV{BHF_COV_SHM} or return;
+    my $fh;
+    open($fh, '+<', $path) or open($fh, '+>', $path) or return;
+    binmode $fh;
+    truncate($fh, $COV_BITS) if -s $fh < $COV_BITS;
+    $map_fh = $fh;
+}
 sub flush {
-    if (!defined $map_fh) {
-        my $path = $ENV{BHF_COV_SHM} or return;
-        my $fh;
-        open($fh, '+<', $path) or open($fh, '>', $path) or return;
-        binmode $fh;
-        $map_fh = $fh;
+    return if !@new;
+    open_map() if !defined $map_fh;
+    return if !defined $map_fh;
+    for my $idx (@new) {
+        sysseek($map_fh, $idx, 0);
+        syswrite($map_fh, substr($map, $idx, 1));
     }
-    sysseek($map_fh, 0, 0); syswrite($map_fh, $map);
+    $written = $new[-1];
+    @new = ();
 }
 package DB;
 sub DB {

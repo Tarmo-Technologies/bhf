@@ -18,7 +18,8 @@ local COV_BITS = 1 << 16
 local COV_MASK = COV_BITS - 1
 local LINE_IDS = 1 << 24                         -- covered key: chunk id * LINE_IDS + line
 local cov = {}                                   -- sparse byte map: idx -> count
-local dirty = {}                                 -- indices changed since last flush
+local new_edges = {}                             -- those that are not in the map's file yet
+local written = nil                              -- one that this process put there
 local cov_prev = 0
 -- On Windows a chunk's path may spell the prefix with the other separator
 -- (the target loads from a `/` package path) or another case, so both are
@@ -31,7 +32,6 @@ end
 local cov_prefix = path_key(os.getenv("BHF_TRACE_PREFIX") or "")
 local covered = {}                               -- covered key -> true
 local covered_dumped = 0
-local file_sized = false
 local getinfo, sethook = debug.getinfo, debug.sethook
 
 local function fnv_prefix(str)
@@ -88,10 +88,8 @@ local function line_event(line)
   local block = h & COV_MASK
   local idx = (cov_prev ~ block) & COV_MASK
   local v = cov[idx] or 0
-  if v < 0xFF then
-    cov[idx] = v + 1
-    dirty[idx] = true
-  end
+  if v == 0 then new_edges[#new_edges + 1] = idx end
+  if v < 0xFF then cov[idx] = v + 1 end
   cov_prev = (block >> 1) & COV_MASK
   if v == 0 then
     quiet = 0
@@ -160,28 +158,43 @@ local function hook_on()
 end
 local function hook_off() sethook(); mask = "" end
 
-local function reset_prev() cov_prev = 0 end
+-- The map's file, opened once: the engine reads the one file for as long as
+-- this process runs. The processes of a run share it, so each writes only the
+-- edges it hit, and each of them once.
+local cov_file = nil
 
--- Write only the bytes that changed since the last flush into the shared 64KB edge
--- bitmap (the engine mmaps it read-only). The file is pre-sized to 64KB once; the
--- map is cumulative (counts only grow), so per-input dirty-writes suffice and avoid
--- rebuilding the whole image each exec.
-local function flush_cov()
+local function open_cov()
   local path = os.getenv("BHF_COV_SHM")
   if not path or path == "" then return end
-  local f = io.open(path, "r+b") or io.open(path, "wb")
-  if not f then return end
-  if not file_sized then
-    f:seek("set", COV_BITS - 1)
-    f:write("\0")
-    file_sized = true
+  cov_file = io.open(path, "r+b") or io.open(path, "w+b")
+  if not cov_file then return end
+  -- A byte that is read is the file's, not one the C library has kept of it.
+  cov_file:setvbuf("no")
+  if cov_file:seek("end") < COV_BITS then
+    cov_file:seek("set", COV_BITS - 1)
+    cov_file:write("\0")
   end
-  for idx in pairs(dirty) do
-    f:seek("set", idx)
-    f:write(string.char(cov[idx]))
-    dirty[idx] = nil
+end
+
+-- Before an input: when the engine has cleared the file, to see what this input
+-- hits, no edge is in it any more.
+local function begin_cov()
+  cov_prev = 0
+  if not written then return end
+  cov_file:seek("set", written)
+  if cov_file:read(1) == "\0" then cov, new_edges = {}, {} end
+end
+
+local function flush_cov()
+  if #new_edges == 0 then return end
+  if not cov_file then open_cov() end
+  if not cov_file then return end
+  for _, idx in ipairs(new_edges) do
+    cov_file:seek("set", idx)
+    cov_file:write(string.char(cov[idx]))
+    written = idx
   end
-  f:close()
+  new_edges = {}
 end
 
 local function dump_covered()
@@ -387,7 +400,7 @@ local function remove_published_input()
 end
 
 local function run_input(data)
-  reset_prev()
+  begin_cov()
   publish_input(data)
   if hang_after then
     sethook(hang_watchdog, "", HANG_WATCH_COUNT)

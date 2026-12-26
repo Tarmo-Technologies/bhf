@@ -5798,8 +5798,8 @@ impl CoverageTracker {
     /// The edges the re-run hit, as [`Self::edges_of_run`] gives them. What of
     /// the news it did not show is dropped from the news.
     ///
-    /// `None` when the harness does not tell: the Lua driver writes an edge to
-    /// the map once in its process's life, so the emptied map stays empty.
+    /// `None` when the harness does not tell: one that writes an edge to the
+    /// map once in its process's life leaves the emptied map empty.
     fn end_rerun(&mut self) -> Option<Vec<u8>> {
         self.rescan_bound();
         let edges = if self.emptied {
@@ -18131,8 +18131,8 @@ mod coverage_tracker_tests {
         }
     }
 
-    /// The Lua driver writes an edge to the map once in its process's life, so
-    /// the emptied map stays empty: that says nothing against the input.
+    /// A driver may write an edge to the map once in its process's life, so
+    /// that the emptied map stays empty: that says nothing against the input.
     #[test]
     fn a_driver_that_writes_an_edge_once_keeps_its_inputs() {
         let maps = Maps::new("cov-rerun-once", &[("BHF_COV_SHM", "cov")]);
@@ -18147,10 +18147,11 @@ mod coverage_tracker_tests {
         assert_eq!(run(&mut tracker, || maps.hit(&[(9, 1)])), (0, 0));
     }
 
-    /// The JavaScript, Perl, Ruby and PHP drivers write their process's own
-    /// map over the shared one after every input. It is empty again in a
-    /// harness that was started anew: an edge reached before that is not news
-    /// after it, and none is lost to the report.
+    /// A driver may write its process's own map over the shared one after every
+    /// input, as those of harnesses do that an older bhf built for JavaScript,
+    /// Perl, Ruby and PHP. It is empty again in a harness that was started
+    /// anew: an edge reached before that is not news after it, and none is lost
+    /// to the report.
     #[test]
     fn a_driver_that_writes_its_own_map_over_the_edges_repeats_no_news() {
         let maps = Maps::new("cov-overwrite", &[("BHF_COV_SHM", "cov")]);

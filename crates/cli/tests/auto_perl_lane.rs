@@ -144,7 +144,7 @@ fn run_agent_on_lines(
         .arg("-MDevel::BhfCov")
         .arg("-e")
         .arg(
-            "Devel::BhfCov::reset_prev(); \
+            "Devel::BhfCov::begin_input(); \
              open(my $in, '<', $ARGV[0]) or die; \
              while (my $event = <$in>) { chomp $event; \
                my ($file, $line) = split /\\t/, $event; \

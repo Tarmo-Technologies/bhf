@@ -10,9 +10,8 @@
 // callCount:false the coverage is cumulative (each `takePreciseCoverage` returns
 // every block executed since start), which matches bhf's cumulative AFL-style
 // edge bitmap: per input we fold the covered blocks of the target's own scripts
-// into a 64 KB map (BHF_COV_BITS) and write it to the file-backed
-// BHF_COV_SHM (the engine maps the same file MAP_SHARED and counts non-zero
-// bytes). node internals and the driver are excluded so the signal is the code
+// into the 64 KB map (BHF_COV_BITS) in the file BHF_COV_SHM, which the engine
+// maps too. node internals and the driver are excluded so the signal is the code
 // under test.
 //
 // Protocol (must match the C driver):
@@ -37,7 +36,12 @@ const FINDING_HALT_CODE = 86;
 const COV_BITS = 1 << 16; // matches BHF_COV_BITS and the AFL map
 
 // --- coverage state ---------------------------------------------------------
+// The edges this process has hit, those of them that are not in the map's file
+// yet, and one that this process put there. The processes of a run share the
+// file, so each writes only the edges it hit, and each of them once.
 const covMap = new Uint8Array(COV_BITS);
+let covNew = [];
+let covWritten = -1;
 let covFd = -1;
 let session = null;
 const targetHint = process.env.BHF_JS_MODULE || '';
@@ -100,21 +104,49 @@ function covFold() {
                 Math.imul(r.endOffset | 0, 0x27d4eb2f);
               if (r.count === 0) h ^= 0x5bd1e995;
               h = (h ^ (h >>> 15)) >>> 0;
-              covMap[h % COV_BITS] = 1;
+              covHit(h % COV_BITS);
             }
           }
         }
       }
-      if (covFd >= 0) {
-        try {
-          fs.writeSync(covFd, covMap, 0, COV_BITS, 0);
-        } catch (_) {
-          /* ignore */
-        }
-      }
+      covFlush();
       resolve();
     });
   });
+}
+
+function covHit(edge) {
+  if (covMap[edge] !== 0) return;
+  covMap[edge] = 1;
+  covNew.push(edge);
+}
+
+// Before an input: when the engine has cleared the file, to see what this input
+// hits, no edge is in it any more.
+function covBegin() {
+  if (covWritten < 0) return;
+  const byte = Buffer.alloc(1);
+  try {
+    fs.readSync(covFd, byte, 0, 1, covWritten);
+  } catch (_) {
+    return;
+  }
+  if (byte[0] !== 0) return;
+  covMap.fill(0);
+  covNew = [];
+}
+
+function covFlush() {
+  if (covFd < 0 || covNew.length === 0) return;
+  try {
+    for (const edge of covNew) {
+      fs.writeSync(covFd, covMap, edge, 1, edge);
+      covWritten = edge;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  covNew = [];
 }
 
 // --- exception classification ----------------------------------------------
@@ -773,6 +805,7 @@ async function framedLoop() {
     if (n < 0) break;
     const data = n > 0 ? readExact(0, n) : Buffer.alloc(0);
     if (data === null) break;
+    covBegin();
     await runInput(data);
     await covFold();
     fs.writeSync(ctrl, one, 0, 1, null); // sync byte

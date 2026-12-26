@@ -55,34 +55,53 @@ COV_TP = TracePoint.new(:line) do |tp|
   end
   idx = ($cov_prev ^ block) & COV_MASK
   v = $cov_map.getbyte(idx)
+  $cov_new << idx if v.zero?
   $cov_map.setbyte(idx, v + 1) if v < 0xFF
   $cov_prev = block >> 1
 end
 
-def bhf_reset_prev
+# The map's file, opened once: the engine reads the one file for as long as
+# this process runs. The processes of a run share it, so each writes only the
+# edges it hit, and each of them once.
+$cov_file = nil
+# The edges that are not in the file yet, and one that this process put there.
+$cov_new = []
+$cov_written = nil
+
+# Before an input: when the engine has cleared the file, to see what this input
+# hits, no edge is in it any more.
+def bhf_begin_cov
   $cov_prev = 0
+  return if $cov_written.nil?
+  $cov_file.sysseek($cov_written)
+  return if $cov_file.sysread(1) != "\0"
+  $cov_map = "\0".b * COV_BITS
+  $cov_new.clear
+rescue SystemCallError, IOError
+  nil
 end
 
-# The map's file, opened once: the engine reads the one file for as long as
-# this process runs, and opening and closing it for every input was half of
-# what a flush cost.
-$cov_file = nil
-
-def bhf_flush_cov
+def bhf_open_cov
   path = ENV['BHF_COV_SHM']
   return if path.nil? || path.empty?
-  begin
-    if $cov_file.nil?
-      $cov_file = File.open(path, File::RDWR | File::CREAT)
-      $cov_file.binmode
-      $cov_file.sync = true
-    end
-    $cov_file.seek(0)
-    $cov_file.write($cov_map)
-  rescue StandardError
-    # best-effort: the file is opened again for the next input
-    $cov_file = nil
+  $cov_file = File.open(path, File::RDWR | File::CREAT)
+  $cov_file.binmode
+  $cov_file.truncate(COV_BITS) if $cov_file.size < COV_BITS
+end
+
+def bhf_flush_cov
+  return if $cov_new.empty?
+  bhf_open_cov if $cov_file.nil?
+  return if $cov_file.nil?
+  $cov_new.each do |idx|
+    $cov_file.sysseek(idx)
+    $cov_file.syswrite($cov_map.byteslice(idx, 1))
   end
+  $cov_written = $cov_new.last
+  $cov_new.clear
+rescue SystemCallError, IOError
+  # best-effort: the file is opened again for the next input
+  $cov_file = $cov_written = nil
 end
 
 def bhf_dump_covered
@@ -262,7 +281,7 @@ rescue SystemCallError
 end
 
 def bhf_run_input(data)
-  bhf_reset_prev
+  bhf_begin_cov
   bhf_publish_input(data)
   begin
     bhf_run_one(data)
