@@ -13,6 +13,7 @@ import {
   type CommandConfig,
 } from "../commands";
 import type { BhfFinding } from "../findings";
+import { DEFAULT_WORK_DIR, findingsOf } from "../fuzz";
 
 const config: CommandConfig = {
   cliPath: "bhf",
@@ -132,6 +133,6 @@ test("the findings directory defaults to the one bhf auto writes", () => {
     readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"),
   );
   const setting = manifest.contributes.configuration.properties["bhf.findingsDir"];
-  assert.equal(DEFAULT_FINDINGS_DIR, "results/findings");
+  assert.equal(DEFAULT_FINDINGS_DIR, findingsOf(DEFAULT_WORK_DIR));
   assert.equal(setting.default, DEFAULT_FINDINGS_DIR);
 });

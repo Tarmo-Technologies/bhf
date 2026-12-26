@@ -19,6 +19,10 @@
   ],
   "activationEvents": [
     "onStartupFinished",
+    "onCommand:bhf.fuzzWorkspace",
+    "onCommand:bhf.fuzzFile",
+    "onCommand:bhf.fuzzFunction",
+    "onCommand:bhf.stopFuzzing",
     "onCommand:bhf.refreshFindings",
     "onCommand:bhf.replayFinding",
     "onCommand:bhf.minimizeFinding",
@@ -42,6 +46,22 @@
     ],
     "commands": [
       {
+        "command": "bhf.fuzzWorkspace",
+        "title": "BHF: Fuzz Workspace"
+      },
+      {
+        "command": "bhf.fuzzFile",
+        "title": "BHF: Fuzz This File"
+      },
+      {
+        "command": "bhf.fuzzFunction",
+        "title": "BHF: Fuzz Function at Cursor"
+      },
+      {
+        "command": "bhf.stopFuzzing",
+        "title": "BHF: Stop Fuzzing"
+      },
+      {
         "command": "bhf.refreshFindings",
         "title": "BHF: Refresh Findings"
       },
@@ -58,6 +78,27 @@
         "title": "BHF: Open Reproducer"
       }
     ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "bhf.fuzzFile",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "bhf.fuzzFile",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@1"
+        },
+        {
+          "command": "bhf.fuzzFunction",
+          "when": "resourceScheme =~ /^(file|vscode-remote)$/ && resourceExtname =~ /^\\.(adb|ads|c|h|cpp|cc|cxx|hpp|hh|hxx|rs|java|py|pl|pm|go|cob|cbl|cobol|cble|f|for|f77|f90|f95|f03|f08|cs|js|mjs|cjs|ts|tsx|mts|cts|rb|lua|php)$/i",
+          "group": "7_bhf@2"
+        }
+      ]
+    },
     "configuration": {
       "title": "BHF",
       "properties": {
@@ -73,7 +114,7 @@
         },
         "bhf.findingsDir": {
           "type": "string",
-          "default": "results/findings",
+          "default": "bhf_work/results/findings",
           "description": "Findings directory to load through the daemon, relative to the workspace root unless absolute. `bhf auto` writes findings to `<work-dir>/results/findings`."
         },
         "bhf.harnessPath": {
@@ -95,7 +136,8 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test out/test/*.test.js"
+    "test": "npm run compile && node --test out/test/*.test.js",
+    "test:editor": "npm run compile && node out/test/editor/run.js"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",

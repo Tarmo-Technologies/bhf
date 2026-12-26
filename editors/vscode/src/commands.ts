@@ -4,8 +4,8 @@ import path from "node:path";
 
 import type { BhfFinding } from "./findings";
 
-/** Where `bhf auto` writes findings in its work directory. */
-export const DEFAULT_FINDINGS_DIR = "results/findings";
+/** Where `bhf auto` writes findings when it runs in the workspace folder. */
+export const DEFAULT_FINDINGS_DIR = "bhf_work/results/findings";
 
 export interface CommandConfig {
   cliPath: string;
