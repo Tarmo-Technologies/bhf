@@ -5518,7 +5518,8 @@ const COV_EXTENT_FILE: &str = "coverage_extent.shm";
 /// seen (`bhf_seen_open` in `c_runtime/bhf_driver.c`, which has the layout): the
 /// driver leaves the maps as they are for an input that shows nothing new, and
 /// says so in the first word ([`CoverageTracker::nothing_written`]). A harness
-/// that does not know the variable leaves the word zero.
+/// that does not know the variable leaves the word zero. The numbers that the edges
+/// of a target's libraries have are in it too, for its next process.
 const COV_SEEN_ENV: &str = "BHF_COV_SEEN_SHM";
 /// The file beside an edge map the caller of `bhf fuzz` named.
 const COV_SEEN_FILE: &str = "coverage_seen.shm";

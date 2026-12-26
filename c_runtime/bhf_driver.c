@@ -887,9 +887,12 @@ BHF_NOCOV static void bhf_cov_extent_publish(void) {
  *           come after the classes
  *   word 7  1 when bhf_run_ahead() stops at an input that left something in the
  *           runtrace log (bhf_events), or when nothing would: there is no shim
+ *   from byte BHF_SEEN_LIBRARIES on: the numbers that the edges of the libraries
+ *           have (bhf_library_base), the driver's alone
  * The layout MUST match the CoverageTracker in crates/cli/src/fuzz.rs and
  * crates/cli/src/fuzz/ahead.rs. */
 #define BHF_SEEN_CLASSES 4096u
+#define BHF_SEEN_LIBRARIES 512u
 #define BHF_AHEAD_MOST 64u
 #define BHF_AHEAD_BYTES (256u << 10)
 #define BHF_SEEN_WRITTEN 1u
@@ -1396,6 +1399,42 @@ BHF_NOCOV static void bhf_modules_check(void) {
     }
 #endif
 }
+/* Where the numbers of a library's edges begin. The processes of a run, each of
+ * which goes on where the last one ended, share the maps: one that loads its
+ * plug-ins in another order gives the same edge the same number. The first to
+ * load a library writes it down. */
+struct bhf_library {
+    uint64_t key;
+    uint32_t base;
+    uint32_t edges;
+};
+struct bhf_libraries {
+    uint32_t next; /* no library's numbers begin here or later */
+    uint32_t count;
+    uint64_t unused;
+    struct bhf_library known[(BHF_SEEN_CLASSES - BHF_SEEN_LIBRARIES) / 16u - 1u];
+};
+BHF_NOCOV static uint32_t bhf_library_base(uint64_t key, uint32_t edges) {
+    const uint32_t most = (BHF_SEEN_CLASSES - BHF_SEEN_LIBRARIES) / 16u - 1u;
+    struct bhf_libraries *libraries;
+    struct bhf_library *added;
+    uint32_t base = bhf_cov_next, i;
+    bhf_seen_open();
+    if (!bhf_seen) return base;
+    libraries = (struct bhf_libraries *)((char *)bhf_seen + BHF_SEEN_LIBRARIES);
+    for (i = 0; i < libraries->count && i < most; i++)
+        if (libraries->known[i].key == key && libraries->known[i].edges == edges)
+            return libraries->known[i].base;
+    if (libraries->next > base) base = libraries->next;
+    if (i == most) return base;
+    added = &libraries->known[i];
+    added->key = key;
+    added->base = base;
+    added->edges = edges;
+    libraries->next = base + edges;
+    libraries->count = i + 1;
+    return base;
+}
 /* The module whose guards or counters `array` holds, numbered now unless it was
  * before. NULL past BHF_MODULES of them. */
 BHF_NOCOV static struct bhf_module *bhf_module_of(const void *array, size_t edges, int counters) {
@@ -1415,10 +1454,10 @@ BHF_NOCOV static struct bhf_module *bhf_module_of(const void *array, size_t edge
     if (bhf_module_count == BHF_MODULES) return 0;
     module = &bhf_modules[bhf_module_count];
     module->key = key;
-    module->base = bhf_cov_next;
+    module->base = library && key ? bhf_library_base(key, (uint32_t)edges) : bhf_cov_next;
     module->edges = (uint32_t)edges;
     module->library = library;
-    bhf_cov_next += (uint32_t)edges;
+    if (module->base + module->edges > bhf_cov_next) bhf_cov_next = module->base + module->edges;
     bhf_module_count++;
     if (counters) {
         bhf_counter_modules++;

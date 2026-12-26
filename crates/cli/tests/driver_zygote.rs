@@ -1361,6 +1361,82 @@ fn a_target_that_exits_is_told_apart_from_one_that_crashes() {
     );
 }
 
+/// The edges of a library have the same numbers in every process of a run, in
+/// whatever order each of them loads its libraries.
+#[test]
+fn a_library_has_the_same_edges_in_every_process() {
+    if !clang_runs() {
+        return;
+    }
+    const COVERED: &str = "-fsanitize-coverage=inline-8bit-counters";
+    let harness = Harness::build(
+        &[COVERED, "-rdynamic", "-ldl"],
+        "#include <dlfcn.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           void *library;\n\
+           if (!size) return 0;\n\
+           library = dlopen(getenv(data[0] == 'a' ? \"LIB_A\" : \"LIB_B\"), RTLD_NOW);\n\
+           if (!library) abort();\n\
+           return ((int (*)(int))dlsym(library, \"run\"))((int)size);\n\
+         }\n",
+    );
+    let file = |name: &str| harness.dir.path().join(name).to_str().unwrap().to_owned();
+    for (name, body) in [
+        ("a", "return n > 5 ? 1 : 0;"),
+        (
+            "b",
+            "int sum = 0; while (n-- > 0) sum += n & 1 ? 3 : n; return sum;",
+        ),
+    ] {
+        let source = file(&format!("{name}.c"));
+        std::fs::write(&source, format!("int run(int n) {{ {body} }}\n")).unwrap();
+        let built = Command::new("clang")
+            .args(["-shared", "-fPIC", "-O1", COVERED, "-o"])
+            .args([&file(&format!("lib{name}.so")), &source])
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
+    for (name, bytes) in [("cov", 1 << 16), ("cnt", 1 << 16), ("seen", SEEN_BYTES)] {
+        std::fs::write(file(name), vec![0u8; bytes]).unwrap();
+    }
+    let start = || {
+        harness
+            .try_start_with(&[
+                ("LIB_A", &file("liba.so")),
+                ("LIB_B", &file("libb.so")),
+                ("BHF_COV_SHM", &file("cov")),
+                ("BHF_COV_CNT_SHM", &file("cnt")),
+                ("BHF_COV_SEEN_SHM", &file("seen")),
+            ])
+            .unwrap()
+    };
+    let edges = |zygote: &mut Zygote, input: &[u8]| -> Vec<usize> {
+        // In place: the harness has it mapped.
+        let map = std::fs::File::options().write(true).open(file("cov"));
+        map.unwrap().write_all(&vec![0u8; 1 << 16]).unwrap();
+        assert!(zygote.feed(input).is_none());
+        let map = std::fs::read(file("cov")).unwrap();
+        (0..map.len()).filter(|edge| map[*edge] != 0).collect()
+    };
+    let mut zygote = start();
+    zygote.persist(WAIT, Limits::default());
+    let a = edges(&mut zygote, b"a");
+    let b = edges(&mut zygote, b"b");
+    assert!(a.iter().any(|edge| !b.contains(edge)), "{a:?} {b:?}");
+    assert!(b.iter().any(|edge| !a.contains(edge)), "{a:?} {b:?}");
+    zygote.run_out();
+    zygote.persist(WAIT, Limits::default());
+    assert_eq!(edges(&mut zygote, b"b"), b, "loaded first");
+    assert_eq!(edges(&mut zygote, b"a"), a, "loaded second");
+    // Another start of the harness, too.
+    drop(zygote);
+    let mut zygote = start();
+    zygote.persist(WAIT, Limits::default());
+    assert_eq!(edges(&mut zygote, b"b"), b);
+    assert_eq!(edges(&mut zygote, b"a"), a);
+}
+
 /// The time limit holds for each input by itself, and the first may take
 /// longer. Past it the process is ended, with what the target started.
 #[test]
