@@ -957,7 +957,7 @@ mod tests {
         use std::process::{Child, Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
         let harness = render_harness(
-            &["        var a0 = bhfFileOf(c.consumeRemainingAsBytes());".to_owned()],
+            &["        java.io.File a0 = bhfFileOf(c.consumeRemainingAsBytes());".to_owned()],
             "Target.parse(a0)",
             None,
             HARNESS_CLASS,
@@ -973,12 +973,12 @@ mod tests {
                 "Target.java".to_owned(),
                 format!(
                     "class Target {{ static void parse(java.io.File file) throws Exception {{
-                       String held = java.nio.file.Files.readString(file.toPath());
-                       var inner = java.nio.file.Files.createDirectories(java.nio.file.Path.of(file + \".d\", \"inner\"));
-                       java.nio.file.Files.writeString(inner.resolve(held), held);
-                       java.nio.file.Files.writeString(file.toPath().resolveSibling(held), held);
+                       String held = new String(java.nio.file.Files.readAllBytes(file.toPath()));
+                       java.nio.file.Path inner = java.nio.file.Files.createDirectories(java.nio.file.Paths.get(file + \".d\", \"inner\"));
+                       java.nio.file.Files.write(inner.resolve(held), held.getBytes());
+                       java.nio.file.Files.write(file.toPath().resolveSibling(held), held.getBytes());
                        System.out.println(file + \" \" + held); }}
-                     public static void main(String[] args) throws Throwable {{ var in = new java.util.Scanner(System.in); while (in.hasNextLine()) {HARNESS_CLASS}.bhfRunOne(in.nextLine().getBytes()); }} }}"
+                     public static void main(String[] args) throws Throwable {{ java.util.Scanner in = new java.util.Scanner(System.in); while (in.hasNextLine()) {HARNESS_CLASS}.bhfRunOne(in.nextLine().getBytes()); }} }}"
                 ),
             ),
         ];

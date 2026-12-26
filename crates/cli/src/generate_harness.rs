@@ -20879,6 +20879,12 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         };
         write_c_per_tu_context(&dir, &[row("/proj/a.c"), row("/proj/b.c")]).unwrap();
         fs::write(dir.join("Makefile"), "include build_context_objects.mk\n").unwrap();
+        // On Windows make takes `sh.exe` for the first on PATH, such as Git's.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::env::split_paths(&path).filter(|dir| !dir.join("sh.exe").is_file()),
+        )
+        .unwrap();
         for (shell, expected) in [
             ("sh.exe", "if not exist context_objs mkdir context_objs"),
             ("/bin/sh", "mkdir -p context_objs"),
@@ -20886,6 +20892,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             let output = std::process::Command::new("make")
                 .args(["-n", "context_objs/main_0.o", "context_objs/main_1.o"])
                 .arg(format!("SHELL={shell}"))
+                .env("PATH", &path)
                 .current_dir(&dir)
                 .output()
                 .unwrap();
