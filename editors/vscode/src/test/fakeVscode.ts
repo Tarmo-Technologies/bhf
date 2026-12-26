@@ -6,6 +6,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import Module from "node:module";
 import path from "node:path";
 
@@ -67,11 +68,32 @@ class Uri {
   }
 }
 
+/** The state of a file in the editor, for tests on saving it. */
+interface Editing {
+  isDirty?: boolean;
+  /** The user closes the question of whether to overwrite the file. */
+  refusesToSave?: boolean;
+}
+
 class TextDocument {
+  isDirty: boolean;
+
   constructor(
     readonly uri: Uri,
     private readonly text: string,
-  ) {}
+    private readonly editing: Editing,
+  ) {
+    this.isDirty = editing.isDirty ?? false;
+  }
+
+  async save(): Promise<boolean> {
+    if (this.editing.refusesToSave) {
+      return false;
+    }
+    writeFileSync(this.uri.fsPath, this.text);
+    this.isDirty = false;
+    return true;
+  }
 
   getText({ start, end }: Range): string {
     return this.text.slice(this.offsetAt(start), this.offsetAt(end));
@@ -219,10 +241,10 @@ export const editor = {
   },
 
   /** Puts the cursor at the first place in the text that says `at`. */
-  edit(file: string, text: string, at: string): void {
+  edit(file: string, text: string, at: string, editing: Editing = {}): void {
     const before = text.slice(0, text.indexOf(at)).split("\n");
     const active = new Position(before.length - 1, before[before.length - 1].length);
-    const document = new TextDocument(Uri.file(file), text);
+    const document = new TextDocument(Uri.file(file), text, editing);
     editor.activeTextEditor = { document, selection: { active } };
   },
 

@@ -41,10 +41,11 @@ const tests: Record<string, () => Promise<void>> = {
   },
 
   async "a file is fuzzed in a task terminal with its arguments as they are"() {
-    const bhf = new FakeBhf({ exit: 0, findings: ["F-0000-aa"] });
+    const finding = { id: "F-0000-aa", target: { source_path: "src/parse.c", line: 1 } };
+    const bhf = new FakeBhf({ exit: 0, findings: [finding] });
     await configure({ cliPath: bhf.program });
     await vscode.commands.executeCommand("bhf.fuzzFile", parseC);
-    const { actions } = await message(/finished fuzzing src\/parse\.c: 1 finding\./);
+    const { actions } = await message(/finished fuzzing src\/parse\.c: 1 finding\.$/);
     assert.deepEqual(actions, ["Open Report", "Show Problems"]);
     assert.deepEqual(bhf.calls(), [
       {
@@ -100,6 +101,20 @@ const tests: Record<string, () => Promise<void>> = {
     await open("src/codec.js", "data.length");
     await vscode.commands.executeCommand("bhf.fuzzFunction");
     await message(/finished fuzzing scan/);
+  },
+
+  async "the default export of a module is fuzzed under the name that bhf lists"() {
+    const functions = { "src/frame.js": [{ name: "default", line: 3 }] };
+    const bhf = new FakeBhf({ exit: 0, functions });
+    await configure({ cliPath: bhf.program });
+    const editor = await open("src/frame.js", "data.length");
+    await editor.edit((change) => change.insert(new vscode.Position(0, 13), "4"));
+    await vscode.commands.executeCommand("bhf.fuzzFunction");
+    await message(/finished fuzzing readFrame/);
+    assert.deepEqual(bhf.calls()[0].args.slice(4), [
+      "--target-file", "src/frame.js", "--target", "default",
+    ]);
+    assert.ok(!editor.document.isDirty);
   },
 
   async "the word at the cursor is the function without a language extension"() {

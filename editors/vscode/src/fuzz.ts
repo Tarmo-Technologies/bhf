@@ -2,7 +2,7 @@
 
 import path from "node:path";
 
-import { literal, type ProcessCommand } from "./commands";
+import { fileOperand, literal, type ProcessCommand } from "./commands";
 import type { MessageAction, UserMessage } from "./messages";
 import { pathWithin, type Paths } from "./paths";
 
@@ -60,9 +60,7 @@ export function buildFuzzProcess(selection: FuzzSelection, config: FuzzConfig): 
     ["--sanitizers", stringList("bhf.sanitizers", config.sanitizers).join(",")],
     ["--jobs", config.jobs],
     ["--vscode-config", config.vscodeConfig],
-    ...selection.files
-      .map(literal)
-      .map((file) => ["--target-file", file.startsWith("-") ? `./${file}` : file]),
+    ...selection.files.map((file) => ["--target-file", fileOperand(literal(file))]),
     ...selection.targets.map((target) => ["--target", literal(target)]),
   ];
   const args = options.filter(([, value]) => value !== null && value !== "").flat().map(String);

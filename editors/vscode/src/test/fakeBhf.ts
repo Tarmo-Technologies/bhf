@@ -27,6 +27,8 @@ export interface Scenario {
   report?: boolean;
   /** Keys other than Ctrl-C do nothing. */
   ignoresQuit?: boolean;
+  /** The functions that `bhf list targets` finds in each file, with lines counted from 1. */
+  functions?: Record<string, { name: string; line: number }[]>;
 }
 
 export interface Call {
@@ -38,8 +40,15 @@ const PROGRAM = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-fs.appendFileSync(__dirname + "/calls", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 const scenario = JSON.parse(fs.readFileSync(__dirname + "/scenario", "utf8"));
+if (args[0] === "list") {
+  const [, , file, ...options] = args;
+  if (!fs.existsSync(file) || options.join(" ") !== "--format json --top 1000000") process.exit(1);
+  const functions = scenario.functions?.[file.replace(/^\\.\\//, "")] ?? [];
+  console.log(JSON.stringify(functions.map((target) => ({ file, target })), null, 2));
+  process.exit(0);
+}
+fs.appendFileSync(__dirname + "/calls", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 const results = path.join(args[args.indexOf("--work-dir") + 1], "results");
 const report = () => {
   fs.mkdirSync(results, { recursive: true });
@@ -71,7 +80,7 @@ process.stdin.on("data", (keys) => {
 fs.writeFileSync(__dirname + "/waiting", "");
 `;
 
-/** A `bhf` program in a directory of its own that records how it is called. */
+/** A `bhf` program in a directory of its own that records how it is called to fuzz and to report. */
 export class FakeBhf {
   private readonly directory = temporaryDirectory();
   readonly program = path.join(this.directory, "bhf");

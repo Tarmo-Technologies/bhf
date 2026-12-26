@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { beforeEach } from "node:test";
 
 import { editor } from "./fakeVscode";
-import { project } from "./fakeBhf";
+import { FakeBhf, project, type Scenario } from "./fakeBhf";
 import * as vscode from "vscode";
 import type { FuzzSelection } from "../fuzz";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "../fuzzCommands";
@@ -17,12 +17,41 @@ const runs = {
   },
 };
 
+const NAMESPACE = 2;
 const FUNCTION = 11;
+
+/** What the stand-in for bhf lists in the files of a test. */
+let listed: Scenario["functions"];
 
 beforeEach(() => {
   editor.reset();
   started.length = 0;
+  listed = {};
 });
+
+/** The run that "Fuzz Function at Cursor" starts at the first `at` in the text of a file. */
+async function functionRun(file: string, text: string, at: string): Promise<FuzzSelection> {
+  const root = project({ [file]: text });
+  editor.settings = { cliPath: new FakeBhf({ functions: listed }).program };
+  editor.open(root);
+  editor.edit(path.join(root, file), text, at);
+  await fuzzFunction(runs);
+  return started[0]?.selection;
+}
+
+/** A symbol over the lines `first..last`, whose name is in the line `named`. */
+function symbol(
+  name: string,
+  kind: number,
+  [first, named, last]: [number, number, number],
+  children: unknown[] = [],
+) {
+  const lines = (start: number, end: number) => ({
+    start: { line: start, character: 0 },
+    end: { line: end, character: 80 },
+  });
+  return { name, kind, range: lines(first, last), selectionRange: lines(named, named), children };
+}
 
 function uri(...parts: string[]): vscode.Uri {
   return vscode.Uri.file(path.join(...parts));
@@ -109,31 +138,96 @@ test("files of two folders do not fit in one run", async () => {
 });
 
 test("the function comes from the symbols of the language extension", async () => {
-  const root = project();
-  editor.open(root);
-  editor.edit(path.join(root, "a.c"), "int parse(int n) {\n  return n;\n}\n", "return");
-  const range = { start: { line: 0, character: 0 }, end: { line: 2, character: 1 } };
-  editor.symbols = [{ name: "parse(int)", kind: FUNCTION, range, children: [] }];
-  await fuzzFunction(runs);
+  editor.symbols = [symbol("parse(int)", FUNCTION, [0, 0, 2])];
+  const run = await functionRun("a.c", "int parse(int n) {\n  return n;\n}\n", "return");
   assert.deepEqual(editor.executedCommands[0].slice(0, 1), ["vscode.executeDocumentSymbolProvider"]);
-  assert.deepEqual(started[0].selection, { what: "parse", files: ["a.c"], targets: ["parse"] });
+  assert.deepEqual(run, { what: "parse", files: ["a.c"], targets: ["parse"] });
 });
 
 test("without a language extension the function is the word at the cursor", async () => {
-  const root = project();
-  editor.open(root);
-  editor.edit(path.join(root, "a.cpp"), "int Codec::decode(int n) {\n}\n", "decode");
-  await fuzzFunction(runs);
-  assert.deepEqual(started[0].selection.targets, ["Codec::decode"]);
+  const run = await functionRun("a.cpp", "int Codec::decode(int n) {\n}\n", "decode");
+  assert.deepEqual(run.targets, ["Codec::decode"]);
 });
 
 test("the namespace of a PHP function comes from the text before it", async () => {
-  const root = project();
-  editor.open(root);
   const text = "<?php\nnamespace Acme;\nfunction parse($data) {}\nnamespace Other;\n";
-  editor.edit(path.join(root, "a.php"), text, "parse");
+  const run = await functionRun("a.php", text, "parse");
+  assert.deepEqual(run.targets, ["Acme\\parse"]);
+});
+
+test("the default export of a module is fuzzed under the name that bhf has for it", async () => {
+  editor.symbols = [symbol("parse", FUNCTION, [2, 2, 4])];
+  listed = { "lib/parse.js": [{ name: "helper", line: 1 }, { name: "default", line: 3 }] };
+  const text =
+    "export function helper(n) { return n; }\n\nexport default function parse(data) {\n  return data[0];\n}\n";
+  assert.deepEqual(await functionRun("lib/parse.js", text, "return data"), {
+    what: "parse",
+    files: ["lib/parse.js"],
+    targets: ["default"],
+  });
+});
+
+test("of the functions of one name only the one at the cursor is fuzzed", async () => {
+  const text =
+    "namespace net {\nint decode(int n) { return n; }\n}\nint decode(int n) { return n + 1; }\n";
+  editor.symbols = [
+    symbol("net", NAMESPACE, [0, 0, 2], [symbol("decode(int)", FUNCTION, [1, 1, 1])]),
+    symbol("decode(int)", FUNCTION, [3, 3, 3]),
+  ];
+  listed = { "wire.cpp": [{ name: "decode", line: 4 }, { name: "net::decode", line: 2 }] };
+  const first = await functionRun("wire.cpp", text, "return n;");
+  assert.deepEqual(first, { what: "net::decode", files: ["wire.cpp"], targets: ["net::decode"] });
+  started.length = 0;
+  const second = await functionRun("wire.cpp", text, "return n + 1");
+  assert.deepEqual(second, { what: "decode", files: ["wire.cpp"], targets: ["::decode"] });
+});
+
+test("a header is named for the functions that have their body in it", async () => {
+  const text = "namespace net {\nint size(int n);\ninline int scan(int n) { return n; }\n}\n";
+  editor.symbols = [
+    symbol("net", NAMESPACE, [0, 0, 3], [
+      symbol("size(int)", FUNCTION, [1, 1, 1]),
+      symbol("scan(int)", FUNCTION, [2, 2, 2]),
+    ]),
+  ];
+  listed = { "wire.hpp": [{ name: "net::scan", line: 3 }] };
+  const defined = await functionRun("wire.hpp", text, "return");
+  assert.deepEqual(defined, { what: "net::scan", files: ["wire.hpp"], targets: ["net::scan"] });
+  started.length = 0;
+  const declared = await functionRun("wire.hpp", text, "size");
+  assert.deepEqual(declared, { what: "net::size", files: [], targets: ["net::size"] });
+});
+
+test("the file is saved before bhf looks for the function in it", async () => {
+  const root = project();
+  listed = { "parse.js": [{ name: "default", line: 1 }] };
+  editor.settings = { cliPath: new FakeBhf({ functions: listed }).program };
+  editor.open(root);
+  editor.symbols = [symbol("parse", FUNCTION, [0, 0, 0])];
+  const file = path.join(root, "parse.js");
+  editor.edit(file, "export default function parse(data) {}\n", "data", { isDirty: true });
   await fuzzFunction(runs);
-  assert.deepEqual(started[0].selection.targets, ["Acme\\parse"]);
+  assert.deepEqual(started[0].selection.targets, ["default"]);
+});
+
+test("nothing is fuzzed when the user does not let the file be saved", async () => {
+  const root = project();
+  editor.settings = { cliPath: new FakeBhf({}).program };
+  editor.open(root);
+  const file = path.join(root, "parse.js");
+  editor.edit(file, "function parse(data) {}\n", "parse", { isDirty: true, refusesToSave: true });
+  await fuzzFunction(runs);
+  assert.deepEqual(started, []);
+});
+
+test("without bhf there is one message on it and no run", async () => {
+  editor.settings = { cliPath: "./no-bhf" };
+  const root = project({ "a.c": "" });
+  editor.open(root);
+  editor.edit(path.join(root, "a.c"), "int parse(int n) {\n", "parse");
+  await fuzzFunction(runs);
+  assert.match((await editor.message()).text, /which is not a program/);
+  assert.deepEqual([started, editor.unread], [[], []]);
 });
 
 test("a cursor on no function gets a message instead of a run", async () => {

@@ -29,6 +29,11 @@ export function literal(value: string): string {
   return value;
 }
 
+/** The name of a file as an argument that bhf does not take for an option. */
+export function fileOperand(file: string): string {
+  return file.startsWith("-") ? `./${file}` : file;
+}
+
 export function buildReplayProcess(
   finding: BhfFinding,
   config: CommandConfig,

@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { targetNames } from "../languages";
 import {
+  functionAtCursor,
   functionFiles,
   targetFiles,
-  targetsAtCursor,
+  type FunctionAtCursor,
   type SourceSymbol,
 } from "../targets";
 
@@ -26,28 +28,36 @@ function symbol(
   last: number,
   children: SourceSymbol[] = [],
 ): SourceSymbol {
+  const start = { line: first, character: 0 };
   return {
     name,
     kind,
-    range: { start: { line: first, character: 0 }, end: { line: last, character: 80 } },
+    range: { start, end: { line: last, character: 80 } },
+    selectionRange: { start, end: { line: first, character: 80 } },
     children,
   };
 }
 
-function atLine(
+function findAtLine(
   file: string,
   line: number,
   symbols: SourceSymbol[] | undefined,
   word?: string,
-  textBefore = "",
-): string[] {
-  return targetsAtCursor({
+  textBefore = "\n".repeat(line),
+): FunctionAtCursor | undefined {
+  return functionAtCursor({
     file,
     position: { line, character: 4 },
     symbols,
     word,
     textBefore: () => textBefore,
   });
+}
+
+/** The names that bhf may list the function under. */
+function atLine(...[file, ...rest]: Parameters<typeof findAtLine>): string[] {
+  const fn = findAtLine(file, ...rest);
+  return fn ? targetNames(file, fn) : [];
 }
 
 test("the function around the cursor wins over the word at it", () => {
@@ -79,6 +89,33 @@ test("a method carries the innermost class, not the namespace", () => {
   ];
   assert.deepEqual(atLine("a.cpp", 4, inNamespace), ["Codec::decode"]);
   assert.deepEqual(atLine("a.cpp", 35, inNamespace), ["checksum"]);
+});
+
+test("a C++ function carries the namespaces that the text names", () => {
+  const text = [
+    "namespace net::v2 {",
+    "inline namespace fast {",
+    "namespace {",
+    "BEGIN_DETAIL",
+    "  class Codec { int decode(int); };",
+  ].join("\n");
+  const decode = symbol("Codec", CLASS, 4, 4, [symbol("decode(int)", METHOD, 4, 4)]);
+  const nested = ["net::v2", "fast", "`anonymous-namespace'", "detail"].reduceRight(
+    (inner, name, line) => symbol(name, NAMESPACE, line, 9, [inner]),
+    decode,
+  );
+  assert.deepEqual(atLine("a.hpp", 4, [nested], undefined, text), [
+    "net::v2::fast::Codec::decode",
+  ]);
+  // In other languages the target has no namespace.
+  assert.deepEqual(atLine("a.cs", 4, [nested], undefined, text), ["Codec.decode"]);
+});
+
+test("the lines of a function are those of its symbol, else that of the word", () => {
+  const around = findAtLine("a.c", 12, [symbol("store", FUNCTION, 10, 20)], "memcpy");
+  assert.deepEqual([around?.lines, around?.head], [{ first: 10, last: 20 }, { first: 10, last: 10 }]);
+  const word = findAtLine("a.c", 12, [], "memcpy");
+  assert.deepEqual([word?.lines, word?.head], [{ first: 12, last: 12 }, undefined]);
 });
 
 test("a Ruby module owns the functions in it", () => {
@@ -140,9 +177,10 @@ test("the targets of an Ada body are looked for in its specification too", () =>
   assert.deepEqual(targetFiles("src/parse.c", exists), ["src/parse.c"]);
 });
 
-test("a function declared in a header is looked for in every file", () => {
+test("a function that a header only declares is looked for in every file", () => {
   const exists = () => false;
-  assert.deepEqual(functionFiles("include/parse.h", exists), []);
-  assert.deepEqual(functionFiles("include/parse.HPP", exists), []);
-  assert.deepEqual(functionFiles("src/parse.c", exists), ["src/parse.c"]);
+  assert.deepEqual(functionFiles("include/parse.h", false, exists), []);
+  assert.deepEqual(functionFiles("include/parse.HPP", false, exists), []);
+  assert.deepEqual(functionFiles("include/parse.HPP", true, exists), ["include/parse.HPP"]);
+  assert.deepEqual(functionFiles("src/parse.c", false, exists), ["src/parse.c"]);
 });

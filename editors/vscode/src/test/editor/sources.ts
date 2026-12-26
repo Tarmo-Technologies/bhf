@@ -12,6 +12,12 @@ const scan = (data) => data.length;
 
 module.exports = { Codec, scan };
 `,
+  "src/frame.js": `const SIZE = 4;
+
+module.exports = function readFrame(data) {
+  return data.length > SIZE;
+};
+`,
   "src/parse.c": `int parse(const unsigned char *data, unsigned long size) {
   return size ? data[0] : 0;
 }
