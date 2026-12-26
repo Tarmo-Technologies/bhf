@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompilerFamily {
     /// Clang (and clang-based drivers): inline 8-bit counters on Linux and
-    /// `trace-pc-guard` elsewhere, the `function`/`vptr` UBSan checks,
-    /// libFuzzer.
+    /// Windows and `trace-pc-guard` elsewhere, the `function`/`vptr` UBSan
+    /// checks, libFuzzer.
     Clang,
     /// GCC (native or cross): `trace-pc` coverage and no `function` check.
     Gcc,
@@ -42,9 +42,13 @@ pub enum CompilerFamily {
 /// to three times its own work.
 pub const CLANG_COUNTER_COVERAGE: &str =
     "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
+/// The same for a harness that runs on Windows, but for the stack: a DLL that the
+/// project's own build links would need the thread's word for it, which only the
+/// driver has. The driver sees how deep the stack is at the comparisons.
+pub const CLANG_WINDOWS_COVERAGE: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
 /// Clang's coverage for a harness that runs anywhere else.
 pub const CLANG_GUARD_COVERAGE: &str = "-fsanitize-coverage=trace-pc-guard,trace-cmp";
-/// The link option of a harness built with [`CLANG_COUNTER_COVERAGE`]: what a
+/// The link option of an ELF harness built with [`CLANG_COUNTER_COVERAGE`]: what a
 /// run reached is in the process's memory until the driver reads it, so the
 /// driver sees the ends that run no destructor, and a library being unloaded.
 pub const COUNTER_WRAP_LDFLAGS: &str = "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose";
@@ -80,6 +84,25 @@ pub fn guard_coverage_only() -> bool {
     GUARD_COVERAGE_ONLY.load(Ordering::Relaxed)
 }
 
+/// What a harness runs on, as far as clang's coverage for it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessSystem {
+    Linux,
+    Windows,
+    Other,
+}
+
+impl HarnessSystem {
+    /// What this process runs on.
+    pub const HERE: Self = if cfg!(target_os = "linux") {
+        Self::Linux
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Other
+    };
+}
+
 impl CompilerFamily {
     /// The value the generated Makefiles test (`BHF_CC_FAMILY`/`BHF_CXX_FAMILY`).
     pub fn make_value(self) -> &'static str {
@@ -103,16 +126,20 @@ impl CompilerFamily {
     /// The SanitizerCoverage flag for a harness this family's compilers build
     /// here to run here, with the comparison hooks bhf's driver consumes.
     pub fn coverage_flag(self) -> &'static str {
-        self.coverage_flag_on(cfg!(target_os = "linux"))
+        self.coverage_flag_on(HarnessSystem::HERE)
     }
 
-    /// [`Self::coverage_flag`] for a harness that runs on Linux, or not. GCC
-    /// has only `trace-pc`, a call without a guard; MSVC implements the inline
-    /// 8-bit counters.
-    pub fn coverage_flag_on(self, linux: bool) -> &'static str {
+    /// [`Self::coverage_flag`] for a harness that runs on `system`. GCC has only
+    /// `trace-pc`, a call without a guard; MSVC implements the inline 8-bit
+    /// counters.
+    pub fn coverage_flag_on(self, system: HarnessSystem) -> &'static str {
         match self {
-            Self::Clang if linux && !guard_coverage_only() => CLANG_COUNTER_COVERAGE,
-            Self::Clang => CLANG_GUARD_COVERAGE,
+            Self::Clang if guard_coverage_only() => CLANG_GUARD_COVERAGE,
+            Self::Clang => match system {
+                HarnessSystem::Linux => CLANG_COUNTER_COVERAGE,
+                HarnessSystem::Windows => CLANG_WINDOWS_COVERAGE,
+                HarnessSystem::Other => CLANG_GUARD_COVERAGE,
+            },
             Self::Gcc => "-fsanitize-coverage=trace-pc,trace-cmp",
             Self::Msvc => "-fsanitize-coverage=inline-8bit-counters,edge,trace-cmp,trace-div",
         }
@@ -328,11 +355,15 @@ pub fn family_from_predefined_macros(macros: &str) -> Option<CompilerFamily> {
 }
 
 /// The Makefile's own flags for a clang build (`variable`, up to the `?=`)
-/// take their coverage from `BHF_CLANG_COVERAGE`, which is one of the two bhf
-/// uses for the archives it links.
+/// take their coverage from `BHF_CLANG_COVERAGE`, which is one of those bhf uses
+/// for the archives it links.
 #[cfg(test)]
 pub(crate) fn assert_default_clang_coverage(makefile: &str, variable: &str) {
-    for coverage in [CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE] {
+    for coverage in [
+        CLANG_COUNTER_COVERAGE,
+        CLANG_WINDOWS_COVERAGE,
+        CLANG_GUARD_COVERAGE,
+    ] {
         let line = format!("BHF_CLANG_COVERAGE := {coverage}");
         assert!(makefile.lines().any(|l| l == line), "{line}: {makefile}");
     }
@@ -368,6 +399,7 @@ pub(crate) fn assert_clang_coverage_of_links(link: impl Fn(&str, &str, &[(&str, 
         )
     };
     let counters = (vec![CLANG_COUNTER_COVERAGE.to_owned()], wraps);
+    let windows = (vec![CLANG_WINDOWS_COVERAGE.to_owned()], Vec::new());
     let guards = (vec![CLANG_GUARD_COVERAGE.to_owned()], Vec::new());
     let target = |triple: &str| format!("--sysroot=/opt/sdk --target={triple}");
     assert_eq!(coverage_and_wraps(&[], "main"), counters);
@@ -378,10 +410,16 @@ pub(crate) fn assert_clang_coverage_of_links(link: impl Fn(&str, &str, &[(&str, 
     let flags = "BHF_TOOLCHAIN_TARGET_FLAGS";
     assert_eq!(coverage_and_wraps(&[(flags, &linux)], "main"), counters);
     assert_eq!(coverage_and_wraps(&[(flags, &other)], "main"), guards);
+    let on_windows = |triple: &str| {
+        let flag = target(triple);
+        coverage_and_wraps(&[("OS", "Windows_NT"), (flags, &flag)], "main.exe")
+    };
     assert_eq!(
         coverage_and_wraps(&[("OS", "Windows_NT")], "main.exe"),
-        guards
+        windows
     );
+    assert_eq!(on_windows("i686-pc-windows-msvc"), windows);
+    assert_eq!(on_windows("aarch64-linux-gnu"), guards);
     assert_eq!(
         coverage_and_wraps(&[("BHF_CLANG_COVERAGE", CLANG_GUARD_COVERAGE)], "main"),
         guards
@@ -522,18 +560,17 @@ mod tests {
         assert!(CompilerFamily::Gcc
             .coverage_flag()
             .contains("trace-pc,trace-cmp"));
-        assert_eq!(
-            CompilerFamily::Clang.coverage_flag_on(true),
-            CLANG_COUNTER_COVERAGE
-        );
-        assert_eq!(
-            CompilerFamily::Clang.coverage_flag_on(false),
-            CLANG_GUARD_COVERAGE
-        );
-        assert_eq!(
-            CompilerFamily::Gcc.coverage_flag_on(true),
-            CompilerFamily::Gcc.coverage_flag_on(false)
-        );
+        for (system, coverage) in [
+            (HarnessSystem::Linux, CLANG_COUNTER_COVERAGE),
+            (HarnessSystem::Windows, CLANG_WINDOWS_COVERAGE),
+            (HarnessSystem::Other, CLANG_GUARD_COVERAGE),
+        ] {
+            assert_eq!(CompilerFamily::Clang.coverage_flag_on(system), coverage);
+            assert_eq!(
+                CompilerFamily::Gcc.coverage_flag_on(system),
+                CompilerFamily::Gcc.coverage_flag()
+            );
+        }
         assert!(!CompilerFamily::Gcc.ubsan_subtraction().contains("function"));
         assert_eq!(
             CompilerFamily::from_make_value(CompilerFamily::Gcc.make_value()),

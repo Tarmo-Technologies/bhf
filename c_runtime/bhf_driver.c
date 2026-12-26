@@ -874,11 +874,13 @@ BHF_NOCOV static void bhf_seen_open(void) {
  * framed loop ran the input from. With clang's
  * -fsanitize-coverage=stack-depth every function keeps the lowest frame its
  * thread has reached in __sancov_lowest_stack, the measure libFuzzer takes.
- * Without it the coverage callbacks note their own frame address, just below
- * the instrumented function's. A frame more than 64 MiB away is another
- * thread's and is ignored. The engine zeroes it before every exec and rewards a
- * new deepest bucket. A no-op when unset. The layout MUST stay in sync with the
- * CoverageTracker reader in crates/cli/src/fuzz.rs. */
+ * Without it the callbacks note their own frame address, just below the
+ * instrumented function's: those of the edges, and on Windows, where a target
+ * that counts its edges itself has none, those of the comparisons. A frame more
+ * than 64 MiB away is another thread's and is ignored. The engine zeroes it
+ * before every exec and rewards a new deepest bucket. A no-op when unset. The
+ * layout MUST stay in sync with the CoverageTracker reader in
+ * crates/cli/src/fuzz.rs. */
 static uint64_t *bhf_stack_map = 0;
 static uintptr_t bhf_stack_base = 0, bhf_stack_low = 0;
 #if defined(__linux__)
@@ -904,6 +906,11 @@ BHF_NOCOV static void bhf_stack_open(void) {
     if (bhf_fp_ < bhf_stack_low && bhf_stack_base - bhf_fp_ < ((uintptr_t)64 << 20)) \
         bhf_stack_low = bhf_fp_; \
 } while (0)
+#if defined(_WIN32)
+#define BHF_CMP_STACK_NOTE() do { if (bhf_stack_map) BHF_STACK_NOTE(); } while (0)
+#else
+#define BHF_CMP_STACK_NOTE() ((void)0)
+#endif
 #define BHF_STACK_BEGIN() do { \
     if (bhf_stack_map) { \
         bhf_stack_base = bhf_stack_low = (uintptr_t)BHF_FA; \
@@ -1732,6 +1739,7 @@ BHF_COLD BHF_NOCOV static void bhf_cmp_record(unsigned kind, uint64_t a, uint64_
      && ((bhf_cmp_on & ~(BHF_CMP_ON_RING | BHF_CMP_ON_TOKENS)) || !BHF_CMP_FULL(pc) \
          || ((bhf_cmp_on & BHF_CMP_ON_TOKENS) && (has_constant) && !BHF_VP_NOTED(pc, constant))))
 #define BHF_CMP_HOOK(kind, a, b, width, flags) do { \
+    BHF_CMP_STACK_NOTE(); \
     if (BHF_CMP_WANTED(BHF_RA, (flags) & BHF_EV_CONST_A, a)) \
         bhf_cmp_record((kind), (a), (b), (width), (flags), BHF_RA); \
 } while (0)
@@ -1744,6 +1752,7 @@ BHF_NOCOV void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { BHF_CMP_HOOK
  * the same cmplog so a magic float/double constant stays learnable. */
 BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) {
     uint32_t ua, ub;
+    BHF_CMP_STACK_NOTE();
     if (!BHF_RARE(bhf_cmp_on)) return;
     BHF_MEMCPY(&ua, &a, 4);
     BHF_MEMCPY(&ub, &b, 4);
@@ -1751,6 +1760,7 @@ BHF_NOCOV void __sanitizer_cov_trace_cmpf(float a, float b) {
 }
 BHF_NOCOV void __sanitizer_cov_trace_cmpd(double a, double b) {
     uint64_t ua, ub;
+    BHF_CMP_STACK_NOTE();
     if (!BHF_RARE(bhf_cmp_on)) return;
     BHF_MEMCPY(&ua, &a, 8);
     BHF_MEMCPY(&ub, &b, 8);
@@ -1785,6 +1795,7 @@ BHF_COLD BHF_NOCOV static void bhf_cmp_record_switch(uint64_t val, const uint64_
     if ((on & BHF_CMP_ON_RING) && full) *BHF_CMP_PAIRS(BHF_CMP_SITE(pc)) = BHF_CMP_PER_SITE;
 }
 BHF_NOCOV void __sanitizer_cov_trace_switch(uint64_t val, void *cases) {
+    BHF_CMP_STACK_NOTE();
     if (BHF_CMP_WANTED(BHF_RA, 1, (uintptr_t)cases))
         bhf_cmp_record_switch(val, (const uint64_t *)cases, BHF_RA);
 }

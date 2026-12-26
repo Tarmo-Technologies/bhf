@@ -64,27 +64,31 @@ endif
 C_STD ?=
 C_STD_FLAG := $(if $(C_STD),-std=$(C_STD),)
 
-# Clang's edge coverage, BHF_CLANG_COVERAGE. A target built for Linux counts its
-# edges itself, in inline 8-bit counters that bhf's driver adds to the edge map
-# after every input, and keeps the deepest stack frame it reached
-# (`stack-depth`). Any other calls the driver for every edge
-# (`trace-pc-guard`), which costs a target up to three times its own work.
-# `stack-depth` needs clang 6: with an older one, bhf sets BHF_CLANG_COVERAGE to
-# the second form.
+# Clang's edge coverage, BHF_CLANG_COVERAGE. A target built for Linux or Windows
+# counts its edges itself, in inline 8-bit counters that bhf's driver adds to the
+# edge map after every input. On Linux it keeps the deepest stack frame it
+# reached, too (`stack-depth`); on Windows a DLL of the project's own could not be
+# linked with that, and the driver sees how deep the comparisons are. Any other
+# target calls the driver for every edge (`trace-pc-guard`), which costs it up to
+# three times its own work. `stack-depth` needs clang 6: with an older one, bhf
+# sets BHF_CLANG_COVERAGE to the last form.
 ifneq ($(OS),Windows_NT)
 BHF_HOST_OS := $(shell uname -s)
 endif
 ifndef BHF_CLANG_COVERAGE
-BHF_OTHER_TARGET := $(strip $(foreach flag,$(filter --target=%,$(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CFLAGS) $(CFLAGS)),$(if $(findstring linux,$(flag)),,$(flag))))
+BHF_HOST_TRIPLES := $(if $(filter Windows_NT,$(OS)),windows,linux)
+BHF_OTHER_TARGET := $(strip $(foreach flag,$(filter --target=%,$(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CFLAGS) $(CFLAGS)),$(if $(findstring $(BHF_HOST_TRIPLES),$(flag)),,$(flag))))
 ifeq ($(BHF_HOST_OS):$(BHF_OTHER_TARGET),Linux:)
 BHF_CLANG_COVERAGE := -fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth
+else ifeq ($(OS):$(BHF_OTHER_TARGET),Windows_NT:)
+BHF_CLANG_COVERAGE := -fsanitize-coverage=inline-8bit-counters,trace-cmp
 else
 BHF_CLANG_COVERAGE := -fsanitize-coverage=trace-pc-guard,trace-cmp
 endif
 endif
 # What a run reached is in the process's memory until the driver reads the
-# counters. A program with them is linked so that the driver sees the ends that
-# run no destructor, and a library being unloaded.
+# counters. An ELF program with them is linked so that the driver sees the ends
+# that run no destructor, and a library being unloaded.
 BHF_COUNTER_WRAPS = -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=dlclose
 BHF_COUNTER_LDFLAGS = $(if $(filter Linux:clang,$(BHF_HOST_OS):$(BHF_CC_FAMILY)),$(if $(findstring inline-8bit-counters,$(1)),$(BHF_COUNTER_WRAPS)))
 # AddressSanitizer walks the stack of an allocation by frame pointer: without one

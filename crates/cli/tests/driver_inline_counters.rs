@@ -18,8 +18,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const COUNTERS: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
-#[cfg(target_os = "linux")]
-const COUNTERS_AND_STACK: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
+/// The counters of a generated harness, which come with a measure of the stack: on
+/// Linux a word every function writes, on Windows the driver's look at it at the
+/// comparisons.
+const COUNTERS_AND_STACK: &str = if cfg!(windows) {
+    COUNTERS
+} else {
+    "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth"
+};
 /// The link options the generated Makefile adds for inline counters.
 #[cfg(target_os = "linux")]
 const WRAP_ENDS: &str = "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose";
@@ -584,10 +590,9 @@ fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
     }
 }
 
-/// Recursion as deep as the input is long reaches the stack-depth word, from
-/// clang's own instrumentation: with inline counters no callback runs whose
-/// frame could tell.
-#[cfg(target_os = "linux")]
+/// Recursion as deep as the input is long reaches the stack-depth word: with
+/// inline counters no callback of an edge runs whose frame could tell.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn stack_depth_is_measured_without_a_coverage_callback() {
     if !have("clang") {

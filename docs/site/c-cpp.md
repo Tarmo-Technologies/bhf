@@ -60,7 +60,7 @@ Generated C/C++ harnesses are Makefile-based. Each Makefile target builds one bi
 
 When make's built-in compiler defaults are still `cc` and `g++`, the generated Makefile and `bhf build` use `clang` and `clang++`. `CC`/`CXX`, `--cc`/`--cxx`, or `[toolchain] cc`/`cxx` in a config file choose another compiler, and the Makefile picks its instrumentation from the compiler that actually runs:
 
-- clang gets `inline-8bit-counters,trace-cmp,stack-depth` coverage on Linux and `trace-pc-guard,trace-cmp` elsewhere (`BHF_CLANG_COVERAGE` on make's command line replaces either), and the `function`/`vptr` UBSan subtractions;
+- clang gets `inline-8bit-counters,trace-cmp,stack-depth` coverage on Linux, `inline-8bit-counters,trace-cmp` on Windows and `trace-pc-guard,trace-cmp` elsewhere (`BHF_CLANG_COVERAGE` on make's command line replaces either), and the `function`/`vptr` UBSan subtractions;
 - gcc (native or cross-prefixed, `.exe` included) gets `trace-pc,trace-cmp` and statically linked sanitizer runtimes.
 
 bhf's own flags for the `main` build (optimization, debug info, sanitizers and coverage) are the Makefile's `BHF_CFLAGS`/`BHF_CXXFLAGS`. A `CFLAGS` or `CXXFLAGS` in the environment (a development shell or an SDK's setup script often exports them) or on make's command line comes after them, so it adds flags (a later `-O2` wins over bhf's `-O1`) and coverage and the sanitizers stay. `--cflags`/`--cxxflags` (`toolchain.cflags`) are appended as well, and their defines and include directories also reach bhf's driver object and the other lanes. A hand-run `make BHF_CFLAGS=...` replaces bhf's flags.

@@ -8098,7 +8098,7 @@ fn cross_compiler_override_with(
     accepts: impl Fn(&str, &str) -> bool,
     links: impl Fn(&str, &[String]) -> bool,
 ) -> crate::build::CFamilyCompilerOverride {
-    use harness_gen::compiler_family::CompilerFamily;
+    use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
     let mut cflags = vec!["-O1".to_owned(), "-g".to_owned()];
     let mut cxxflags = vec!["-O1".to_owned(), "-g".to_owned(), "-std=gnu++17".to_owned()];
     let family = crate::toolchain::compiler_family(&target.cc, false);
@@ -8122,9 +8122,14 @@ fn cross_compiler_override_with(
         cxxflags.push("-static".to_owned());
     } else {
         let linux = cfg!(target_os = "linux") && target.triple.contains("linux");
+        let system = if linux {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
         let coverage = family
             .unwrap_or(CompilerFamily::Gcc)
-            .coverage_flag_on(linux);
+            .coverage_flag_on(system);
         if accepts(&target.cc, coverage) {
             cflags.push(coverage.to_owned());
             cxxflags.push(coverage.to_owned());

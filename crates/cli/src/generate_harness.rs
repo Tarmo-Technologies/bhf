@@ -21356,10 +21356,10 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         fs::remove_dir_all(&root).ok();
     }
 
-    /// Whether `text` has either of the edge coverages bhf gives a clang.
+    /// Whether `text` has one of the edge coverages bhf gives a clang here.
     fn has_clang_coverage(text: &str) -> bool {
-        use harness_gen::compiler_family::{CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE};
-        text.contains(CLANG_COUNTER_COVERAGE) || text.contains(CLANG_GUARD_COVERAGE)
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+        text.contains(CompilerFamily::Clang.coverage_flag()) || text.contains(CLANG_GUARD_COVERAGE)
     }
 
     /// `make -n main` in `dir` with exactly `vars` as compiler settings: the
@@ -21483,11 +21483,11 @@ int parse_record(const unsigned char *data, size_t size) {
     }
 
     /// For a clang without `stack-depth`, bhf hands make the guards. The
-    /// counters' link options go with the counters.
-    #[cfg(target_os = "linux")]
+    /// counters' link options, which only an ELF harness has, go with the counters.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_harness_built_with_guards_takes_no_counter_link_options() {
-        use harness_gen::compiler_family::{CLANG_COUNTER_COVERAGE, CLANG_GUARD_COVERAGE};
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
         if !have_tool("make") || !have_tool("clang") || !have_tool("clang++") {
             eprintln!("skip: make/clang/clang++ unavailable");
             return;
@@ -21508,7 +21508,9 @@ int parse_record(const unsigned char *data, size_t size) {
             let own = make_dry_run(&dir, &[]);
             let own = recipe_for(&own, MAIN_LINK);
             assert!(
-                own.contains(CLANG_COUNTER_COVERAGE) && own.contains("--wrap=_exit"),
+                own.contains(CompilerFamily::Clang.coverage_flag())
+                    && own.contains("inline-8bit-counters")
+                    && own.contains("--wrap=_exit") == cfg!(target_os = "linux"),
                 "{own}"
             );
             let guards = make_dry_run(&dir, &[("BHF_CLANG_COVERAGE", CLANG_GUARD_COVERAGE)]);

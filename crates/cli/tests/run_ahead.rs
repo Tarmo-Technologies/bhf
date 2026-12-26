@@ -4,7 +4,7 @@
 //! them, and the harness runs them one after another until one shows something.
 //! What a pass keeps, reports and counts is of the input that did it, wherever
 //! in such a round that one was.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +25,22 @@ fn clang_runs() -> bool {
     support::require_tool(present, "clang")
 }
 
+/// What a target uses of the system, by the names both have.
+const SYSTEM: &str = if cfg!(windows) {
+    "#include <fcntl.h>\n#include <io.h>\n#include <windows.h>\n\
+     #define open(path) _open(path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, 0600)\n\
+     #define look(path) _open(path, _O_RDONLY | _O_BINARY)\n\
+     #define read_at(file, to, size, at) (_lseek(file, at, SEEK_SET), _read(file, to, size))\n\
+     #define write _write\n\
+     #define wait_ms Sleep\n"
+} else {
+    "#include <fcntl.h>\n#include <unistd.h>\n\
+     #define open(path) (open)(path, O_WRONLY | O_CREAT | O_APPEND, 0644)\n\
+     #define look(path) (open)(path, O_RDONLY)\n\
+     #define read_at pread\n\
+     #define wait_ms(ms) usleep((ms) * 1000)\n"
+};
+
 /// A target that has a function of its own for each digit an input begins with,
 /// and notes for every input of the loop how many were made with it: `run` is what
 /// it does beside that, for an input that is not empty.
@@ -41,17 +57,17 @@ fn build_into(dir: &Path, rounds: &Path, run: &str) {
         .map(|digit| format!("case '{digit}': on_{digit}(); break;\n"))
         .collect();
     let source = format!(
-        "#include <fcntl.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
-         #include <string.h>\n#include <unistd.h>\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
+         #include <string.h>\n{SYSTEM}\
          static volatile int sink;\n{functions}\
          __attribute__((no_sanitize(\"coverage\"))) static void note_round(void) {{\n\
              static int log = -1, seen = -1;\n\
              uint32_t made = 0;\n\
              const char *file = getenv(\"BHF_COV_SEEN_SHM\");\n\
              if (!getenv(\"BHF_FRAMED\") || !file) return;\n\
-             if (log < 0) log = open(\"{rounds}\", O_WRONLY | O_CREAT | O_APPEND, 0644);\n\
-             if (seen < 0) seen = open(file, O_RDONLY);\n\
-             if (pread(seen, &made, 4, 20) == 4 && made > 1 && write(log, \"r\", 1) < 0) _exit(9);\n\
+             if (log < 0) log = open(\"{rounds}\");\n\
+             if (seen < 0) seen = look(file);\n\
+             if (read_at(seen, &made, 4, 20) == 4 && made > 1 && write(log, \"r\", 1) < 0) _exit(9);\n\
          }}\n\
          __attribute__((noinline)) static int past_the_end(const uint8_t *data, size_t size) {{\n\
              volatile uint8_t *copy = malloc(size);\n\
@@ -68,7 +84,7 @@ fn build_into(dir: &Path, rounds: &Path, run: &str) {
              {run}\n\
              return sink;\n\
          }}\n",
-        rounds = rounds.display()
+        rounds = rounds.display().to_string().replace('\\', "/")
     );
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("target.c"), source).unwrap();
@@ -84,15 +100,20 @@ fn build_into(dir: &Path, rounds: &Path, run: &str) {
         assert!(built.status.success(), "{stderr}");
     };
     compiled(&["-c", "-o", "driver.o", driver.to_str().unwrap()]);
-    compiled(&[
+    let main = format!("main{}", std::env::consts::EXE_SUFFIX);
+    let mut link = vec![
         "-fsanitize=address",
         "-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+        "-D_CRT_SECURE_NO_WARNINGS",
         "-o",
-        "main",
+        &main,
         "target.c",
         "driver.o",
-        "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose",
-    ]);
+    ];
+    if cfg!(target_os = "linux") {
+        link.push("-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose");
+    }
+    compiled(&link);
 }
 
 struct Pass {
@@ -149,6 +170,7 @@ impl Pass {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Inputs {
     /// In rounds, in a fork of a harness that ran none.
+    #[cfg(target_os = "linux")]
     InForks,
     /// In rounds, in a harness started for the loop, as on Windows.
     InOneStarted,
@@ -156,12 +178,23 @@ enum Inputs {
     ByThemselves,
 }
 
+/// Each way there is here.
+#[cfg(target_os = "linux")]
+const WAYS: &[Inputs] = &[Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
+#[cfg(windows)]
+const WAYS: &[Inputs] = &[Inputs::InOneStarted, Inputs::ByThemselves];
+/// The one a run uses of itself.
+const USUAL: Inputs = WAYS[0];
+
 fn pass(name: &str, run: &str, inputs: Inputs, args: &[&str]) -> Pass {
     let root = TestDir::new(&format!("run-ahead-{name}-{inputs:?}"));
     let work = root.join("work");
     let rounds = root.join("rounds.log");
     build_into(&work.join("harnesses/H-LOOP"), &rounds, run);
     let mut bhf = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    #[cfg(windows)]
+    support::with_sanitizer_runtime(&mut bhf);
+    #[cfg(unix)]
     if args.contains(&"--runtime-oracles") {
         support::configure_runtrace_shim(&mut bhf);
     }
@@ -217,7 +250,7 @@ fn what_is_kept_is_what_showed_something() {
     if !clang_runs() {
         return;
     }
-    for inputs in [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves] {
+    for &inputs in WAYS {
         let pass = pass("kept", "", inputs, &["--iterations", "30000"]);
         assert_eq!(pass.number("executions"), 30_000);
         let one_by_one = inputs == Inputs::ByThemselves;
@@ -242,7 +275,7 @@ fn an_input_is_kept_for_how_often_it_does_something() {
         return;
     }
     let run = "for (size_t i = 1; i < size; i++) if (data[i] == 'x') on_9();";
-    let pass = pass("counts", run, Inputs::InForks, &["--iterations", "30000"]);
+    let pass = pass("counts", run, USUAL, &["--iterations", "30000"]);
     assert!(
         pass.number("execution.run_ahead") > 15_000,
         "{:#}",
@@ -271,15 +304,24 @@ fn an_input_that_ends_the_process_is_found_out() {
     let run = "if (data[0] == '3') return past_the_end(data, size);\n\
                if (size > 1 && data[0] == '5' && data[1] == '5') spin();\n\
                if (data[0] == '7') exit(0);";
-    let args = ["--iterations", "3000", "--timeout", "100ms"];
-    let ways = [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
-    for inputs in ways {
+    // A process with AddressSanitizer starts in a tenth of a second on Windows, and
+    // hundreds do here.
+    let (runs, timeout) = if cfg!(windows) {
+        ("1000", "1s")
+    } else {
+        ("3000", "100ms")
+    };
+    let args = ["--iterations", runs, "--timeout", timeout];
+    for &inputs in WAYS {
         let pass = pass("ends", run, inputs, &args);
-        assert_eq!(pass.number("executions"), 3_000);
-        // A harness that is started for the loop is gone, however it ended.
-        let ends: &[&str] = match inputs {
-            Inputs::InOneStarted => &["died", "timed_out"],
-            _ => &["crashed", "exited", "timed_out"],
+        assert_eq!(pass.number("executions").to_string(), runs);
+        // Of a harness that is started for the loop, and not forked, all that is
+        // known is that it is gone.
+        let started = cfg!(windows) || inputs == Inputs::InOneStarted;
+        let ends: &[&str] = if started {
+            &["died", "timed_out"]
+        } else {
+            &["crashed", "exited", "timed_out"]
         };
         for how in ends {
             let ends = pass.number(&format!("execution.process_ends.{how}"));
@@ -295,7 +337,7 @@ fn an_input_that_ends_the_process_is_found_out() {
             assert!(first.contains(&digit), "{digit}: {first:?}");
         }
         let one_by_one = inputs == Inputs::ByThemselves;
-        assert_eq!(pass.in_rounds < 300, one_by_one, "{}", pass.in_rounds);
+        assert_eq!(pass.in_rounds < 100, one_by_one, "{}", pass.in_rounds);
         let found = pass.found();
         let of: BTreeSet<char> = found.iter().map(|(_, input)| *input).collect();
         assert_eq!(of, BTreeSet::from(['3', '5']), "{inputs:?}: {found:?}");
@@ -305,6 +347,7 @@ fn an_input_that_ends_the_process_is_found_out() {
 /// An input that takes more memory than it may is the one that is reported. The
 /// process that forked another watches it as it runs; what a harness that was
 /// started has taken is looked at after each input, so that one gets no rounds.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_input_that_takes_too_much_memory_is_found_out() {
     if !clang_runs() {
@@ -335,6 +378,7 @@ fn an_input_that_takes_too_much_memory_is_found_out() {
 /// read after a round, and an input that left something there ends its round: the
 /// finding is of the one that opened the file it is the name of, and the shell
 /// command that is the same each time is of none.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_event_is_of_the_input_that_raised_it() {
     if !clang_runs() {
@@ -343,13 +387,12 @@ fn an_event_is_of_the_input_that_raised_it() {
     let run = "if (data[0] == '7' && size > 4) {\n\
                    char path[17] = {0};\n\
                    memcpy(path, data, size);\n\
-                   int file = open(path, O_RDONLY);\n\
+                   int file = look(path);\n\
                    if (file >= 0) close(file);\n\
                }\n\
                if (data[0] == '2' && size > 4) sink += access(\"/etc/of-the-target\", 0);";
     let args = ["--iterations", "30000", "--runtime-oracles", "on"];
-    let ways = [Inputs::InForks, Inputs::InOneStarted, Inputs::ByThemselves];
-    for inputs in ways {
+    for &inputs in WAYS {
         let pass = pass("events", run, inputs, &args);
         assert_eq!(pass.number("executions"), 30_000);
         let one_by_one = inputs == Inputs::ByThemselves;
@@ -373,16 +416,11 @@ fn a_pass_does_not_depend_on_how_long_its_rounds_take() {
     if !clang_runs() {
         return;
     }
-    let run = "if (size > 6 && data[6] % 8 == 1) usleep(1500);\n\
+    let run = "if (size > 6 && data[6] % 8 == 1) wait_ms(2);\n\
                for (size_t i = 0; i + 1 < size; i++)\n\
                    if (data[i] == 'a' + (int)i && data[i + 1] == 'b' + (int)i) sink++;";
-    let slow = pass("same", run, Inputs::InForks, &["--iterations", "6000"]);
-    let again = pass(
-        "same-again",
-        run,
-        Inputs::InForks,
-        &["--iterations", "6000"],
-    );
+    let slow = pass("same", run, USUAL, &["--iterations", "6000"]);
+    let again = pass("same-again", run, USUAL, &["--iterations", "6000"]);
     assert!(slow.in_rounds > 3_000, "{}", slow.in_rounds);
     assert_eq!(slow.queue(), again.queue());
     assert_eq!(slow.number("corpus_new"), again.number("corpus_new"));

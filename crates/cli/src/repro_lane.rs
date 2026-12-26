@@ -36,7 +36,7 @@ mod rust;
 mod script;
 pub(crate) mod windows;
 
-use harness_gen::compiler_family::CompilerFamily;
+use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -3458,7 +3458,8 @@ impl CFamilyLane {
                 commands
             };
         let mut clang_sanitize = self.sanitize_flags(CompilerFamily::Clang, model.sanitizers);
-        clang_sanitize.push(CompilerFamily::Clang.coverage_flag_on(false).to_owned());
+        let coverage = CompilerFamily::Clang.coverage_flag_on(HarnessSystem::Windows);
+        clang_sanitize.push(coverage.to_owned());
         let msvc_sanitize = vec![
             "-fsanitize=address".to_owned(),
             CompilerFamily::Msvc.coverage_flag().to_owned(),
@@ -5529,7 +5530,7 @@ mod tests {
         for expected in [
             "'-fsanitize=address,undefined'",
             "'-fno-sanitize=function,vptr,alignment'",
-            "'-fsanitize-coverage=trace-pc-guard,trace-cmp'",
+            "'-fsanitize-coverage=inline-8bit-counters,trace-cmp'",
             "'-DBHF_EXTERNAL_DRIVER'",
             "'-o', 'poc.exe'",
             "'stubs/stub.c'",
