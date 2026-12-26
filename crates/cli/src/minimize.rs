@@ -47,10 +47,12 @@ pub struct MinimizeArgs {
     )]
     pub qemu_args: Vec<String>,
 
-    /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one, which it says, when neither works on this host.
-    #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
-    pub sandbox: SandboxModeArg,
+    /// Sandbox the harness runs in. `auto`, the default, uses bubblewrap, else
+    /// firejail, and runs without one, which it says, when neither works on this
+    /// host. A `bhf binary fuzz` finding runs in the sandbox it was found in
+    /// unless this names another, and never without the one that is asked for.
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxModeArg>,
 
     /// The firejail or bubblewrap executable to use: with `auto`, the one it is
     /// by its name.
@@ -1020,8 +1022,16 @@ fn run_inner(args: MinimizeArgs) -> anyhow::Result<MinimizeSummary> {
                  minimized with --strategy bytes"
             ));
         }
-        let result =
-            crate::binary_fuzz::minimize_binary_finding(&finding_dir, &harness, args.strategy)?;
+        let sandbox = crate::binary_fuzz::SandboxChoice {
+            mode: args.sandbox,
+            tool: args.sandbox_tool,
+        };
+        let result = crate::binary_fuzz::minimize_binary_finding(
+            &finding_dir,
+            &harness,
+            args.strategy,
+            sandbox,
+        )?;
         return Ok(MinimizeSummary {
             strategy: args.strategy,
             original_len: result.original_len,
@@ -1037,7 +1047,7 @@ fn run_inner(args: MinimizeArgs) -> anyhow::Result<MinimizeSummary> {
         harness,
         args.qemu_user,
         args.qemu_args,
-        args.sandbox,
+        args.sandbox.unwrap_or(SandboxModeArg::Auto),
         args.sandbox_tool,
         args.sandbox_strict,
     )

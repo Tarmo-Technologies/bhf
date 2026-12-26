@@ -3,10 +3,11 @@
 use crate::collector_run;
 use crate::minimize::MinimizeStrategy;
 use crate::runner::SandboxModeArg;
-use crate::runtime_oracles::RuntimeOracles;
+use crate::runtime_oracles::{PublishedInput, RuntimeOracles};
 use anyhow::{anyhow, Context};
 use clap::ValueEnum;
 use replay_min::capture::{output_within, Keep};
+use replay_min::{SandboxConfig, SandboxMetadata};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -15,6 +16,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod sandbox;
+pub(crate) use sandbox::SandboxChoice;
 
 #[derive(Debug, clap::Args)]
 pub struct BinaryFuzzArgs {
@@ -87,10 +91,20 @@ pub struct BinaryFuzzArgs {
     #[arg(long = "target-arg")]
     pub target_args: Vec<String>,
 
-    /// Target isolation. Only `none` is supported; other modes are refused
-    /// before the target runs.
-    #[arg(long, default_value = "none", value_parser = parse_binary_sandbox)]
+    /// Sandbox every run of the target is made in, by any engine: it has no
+    /// network, writes only to a directory of its own under the work directory
+    /// (and to a `/tmp` that is gone after the run), and reaches no service and
+    /// no other process of the host. It can still read your files. `auto` uses
+    /// bubblewrap, else firejail. The campaign is refused, with the reason, when
+    /// the sandbox does not work on this host. `bhf replay` and `bhf minimize`
+    /// use the sandbox a finding records.
+    #[arg(long, value_enum, default_value_t = SandboxModeArg::None)]
     pub sandbox: SandboxModeArg,
+
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
+    #[arg(long, value_name = "PATH", requires = "sandbox")]
+    pub sandbox_tool: Option<PathBuf>,
 
     /// Fuzzing engine. `builtin` runs the seeds, then stacked byte mutations
     /// of them with no coverage feedback, until `--iterations`, `--time` or
@@ -246,6 +260,8 @@ pub(crate) struct TargetInvocation {
     pub(crate) runner: Option<String>,
     pub(crate) runner_args: Vec<String>,
     pub(crate) target_args: Vec<String>,
+    /// The sandbox every run is made in, or none.
+    pub(crate) sandbox: SandboxConfig,
 }
 
 /// The `@@` input-file placeholder token (AFL's convention, reused here).
@@ -258,6 +274,7 @@ impl TargetInvocation {
             runner: args.runner.clone(),
             runner_args: args.runner_args.clone(),
             target_args: args.target_args.clone(),
+            sandbox: sandbox::config(args.sandbox, args.sandbox_tool.clone()),
         }
     }
 
@@ -353,14 +370,6 @@ pub(crate) struct BinaryMinimizeSummary {
     pub(crate) reduced: bool,
 }
 
-fn parse_binary_sandbox(value: &str) -> Result<SandboxModeArg, &'static str> {
-    if value == "none" {
-        Ok(SandboxModeArg::None)
-    } else {
-        Err("binary fuzz does not support sandboxing; run untrusted binaries in an isolated VM")
-    }
-}
-
 pub fn run(args: BinaryFuzzArgs) -> i32 {
     match run_inner(args) {
         Ok(summary) => {
@@ -377,9 +386,18 @@ pub fn run(args: BinaryFuzzArgs) -> i32 {
     }
 }
 
-fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
+fn run_inner(mut args: BinaryFuzzArgs) -> anyhow::Result<Value> {
+    // Before anything is written, let alone run.
+    let sandbox = TargetInvocation::from_args(&args).its_sandbox()?;
+    args.sandbox = sandbox::mode_of(&sandbox);
     if args.sandbox != SandboxModeArg::None {
-        return Err(anyhow!("binary fuzz does not support sandboxing"));
+        if let collector_run::CollectorSpec::Sidecar(sidecar) = &args.collector {
+            return Err(anyhow!(
+                "--collector {} observes the target's processes from outside of its sandbox, \
+                 which hides them; use --collector auto, or --sandbox none",
+                sidecar.display()
+            ));
+        }
     }
     if args.iterations == 0 {
         return Err(anyhow!("--iterations must be greater than zero"));
@@ -422,6 +440,7 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
             let mut summary =
                 run_afl_binary(&args, &afl, &seeds, hints.as_ref(), &env, &findings_dir)?;
             summary["adapter_report"] = adapter_report;
+            summary["sandbox"] = json!(sandbox);
             return Ok(summary);
         }
         ResolvedEngine::Builtin { degraded } => degraded,
@@ -447,12 +466,12 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
 
     // From the root: a postcondition hook starts in a directory in it.
     let tmp_dir = std::path::absolute(args.work_dir.join("binary_fuzz/tmp"))?;
-    fs::create_dir_all(&tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
+    let own_dir = target_dir(&tmp_dir)?;
 
     // #59: resolve the runtime sink oracles for the builtin engine.
     // `on` errors if the shim/platform is unavailable; `auto` quietly stays off.
     let oracles = RuntimeOracles::resolve(args.runtime_oracles, "reporting")?;
-    let oracle_log = tmp_dir.join("runtrace.jsonl");
+    let oracle_log = own_dir.join("runtrace.jsonl");
     let mut tracker = crate::auto::runtrace::SinkTaintTracker::default();
     // Snapshot of the campaign's cross-execution taint evidence, captured before
     // `tracker.into_confirmed()` consumes it, so the #60 collector adapter's gate
@@ -480,14 +499,14 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
     } else {
         None
     };
-    let collector_campaign_log = tmp_dir.join("collector_campaign_runtrace.jsonl");
+    let collector_campaign_log = own_dir.join("collector_campaign_runtrace.jsonl");
     // Collector-only cross-execution evidence accumulated across the campaign's real
     // inputs (used only on the oracles-off runtrace path above).
     let mut collector_gate_tracker = crate::auto::runtrace::SinkTaintTracker::default();
 
     // #55: user-defined postcondition oracle + per-case fixture hooks.
     let postcondition = Postcondition::from_args(&args);
-    let case_dir = tmp_dir.join("case");
+    let case_dir = own_dir.join("case");
     let mut seen_postcondition = std::collections::HashSet::new();
 
     let mut finding_ids = Vec::new();
@@ -522,7 +541,7 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
             fs::create_dir_all(&case_dir)
                 .with_context(|| format!("create {}", case_dir.display()))?;
             let testcase_path = case_dir.join("testcase.bin");
-            fs::write(&testcase_path, seed)
+            write_new(&testcase_path, seed)
                 .with_context(|| format!("write {}", testcase_path.display()))?;
             if let Some(detail) = pc.run_setup(&case_dir, &testcase_path) {
                 bhfeprintln!("bhf binary-fuzz: skipping case (setup failed): {detail}");
@@ -735,6 +754,7 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
         "binary": args.binary,
         "input_mode": args.input_mode.as_str(),
         "engine": "builtin",
+        "sandbox": sandbox,
         "fidelity": {
             "mutation": "blind havoc: stacked byte mutations of the seeds",
             "coverage": "none",
@@ -800,7 +820,7 @@ fn collector_replays(
         // `bhf.collector-event.v1` via the runtrace→collector adapter. This pass
         // is separate from the crash-detection loop, so `--runtime-oracles`
         // behaviour is unchanged; it is an additional, collector-shaped view.
-        let col_log = ctx.tmp_dir.join("collector_runtrace.jsonl");
+        let col_log = target_dir(ctx.tmp_dir)?.join("collector_runtrace.jsonl");
         let mut runs = Vec::with_capacity(replays.len());
         for replay in replays {
             let _ = fs::remove_file(&col_log);
@@ -1336,10 +1356,18 @@ fn run_afl_binary(
     env: &BTreeMap<String, String>,
     findings_dir: &Path,
 ) -> anyhow::Result<Value> {
-    let afl_out = args.work_dir.join(match afl.mode {
+    let mut afl_out = args.work_dir.join(match afl.mode {
         AflBinaryMode::Qemu => "afl_qemu_out",
         AflBinaryMode::Frida => "afl_frida_out",
     });
+    // Confirm with the same target args AFL used (runner is forbidden for
+    // afl-qemu, so it is always a bare/target-arg invocation here).
+    let mut invocation = TargetInvocation::from_args(args);
+    let sandboxed = !invocation.sandbox.is_none();
+    if sandboxed {
+        afl_out = sandbox::absolute(&afl_out)?;
+        invocation.binary = sandbox::absolute(&invocation.binary)?;
+    }
     let _ = fs::remove_dir_all(&afl_out);
     let seeds_dir = afl_out.join("seeds");
     let out_dir = afl_out.join("out");
@@ -1365,7 +1393,7 @@ fn run_afl_binary(
     let mut argv = afl_binary_argv(
         afl.mode,
         cmplog,
-        &args.binary,
+        &invocation.binary,
         &seeds_dir,
         &out_dir,
         secs,
@@ -1397,45 +1425,60 @@ fn run_afl_binary(
     // #444: afl-fuzz binds itself to a free core unless told not to. A run
     // bhf is pinned for keeps its pin; one that finds every core bound to
     // another fuzzer runs again, once, unbound.
-    let mut no_affinity = crate::fuzz::afl_no_affinity_at_start(env.keys().map(String::as_str));
+    let mut no_affinity = crate::fuzz::afl_no_affinity_at_start(env.keys().map(String::as_str))
+        .or(sandboxed.then_some(crate::fuzz::AflNoAffinity::Sandboxed));
     let run_afl_fuzz = |unbound: bool| -> anyhow::Result<std::process::Output> {
-        let mut cmd = Command::new(&afl.afl_fuzz);
-        cmd.args(&argv)
+        let mut set: BTreeMap<String, String> = [
             // afl-fuzz -Q finds afl-qemu-trace, and -O afl-frida-trace.so, via
             // AFL_PATH (then alongside afl-fuzz).
-            .env("AFL_PATH", &afl_trace_dir)
-            .env("AFL_NO_UI", "1")
-            .env("AFL_SKIP_CPUFREQ", "1")
-            .env("AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
+            ("AFL_PATH", afl_trace_dir.display().to_string()),
+            ("AFL_NO_UI", "1".to_owned()),
+            ("AFL_SKIP_CPUFREQ", "1".to_owned()),
+            ("AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES", "1".to_owned()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value))
+        .into();
+        set.extend(env.clone());
         for (key, value) in afl_binary_env(afl.mode, args.persistent_addr, args.entrypoint) {
-            cmd.env(key, value);
+            set.insert(key.to_owned(), value);
         }
         // afl-fuzz refuses a custom `<SAN>_OPTIONS` without `symbolize=0`
         // ("Custom ASAN_OPTIONS set without symbolize=0", afl-fuzz-init.c), as
         // the container image's defaults are: merge it into whatever is set.
         for key in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] {
-            let set = env.get(key).cloned().or_else(|| std::env::var(key).ok());
-            if set.is_some() {
-                cmd.env(
-                    key,
-                    multicore_fuzz::merge_sanitizer_options(set.as_deref(), "symbolize=0"),
+            let options = env.get(key).cloned().or_else(|| std::env::var(key).ok());
+            if options.is_some() {
+                set.insert(
+                    key.to_owned(),
+                    multicore_fuzz::merge_sanitizer_options(options.as_deref(), "symbolize=0"),
                 );
             }
         }
         if unbound {
-            cmd.env("AFL_NO_AFFINITY", "1");
+            set.insert("AFL_NO_AFFINITY".to_owned(), "1".to_owned());
         }
-        cmd.output()
+        let mut cmd = if sandboxed {
+            let set = set.into_iter().collect();
+            invocation.afl_in_its_sandbox(&afl.afl_fuzz, &argv, set, &out_dir)?
+        } else {
+            let mut cmd = Command::new(&afl.afl_fuzz);
+            cmd.args(&argv).envs(set);
+            cmd
+        };
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
             .with_context(|| format!("spawn afl-fuzz '{}'", afl.afl_fuzz.display()))
+    };
+    // A sandbox's launcher says of a signal what a shell does.
+    let failed = |status: &std::process::ExitStatus| {
+        status
+            .code()
+            .is_some_and(|code| code != 0 && !(sandboxed && code > 128))
     };
     let mut output = run_afl_fuzz(no_affinity.is_some())?;
     if no_affinity.is_none()
-        && output.status.code().is_some_and(|code| code != 0)
+        && failed(&output.status)
         && (crate::fuzz::afl_output_says_no_free_core(&output.stdout)
             || crate::fuzz::afl_output_says_no_free_core(&output.stderr))
     {
@@ -1455,7 +1498,7 @@ fn run_afl_binary(
     // afl-fuzz self-terminates by signal when -V expires (code None) — that's the
     // intended end of a time-boxed run, not a failure. A positive exit is a real
     // error (bad seed, core_pattern, missing afl-qemu-trace, …).
-    if output.status.code().is_some_and(|code| code != 0) {
+    if failed(&output.status) {
         // afl-fuzz prints its own abort message on stdout.
         let said = if output.stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
             &output.stderr
@@ -1486,9 +1529,6 @@ fn run_afl_binary(
     let mut finding_ids = Vec::new();
     let mut retained = Vec::new();
     let mut seen_signatures = std::collections::HashSet::new();
-    // Confirm with the same target args AFL used (runner is forbidden for
-    // afl-qemu, so it is always a bare/target-arg invocation here).
-    let invocation = TargetInvocation::from_args(args);
     if crashes_dir.is_dir() {
         let mut entries: Vec<PathBuf> = fs::read_dir(&crashes_dir)?
             .filter_map(Result::ok)
@@ -1659,7 +1699,7 @@ pub(crate) fn is_binary_finding(finding_dir: &Path) -> bool {
 pub(crate) fn replay_binary_finding(finding_dir: &Path, binary: &Path) -> i32 {
     crate::replay::finish_lane(
         finding_dir,
-        replay_binary_outcome(finding_dir, binary),
+        replay_binary_outcome(finding_dir, binary, SandboxChoice::default()),
         crate::replay::OutputMode::default(),
     )
 }
@@ -1669,9 +1709,10 @@ pub(crate) fn replay_binary_finding(finding_dir: &Path, binary: &Path) -> i32 {
 pub(crate) fn replay_binary_outcome(
     finding_dir: &Path,
     binary: &Path,
+    sandbox: SandboxChoice,
 ) -> Result<crate::replay::LaneReplay, String> {
-    let replayed =
-        replay_binary_finding_inner(finding_dir, binary).map_err(|error| format!("{error:#}"))?;
+    let replayed = replay_binary_finding_inner(finding_dir, binary, sandbox)
+        .map_err(|error| format!("{error:#}"))?;
     let run = &replayed.run;
     let exit = crate::replay::ExitSummary::process(
         run.exit_code,
@@ -1703,7 +1744,7 @@ pub(crate) fn replay_binary_outcome(
         },
         compared: format!("{} {}", replayed.compared, short(&replayed.recorded)),
         differences,
-        details: Vec::new(),
+        details: sandbox::detail(&replayed.sandbox).into_iter().collect(),
         exit: Some(exit),
         output: Some((Vec::new(), run.stderr.clone().into_bytes())),
         binary: Some((binary.to_path_buf(), replayed.mode.as_str().to_owned())),
@@ -1730,6 +1771,8 @@ struct BinaryReplay {
     actual: Option<String>,
     run: BinaryRun,
     mode: BinaryInputMode,
+    /// The sandbox it ran in.
+    sandbox: SandboxMetadata,
     timeout: Duration,
     duration: Duration,
 }
@@ -1738,6 +1781,7 @@ pub(crate) fn minimize_binary_finding(
     finding_dir: &Path,
     binary: &Path,
     strategy: MinimizeStrategy,
+    sandbox: SandboxChoice,
 ) -> anyhow::Result<BinaryMinimizeSummary> {
     if strategy != MinimizeStrategy::Bytes {
         return Err(anyhow!(
@@ -1752,11 +1796,13 @@ pub(crate) fn minimize_binary_finding(
     let timeout = finding_timeout(&finding);
     let original = fs::read(finding_dir.join("testcase.bin"))
         .with_context(|| format!("read {}", finding_dir.join("testcase.bin").display()))?;
-    let invocation = finding_invocation(&finding, binary);
+    let invocation = finding_invocation(&finding, binary, sandbox)?;
+    invocation.its_sandbox()?;
     invocation.prepare_runner()?;
     let scratch = std::path::absolute(finding_dir.join("binary_minimize_tmp"))?;
     let scratch = crate::minimize::ScratchDir::create(scratch)?;
     let tmp_dir = scratch.path().to_path_buf();
+    let own_dir = target_dir(&tmp_dir)?;
     // Reduce against the finding's OWN oracle: a crash signature, a runtime-oracle
     // signature (#59), or a user postcondition signature (#55).
     let result = match finding.get("kind").and_then(Value::as_str) {
@@ -1768,12 +1814,12 @@ pub(crate) fn minimize_binary_finding(
                 .to_owned();
             let pc = finding_postcondition(&finding)
                 .ok_or_else(|| anyhow!("postcondition finding is missing oracle_command"))?;
-            let case_dir = tmp_dir.join("case");
+            let case_dir = own_dir.join("case");
             replay_min::ddmin_bytes(&original, |candidate| -> anyhow::Result<bool> {
                 let _ = fs::remove_dir_all(&case_dir);
                 fs::create_dir_all(&case_dir)?;
                 let testcase_path = case_dir.join("testcase.bin");
-                fs::write(&testcase_path, candidate)?;
+                write_new(&testcase_path, candidate)?;
                 if pc.run_setup(&case_dir, &testcase_path).is_some() {
                     return Ok(false);
                 }
@@ -1810,7 +1856,7 @@ pub(crate) fn minimize_binary_finding(
                 "reporting",
             )?
             .ok_or_else(|| anyhow!("runtime oracles unavailable for semantic minimization"))?;
-            let log = tmp_dir.join("runtrace.jsonl");
+            let log = own_dir.join("runtrace.jsonl");
             replay_min::ddmin_bytes(&original, |candidate| -> anyhow::Result<bool> {
                 let run = run_binary_once(
                     &invocation,
@@ -1851,14 +1897,20 @@ pub(crate) fn minimize_binary_finding(
     })
 }
 
-fn replay_binary_finding_inner(finding_dir: &Path, binary: &Path) -> anyhow::Result<BinaryReplay> {
+fn replay_binary_finding_inner(
+    finding_dir: &Path,
+    binary: &Path,
+    sandbox: SandboxChoice,
+) -> anyhow::Result<BinaryReplay> {
     let finding = read_finding(finding_dir)?;
+    let invocation = finding_invocation(&finding, binary, sandbox)?;
+    let sandbox = invocation.its_sandbox()?;
     let input = fs::read(finding_dir.join("testcase.bin"))
         .with_context(|| format!("read {}", finding_dir.join("testcase.bin").display()))?;
     let scratch = std::path::absolute(finding_dir.join("binary_replay_tmp"))?;
     let scratch = crate::minimize::ScratchDir::create(scratch)?;
     let tmp_dir = scratch.path().to_path_buf();
-    let invocation = finding_invocation(&finding, binary);
+    let own_dir = target_dir(&tmp_dir)?;
     invocation.prepare_runner()?;
     let mode = finding_input_mode(&finding)?;
     let env = finding_env(&finding)?;
@@ -1880,7 +1932,7 @@ fn replay_binary_finding_inner(finding_dir: &Path, binary: &Path) -> anyhow::Res
                 .ok_or_else(|| {
                     anyhow!("runtime oracles unavailable (shim/platform) for semantic replay")
                 })?;
-        let log = tmp_dir.join("runtrace.jsonl");
+        let log = own_dir.join("runtrace.jsonl");
         let run = run_binary_once(
             &invocation,
             mode,
@@ -1909,10 +1961,10 @@ fn replay_binary_finding_inner(finding_dir: &Path, binary: &Path) -> anyhow::Res
         let pc = finding_postcondition(&finding).ok_or_else(|| {
             anyhow!("postcondition finding is missing postcondition.oracle_command")
         })?;
-        let case_dir = tmp_dir.join("case");
+        let case_dir = own_dir.join("case");
         fs::create_dir_all(&case_dir).with_context(|| format!("create {}", case_dir.display()))?;
         let testcase_path = case_dir.join("testcase.bin");
-        fs::write(&testcase_path, &input)
+        write_new(&testcase_path, &input)
             .with_context(|| format!("write {}", testcase_path.display()))?;
         if let Some(detail) = pc.run_setup(&case_dir, &testcase_path) {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -1955,6 +2007,7 @@ fn replay_binary_finding_inner(finding_dir: &Path, binary: &Path) -> anyhow::Res
         actual,
         run,
         mode,
+        sandbox,
         timeout,
         duration,
     })
@@ -2026,32 +2079,27 @@ fn termination_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// Open `path` read-only as an fd the spawned child will INHERIT (no close-on-exec)
-/// so the runtrace shim can `mmap` it as the published fuzz input (#59). Returns
-/// `None` off Unix or on error.
-#[cfg(unix)]
-fn open_inheritable_ro(path: &Path) -> Option<i32> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // O_RDONLY with no O_CLOEXEC — the fd survives fork+exec into the child.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY) };
-    (fd >= 0).then_some(fd)
+/// The directory in the scratch directory `tmp_dir` that is the target's: all
+/// that it can write to in a sandbox. Nothing bhf writes there may follow a link,
+/// which the target can have left ([`write_new`]).
+fn target_dir(tmp_dir: &Path) -> anyhow::Result<PathBuf> {
+    let dir = tmp_dir.join("target");
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
 }
 
-#[cfg(not(unix))]
-fn open_inheritable_ro(_path: &Path) -> Option<i32> {
-    None
-}
-
-#[cfg(unix)]
-fn close_fd(fd: i32) {
-    unsafe {
-        libc::close(fd);
+/// Write `bytes` to a new file at `path`, in place of what is there.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
     }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)
 }
-
-#[cfg(not(unix))]
-fn close_fd(_fd: i32) {}
 
 /// How much of what an execution writes to stderr is kept: its beginning and
 /// its end, where a sanitizer's report is.
@@ -2066,6 +2114,9 @@ fn run_binary_once(
     tmp_dir: &Path,
     oracle: Option<(&RuntimeOracles, &Path)>,
 ) -> anyhow::Result<BinaryRun> {
+    if !inv.sandbox.is_none() {
+        return sandbox::run_binary_once(inv, mode, input, env, timeout, tmp_dir, oracle);
+    }
     // Materialize the file-mode testcase first so the invocation can place its
     // path (at a `@@` token or appended); stdin mode delivers it on the pipe.
     let input_file = match mode {
@@ -2094,10 +2145,8 @@ fn run_binary_once(
 
     // #59: arm the runtime sink oracles for this execution — truncate the per-exec
     // audit log, set LD_PRELOAD/BHF_RUNTRACE_*, and publish the input bytes to the
-    // shim through an inherited, mmap-able fd (BHF_FUZZ_INPUT_FD/LEN) so byte-origin
-    // taint confirmation stays valid for a black-box target that never calls
-    // `bhf_shim_set_fuzz_input` itself.
-    let mut published_fd: Option<i32> = None;
+    // shim, so byte-origin taint confirmation stays valid for a black-box target.
+    let mut published = None;
     let mut fuzz_input_file: Option<PathBuf> = None;
     if let Some((oracles, log)) = oracle {
         let _ = fs::write(log, b"");
@@ -2112,19 +2161,13 @@ fn run_binary_once(
                     path
                 }
             };
-            if let Some(fd) = open_inheritable_ro(&fuzz_path) {
-                cmd.env("BHF_FUZZ_INPUT_FD", fd.to_string());
-                cmd.env("BHF_FUZZ_INPUT_LEN", input.len().to_string());
-                published_fd = Some(fd);
-            }
+            published = PublishedInput::of(&mut cmd, &fuzz_path);
         }
     }
 
     let spawned = cmd.spawn();
-    // The child has forked with its own copy of the fd; drop the parent's.
-    if let Some(fd) = published_fd {
-        close_fd(fd);
-    }
+    // The child has forked with its own copy of the descriptor.
+    drop(published);
     let mut child = spawned.with_context(|| format!("spawn {}", program.display()))?;
     // Written on a thread, so a target that never reads an input larger than
     // the pipe buffer cannot block the deadline below.
@@ -2345,7 +2388,7 @@ impl Postcondition {
     /// Evaluate the postcondition against a finished target run.
     fn evaluate(&self, case_dir: &Path, testcase: &Path, run: &BinaryRun) -> PostconditionVerdict {
         let stderr_path = case_dir.join("target.stderr");
-        let _ = fs::write(&stderr_path, run.stderr.as_bytes());
+        let _ = write_new(&stderr_path, run.stderr.as_bytes());
         let extra = [
             (
                 "BHF_TARGET_EXIT",
@@ -2785,16 +2828,22 @@ fn finding_str_array(finding: &Value, pointer: &str) -> Vec<String> {
 /// the recorded runner + args so the launch reproduces the original command. A
 /// finding from before #47 has no runner/target args and replays as a bare
 /// binary invocation, unchanged.
-fn finding_invocation(finding: &Value, binary: &Path) -> TargetInvocation {
-    TargetInvocation {
+/// It runs in the sandbox the finding records unless `sandbox` says another.
+fn finding_invocation(
+    finding: &Value,
+    binary: &Path,
+    sandbox: SandboxChoice,
+) -> anyhow::Result<TargetInvocation> {
+    Ok(TargetInvocation {
         binary: binary.to_path_buf(),
+        sandbox: sandbox.config(finding)?,
         runner: finding
             .pointer("/command/runner")
             .and_then(Value::as_str)
             .map(str::to_owned),
         runner_args: finding_str_array(finding, "/command/runner_args"),
         target_args: finding_str_array(finding, "/command/target_args"),
-    }
+    })
 }
 
 /// Rebuild the user postcondition hooks from a `binary_postcondition` finding for
@@ -3102,6 +3151,7 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: SandboxConfig::none(),
         };
         let run = run_binary_once(
             &invocation,
@@ -3134,6 +3184,7 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: SandboxConfig::none(),
         };
         let waits = crate::test_support::waits_during(|| {
             let run = run_binary_once(
@@ -3162,6 +3213,7 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: SandboxConfig::none(),
         };
         let started = Instant::now();
         let run = run_binary_once(
@@ -3198,6 +3250,7 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: SandboxConfig::none(),
         };
         let started = Instant::now();
         let run = run_binary_once(
@@ -3226,6 +3279,7 @@ mod tests {
             runner: runner.map(str::to_owned),
             runner_args: runner_args.iter().map(|s| s.to_string()).collect(),
             target_args: target_args.iter().map(|s| s.to_string()).collect(),
+            sandbox: SandboxConfig::none(),
         }
     }
 
@@ -3332,6 +3386,7 @@ mod tests {
             runner_args: Vec::new(),
             target_args,
             sandbox: SandboxModeArg::None,
+            sandbox_tool: None,
             engine: BinaryFuzzEngine::Builtin,
             time: None,
             runtime_oracles: crate::runtime_oracles::RuntimeOracleMode::Off,
@@ -3437,6 +3492,7 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: SandboxConfig::none(),
         };
         let big = vec![0_u8; 256 * 1024]; // >> the ~64 KiB pipe buffer
         let env = std::collections::BTreeMap::new();
@@ -3948,6 +4004,7 @@ mod afl_qemu_tests {
             runner_args: Vec::new(),
             target_args: Vec::new(),
             sandbox: SandboxModeArg::None,
+            sandbox_tool: None,
             engine: BinaryFuzzEngine::Builtin,
             time: None,
             runtime_oracles: crate::runtime_oracles::RuntimeOracleMode::On,
@@ -4039,6 +4096,7 @@ mod afl_qemu_tests {
             runner_args: Vec::new(),
             target_args: Vec::new(),
             sandbox: SandboxModeArg::None,
+            sandbox_tool: None,
             engine: BinaryFuzzEngine::Builtin,
             time: None,
             // Runtime oracles OFF: the collector is an independent view.
@@ -4352,6 +4410,7 @@ mod afl_qemu_tests {
             runner_args: Vec::new(),
             target_args: Vec::new(),
             sandbox: SandboxModeArg::None,
+            sandbox_tool: None,
             engine: BinaryFuzzEngine::Builtin,
             time: None,
             runtime_oracles: crate::runtime_oracles::RuntimeOracleMode::Off,

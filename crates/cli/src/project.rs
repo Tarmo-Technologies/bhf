@@ -793,7 +793,12 @@ fn plan_to_binary_fuzz_args(
         runner: launch.runner.clone(),
         runner_args: launch.runner_args.clone(),
         target_args: launch.target_args.clone(),
-        sandbox: SandboxModeArg::None,
+        sandbox: if launch.sandbox {
+            SandboxModeArg::Auto
+        } else {
+            SandboxModeArg::None
+        },
+        sandbox_tool: None,
         engine: match launch.engine {
             PpBinaryEngine::Builtin => BinaryFuzzEngine::Builtin,
             PpBinaryEngine::AflQemu => BinaryFuzzEngine::AflQemu,
@@ -902,10 +907,32 @@ mod tests {
             runner: None,
             runner_args: Vec::new(),
             target_args: Vec::new(),
+            sandbox: false,
             runtime_oracles: PpRuntimeOraclesMode::Off,
             setup_command: None,
             oracle_command: None,
             reset_command: None,
+        }
+    }
+
+    /// `sandbox = true` holds for a binary target as for a harness.
+    #[test]
+    fn a_binary_target_is_sandboxed_when_the_manifest_says_so() {
+        for (sandbox, mode) in [(true, SandboxModeArg::Auto), (false, SandboxModeArg::None)] {
+            let launch = BinaryLaunch {
+                sandbox,
+                ..binary_launch()
+            };
+            let args = plan_to_binary_fuzz_args(
+                &launch,
+                Path::new("target"),
+                Path::new("work"),
+                vec![],
+                vec![],
+                BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(args.sandbox, mode);
         }
     }
 

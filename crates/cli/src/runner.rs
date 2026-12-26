@@ -6,6 +6,7 @@ use replay_min::{HarnessRunner, SandboxConfig};
 use std::path::{Path, PathBuf};
 
 mod wine_prefix;
+pub(crate) use wine_prefix::is_wine_program;
 
 /// How a foreign-platform/arch harness is launched. Both variants prefix the
 /// harness argv with an emulator executable (`qemu-aarch64 <harness>` /
@@ -458,7 +459,7 @@ pub(crate) fn elf_has_symbols(path: &Path) -> Option<bool> {
     }))
 }
 
-fn sandbox_config(
+pub(crate) fn sandbox_config(
     sandbox: SandboxModeArg,
     sandbox_tool: Option<PathBuf>,
     sandbox_strict: bool,

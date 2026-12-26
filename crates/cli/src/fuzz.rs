@@ -1502,6 +1502,9 @@ pub(crate) enum AflNoAffinity {
     /// refused to start (`No more free CPU cores`); the instance ran again,
     /// once, without binding a core.
     NoFreeCore,
+    /// afl-fuzz runs in a sandbox, where it does not see which cores other
+    /// processes are bound to.
+    Sandboxed,
 }
 
 /// Why an afl-fuzz run should not bind a core from its start:
@@ -10794,10 +10797,11 @@ struct SpawnTweaks<'a> {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OneRun {
     runner: replay_min::HarnessRunner,
-    /// The files with its inputs, the harness's last arguments.
+    /// The files with its inputs.
     inputs: Vec<PathBuf>,
-    /// The first of them is its stdin, and none is an argument.
-    on_stdin: bool,
+    given: Given,
+    /// Whether the runtime shim in it is told of the first of them.
+    tells_shim: bool,
     /// The directory it starts in.
     scratch: PathBuf,
     timeout: Duration,
@@ -10805,6 +10809,18 @@ struct OneRun {
     /// As in [`SpawnTweaks`].
     low_priority: bool,
     stack_on_timeout: Option<Duration>,
+}
+
+/// How a program gets its inputs.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Given {
+    /// Their files are its last arguments.
+    LastArguments,
+    /// The first is its stdin.
+    Stdin,
+    /// Its command line names the file already.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Named,
 }
 
 /// How a process ended, what it wrote to stderr, and how long it took.
@@ -11045,7 +11061,12 @@ fn run_and_time(
             .with_env(extra_env.iter().cloned())
             .with_rw_binds([shared_scratch(scratch).to_path_buf()]),
         inputs: [&[input_path.to_path_buf()], tweaks.then].concat(),
-        on_stdin: tweaks.on_stdin,
+        given: if tweaks.on_stdin {
+            Given::Stdin
+        } else {
+            Given::LastArguments
+        },
+        tells_shim: false,
         scratch: scratch.to_path_buf(),
         timeout,
         rss_limit_mb,
@@ -11075,6 +11096,54 @@ fn run_and_time(
         }
         attempt += 1;
     }
+}
+
+/// One run of a program that is no harness, in the sandbox of `runner`.
+#[cfg(unix)]
+pub(crate) struct ProgramRun<'a> {
+    pub(crate) runner: replay_min::HarnessRunner,
+    pub(crate) input: &'a Path,
+    /// The program reads the input from stdin, and does not find its file in its
+    /// arguments.
+    pub(crate) on_stdin: bool,
+    /// Whether the runtime shim is told of the input.
+    pub(crate) tells_shim: bool,
+    /// Where the program starts.
+    pub(crate) dir: &'a Path,
+    pub(crate) timeout: Duration,
+}
+
+/// How a [`ProgramRun`] ended, with whether that was at its timeout.
+#[cfg(unix)]
+pub(crate) type ProgramEnd = (std::process::Output, bool);
+
+/// Make `run`. It is an error that there is no sandbox for it.
+#[cfg(unix)]
+pub(crate) fn run_in_its_sandbox(run: ProgramRun<'_>) -> Result<ProgramEnd, String> {
+    let timeout = run.timeout;
+    let run = OneRun {
+        runner: run.runner,
+        inputs: vec![run.input.to_path_buf()],
+        given: if run.on_stdin {
+            Given::Stdin
+        } else {
+            Given::Named
+        },
+        tells_shim: run.tells_shim,
+        scratch: run.dir.to_path_buf(),
+        timeout,
+        rss_limit_mb: 0,
+        low_priority: false,
+        stack_on_timeout: None,
+    };
+    let (mut output, _) = sandboxed::run(&run, Some(interrupt::flag()))
+        .unwrap_or_else(|| Err("the program has no sandbox to run in".to_owned()))?;
+    let note = timed_out_note(timeout);
+    let timed_out = output.stderr.ends_with(note.as_bytes());
+    if timed_out {
+        output.stderr.truncate(output.stderr.len() - note.len());
+    }
+    Ok((output, timed_out))
 }
 
 /// The run's scratch directory when `scratch` is one in it for a single run:
@@ -11153,13 +11222,22 @@ fn run_in_a_process(
     let mut timeout_cmd = runner
         .command_wrapped(&run.inputs[0])
         .map_err(|error| error.to_string())?;
-    if run.on_stdin {
-        let input = fs::File::open(&run.inputs[0])
-            .map_err(|error| format!("read '{}': {error}", run.inputs[0].display()))?;
-        timeout_cmd.stdin(input);
-    } else {
-        timeout_cmd.args(&run.inputs).stdin(Stdio::null());
+    match run.given {
+        Given::Stdin => {
+            let input = fs::File::open(&run.inputs[0])
+                .map_err(|error| format!("read '{}': {error}", run.inputs[0].display()))?;
+            timeout_cmd.stdin(input);
+        }
+        Given::LastArguments => {
+            timeout_cmd.args(&run.inputs).stdin(Stdio::null());
+        }
+        Given::Named => {
+            timeout_cmd.stdin(Stdio::null());
+        }
     }
+    let told = run
+        .tells_shim
+        .then(|| crate::runtime_oracles::PublishedInput::of(&mut timeout_cmd, &run.inputs[0]));
     timeout_cmd
         .current_dir(&run.scratch)
         .stdout(Stdio::null())
@@ -11174,6 +11252,7 @@ fn run_in_a_process(
             harness_path.display()
         )
     })?;
+    drop(told);
     let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     let mut lowered = run.low_priority;
@@ -16999,7 +17078,7 @@ fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), St
 }
 
 /// A file removed when this goes out of scope, whichever return that is.
-struct RemovedOnDrop<'a>(&'a Path);
+pub(crate) struct RemovedOnDrop<'a>(pub(crate) &'a Path);
 
 impl Drop for RemovedOnDrop<'_> {
     fn drop(&mut self) {

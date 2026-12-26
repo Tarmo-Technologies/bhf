@@ -482,7 +482,9 @@ impl HarnessRunner {
                 && (key.ends_with("_SHM") || key.ends_with("_LOG"))
                 && value != "/dev/null"
         });
-        let own = Some(&self.harness_path).filter(|harness| is_script(harness));
+        // A script that is not trusted is no lane's launcher.
+        let own = Some(&self.harness_path)
+            .filter(|harness| !self.sandbox.is_for_untrusted() && is_script(harness));
         named
             .map(|(_, value)| Path::new(value))
             .chain(own.map(PathBuf::as_path))

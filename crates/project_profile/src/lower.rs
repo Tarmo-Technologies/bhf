@@ -121,6 +121,8 @@ pub struct BinaryLaunch {
     /// Fixed target argv before the fuzz input; `@@` marks the input position
     /// (#47). Lowered from `target-args` or its `arguments` alias.
     pub target_args: Vec<String>,
+    /// Whether every run of the target is made in a sandbox.
+    pub sandbox: bool,
     /// Runtime sink-oracle mode (#59).
     pub runtime_oracles: RuntimeOraclesMode,
     /// Postcondition hook run BEFORE each testcase (#55).
@@ -413,6 +415,7 @@ pub fn lower_target(target: &Target) -> Result<(LoweredLaunch, Vec<Warning>), Pr
                 runner: composition.runner,
                 runner_args: composition.runner_args,
                 target_args: composition.target_args,
+                sandbox: target.sandbox.unwrap_or(false),
                 runtime_oracles,
                 setup_command: composition.setup_command,
                 oracle_command: composition.oracle_command,
@@ -557,9 +560,12 @@ mod tests {
         t.runtime_oracles = Some("auto".to_owned());
         t.postcondition = Some(postcondition(Some("./check-postcondition")));
 
+        t.sandbox = Some(true);
+
         let (launch, _) = lower_target(&t).unwrap();
         match launch {
             LoweredLaunch::Binary(b) => {
+                assert!(b.sandbox);
                 assert_eq!(b.runner.as_deref(), Some("wine"));
                 assert_eq!(b.runner_args, vec!["--mode".to_owned(), "fuzz".to_owned()]);
                 assert_eq!(b.target_args, vec!["@@".to_owned()]);

@@ -216,4 +216,6 @@ In either sandbox the harness has no network and sees no processes but its own. 
 | Writes | the user's files, but for those the profile protects | its scratch directory, the directories in the work directory that its coverage maps and logs go to, and a `/tmp` of its own; an interpreted lane's harness also its own directory |
 | Asks the kernel for | what firejail's default filter allows, and what the harness's sanitizer needs: `ptrace` for LeakSanitizer, `personality` for MemorySanitizer and ThreadSanitizer | anything the user may |
 
+The target of `bhf binary fuzz` is not trusted, and gets less of firejail: it writes only to its own directory and to a `/tmp` of its own, and does not find `/run`, as in bubblewrap. Without a sandbox that does all of that, and cuts off the network, the campaign is refused ([Black-box fuzzing](cli.md#black-box-fuzzing-bhf-binary-fuzz)).
+
 A record that says `bubblewrap-fs-only` is of a host, such as a container, that keeps bubblewrap from a network namespace: the harness had the host's network.

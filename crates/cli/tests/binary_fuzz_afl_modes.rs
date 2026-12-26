@@ -6,7 +6,8 @@
 //! - a QEMU-mode persistent loop (`--persistent-addr`) finds one, faster
 //!   than a QEMU run that starts the binary for every input (#375);
 //! - CmpLog, on by default, solves a four-byte magic that a run with
-//!   `--no-cmplog` does not reach in the same budget (#376).
+//!   `--no-cmplog` does not reach in the same budget (#376);
+//! - both modes run in a sandbox with the target (#447).
 //!
 //! These need `afl-fuzz` and AFL++'s QEMU and Frida modes, which Ubuntu's
 //! afl++ package leaves out: `scripts/ci/build-afl-binary-modes.sh` builds
@@ -130,6 +131,64 @@ fn frida_mode_finds_the_abort_and_records_its_engine() {
         .is_some_and(|coverage| coverage.contains("Frida")));
     assert!(run["fidelity"]["edges_found"].as_u64() > Some(0), "{run:#}");
     assert!(findings(&run) > 0, "Frida mode finds the abort: {run:#}");
+}
+
+/// With `--sandbox`, afl-fuzz and the target it starts are in the sandbox: each
+/// mode finds the abort there, and the target cannot leave a file elsewhere.
+#[test]
+fn both_modes_find_the_abort_in_a_sandbox() {
+    let Some(modes) = have_afl_binary_modes() else {
+        eprintln!("skipping: no AFL++ QEMU and Frida modes");
+        return;
+    };
+    let mut sandboxes = 0;
+    for (sandbox, probe) in [
+        ("firejail", &["firejail", "--quiet", "--net=none"][..]),
+        (
+            "bubblewrap",
+            &["bwrap", "--unshare-net", "--ro-bind", "/", "/"],
+        ),
+    ] {
+        let works = Command::new(probe[0])
+            .args(&probe[1..])
+            .args(["--", "true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !works {
+            continue;
+        }
+        sandboxes += 1;
+        for engine in ["afl-qemu", "afl-frida"] {
+            let dir = TestDir::new(&format!("{engine}-{sandbox}"));
+            let outside = dir.join("outside");
+            let leaves_a_file = format!(
+                "#include <fcntl.h>\n{}",
+                ABORT_ON_FU.replace(
+                    "ssize_t",
+                    &format!(
+                        "close(open({:?}, O_CREAT | O_WRONLY, 0600)); ssize_t",
+                        outside.display().to_string()
+                    )
+                )
+            );
+            let elf = build(&dir, "gate", &leaves_a_file);
+            let args = ["--engine", engine, "--sandbox", sandbox];
+            // One bit from the abort: this is about the sandbox, not the search.
+            let budget = ["--seed-input", "FT", "--time", "20s"];
+            let run = binary_fuzz(&modes, &dir.join("work"), &elf, &[args, budget].concat());
+            assert_eq!(run["engine"], engine, "{run:#}");
+            assert_eq!(run["sandbox"]["mode"], sandbox, "{run:#}");
+            assert!(run["fidelity"]["edges_found"].as_u64() > Some(0), "{run:#}");
+            assert!(findings(&run) > 0, "{engine} in {sandbox}: {run:#}");
+            assert!(
+                !outside.exists(),
+                "{engine} in {sandbox} let the target out"
+            );
+        }
+    }
+    if sandboxes == 0 {
+        eprintln!("skipping: no sandbox works here");
+    }
 }
 
 /// Reads its input file in `process`, which `main` calls once: a persistent

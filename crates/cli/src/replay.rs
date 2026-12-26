@@ -71,10 +71,12 @@ pub struct ReplayArgs {
     )]
     pub qemu_args: Vec<String>,
 
-    /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one, which it says, when neither works on this host.
-    #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
-    pub sandbox: SandboxModeArg,
+    /// Sandbox the harness runs in. `auto`, the default, uses bubblewrap, else
+    /// firejail, and runs without one, which it says, when neither works on this
+    /// host. A `bhf binary fuzz` finding runs in the sandbox it was found in
+    /// unless this names another, and never without the one that is asked for.
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxModeArg>,
 
     /// The firejail or bubblewrap executable to use: with `auto`, the one it is
     /// by its name.
@@ -180,7 +182,7 @@ pub fn run(args: ReplayArgs) -> i32 {
             args.sandbox_strict
                 || matches!(
                     args.sandbox,
-                    SandboxModeArg::Firejail | SandboxModeArg::Bubblewrap
+                    Some(SandboxModeArg::Firejail | SandboxModeArg::Bubblewrap)
                 ),
         ) {
             Ok(debugger) => Some(debugger),
@@ -255,9 +257,14 @@ pub fn run(args: ReplayArgs) -> i32 {
         if debugger.is_some() {
             return lane_debugger_error(&output);
         }
-        let lane = crate::binary_fuzz::replay_binary_outcome(&finding_dir, &harness);
+        let sandbox = crate::binary_fuzz::SandboxChoice {
+            mode: args.sandbox,
+            tool: args.sandbox_tool,
+        };
+        let lane = crate::binary_fuzz::replay_binary_outcome(&finding_dir, &harness, sandbox);
         return finish_lane(&finding_dir, lane, output);
     }
+    let sandbox = args.sandbox.unwrap_or(SandboxModeArg::Auto);
     // #345: a divergence `bhf fuzz --differential-harness` found in its loop
     // replays through both builds, each run as this replay runs a harness.
     if crate::differential::in_loop::is_in_loop_finding(&finding_dir) {
@@ -269,7 +276,7 @@ pub fn run(args: ReplayArgs) -> i32 {
                 build,
                 args.qemu_user.clone(),
                 args.qemu_args.clone(),
-                args.sandbox,
+                sandbox,
                 args.sandbox_tool.clone(),
                 args.sandbox_strict,
             )
@@ -303,7 +310,7 @@ pub fn run(args: ReplayArgs) -> i32 {
         harness,
         args.qemu_user,
         args.qemu_args,
-        args.sandbox,
+        sandbox,
         args.sandbox_tool,
         args.sandbox_strict,
     ) {
