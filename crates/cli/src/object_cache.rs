@@ -24,6 +24,7 @@ mod launcher;
 #[cfg(target_os = "linux")]
 mod store;
 
+use crate::auto::storage::is_real_directory;
 use harness_gen::compiler_family::{family_from_name, CompilerFamily};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -97,7 +98,21 @@ pub(crate) fn open(work_dir: &Path, max_work_dir_bytes: u64) -> OpenCache {
     OpenCache(())
 }
 
-/// Remove the kept objects of `work_dir`. False when there are none.
+/// Remove the kept objects of `work_dir`, which builds may be using: they go on
+/// and compile again what they no longer find.
+pub(crate) fn give_way(work_dir: &Path) {
+    let cache = work_dir.join(DIR);
+    let units = units_dir(&cache);
+    if !is_real_directory(&cache) || !is_real_directory(&units) {
+        return;
+    }
+    for unit in std::fs::read_dir(&units).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(unit.path());
+    }
+}
+
+/// Remove the whole cache of `work_dir`, which no build may be using. False when
+/// there is none.
 pub(crate) fn remove(work_dir: &Path) -> std::io::Result<bool> {
     match std::fs::remove_dir_all(work_dir.join(DIR)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -143,6 +158,11 @@ fn install(
 
 fn links_dir(cache: &Path) -> PathBuf {
     cache.join("bin")
+}
+
+/// The objects and their records.
+fn units_dir(cache: &Path) -> PathBuf {
+    cache.join("units")
 }
 
 /// Whether bhf can do the work of the compiler `name`, a bare name.

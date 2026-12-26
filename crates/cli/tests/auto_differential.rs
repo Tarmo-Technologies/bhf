@@ -103,6 +103,52 @@ fn auto_differential_flags_cross_compiler_divergence() {
     assert_eq!(f["differential"]["compiler_b"], "gcc");
 }
 
+/// A source from before C99 builds at an older standard only. Both sides of the
+/// check are built at the one that the fuzzed build needed, not at the
+/// compilers' own.
+#[test]
+fn auto_differential_builds_both_sides_at_the_standard_of_the_harness() {
+    if !have("clang") || !have("gcc") || !have("make") {
+        eprintln!("skip: needs clang + gcc + make");
+        return;
+    }
+    let src = tempdir("old-src");
+    std::fs::write(
+        src.join("old.c"),
+        "int parse_old(d, n) const unsigned char *d; unsigned long n;\n\
+         {\n\
+         #if !defined(__clang__)\n\
+             __builtin_trap();\n\
+         #endif\n\
+             return n > 1 ? total(d, n) : -1;\n\
+         }\n\
+         int total(d, n) const unsigned char *d; unsigned long n;\n\
+         {\n\
+             return d[0] + d[n - 1];\n\
+         }\n",
+    )
+    .unwrap();
+    let work = tempdir("old-work");
+    let out = Command::new(env!("CARGO_BIN_EXE_bhf"))
+        .args(["auto", src.to_str().unwrap()])
+        .args(["--languages", "c", "--target", "parse_old"])
+        .args(["--per-target-time", "2"])
+        .args(["--differential", "clang:gcc"])
+        .arg("--no-discovery-cache")
+        .arg("--work-dir")
+        .arg(&work)
+        .output()
+        .expect("spawn bhf");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let found = read_findings(&work).iter().any(|f| {
+        f["rule_id"] == "BHF-301" && f["analysis"]["engine"] == "bhf.dynamic.differential.replay"
+    });
+    assert!(
+        found,
+        "both sides must build, and yield the divergence.\nstderr:\n{stderr}"
+    );
+}
+
 /// A `--differential` compiler given as a path under a directory with a space
 /// heads the diff recipe as `$(DIFF_CC)`, so it must stay one shell word.
 #[cfg(unix)]

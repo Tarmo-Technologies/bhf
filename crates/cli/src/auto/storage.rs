@@ -139,10 +139,11 @@ fn object_bytes(work_dir: &Path) -> std::io::Result<u64> {
 /// removed before they would make it reach the ceiling.
 fn measure(work_dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
     let bytes = work_dir_size_bytes(work_dir)?;
-    if max_bytes > 0 && bytes >= max_bytes && crate::object_cache::remove(work_dir)? {
-        return work_dir_size_bytes(work_dir);
+    if max_bytes == 0 || bytes < max_bytes {
+        return Ok(bytes);
     }
-    Ok(bytes)
+    crate::object_cache::give_way(work_dir);
+    work_dir_size_bytes(work_dir)
 }
 
 /// Remove compiler caches that are never needed to replay or explain a completed
@@ -187,7 +188,8 @@ pub(crate) fn compact_build_caches(work_dir: &Path) -> std::io::Result<CompactRe
     })
 }
 
-fn is_real_directory(path: &Path) -> bool {
+/// Whether `path` is a directory itself, not a link to one.
+pub(crate) fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         .unwrap_or(false)
@@ -412,10 +414,10 @@ mod tests {
         write(work.join("harnesses/H-1/main"), 3);
         write(objects.join("a.o"), 4);
         assert!(!budget.checkpoint(work, "H-1").unwrap());
-        assert!(objects.is_dir(), "7 of 8 MiB");
+        assert!(objects.join("a.o").is_file(), "7 of 8 MiB");
         write(objects.join("b.o"), 2);
         assert!(!budget.checkpoint(work, "H-2").unwrap());
-        assert!(!objects.exists(), "9 of 8 MiB, 3 without the objects");
+        assert!(!objects.join("a.o").exists() && !objects.join("b.o").exists());
         assert!(budget.last_bytes() < 4 * 1024 * 1024);
 
         write(work.join("harnesses/H-3/main"), 6);
@@ -423,10 +425,34 @@ mod tests {
 
         write(objects.join("c.o"), 1);
         assert!(WorkDirBudget::new(work, 8).unwrap().exhausted());
-        assert!(!objects.exists());
+        assert!(!objects.join("c.o").exists());
         write(objects.join("d.o"), 1);
         assert_eq!(compact_work_dir(work).unwrap().removed_paths, 1);
         assert!(!objects.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ceiling_removes_nothing_behind_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let cache = Path::new(crate::object_cache::DIR);
+        for linked in [cache.to_path_buf(), cache.join("units")] {
+            let temp = tempfile::tempdir().unwrap();
+            let (work, outside) = (temp.path().join("work"), temp.path().join("outside"));
+            let kept = [outside.join("part.o"), outside.join("units/part.o")];
+            std::fs::create_dir_all(outside.join("units")).unwrap();
+            for file in &kept {
+                std::fs::write(file, "keep").unwrap();
+            }
+            let link = work.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&outside, &link).unwrap();
+            std::fs::write(work.join("large"), vec![1_u8; 2 << 20]).unwrap();
+
+            assert!(WorkDirBudget::new(&work, 1).unwrap().exhausted());
+            assert!(kept.iter().all(|file| file.is_file()), "{link:?}");
+        }
     }
 
     #[cfg(unix)]

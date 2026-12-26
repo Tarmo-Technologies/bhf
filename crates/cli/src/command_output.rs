@@ -24,7 +24,8 @@ pub(crate) enum CutOff {
     Memory,
 }
 
-fn max_stream_bytes() -> usize {
+/// How much of what a subprocess prints is kept.
+pub(crate) fn max_stream_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
         "BHF_MAX_SUBPROCESS_OUTPUT_BYTES",
         1024,
