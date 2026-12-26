@@ -22,8 +22,13 @@ mod test_support;
 use test_support::TestDir;
 
 fn start(work: &Path, id: &str, more: &[&str]) -> Child {
+    start_with(work, id, more, |_| {})
+}
+
+fn start_with(work: &Path, id: &str, more: &[&str], set: impl FnOnce(&mut Command)) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bhf"));
     system::to_be_told(&mut command);
+    set(&mut command);
     command
         .arg("fuzz")
         .arg(work)
@@ -225,6 +230,94 @@ fn a_run_that_is_told_to_stop_saves_what_it_found() {
     assert_eq!(producer["command"], "fuzz", "{manifest}");
     assert_eq!(producer["status"], "partial", "{manifest}");
     assert_eq!(processes_of(&work), Vec::<String>::new());
+}
+
+/// A target that hangs on an input that begins with `path`, for longer than bhf has to
+/// stop, and says in the file `hangs` that it does.
+fn hanging_target(hangs: &Path) -> String {
+    let hangs = hangs.to_str().unwrap().replace('\\', "/");
+    format!(
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             volatile int on = 1;\n\
+             if (size < 4 || data[0] != 'p' || data[1] != 'a') return 0;\n\
+             if (data[2] != 't' || data[3] != 'h') return 0;\n\
+             FILE *log = fopen(\"{hangs}\", \"a\");\n\
+             if (log) {{ fputc('h', log); fclose(log); }}\n\
+             while (on) {{}}\n\
+             return 1;\n\
+         }}\n"
+    )
+}
+
+/// A run that is told to stop while an input hangs does not wait for `--timeout`: in a
+/// process that is forked for the loop, in one that is started for it, and in one that
+/// is started for the input alone.
+#[test]
+fn a_run_that_is_told_to_stop_while_an_input_hangs_saves_what_it_found() {
+    for (name, more, forks) in [
+        ("forked", &[][..], "1"),
+        ("started", &[][..], "0"),
+        ("alone", &["--no-fork-server"][..], "0"),
+    ] {
+        let root = TestDir::new(&format!("fuzz-stop-hang-{name}"));
+        let work = root.join("work");
+        let hangs = root.join("hangs.log");
+        if !build_driver_harness(&work, "H-HANG", &hanging_target(&hangs)) {
+            return;
+        }
+        let child = start_with(
+            &work,
+            "H-HANG",
+            &[&["--timeout", "60s", "--seed-input", "path"], more].concat(),
+            |c| {
+                c.env("BHF_ZYGOTE", forks);
+            },
+        );
+        wait_until("an input that hangs", || hangs.is_file());
+        let told = Instant::now();
+        tell_to_stop(&child);
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let took = told.elapsed();
+        assert!(took < Duration::from_secs(9), "{name}: {took:?} {stderr}");
+        assert!(ended_as_told(output.status), "{}: {stderr}", output.status);
+        assert!(stderr.contains("stopping"), "{name}: {stderr}");
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(summary["hangs"].is_null(), "{name}: {summary:#}");
+        assert!(work.join("fuzz_runs/H-HANG-latest.json").is_file());
+        assert!(work.join("results/manifest.json").is_file());
+        assert_eq!(processes_of(&work), Vec::<String>::new());
+        if name != "forked" {
+            continue;
+        }
+        // The input is left to the next run, which finds that it hangs.
+        assert!(findings(&work).is_empty(), "{stderr}");
+        let next = start(&work, "H-HANG", &["--timeout", "500ms"]);
+        wait_until("a finding", || !findings(&work).is_empty());
+        tell_to_stop(&next);
+        assert!(ended_as_told(next.wait_with_output().unwrap().status));
+    }
+}
+
+/// Ctrl-C in `bhf fuzz … 2>&1 | tee log` ends `tee` as well. What bhf has to say goes
+/// nowhere then, and what it found is saved all the same.
+#[test]
+fn a_run_whose_output_nobody_reads_any_more_saves_what_it_found() {
+    let root = TestDir::new("fuzz-stop-unread");
+    let work = root.join("work");
+    if !build_driver_harness(&work, "H-UNREAD", PATH_TARGET) {
+        return;
+    }
+    let mut child = start(&work, "H-UNREAD", &[]);
+    wait_until("a finding", || !findings(&work).is_empty());
+    drop((child.stdout.take(), child.stderr.take()));
+    tell_to_stop(&child);
+    let status = child.wait().unwrap();
+    assert!(ended_as_told(status), "{status}");
+    assert!(work.join("fuzz_runs/H-UNREAD-latest.json").is_file());
+    assert!(work.join("results/manifest.json").is_file());
+    assert!(has_path(&left_for_the_next(&work, "H-UNREAD")));
 }
 
 /// Nothing can be done when it is killed: the queue has what was found and checked

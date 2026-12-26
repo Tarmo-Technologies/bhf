@@ -16,7 +16,7 @@
 //! signal, or when the time it has for it is up.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How many process groups, and how many files, a stopping signal takes along.
@@ -35,6 +35,8 @@ static FINISH_WITHIN: AtomicU32 = AtomicU32::new(0);
 /// in [`SIGNAL_BITS`] the signal. 0 before there is one.
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
 const SIGNAL_BITS: u32 = 8;
+/// [`requested`], for what takes a flag ([`flag`]).
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// While it lives, the first request to stop only sets [`requested`]. A command
 /// that got one is still to finish when this has dropped.
@@ -61,6 +63,12 @@ impl Drop for FinishesFirst {
 /// Whether bhf was asked to stop, and the command is to finish what it does.
 pub fn requested() -> bool {
     REQUESTED.load(Ordering::Relaxed) != 0
+}
+
+/// A flag that is set as soon as bhf was asked to stop ([`requested`]), for what is
+/// given one to be cancelled by.
+pub fn flag() -> &'static AtomicBool {
+    &STOPPING
 }
 
 /// End the process as the request to stop does, if there was one: the command
@@ -98,7 +106,10 @@ fn request(signal: i32, now: u64) -> Request {
     } else {
         let this = now << SIGNAL_BITS | signal as u64;
         match REQUESTED.compare_exchange(0, this, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return Request::Finish(seconds),
+            Ok(_) => {
+                STOPPING.store(true, Ordering::SeqCst);
+                return Request::Finish(seconds);
+            }
             Err(first) => first,
         }
     };

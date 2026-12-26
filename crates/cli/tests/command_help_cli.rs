@@ -224,3 +224,29 @@ fn the_area_guide_names_every_visible_command() {
         );
     }
 }
+
+/// Output that nobody reads any more (`bhf list-oracles | head -1`) is none that bhf has
+/// to complain about. Output that does not fit on the disk is.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_list_that_is_cut_short_is_an_error_unless_its_reader_has_gone() {
+    use std::process::Stdio;
+    let to = |stdout: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_bhf"))
+            .arg("list-oracles")
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+    let (unread, gone) = std::io::pipe().unwrap();
+    drop(unread);
+    let output = to(gone.into());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.is_empty(), "{stderr}");
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+    let output = to(full.unwrap().into());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not all output was written"), "{stderr}");
+}

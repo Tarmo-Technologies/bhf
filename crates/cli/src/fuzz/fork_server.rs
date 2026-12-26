@@ -429,12 +429,14 @@ impl ForkServer {
     /// Run `input` in a process that has run nothing and runs nothing else, at
     /// the loop's own priority, in the harness's scratch directory: how it ended,
     /// what it wrote to stderr, and how long it took. `None` when that takes a
-    /// start of the harness, as while the persistent process goes on.
+    /// start of the harness, as while the persistent process goes on, and once
+    /// `cancel` is set.
     pub(super) fn run_alone(
         &mut self,
         input: &[u8],
         timeout: Duration,
         rss_limit_mb: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<(std::process::Output, Duration)> {
         let Process::Forked(process) = &mut self.process else {
             return None;
@@ -452,7 +454,7 @@ impl ForkServer {
                     asked_for("ASAN_OPTIONS").as_deref(),
                     asked_for("LSAN_OPTIONS").as_deref(),
                 ),
-                cancel: None,
+                cancel,
             },
         );
         match run {

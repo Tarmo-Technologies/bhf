@@ -33,6 +33,74 @@ macro_rules! bhfeprint {
     ($($arg:tt)*) => { $crate::auto::dashboard::emit(&format!($($arg)*)) };
 }
 
+/// How bhf prints: the macros below, which have the names of the standard library's and
+/// come before them in every module of this crate. Those panic when nobody reads what
+/// is printed any more, as after Ctrl-C in `bhf fuzz … | tee log`, which ends `tee`
+/// too, or in a terminal that was closed. bhf has what it found to save then.
+#[cfg_attr(test, allow(dead_code))]
+mod printing {
+    use std::fmt::Arguments;
+    use std::io::{stderr, stdout, ErrorKind, Result, Write};
+    use std::sync::OnceLock;
+
+    /// Why something that was for stdout did not get there. That its reader is gone is
+    /// no reason: `head` has seen enough.
+    static LOST: OnceLock<String> = OnceLock::new();
+
+    fn note_loss(written: Result<()>) {
+        if let Some(error) = written
+            .err()
+            .filter(|error| error.kind() != ErrorKind::BrokenPipe)
+        {
+            let _ = LOST.set(error.to_string());
+        }
+    }
+
+    /// Each in one piece, so that what several processes print is not mixed up.
+    pub(crate) fn out(text: Arguments<'_>, end: &str) {
+        note_loss(stdout().write_all(format!("{text}{end}").as_bytes()));
+    }
+
+    pub(crate) fn err(text: Arguments<'_>, end: &str) {
+        let _ = stderr().write_all(format!("{text}{end}").as_bytes());
+    }
+
+    /// What bhf exits with, for the `code` it has: a report that is cut short, as on a
+    /// full disk, is no success.
+    pub(crate) fn exit_code(code: i32) -> i32 {
+        note_loss(stdout().flush());
+        match (LOST.get(), code) {
+            (Some(error), 0) => {
+                err(format_args!("bhf: not all output was written: {error}"), "\n");
+                1
+            }
+            (_, code) => code,
+        }
+    }
+}
+
+#[cfg(not(test))]
+macro_rules! println {
+    () => { $crate::printing::out(format_args!(""), "\n") };
+    ($($arg:tt)*) => { $crate::printing::out(format_args!($($arg)*), "\n") };
+}
+
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::printing::out(format_args!($($arg)*), "") };
+}
+
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { $crate::printing::err(format_args!(""), "\n") };
+    ($($arg:tt)*) => { $crate::printing::err(format_args!($($arg)*), "\n") };
+}
+
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::printing::err(format_args!($($arg)*), "") };
+}
+
 mod ada_bridge;
 mod audit;
 pub mod auto;
@@ -961,7 +1029,7 @@ pub fn main() -> ! {
     object_cache::set_program();
     #[cfg(windows)]
     replay_min::interrupt::end_with_all_that_was_started();
-    let code = run_from(std::env::args());
+    let code = printing::exit_code(run_from(std::env::args()));
     if !results_are_deferred() {
         replay_min::interrupt::end_if_requested();
     }

@@ -7783,6 +7783,38 @@ fn run_builtin_with_progress(
         // tell.
         let mut time = None;
         let ran_with_others = has_run.is_some();
+        // bhf is to stop, and the input was still running: nothing is known of it.
+        macro_rules! give_up {
+            () => {{
+                if let Some(cov) = cov_tracker.as_mut() {
+                    cov.discard_run();
+                }
+                // Whether it hangs is for the next run to see.
+                if !input.is_empty() {
+                    unchecked_inputs.push(input);
+                }
+                break;
+            }};
+        }
+        // Run the input in a process that is started for it.
+        macro_rules! run_in_a_new_process {
+            ($timeout:expr, $cancel:expr) => {
+                match run_harness_unless(
+                    $cancel,
+                    &prepared.runner,
+                    &prepared.work_dir,
+                    &input,
+                    &prepared.loop_env,
+                    $timeout,
+                    prepared.rss_limit_mb,
+                    protocol,
+                    prepared.deadline,
+                ) {
+                    Err(_) if interrupt::requested() => give_up!(),
+                    run => run?,
+                }
+            };
+        }
         let began = Instant::now();
         let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
             match has_run.unwrap_or_else(|| server.run_one(&input)) {
@@ -7795,7 +7827,13 @@ fn run_builtin_with_progress(
                     from_fork_server = true;
                     *run
                 }
+                ended if !matches!(ended, ForkOutcome::Crashed(_)) && interrupt::requested() => {
+                    give_up!()
+                }
                 ended => {
+                    // A crash is looked into all the same.
+                    let cancel = Some(interrupt::flag())
+                        .filter(|_| !matches!(ended, ForkOutcome::Crashed(_)));
                     server_ended = true;
                     // What the process recorded before it ended is not what the
                     // input does on its own.
@@ -7833,6 +7871,7 @@ fn run_builtin_with_progress(
                             &input,
                             prepared.per_input_timeout,
                             prepared.rss_limit_mb,
+                            cancel,
                         ) {
                             Some((output, elapsed)) => {
                                 time = Some(elapsed);
@@ -7846,16 +7885,7 @@ fn run_builtin_with_progress(
                             }
                             None => {
                                 drop(fork_server.take());
-                                run_harness_with_protocol(
-                                    &prepared.runner,
-                                    &prepared.work_dir,
-                                    &input,
-                                    &prepared.loop_env,
-                                    prepared.per_input_timeout,
-                                    prepared.rss_limit_mb,
-                                    protocol,
-                                    prepared.deadline,
-                                )?
+                                run_in_a_new_process!(prepared.per_input_timeout, cancel)
                             }
                         },
                     }
@@ -7866,9 +7896,11 @@ fn run_builtin_with_progress(
         } else {
             // The empty input, where there is a fork-server: in one more fork,
             // or in a process started for it, which has that time as well.
-            let forked = fork_server.as_mut().and_then(|server| {
-                server.run_alone(&input, prepared.per_input_timeout, prepared.rss_limit_mb)
-            });
+            let (timeout, rss_limit_mb) = (prepared.per_input_timeout, prepared.rss_limit_mb);
+            let cancel = Some(interrupt::flag());
+            let forked = fork_server
+                .as_mut()
+                .and_then(|server| server.run_alone(&input, timeout, rss_limit_mb, cancel));
             let run = match forked {
                 Some((output, elapsed)) => single_input_outcome(
                     &prepared.runner,
@@ -7877,16 +7909,7 @@ fn run_builtin_with_progress(
                     prepared.per_input_timeout,
                     prepared.deadline,
                 )?,
-                None => run_harness_with_protocol(
-                    &prepared.runner,
-                    &prepared.work_dir,
-                    &input,
-                    &prepared.loop_env,
-                    prepared.per_input_timeout + empty_input_start_up,
-                    prepared.rss_limit_mb,
-                    protocol,
-                    prepared.deadline,
-                )?,
+                None => run_in_a_new_process!(timeout + empty_input_start_up, cancel),
             };
             if input.is_empty() {
                 empty_input_run = Some(run.clone());
@@ -7898,6 +7921,9 @@ fn run_builtin_with_progress(
             }
             run
         };
+        if run.hung.is_some() && run.sanitizer.is_none() && interrupt::requested() {
+            give_up!()
+        }
         executions += 1;
         // The target rejects it whichever process runs it.
         if let Some(crash) = crash_of_server.take_if(|crash| failed_assertion::ended(crash, &run)) {
@@ -12928,6 +12954,33 @@ fn run_harness_with_protocol(
     protocol: HarnessProtocol,
     deadline: Option<Duration>,
 ) -> Result<HarnessRun, String> {
+    run_harness_unless(
+        None,
+        runner,
+        work_dir,
+        input,
+        extra_env,
+        per_input_timeout,
+        rss_limit_mb,
+        protocol,
+        deadline,
+    )
+}
+
+/// [`run_harness_with_protocol`], for a process that is killed once `cancelled` is
+/// set: the run is an error then, or says that the input hung.
+#[allow(clippy::too_many_arguments)]
+fn run_harness_unless(
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    runner: &replay_min::HarnessRunner,
+    work_dir: &Path,
+    input: &[u8],
+    extra_env: &[(String, String)],
+    per_input_timeout: Duration,
+    rss_limit_mb: usize,
+    protocol: HarnessProtocol,
+    deadline: Option<Duration>,
+) -> Result<HarnessRun, String> {
     // The external BHF driver also accepts one input by filename when it is
     // spawned outside its framed loop. In particular, a fork-server crash must
     // be isolated through that argv path; raw stdin makes the driver exit
@@ -12936,15 +12989,22 @@ fn run_harness_with_protocol(
         || (protocol == HarnessProtocol::BhfFramed
             && read_bounded_marker_text(runner.harness_path(), true).is_none())
     {
-        return run_c_libfuzzer_single_input(
+        let run = run_c_libfuzzer_single_input_in(
             runner,
             work_dir,
+            &ensure_harness_scratch(work_dir)?,
             input,
             extra_env,
             per_input_timeout,
             rss_limit_mb,
             deadline,
-        );
+            SpawnTweaks {
+                cancel: cancelled,
+                ..SpawnTweaks::default()
+            },
+        )?;
+        announce_hang(&run);
+        return Ok(run);
     }
     let events_path = temp_event_path(work_dir)?;
     // Gone however the run ends: an error return used to leave it behind.
@@ -13007,7 +13067,7 @@ fn run_harness_with_protocol(
     // forever. The C/libFuzzer lane already wall-clock-bounds its wait in
     // `run_c_libfuzzer_single_input`; this is the matching guard for the
     // event-log per-spawn lane (the #412 deadlock class).
-    let exit_status = match replay_min::process::wait_exit_within(&mut child, per_input_timeout) {
+    let exit_status = match wait_exit_unless(cancelled, &mut child, per_input_timeout) {
         Ok(Some(status)) => Some(crate::replay::harness_status(runner, status)),
         Ok(None) => {
             kill_process_group(&mut child);
@@ -13311,7 +13371,8 @@ fn hang_report_slack(confirm: Duration) -> Duration {
 /// driver to report the frames it is running), asking the process for its
 /// stack if it hangs again: it has up to [`HANG_STACK_GRACE`] to print it, or
 /// what is left of the pass after the re-run if that is less. Not re-run when
-/// the pass has less time left than the re-run itself.
+/// the pass has less time left than the re-run itself, and no further once bhf is
+/// to stop.
 ///
 /// The process is started for it: `start_up` is what that took the first time, and
 /// one that takes four times as long is not taken for a hang.
@@ -13348,10 +13409,14 @@ fn confirm_hang(
         rss_limit_mb,
         SpawnTweaks {
             stack_on_timeout: Some(grace),
+            cancel: Some(interrupt::flag()),
             ..SpawnTweaks::default()
         },
     );
     let _ = fs::remove_file(&input_path);
+    if output.is_err() && interrupt::requested() {
+        return Ok(HangConfirmation::NotRerun);
+    }
     let output = output?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Stopped at the limit, or a driver reported its target still running.
@@ -14225,6 +14290,28 @@ fn confirm_deadline(
 /// finding.
 fn announce_deadline_finding(overrun: &str) {
     bhfeprintln!("bhf: input {overrun} - recording BHF-555 finding");
+}
+
+/// [`replay_min::process::wait_exit_within`], which gives up as if the time were over
+/// once `cancelled` is set.
+fn wait_exit_unless(
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let Some(cancelled) = cancelled else {
+        return replay_min::process::wait_exit_within(child, timeout);
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let look = left.min(PER_SPAWN_CANCEL_CHECK_INTERVAL);
+        let ended = replay_min::process::wait_exit_within(child, look)?;
+        let over = left.is_zero() || cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        if ended.is_some() || over {
+            return Ok(ended);
+        }
+    }
 }
 
 /// Say on stderr that a run did not end within the time an input has.
@@ -15533,20 +15620,19 @@ impl StartedHarness {
         }
     }
 
-    /// Wait for the harness's sync byte, for `longer` than an input has. With no
-    /// RSS limit this is a single bounded wait; with a limit it waits in short
-    /// slices, giving up (`TimedOut`) if the child's RSS breaches the ceiling or
-    /// the whole-input timeout elapses, so the caller can isolate it.
+    /// Wait for the harness's sync byte, for `longer` than an input has. It waits in
+    /// short slices, giving up (`TimedOut`) if the child's RSS breaches the ceiling or
+    /// the whole-input timeout elapses, so the caller can isolate it, and when bhf is
+    /// to stop.
     fn await_sync_within_rss_limit(&mut self, longer: Duration) -> Result<u8, NoSyncByte> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(25);
         let run_timeout = self.first_input_timeout.take().unwrap_or(self.run_timeout) + longer;
-        if self.rss_limit_mb == 0 {
-            return read_sync_byte(&mut self.stdout, run_timeout);
-        }
-        const RSS_POLL_INTERVAL: Duration = Duration::from_millis(25);
         let deadline = Instant::now() + run_timeout;
         loop {
-            match read_sync_byte(&mut self.stdout, RSS_POLL_INTERVAL) {
-                Err(NoSyncByte::TimedOut) if !self.rss_exceeded() && Instant::now() < deadline => {}
+            let left = deadline.saturating_duration_since(Instant::now());
+            match read_sync_byte(&mut self.stdout, left.min(POLL_INTERVAL)) {
+                Err(NoSyncByte::TimedOut)
+                    if !left.is_zero() && !self.rss_exceeded() && !interrupt::requested() => {}
                 outcome => return outcome,
             }
         }
@@ -16030,7 +16116,7 @@ impl DifferentialPeer {
         let forked = self
             .fork
             .as_mut()
-            .and_then(|server| server.run_alone(input, timeout, rss_limit_mb));
+            .and_then(|server| server.run_alone(input, timeout, rss_limit_mb, None));
         match forked {
             Some((output, elapsed)) => {
                 single_input_outcome(&self.plan.runner, &output, elapsed, timeout, None)
@@ -20654,7 +20740,9 @@ mod auto_path_tests {
             let runner = replay_min::HarnessRunner::direct(harness.clone());
             let time = Duration::from_secs(5);
             let deadline = Instant::now() + Duration::from_secs(60);
-            let by_the_loop = confirm_hang(&runner, &work, b"x", &[], time, 0, None).unwrap();
+            let start_up = Duration::ZERO;
+            let by_the_loop =
+                confirm_hang(&runner, &work, b"x", &[], time, 0, None, start_up).unwrap();
             let feed = TraceInput::ArgvFile;
             let of_afl =
                 confirm_external_hang(&harness, &work, b"x", &[], deadline, time, feed).unwrap();
