@@ -15370,6 +15370,7 @@ mod platform_stub_tests {
     /// the `[toolchain]`'s published target flags instead of replacing them.
     #[test]
     fn a_clang_lane_builds_for_its_target_and_a_sweep_keeps_the_toolchain_flags() {
+        use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
         if which::which("clang").is_err() {
             eprintln!("skip: clang unavailable");
             return;
@@ -15390,8 +15391,13 @@ mod platform_stub_tests {
             ov.target_flags,
             Some(vec!["--target=aarch64-linux-gnu".to_owned()])
         );
+        let system = if cfg!(target_os = "linux") {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
         for flag in [
-            harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag(),
+            CompilerFamily::Clang.coverage_flag_on(system),
             "-fno-sanitize-link-runtime",
         ] {
             assert!(

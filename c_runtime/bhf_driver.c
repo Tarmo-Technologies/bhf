@@ -1609,6 +1609,29 @@ BHF_NOCOV static void __cdecl bhf_on_abort(int sig) {
     (void)sig;
     bhf_at_end();
 }
+#if defined(_MSC_VER)
+/* _exit() and ExitProcess() tell nobody in the program but the callbacks that it
+ * has for the storage of its threads, which are the pointers in this section. */
+BHF_NOCOV static void NTAPI bhf_on_detach(PVOID module, DWORD reason, PVOID reserved) {
+    (void)module;
+    (void)reserved;
+    if (reason == DLL_PROCESS_DETACH) bhf_at_end();
+}
+#if defined(_WIN64)
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:bhf_detach_callback")
+#pragma const_seg(".CRT$XLF")
+extern const PIMAGE_TLS_CALLBACK bhf_detach_callback;
+const PIMAGE_TLS_CALLBACK bhf_detach_callback = bhf_on_detach;
+#pragma const_seg()
+#else
+#pragma comment(linker, "/INCLUDE:__tls_used")
+#pragma comment(linker, "/INCLUDE:_bhf_detach_callback")
+#pragma data_seg(".CRT$XLF")
+PIMAGE_TLS_CALLBACK bhf_detach_callback = bhf_on_detach;
+#pragma data_seg()
+#endif
+#endif
 /* A function of the system library, by a type for it: some headers know it by
  * another name, which needs another library to link. */
 #define BHF_KERNEL32(type, name) \

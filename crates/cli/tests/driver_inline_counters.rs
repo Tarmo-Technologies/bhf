@@ -551,6 +551,7 @@ fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
            only_here(data[1]);\n\
            switch (data[0]) {\n\
              case 'e': exit(3);\n\
+             case '_': _exit(4);\n\
              case 'a': abort();\n\
              case 'n': *nowhere = 1; break;\n\
              case 'o': block[5] = 1; break;\n\
@@ -561,10 +562,19 @@ fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
          }\n";
     const FAILS_FAST: i32 = 0xC000_0409_u32 as i32;
     for (sanitizers, ends) in [
-        (&[][..], &[(b'e', 3), (b'a', FAILS_FAST), (b'n', 0x39)][..]),
+        (
+            &[][..],
+            &[(b'e', 3), (b'_', 4), (b'a', FAILS_FAST), (b'n', 0x39)][..],
+        ),
         (
             &["-fsanitize=address"],
-            &[(b'e', 3), (b'a', FAILS_FAST), (b'n', 1), (b'o', 1)],
+            &[
+                (b'e', 3),
+                (b'_', 4),
+                (b'a', FAILS_FAST),
+                (b'n', 1),
+                (b'o', 1),
+            ],
         ),
     ] {
         let mut flags = vec![COUNTERS];
