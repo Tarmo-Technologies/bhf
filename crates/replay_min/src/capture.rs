@@ -532,7 +532,7 @@ mod tests {
     fn a_helper_that_goes_on_writing_does_not_hold_the_output() {
         let started = Instant::now();
         let output = output_within(
-            child("echo first; (while :; do echo more; sleep 0.05; done) & echo helper $! >&2"),
+            child("echo first; (while :; do echo more; done) & echo helper $! >&2"),
             PATIENCE,
             Keep::Head(1 << 20),
             false,
