@@ -9,7 +9,10 @@ pub mod job;
 pub mod minimize;
 pub mod process;
 pub mod raised;
+mod remembered;
 pub mod replay;
+pub mod sandbox;
+mod sanitizer_runtime;
 
 pub use differential::{
     compare_differential_signatures, run_differential_harnesses, CompilerIdentity,
@@ -24,6 +27,8 @@ pub use minimize::{
 };
 pub use raised::{closest_to, raised_exceptions, RaisedException};
 pub use replay::{
-    firejail_to_program, replay, replay_report_with_runner, replay_with_runner, HarnessRunner,
-    Launch, ReplayError, ReplayReport, ReplayResult, SandboxConfig, SandboxMetadata,
+    replay, replay_report_with_runner, replay_with_runner, HarnessRunner, Launch, ReplayError,
+    ReplayReport, ReplayResult,
 };
+pub use sandbox::{firejail_gave_up, firejail_to_program, SandboxConfig, SandboxMetadata};
+pub use sanitizer_runtime::SanitizerRuntime;

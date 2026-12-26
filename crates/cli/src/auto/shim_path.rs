@@ -17,6 +17,7 @@
 //! platform (macOS, Windows) none is located, whatever is on disk, and
 //! [`unavailable_reason`] says the platform has none.
 
+use super::private_dir;
 use std::path::{Path, PathBuf};
 
 /// The preloadable runtrace shim: the shim found on disk, or the copy of it
@@ -183,22 +184,16 @@ pub fn is_preload_safe(path: &Path) -> bool {
 /// `/tmp/bhf-shim-<uid>-<hash>/` when `$TMPDIR` itself needs quoting). The
 /// hash is of the shim's own path, so each installed shim keeps one staged
 /// copy per user. Only a directory private to this user is used
-/// ([`private_dir`]).
+/// ([`private_dir::ready`]).
 fn staging_dirs(shim: &Path) -> Vec<PathBuf> {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(shim.as_os_str().as_encoded_bytes());
-    #[cfg(unix)]
-    let user = format!("{}-", unsafe { libc::geteuid() });
-    #[cfg(not(unix))]
-    let user = String::new();
-    let name = format!(
-        "bhf-shim-{user}{}",
-        digest
-            .iter()
-            .take(4)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    let hash: String = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = format!("{}-{hash}", private_dir::name("bhf-shim"));
     let mut dirs: Vec<PathBuf> = STAGING_WORK_DIR
         .get()
         .map(|work| work.join(".bhf-runtime"))
@@ -233,7 +228,7 @@ fn stage_for_preload(shim: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
     let source = shim.metadata().ok()?;
     dirs.iter().find_map(|dir| {
         let staged = dir.join(STAGED_NAME);
-        if !is_preload_safe(&staged) || !private_dir(dir) {
+        if !is_preload_safe(&staged) || !private_dir::ready(dir) {
             return None;
         }
         if copy_is_current(shim, &source, &staged) {
@@ -246,32 +241,6 @@ fn stage_for_preload(shim: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
             Err(_) => None,
         }
     })
-}
-
-/// Create `dir` readable and writable by this user alone, or check that the
-/// existing one is: a real directory (not a symbolic link) owned by this user
-/// with no permissions for its group or others. Anyone else who could write
-/// there could plant the library bhf preloads into every harness, or swap the
-/// copy after bhf made it, so such a directory is never used.
-#[cfg(unix)]
-fn private_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return false,
-    }
-    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
-        meta.file_type().is_dir()
-            && meta.uid() == unsafe { libc::geteuid() }
-            && meta.mode() & 0o077 == 0
-    })
-}
-
-/// The runtrace shim is Linux-only: nothing is staged elsewhere.
-#[cfg(not(unix))]
-fn private_dir(_dir: &Path) -> bool {
-    false
 }
 
 /// Whether `staged` is a regular file (not a symbolic link) holding exactly

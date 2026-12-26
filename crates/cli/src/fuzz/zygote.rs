@@ -266,7 +266,7 @@ impl Persistent {
         if !standing.has_the_mode() {
             return Ok(None);
         }
-        let place = Place::of_the_loop(work_dir, env)?;
+        let place = Place::of_the_loop(work_dir)?;
         match Zygote::start(runner, place, env, handshake_timeout, None) {
             Start::Ready(zygote) => Ok(Some(Self {
                 zygote,
@@ -393,12 +393,13 @@ impl Place {
     }
 
     /// As a harness started for the loop has it.
-    fn of_the_loop(work_dir: &Path, env: &[(String, String)]) -> Result<Self, String> {
+    fn of_the_loop(work_dir: &Path) -> Result<Self, String> {
+        let dir = super::ensure_harness_scratch(work_dir)?;
         Ok(Self {
-            dir: super::ensure_harness_scratch(work_dir)?,
-            own: false,
             events: super::temp_event_path(work_dir)?,
-            writable: super::runtrace_log_dir(env).into_iter().collect(),
+            writable: vec![dir.clone()],
+            own: false,
+            dir,
         })
     }
 }
@@ -479,7 +480,7 @@ use linux::Zygote;
 mod linux {
     use super::super::{
         ahead, apply_runaway_rlimits, fork_server::RAN_AND_KEPT, kill_process_group,
-        max_captured_stderr_bytes, sandbox_loader_env, BoundedText, SCRATCH_TEMP_VARS,
+        max_captured_stderr_bytes, BoundedText, SCRATCH_TEMP_VARS,
     };
     use super::{Answer, Fed, ForkedRun, Frame, PersistentLimits, Place, Start};
     use std::io::{Read, Write};
@@ -613,26 +614,22 @@ mod linux {
             env: &[(String, String)],
             place: &Place,
         ) -> std::io::Result<std::process::Command> {
-            let runner = runner
-                .clone()
-                .with_sandbox_env(sandbox_loader_env(env))
-                .with_rw_binds(place.writable.iter().cloned());
+            let temp_vars = SCRATCH_TEMP_VARS.iter().filter(|_| place.own);
+            let temp_dir = place.dir.display().to_string();
             let mut command = runner
+                .clone()
+                .with_env(env.iter().cloned())
+                .with_env(temp_vars.map(|key| ((*key).to_owned(), temp_dir.clone())))
+                .with_rw_binds(place.writable.iter().cloned())
                 .command_for_events(&place.events)
                 .map_err(std::io::Error::other)?;
             command
                 .current_dir(&place.dir)
-                .envs(env.iter().map(|(key, value)| (key, value)))
                 .env("BHF_ZYGOTE", "1")
                 .env_remove("BHF_FRAMED")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if place.own {
-                for key in SCRATCH_TEMP_VARS {
-                    command.env(key, &place.dir);
-                }
-            }
             apply_runaway_rlimits(&mut command);
             Ok(command)
         }

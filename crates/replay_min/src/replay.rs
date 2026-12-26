@@ -2,6 +2,8 @@
 
 use crate::capture::{Capture, Keep};
 use crate::raised::{closest_to, raised_exceptions, RaisedException};
+use crate::sandbox::{Needs, Sandbox, SandboxConfig, SandboxMetadata};
+use crate::sanitizer_runtime::SanitizerRuntime;
 use corpus::{classify, compute_signature, resolve_handler, Signature, SourceLineMaps};
 use event_log::{group_into_testcases, EventReader};
 use serde::Serialize;
@@ -143,25 +145,20 @@ pub(crate) fn load_finding(finding_dir: &Path) -> Result<ReplayInput, ReplayErro
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct HarnessRunner {
     harness_path: PathBuf,
     qemu_user: Option<QemuUserRunner>,
+    #[serde(skip, default = "SandboxConfig::none")]
     sandbox: SandboxConfig,
-    /// Extra paths to read-only-bind into the sandbox (e.g. the LD_PRELOAD
-    /// runtrace shim's directory, so the shim still loads and the executable
-    /// oracles still fire when the harness runs sandboxed). No effect when the
-    /// sandbox is `None`.
+    /// Files and directories the harness reads in its sandbox, besides its own
+    /// directory (the LD_PRELOAD runtrace shim's, say, without which the
+    /// executable oracles do not fire). Nothing without a sandbox.
     extra_ro_binds: Vec<PathBuf>,
-    /// Extra paths to read-write-bind into the sandbox (e.g. the directory of a
-    /// runtrace log the harness writes from inside the sandbox). No effect when
-    /// the sandbox is `None`.
+    /// Directories the harness writes to in its sandbox. Nothing without one.
     extra_rw_binds: Vec<PathBuf>,
-    /// Environment values that a setuid sandbox launcher must restore for the
-    /// sandboxed child. Firejail strips loader variables such as `LD_PRELOAD`
-    /// from its own environment before it starts the target, so those values
-    /// also have to be carried as explicit `--env=` arguments.
-    sandbox_env: Vec<(String, String)>,
+    /// What the harness has on top of bhf's own environment.
+    env: Vec<(String, String)>,
     /// How long one run of the harness may take ([`HARNESS_TIMEOUT`]).
     timeout: Duration,
     /// The program a launched harness runs as, in place of the harness file
@@ -181,32 +178,10 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct QemuUserRunner {
     program: PathBuf,
     args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxConfig {
-    mode: SandboxMode,
-    strict: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SandboxMode {
-    None,
-    Auto,
-    Firejail(PathBuf),
-    Bubblewrap(PathBuf),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SandboxMetadata {
-    pub mode: String,
-    pub strict: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool: Option<PathBuf>,
 }
 
 impl HarnessRunner {
@@ -217,7 +192,7 @@ impl HarnessRunner {
             sandbox: SandboxConfig::none(),
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
-            sandbox_env: Vec::new(),
+            env: Vec::new(),
             timeout: HARNESS_TIMEOUT,
             launch: None,
         }
@@ -253,7 +228,7 @@ impl HarnessRunner {
             sandbox: SandboxConfig::none(),
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
-            sandbox_env: Vec::new(),
+            env: Vec::new(),
             timeout: HARNESS_TIMEOUT,
             launch: None,
         }
@@ -264,25 +239,46 @@ impl HarnessRunner {
         self
     }
 
-    /// Add directories to read-only-bind into the sandbox (e.g. the runtrace
-    /// shim's directory). Ignored when not sandboxed.
+    /// The runner for a process that is in the harness's sandbox already.
+    pub fn without_its_sandbox(self) -> Self {
+        self.with_sandbox(SandboxConfig::none())
+    }
+
+    /// Whether the harness may run without the sandbox that it has.
+    pub fn may_go_without_its_sandbox(&self) -> bool {
+        self.sandbox.may_go_without()
+    }
+
+    /// The runner of another harness, on this host's own terms, with all else
+    /// that this one has.
+    pub fn of_harness(&self, harness_path: PathBuf, launch: Option<Launch>) -> Self {
+        Self {
+            harness_path,
+            launch,
+            qemu_user: None,
+            ..self.clone()
+        }
+    }
+
+    /// Files and directories for the harness to read in its sandbox.
     pub fn with_ro_binds(mut self, binds: impl IntoIterator<Item = PathBuf>) -> Self {
         self.extra_ro_binds.extend(binds);
         self
     }
 
-    /// Add directories to read-write-bind into the sandbox (e.g. the directory
-    /// of a runtrace log the harness writes). Ignored when not sandboxed.
+    /// Directories for the harness to write to in its sandbox. Those of the
+    /// maps and the log that its environment names are always.
     pub fn with_rw_binds(mut self, binds: impl IntoIterator<Item = PathBuf>) -> Self {
         self.extra_rw_binds.extend(binds);
         self
     }
 
-    /// Restore environment values after a setuid Firejail launcher sanitizes
-    /// its own environment. Other sandbox modes inherit the caller's normal
-    /// `Command` environment and ignore this extra argv channel.
-    pub fn with_sandbox_env(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.sandbox_env.extend(env);
+    /// Give the harness `env` on top of bhf's own environment. What only the
+    /// harness is to have goes here, and not on the command: a sandbox's tool
+    /// would load a preloaded library too, or, when it is a setuid program,
+    /// keep it from the harness.
+    pub fn with_env(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.env.extend(env);
         self
     }
 
@@ -309,18 +305,37 @@ impl HarnessRunner {
     }
 
     pub fn sandbox_metadata(&self) -> SandboxMetadata {
-        self.sandbox.metadata()
+        self.sandbox.metadata(self.runtime())
     }
 
-    fn executable_path(&self) -> &Path {
-        match self.sandbox.resolved_tool(false) {
-            Some(tool) => tool,
-            None => self
-                .qemu_user
-                .as_ref()
-                .map(|qemu_user| qemu_user.program.as_path())
-                .unwrap_or(self.harness_path()),
+    /// Why the harness runs without a sandbox although the first that works was
+    /// to be used; an error when it has to have one that does not work.
+    pub fn without_sandbox(&self) -> Result<Option<String>, ReplayError> {
+        self.its_sandbox()?;
+        Ok(self.sandbox.missing(self.runtime()))
+    }
+
+    fn its_sandbox(&self) -> Result<Option<Sandbox>, ReplayError> {
+        self.sandbox.sandbox(self.runtime())
+    }
+
+    /// The sanitizer's runtime in the harness. An emulator runs one of another
+    /// machine's in a memory of its own.
+    fn runtime(&self) -> SanitizerRuntime {
+        if self.qemu_user.is_some() {
+            return SanitizerRuntime::default();
         }
+        SanitizerRuntime::of(&self.harness_path)
+    }
+
+    /// The program that starts the harness, for a message.
+    fn executable_path(&self) -> PathBuf {
+        let emulator = self.qemu_user.as_ref().map(|qemu_user| &qemu_user.program);
+        self.its_sandbox()
+            .ok()
+            .flatten()
+            .map(|sandbox| sandbox.program)
+            .unwrap_or_else(|| emulator.unwrap_or(&self.harness_path).clone())
     }
 
     pub fn command_for_events(&self, events_path: &Path) -> Result<Command, ReplayError> {
@@ -328,505 +343,105 @@ impl HarnessRunner {
     }
 
     /// Build a `Command` that launches the harness under the configured sandbox
-    /// and qemu-user prefix, with `io_file`'s directory bound into the sandbox so
-    /// an input/events file there is reachable. It does NOT append `io_file` as
-    /// an argv: the caller supplies the input per the harness protocol (an Ada
-    /// events file via env, a libFuzzer testcase appended as argv, or AFL input
-    /// piped to stdin). Resolving the sandbox here means a requested strict
-    /// sandbox that is unavailable is an early error, never a silent bypass, so
-    /// the C/C++ replay paths honor `--qemu-user`/sandbox exactly like the framed
-    /// path instead of spawning a bare `Command::new(harness)` (#81).
+    /// and qemu-user prefix, with `io_file` within its reach. It does NOT append
+    /// `io_file` as an argv: the caller supplies the input per the harness
+    /// protocol (an Ada events file via env, a libFuzzer testcase appended as
+    /// argv, or AFL input piped to stdin). A sandbox that must be there and is
+    /// not is an error here, never a silent bypass, so the C/C++ replay paths
+    /// honor `--qemu-user`/sandbox exactly like the framed path instead of
+    /// spawning a bare `Command::new(harness)` (#81).
     pub fn command_wrapped(&self, io_file: &Path) -> Result<Command, ReplayError> {
-        let sandbox = self.sandbox.resolve()?;
-        if let Some(launch) = &self.launch {
-            // A launched harness runs on a host with no sandbox tool (native
-            // Windows): the program, with its arguments and environment.
-            let mut command = Command::new(&launch.program);
-            command.args(&launch.args);
-            command.envs(launch.env.iter().map(|(key, value)| (key, value)));
-            return Ok(command);
-        }
-        let mut command = if let Some(qemu_user) = &self.qemu_user {
-            let mut command = wrap_command(
-                sandbox,
-                &qemu_user.program,
-                qemu_user.args.iter().map(String::as_str),
-                self.harness_path.as_path(),
-                io_file,
-                &self.extra_ro_binds,
-                &self.extra_rw_binds,
-                &self.sandbox_env,
-            );
+        let sandbox = self.its_sandbox()?;
+        let (program, args, env) = self.program();
+        let mut command = match &sandbox {
+            Some(sandbox) => self.sandboxed(sandbox, program, io_file, &[env, &self.env].concat()),
+            None => {
+                let mut command = Command::new(program);
+                command.envs(env.iter().chain(&self.env).map(|(key, value)| (key, value)));
+                command
+            }
+        };
+        command.args(args);
+        if self.qemu_user.is_some() {
+            command.arg(&self.harness_path);
             // A crash under the emulator must not make it dump its own
             // address space.
             crate::process::disable_core_dumps(&mut command);
-            command
-        } else {
-            wrap_command(
-                sandbox,
-                &self.harness_path,
-                std::iter::empty::<&str>(),
-                self.harness_path.as_path(),
-                io_file,
-                &self.extra_ro_binds,
-                &self.extra_rw_binds,
-                &self.sandbox_env,
-            )
-        };
-        crate::process::dump_no_core(&mut command);
-        if self.qemu_user.is_none() {
-            crate::fixed_addresses::give_if_needed(&mut command, &self.harness_path);
+        } else if self.runtime().fixed_addresses {
+            crate::fixed_addresses::give(&mut command);
         }
+        crate::process::dump_no_core(&mut command);
         Ok(command)
     }
-}
 
-impl SandboxConfig {
-    pub fn none() -> Self {
-        Self {
-            mode: SandboxMode::None,
-            strict: false,
-        }
-    }
-
-    pub fn auto() -> Self {
-        Self {
-            mode: SandboxMode::Auto,
-            strict: false,
-        }
-    }
-
-    pub fn strict_auto() -> Self {
-        Self {
-            mode: SandboxMode::Auto,
-            strict: true,
-        }
-    }
-
-    pub fn firejail(program: impl Into<PathBuf>) -> Self {
-        Self {
-            mode: SandboxMode::Firejail(program.into()),
-            strict: true,
-        }
-    }
-
-    pub fn bubblewrap(program: impl Into<PathBuf>) -> Self {
-        Self {
-            mode: SandboxMode::Bubblewrap(program.into()),
-            strict: true,
-        }
-    }
-
-    pub fn with_strict(mut self, strict: bool) -> Self {
-        self.strict = strict;
-        self
-    }
-
-    fn metadata(&self) -> SandboxMetadata {
-        match &self.mode {
-            SandboxMode::None => SandboxMetadata {
-                mode: "none".to_owned(),
-                strict: self.strict,
-                tool: None,
-            },
-            SandboxMode::Auto => match self.resolve() {
-                Ok(Some(resolved)) => resolved.metadata(self.strict),
-                Ok(None) | Err(_) => SandboxMetadata {
-                    mode: "none".to_owned(),
-                    strict: self.strict,
-                    tool: None,
-                },
-            },
-            SandboxMode::Firejail(program) => SandboxMetadata {
-                mode: "firejail".to_owned(),
-                strict: self.strict,
-                tool: Some(program.clone()),
-            },
-            SandboxMode::Bubblewrap(program) => SandboxMetadata {
-                mode: "bubblewrap".to_owned(),
-                strict: self.strict,
-                tool: Some(program.clone()),
-            },
-        }
-    }
-
-    fn resolved_tool(&self, require_exists: bool) -> Option<&Path> {
-        match &self.mode {
-            SandboxMode::Firejail(program) | SandboxMode::Bubblewrap(program)
-                if !require_exists || program.is_file() =>
-            {
-                Some(program)
-            }
-            _ => None,
-        }
-    }
-
-    fn resolve(&self) -> Result<Option<ResolvedSandbox>, ReplayError> {
-        match &self.mode {
-            SandboxMode::None => Ok(None),
-            SandboxMode::Firejail(program) => self.resolve_explicit("firejail", program),
-            SandboxMode::Bubblewrap(program) => self.resolve_explicit("bubblewrap", program),
-            SandboxMode::Auto => {
-                if let Some(program) = find_on_path("bwrap") {
-                    match probe_bwrap(&program) {
-                        BwrapProbe::NetIsolated => {
-                            return Ok(Some(ResolvedSandbox::Bubblewrap {
-                                program,
-                                unshare_net: true,
-                            }));
-                        }
-                        BwrapProbe::FsOnly => {
-                            return Ok(Some(ResolvedSandbox::Bubblewrap {
-                                program,
-                                unshare_net: false,
-                            }));
-                        }
-                        // bwrap is installed but non-functional here (e.g.
-                        // nested container denies user namespaces); fall
-                        // through to firejail, then to graceful degradation.
-                        BwrapProbe::Broken => {}
-                    }
-                }
-                if let Some(program) = find_on_path("firejail") {
-                    return Ok(Some(ResolvedSandbox::Firejail(program)));
-                }
-                if self.strict {
-                    Err(ReplayError::SandboxUnavailable {
-                        tool: PathBuf::from("bwrap/firejail"),
-                        strict: true,
-                    })
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-
-    fn resolve_explicit(
+    /// The command that starts `program` in the harness's sandbox, with all that
+    /// the harness has there but its environment; `None` without a sandbox.
+    pub fn command_in_its_sandbox(
         &self,
-        mode: &'static str,
         program: &Path,
-    ) -> Result<Option<ResolvedSandbox>, ReplayError> {
-        if !program.is_file() {
-            if self.strict {
-                return Err(ReplayError::SandboxUnavailable {
-                    tool: program.to_path_buf(),
-                    strict: true,
-                });
-            }
-            return Ok(None);
-        }
-        match mode {
-            "firejail" => Ok(Some(ResolvedSandbox::Firejail(program.to_path_buf()))),
-            "bubblewrap" => match probe_bwrap(program) {
-                BwrapProbe::NetIsolated => Ok(Some(ResolvedSandbox::Bubblewrap {
-                    program: program.to_path_buf(),
-                    unshare_net: true,
-                })),
-                BwrapProbe::FsOnly => Ok(Some(ResolvedSandbox::Bubblewrap {
-                    program: program.to_path_buf(),
-                    unshare_net: false,
-                })),
-                // Installed but non-functional: honour strictness like an
-                // absent tool rather than spawning a doomed wrapper per exec.
-                BwrapProbe::Broken => {
-                    if self.strict {
-                        Err(ReplayError::SandboxUnavailable {
-                            tool: program.to_path_buf(),
-                            strict: true,
-                        })
-                    } else {
-                        Ok(None)
-                    }
-                }
-            },
-            _ => unreachable!("known sandbox mode"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ResolvedSandbox {
-    Firejail(PathBuf),
-    Bubblewrap { program: PathBuf, unshare_net: bool },
-}
-
-impl ResolvedSandbox {
-    fn metadata(&self, strict: bool) -> SandboxMetadata {
-        match self {
-            Self::Firejail(program) => SandboxMetadata {
-                mode: "firejail".to_owned(),
-                strict,
-                tool: Some(program.clone()),
-            },
-            Self::Bubblewrap {
-                program,
-                unshare_net,
-            } => SandboxMetadata {
-                mode: if *unshare_net {
-                    "bubblewrap".to_owned()
-                } else {
-                    // Filesystem isolation only — this environment denies the
-                    // network namespace (loopback config), so egress is not
-                    // sealed. Surfaced in metadata so reports don't overstate
-                    // the containment that actually held.
-                    "bubblewrap-fs-only".to_owned()
-                },
-                strict,
-                tool: Some(program.clone()),
-            },
-        }
-    }
-}
-
-/// Result of probing whether `bwrap` actually works in this environment.
-/// Binary presence on `PATH` is not enough: nested containers commonly deny
-/// unprivileged user namespaces (`setting up uid map: Permission denied`) or
-/// the loopback config inside a fresh net namespace (`loopback: Failed
-/// RTM_NEWADDR`). The probe runs `bwrap … /bin/true` once and caches the
-/// verdict for the process lifetime (the kernel's namespace policy is stable).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BwrapProbe {
-    /// Full isolation works, including `--unshare-net`.
-    NetIsolated,
-    /// User-namespace + filesystem binds work, but `--unshare-net` fails;
-    /// run without it (filesystem containment only).
-    FsOnly,
-    /// `bwrap` cannot create even a filesystem sandbox here — degrade away.
-    Broken,
-}
-
-fn probe_bwrap(program: &Path) -> BwrapProbe {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    // Keyed by program path: distinct bwrap binaries can behave differently,
-    // and per-path caching keeps the verdict stable for the process while
-    // staying deterministic under tests that point at fake wrappers.
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, BwrapProbe>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(verdict) = cache.lock().expect("bwrap probe cache").get(program) {
-        return *verdict;
-    }
-    let verdict = if run_bwrap_probe(program, true) {
-        BwrapProbe::NetIsolated
-    } else if run_bwrap_probe(program, false) {
-        BwrapProbe::FsOnly
-    } else {
-        BwrapProbe::Broken
-    };
-    cache
-        .lock()
-        .expect("bwrap probe cache")
-        .insert(program.to_path_buf(), verdict);
-    verdict
-}
-
-/// The firejail option that makes it exit with the status of the program it
-/// ran. Without it firejail exits with the status of the last process of the
-/// sandbox to end, and a harness that crashed under ASan is survived by the
-/// symbolizer it started: firejail then exits 0, and a replay or a
-/// minimization takes the crash for a clean run.
-const FIREJAIL_FIRST_EXIT: &str = "--deterministic-exit-code";
-
-/// What starts a program in firejail with fixed addresses, the best first: an
-/// option that leaves personality(2) out of what its default filter refuses,
-/// and setarch, since firejail is a setuid program, for which the kernel turns
-/// randomization on again. With the option alone LLVM's MSan and TSan runtimes
-/// can still turn it off for themselves.
-const FIREJAIL_WITH_FIXED_ADDRESSES: [&[&str]; 2] = [
-    &["--seccomp=!personality", "--", "setarch", "-R"],
-    &["--seccomp=!personality", "--"],
-];
-
-/// The end of a command line of the firejail at `firejail`, up to the program
-/// that it is to start. With `fixed_addresses` the program gets those where
-/// that works, which is tried once.
-pub fn firejail_to_program(firejail: &Path, fixed_addresses: bool) -> &'static [&'static str] {
-    FIREJAIL_WITH_FIXED_ADDRESSES
-        .into_iter()
-        .filter(|_| fixed_addresses)
-        .find(|end| firejail_runs(firejail, end))
-        .unwrap_or(&["--"])
-}
-
-/// Whether the firejail at `program` takes [`FIREJAIL_FIRST_EXIT`], which it
-/// does from 0.9.66 on.
-fn firejail_reports_first_exit(program: &Path) -> bool {
-    firejail_runs(program, &[FIREJAIL_FIRST_EXIT, "--"])
-}
-
-/// Whether the firejail at `program` starts a program with a command line that
-/// ends so. It stops at an option it does not know. Asked once for each, by
-/// running `true` under it.
-fn firejail_runs(program: &Path, end: &'static [&'static str]) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Answers = HashMap<(PathBuf, &'static [&'static str]), bool>;
-    static CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let asked = (program.to_path_buf(), end);
-    if let Some(known) = cache.lock().expect("firejail probe cache").get(&asked) {
-        return *known;
-    }
-    let target = find_on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
-    let mut command = Command::new(program);
-    command
-        .args(["--quiet", "--net=none"])
-        .args(end)
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let runs = matches!(command.status(), Ok(status) if status.success());
-    cache
-        .lock()
-        .expect("firejail probe cache")
-        .insert(asked, runs);
-    runs
-}
-
-/// Run the static prefix of our real sandbox command against `/bin/true`,
-/// optionally with `--unshare-net`. Returns whether it exited cleanly.
-fn run_bwrap_probe(program: &Path, unshare_net: bool) -> bool {
-    let target = find_on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
-    let mut command = Command::new(program);
-    command.arg("--die-with-parent");
-    if unshare_net {
-        command.arg("--unshare-net");
-    }
-    command.args([
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/bin",
-        "/bin",
-        "--",
-    ]);
-    command.arg(target);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    matches!(command.status(), Ok(status) if status.success())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn wrap_command<'a>(
-    sandbox: Option<ResolvedSandbox>,
-    program: &Path,
-    args: impl IntoIterator<Item = &'a str>,
-    harness_path: &Path,
-    events_path: &Path,
-    extra_ro_binds: &[PathBuf],
-    extra_rw_binds: &[PathBuf],
-    sandbox_env: &[(String, String)],
-) -> Command {
-    let args = args.into_iter().collect::<Vec<_>>();
-    match sandbox {
-        Some(ResolvedSandbox::Firejail(firejail)) => {
-            let mut command = Command::new(&firejail);
-            command.args(["--quiet", "--net=none"]);
-            if firejail_reports_first_exit(&firejail) {
-                command.arg(FIREJAIL_FIRST_EXIT);
-            }
-            for (key, value) in sandbox_env {
-                command.arg(format!("--env={key}={value}"));
-            }
-            let fixed_addresses =
-                program == harness_path && crate::fixed_addresses::needed_by(harness_path);
-            command.args(firejail_to_program(&firejail, fixed_addresses));
-            command.arg(program);
-            command.args(args);
-            if program != harness_path {
-                command.arg(harness_path);
-            }
+        io_file: &Path,
+    ) -> Result<Option<Command>, ReplayError> {
+        let sandbox = self.its_sandbox()?;
+        Ok(sandbox.map(|sandbox| {
+            let mut command = self.sandboxed(&sandbox, program, io_file, &[]);
+            crate::process::dump_no_core(&mut command);
             command
+        }))
+    }
+
+    fn sandboxed(
+        &self,
+        sandbox: &Sandbox,
+        program: &Path,
+        io_file: &Path,
+        env: &[(String, String)],
+    ) -> Command {
+        let its_own = Some(program.to_path_buf()).filter(|program| program.is_absolute());
+        let mut command = sandbox.command(&Needs {
+            harness: &self.harness_path,
+            io_file,
+            read: &[&self.extra_ro_binds[..], its_own.as_slice()].concat(),
+            written: self.written_dirs(),
+            env,
+        });
+        command.arg(program);
+        command
+    }
+
+    /// The program that runs the harness, its arguments and its environment: an
+    /// interpreter, an emulator, or the harness itself.
+    fn program(&self) -> (&Path, &[String], &[(String, String)]) {
+        match (&self.launch, &self.qemu_user) {
+            (Some(launch), _) => (&launch.program, &launch.args, &launch.env),
+            (None, Some(qemu_user)) => (&qemu_user.program, &qemu_user.args, &[]),
+            (None, None) => (&self.harness_path, &[], &[]),
         }
-        Some(ResolvedSandbox::Bubblewrap {
-            program: bubblewrap,
-            unshare_net,
-        }) => {
-            let mut command = Command::new(bubblewrap);
-            command.arg("--die-with-parent");
-            if unshare_net {
-                command.arg("--unshare-net");
-            }
-            command.args([
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-            ]);
-            let events_dir = events_path.parent().unwrap_or_else(|| Path::new("/tmp"));
-            let harness_dir = harness_path.parent().unwrap_or_else(|| Path::new("/"));
-            command
-                .arg("--bind")
-                .arg(events_dir)
-                .arg(events_dir)
-                .arg("--ro-bind")
-                .arg(harness_dir)
-                .arg(harness_dir);
-            // Read-only-bind extra directories (e.g. the LD_PRELOAD runtrace
-            // shim's directory) so the shim still loads and the executable
-            // oracles still fire inside the sandbox. Skip ones already covered
-            // by the system binds or the harness dir.
-            for bind in extra_ro_binds {
-                if bind.as_os_str().is_empty()
-                    || bind.starts_with("/usr")
-                    || bind.starts_with("/bin")
-                    || bind == harness_dir
-                {
-                    continue;
-                }
-                command.arg("--ro-bind").arg(bind).arg(bind);
-            }
-            // Read-write-bind extra directories (e.g. a runtrace-log dir the
-            // harness writes), unless already covered by the events dir.
-            for bind in extra_rw_binds {
-                if bind.as_os_str().is_empty() || bind == events_dir {
-                    continue;
-                }
-                command.arg("--bind").arg(bind).arg(bind);
-            }
-            command.arg("--");
-            command.arg(program);
-            command.args(args);
-            if program != harness_path {
-                command.arg(harness_path);
-            }
-            command
-        }
-        None => {
-            let mut command = Command::new(program);
-            command.args(args);
-            if program != harness_path {
-                command.arg(harness_path);
-            }
-            command
-        }
+    }
+
+    /// The directories the harness writes to in its sandbox: those it was given,
+    /// those of the maps and the log its environment names, and, when it is an
+    /// interpreted lane's launcher, its own, where the lane's driver writes.
+    fn written_dirs(&self) -> Vec<PathBuf> {
+        let named = self.env.iter().filter(|(key, value)| {
+            key.starts_with("BHF_")
+                && (key.ends_with("_SHM") || key.ends_with("_LOG"))
+                && value != "/dev/null"
+        });
+        let own = Some(&self.harness_path).filter(|harness| is_script(harness));
+        named
+            .map(|(_, value)| Path::new(value))
+            .chain(own.map(PathBuf::as_path))
+            .filter_map(|file| Some(file.parent()?.to_path_buf()))
+            .chain(self.extra_rw_binds.iter().cloned())
+            .collect()
     }
 }
 
-fn find_on_path(binary: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+fn is_script(file: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0u8; 2];
+    fs::File::open(file).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && &start == b"#!"
 }
 
 /// Spawn a harness, retrying the two transient failures that make an `exec` of a
@@ -895,7 +510,7 @@ fn testcases_for_input_with_runner(
         .stderr(Stdio::piped());
     // Its own process group, so the timeout below kills whatever it started.
     crate::process::isolate_process_group(&mut command);
-    let harness = runner.executable_path().to_path_buf();
+    let harness = runner.executable_path();
     let mut child =
         spawn_harness(&mut command).map_err(|source| ReplayError::HarnessFailedToStart {
             path: harness.clone(),
@@ -1024,8 +639,8 @@ pub enum ReplayError {
         #[source]
         source: std::io::Error,
     },
-    #[error("sandbox tool unavailable: {} (strict={strict})", tool.display())]
-    SandboxUnavailable { tool: PathBuf, strict: bool },
+    #[error("no sandbox: {why}; --sandbox none runs the harness without one")]
+    SandboxUnavailable { why: String },
     #[error("harness exited non-zero ({code:?}): {stderr}")]
     HarnessNonZeroExit { code: Option<i32>, stderr: String },
 }
@@ -1230,6 +845,8 @@ mod tests {
         );
     }
 
+    // The sandboxes are Linux's: whether one works is tried with the host's `true`.
+    #[cfg(unix)]
     #[test]
     fn firejail_sandbox_runner_wraps_harness_and_preserves_replay_contract() {
         let _guard = replay_event_file_lock();
@@ -1240,7 +857,7 @@ mod tests {
         let firejail_path = compile_fake_sandbox_wrapper(&root, &sandbox_log_path);
         let runner = HarnessRunner::direct(harness_path.clone())
             .with_sandbox(SandboxConfig::firejail(firejail_path))
-            .with_sandbox_env([(
+            .with_env([(
                 "LD_PRELOAD".to_owned(),
                 "/opt/bhf/libbhf_runtrace.so".to_owned(),
             )]);
@@ -1252,10 +869,6 @@ mod tests {
         assert_eq!(fs::read(capture_path).unwrap(), testcase);
         let sandbox_argv = fs::read_to_string(sandbox_log_path).unwrap();
         assert!(sandbox_argv.contains("--net=none\n"));
-        // The wrapper takes the option that keeps the harness's exit status.
-        // Whether it does is asked by running `true` under it, and a Windows
-        // host has no `true` (nor a firejail): there the option is left out.
-        #[cfg(unix)]
         assert!(sandbox_argv.contains("--deterministic-exit-code\n"));
         assert!(sandbox_argv.contains("--env=LD_PRELOAD=/opt/bhf/libbhf_runtrace.so\n"));
         assert!(sandbox_argv.contains("--\n"));
@@ -1316,95 +929,111 @@ mod tests {
         path
     }
 
-    /// In firejail, a harness whose sanitizer's runtime needs fixed addresses
-    /// gets the call that fixes them through the filter, and its start fixed.
-    /// Any other harness keeps the default filter, and so does every one under
-    /// a firejail that does not take the option.
+    /// Firejail's filter lets through what the harness's sanitizer's runtime asks
+    /// of the kernel, and no more: the call that fixes the addresses for one with
+    /// a shadow memory, whose start is fixed too, and ptrace(2) for one that looks
+    /// for leaks. Any other harness keeps the default filter, and so does every
+    /// one under a firejail that does not take the option.
     #[cfg(target_os = "linux")]
     #[test]
-    fn firejail_lets_only_a_harness_that_needs_it_fix_its_addresses() {
+    fn firejail_lets_a_harness_do_what_its_sanitizer_needs() {
+        const FIXED: &str = "--seccomp=!personality";
+        const TRACED: &str = "--allow-debuggers";
         let _guard = replay_event_file_lock();
-        let (_root_guard, root) = temp_dir("firejail-addresses");
+        let (_root_guard, root) = temp_dir("firejail-runtimes");
         let log = root.join("sandbox-argv.txt");
         let plain = compile_stdin_capture_harness(&root, &root.join("stdin.bin"));
         // What follows an ELF file's sections is not loaded.
-        let shadowed = root.join("shadowed_harness");
-        fs::copy(&plain, &shadowed).unwrap();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&shadowed)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, b"\0__tsan_init\0"))
-            .unwrap();
-        let argv = |firejail: &Path, harness: &Path| {
+        let holding = |name: &str| {
+            let harness = root.join(name);
+            fs::copy(&plain, &harness).unwrap();
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&harness)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, format!("\0{name}\0").as_bytes())
+                })
+                .unwrap();
+            harness
+        };
+        let (shadowed, leaking) = (holding("__tsan_init"), holding("__asan_init"));
+        let current = stand_in_firejail(&root, "firejail", "none", &log);
+        let without_fixed = stand_in_firejail(&root, "firejail-1", FIXED, &log);
+        let without_traced = stand_in_firejail(&root, "firejail-2", TRACED, &log);
+        for (firejail, harness, before_harness) in [
+            (&current, &plain, "--"),
+            (
+                &current,
+                &shadowed,
+                "--seccomp=!personality\n--\nsetarch\n-R",
+            ),
+            (&current, &leaking, "--allow-debuggers\n--"),
+            (&without_fixed, &shadowed, "--"),
+            (&without_fixed, &leaking, "--allow-debuggers\n--"),
+            (&without_traced, &leaking, "--"),
+        ] {
             let runner =
                 HarnessRunner::direct(harness).with_sandbox(SandboxConfig::firejail(firejail));
             signatures_for_input_with_runner(&runner, b"x").unwrap();
-            fs::read_to_string(&log).unwrap()
-        };
-        let current = stand_in_firejail(&root, "firejail", "none", &log);
-        let old = stand_in_firejail(&root, "firejail-old", "--seccomp=!personality", &log);
-
-        let fixed = argv(&current, &shadowed);
-        assert!(fixed.contains("--seccomp=!personality\n"), "{fixed}");
-        assert!(
-            fixed.ends_with(&format!("setarch\n-R\n{}\n", shadowed.display())),
-            "{fixed}"
-        );
-        for (firejail, harness) in [(&current, &plain), (&old, &shadowed), (&old, &plain)] {
-            let argv = argv(firejail, harness);
-            assert!(!argv.contains("--seccomp"), "{argv}");
-            assert!(
-                argv.ends_with(&format!("--\n{}\n", harness.display())),
-                "{argv}"
-            );
+            let argv = fs::read_to_string(&log).unwrap();
+            let end = format!("{before_harness}\n{}\n", harness.display());
+            assert!(argv.ends_with(&end), "{argv}");
+            let options = argv.matches(FIXED).count() + argv.matches(TRACED).count();
+            assert_eq!(options, usize::from(before_harness != "--"), "{argv}");
         }
     }
 
+    /// A sandbox that does not work here (a container can keep bubblewrap from
+    /// its namespaces) is done without where the first that works was to be
+    /// used, and the reason is there to be said. Asked for by name, or strictly,
+    /// it is an error that has the reason.
+    #[cfg(unix)]
     #[test]
-    fn bubblewrap_installed_but_broken_degrades_to_direct_run_when_non_strict() {
-        // Regression: a bwrap that is present on PATH but non-functional here
-        // (e.g. nested container denies user namespaces) must NOT fail the run
-        // under non-strict auto/default sandboxing — it must degrade to a
-        // direct, unsandboxed execution so fuzzing still proceeds.
+    fn a_sandbox_that_does_not_work_is_done_without_only_when_any_would_do() {
         let _guard = replay_event_file_lock();
-        let (_root_guard, root) = temp_dir("bwrap-broken-degrade");
+        let (_root_guard, root) = temp_dir("bwrap-broken");
         let capture_path = root.join("stdin.bin");
-        let log_path = root.join("bwrap-argv.txt");
         let harness_path = compile_stdin_capture_harness(&root, &capture_path);
-        let fake = compile_fake_bwrap(&root, "fake_bwrap_broken", false, true, &log_path);
-        let runner = HarnessRunner::direct(harness_path.clone())
-            .with_sandbox(SandboxConfig::bubblewrap(fake).with_strict(false));
-        let testcase = b"bhf-broken-bwrap-marker\n".to_vec();
+        let broken = root.join("bwrap");
+        fs::write(
+            &broken,
+            "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        make_executable(&broken);
+        let with = |sandbox: SandboxConfig| {
+            let runner = HarnessRunner::direct(&harness_path).with_sandbox(sandbox);
+            let signatures = signatures_for_input_with_runner(&runner, b"marker");
+            (runner, signatures)
+        };
 
-        let signatures = signatures_for_input_with_runner(&runner, &testcase).unwrap();
+        let (runner, signatures) = with(SandboxConfig::auto_with(&broken));
+        assert_eq!(signatures.unwrap(), vec![canonical_signature()]);
+        assert_eq!(fs::read(capture_path).unwrap(), b"marker");
+        assert_eq!(runner.sandbox_metadata().mode, "none");
+        let why = runner.without_sandbox().unwrap().unwrap();
+        assert!(why.contains("uid map: Permission denied"), "{why}");
+        assert!(why.contains(&broken.display().to_string()), "{why}");
 
-        assert_eq!(signatures, vec![canonical_signature()]);
-        // The harness ran directly: it captured stdin even though the fake
-        // wrapper never reached its exec path.
-        assert_eq!(fs::read(capture_path).unwrap(), testcase);
-        assert!(
-            !log_path.exists(),
-            "broken bwrap must never wrap the harness"
-        );
+        for needed in [
+            SandboxConfig::auto_with(&broken).with_strict(true),
+            SandboxConfig::bubblewrap(&broken),
+            SandboxConfig::firejail(&broken),
+        ] {
+            let (runner, signatures) = with(needed);
+            let error = signatures.unwrap_err();
+            assert!(
+                matches!(&error, ReplayError::SandboxUnavailable { why } if why.contains("uid map")),
+                "{error}"
+            );
+            assert!(runner.without_sandbox().is_err());
+        }
     }
 
-    #[test]
-    fn bubblewrap_installed_but_broken_errors_when_strict() {
-        // The strict guarantee still holds: if the user demanded isolation and
-        // the tool cannot deliver it, surface the failure rather than silently
-        // running unsandboxed.
-        let (_root_guard, root) = temp_dir("bwrap-broken-strict");
-        let log_path = root.join("bwrap-argv.txt");
-        let fake = compile_fake_bwrap(&root, "fake_bwrap_broken_strict", false, true, &log_path);
-        let runner = HarnessRunner::direct(root.join("harness"))
-            .with_sandbox(SandboxConfig::bubblewrap(fake.clone()));
-
-        let error = signatures_for_input_with_runner(&runner, b"candidate").unwrap_err();
-
-        assert!(matches!(
-            error,
-            ReplayError::SandboxUnavailable { strict: true, .. }
-        ));
+    #[cfg(unix)]
+    fn make_executable(file: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     // bubblewrap is Linux's: the sandbox probe runs the host's `true` inside.
@@ -1419,7 +1048,7 @@ mod tests {
         let capture_path = root.join("stdin.bin");
         let log_path = root.join("bwrap-argv.txt");
         let harness_path = compile_stdin_capture_harness(&root, &capture_path);
-        let fake = compile_fake_bwrap(&root, "fake_bwrap_fsonly", true, false, &log_path);
+        let fake = compile_fake_bwrap(&root, "fake_bwrap_fsonly", true, &log_path);
         let runner = HarnessRunner::direct(harness_path.clone())
             .with_sandbox(SandboxConfig::bubblewrap(fake));
         let testcase = b"bhf-fs-only-marker\n".to_vec();
@@ -1443,18 +1072,16 @@ mod tests {
     }
 
     #[test]
-    fn strict_sandbox_runner_reports_missing_sandbox_tool() {
-        let (_root_guard, root) = temp_dir("missing-strict-sandbox");
+    fn a_sandbox_tool_that_is_not_there_is_named() {
+        let (_root_guard, root) = temp_dir("missing-sandbox");
+        let missing = root.join("missing-firejail");
         let runner = HarnessRunner::direct(root.join("harness"))
-            .with_sandbox(SandboxConfig::firejail(root.join("missing-firejail")));
+            .with_sandbox(SandboxConfig::firejail(&missing));
 
         let error = signatures_for_input_with_runner(&runner, b"candidate").unwrap_err();
 
-        assert!(matches!(
-            error,
-            ReplayError::SandboxUnavailable { tool, strict: true }
-                if tool == root.join("missing-firejail")
-        ));
+        let named = format!("no sandbox: {} is not installed", missing.display());
+        assert!(error.to_string().starts_with(&named), "{error}");
     }
 
     #[test]
@@ -1660,7 +1287,6 @@ fn main() -> std::io::Result<()> {{
         root: &Path,
         name: &str,
         fail_on_unshare_net: bool,
-        always_fail: bool,
         log_path: &Path,
     ) -> PathBuf {
         let source_path = root.join(format!("{name}.rs"));
@@ -1672,7 +1298,6 @@ fn main() -> std::io::Result<()> {{
                 r#"
 fn main() -> std::io::Result<()> {{
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if {always_fail} {{ std::process::exit(1); }}
     if {fail_on_unshare_net} && args.iter().any(|arg| arg == "--unshare-net") {{
         std::process::exit(1);
     }}

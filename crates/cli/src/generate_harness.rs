@@ -9712,9 +9712,20 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     if let Some(compiler) = compile_command_compiler(&args) {
         flags.push(format!("{BUILD_CONTEXT_COMPILER_PREFIX}{compiler}"));
     }
+    let mut in_tree_toolchain = false;
     let mut i = 1_usize; // skip compiler executable
     while i < args.len() {
         let arg = &args[i];
+        if let Some(toolchain) = toolchain_dir(&args[i..], &entry.directory) {
+            if is_inside_untrusted_tree(&toolchain.dir) {
+                in_tree_toolchain = true;
+                say_a_toolchain_is_left_out(&args[i..i + toolchain.words], source_path);
+            } else if !arg.starts_with("-B") {
+                flags.extend(toolchain.option);
+            }
+            i += toolchain.words;
+            continue;
+        }
         match arg.as_str() {
             "-I" => {
                 if let Some(value) = args.get(i + 1) {
@@ -9724,7 +9735,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
                     continue;
                 }
             }
-            "-isystem" | "-iquote" | "-idirafter" | "-isysroot" | "--sysroot" => {
+            "-isystem" | "-iquote" | "-idirafter" => {
                 if let Some(value) = args.get(i + 1) {
                     flags.push(arg.clone());
                     flags.push(resolve_compile_database_path(&entry.directory, value));
@@ -9754,14 +9765,6 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
                         &entry.directory,
                         value,
                     ));
-                    i += 2;
-                    continue;
-                }
-            }
-            "--gcc-install-dir" | "--gcc-toolchain" => {
-                if let Some(value) = args.get(i + 1) {
-                    flags.push(arg.clone());
-                    flags.push(resolve_compile_database_path(&entry.directory, value));
                     i += 2;
                     continue;
                 }
@@ -9811,9 +9814,6 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
             || arg.starts_with("-U")
             || arg.starts_with("-std=")
             || arg == "-pthread"
-            || arg.starts_with("--gcc-install-dir=")
-            || arg.starts_with("--gcc-toolchain=")
-            || arg.starts_with("--sysroot=")
             || arg.starts_with("--target=")
             || compile_database_single_flag_is_safe(arg)
         {
@@ -9839,6 +9839,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     flags.retain(|flag| !flag.starts_with("-m") || clang_accepts_flag(flag));
     let mut dropped = dropped_compile_flag_families(&args);
     dropped.extend(msvc_families);
+    dropped.extend(in_tree_toolchain.then_some("toolchain_in_tree"));
     if !dropped.is_empty() {
         flags.push(format!(
             "{BUILD_CONTEXT_DROPPED_PREFIX}{}",
@@ -9846,6 +9847,66 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
         ));
     }
     flags
+}
+
+/// An option that says where the compiler has its headers, its libraries and
+/// its tools. One that names a directory of the scanned tree has it run the
+/// linker the tree has there, and read its libraries, as a compiler of the tree
+/// would ([`compile_command_compiler`]).
+struct ToolchainDir {
+    /// The option, with an absolute path.
+    option: Vec<String>,
+    dir: PathBuf,
+    /// How many arguments it takes.
+    words: usize,
+}
+
+/// The option at the start of `args`, in the command of a compiler started in
+/// `directory`, if it is such a one.
+fn toolchain_dir(args: &[String], directory: &Path) -> Option<ToolchainDir> {
+    const OPTIONS: [&str; 5] = [
+        "--sysroot",
+        "-isysroot",
+        "--gcc-toolchain",
+        "--gcc-install-dir",
+        "-B",
+    ];
+    let word = args.first()?;
+    let name = OPTIONS.into_iter().find(|name| word.starts_with(name))?;
+    let joined = &word[name.len()..];
+    let value = match joined {
+        "" => args.get(1)?,
+        joined => joined.strip_prefix('=').unwrap_or(joined),
+    };
+    if value.is_empty() {
+        return None;
+    }
+    let dir = resolve_compile_database_path(directory, value);
+    let option = match joined.starts_with('=') {
+        true => vec![format!("{name}={dir}")],
+        false => vec![name.to_owned(), dir.clone()],
+    };
+    Some(ToolchainDir {
+        option,
+        dir: dir.into(),
+        words: if joined.is_empty() { 2 } else { 1 },
+    })
+}
+
+/// Say, once for each such option, that the harnesses are built without it.
+fn say_a_toolchain_is_left_out(option: &[String], source: &Path) {
+    use std::sync::{Mutex, PoisonError};
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let option = option.join(" ");
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.insert(option.clone()) {
+        bhfeprintln!(
+            "warning: left {option} out of the compile command of {}: the harness would be built \
+             with the linker and the libraries of the scanned tree (bhf auto takes it as \
+             --cflags, --cxxflags and --ldflags if you want that)",
+            source.display()
+        );
+    }
 }
 
 /// The leaf of a compiler or launcher argument, lowercased, with either path
@@ -15722,6 +15783,52 @@ mod tests {
                 || flag == "-MJ"
                 || flag.ends_with("deps.json")
         }));
+    }
+
+    /// A compiler is given a toolchain that is on the host, and none of the
+    /// scanned tree, whose linker it would run. What is left out is named.
+    #[test]
+    fn compile_database_does_not_choose_a_toolchain_of_the_tree() {
+        // The working directory is as untrusted as the scanned tree.
+        let tree = std::env::current_dir().unwrap().join("no-such-tree");
+        let flags_of = |options: &[&str]| {
+            let words = [&["clang"], options, &["-DMODE=3", "-c", "a.c"]].concat();
+            let entry = CompileCommandEntry {
+                directory: tree.join("build"),
+                file: PathBuf::from("a.c"),
+                arguments: Some(words.iter().map(|word| (*word).to_owned()).collect()),
+                command: None,
+            };
+            let flags = extract_compile_database_flags(&entry, &tree.join("build/a.c"));
+            let is_note = |flag: &String| flag.starts_with('@');
+            let (notes, flags): (Vec<_>, Vec<_>) = flags.into_iter().partition(is_note);
+            let named = notes.iter().any(|note| note.contains("toolchain_in_tree"));
+            (flags, named)
+        };
+        let in_tree = tree.join("sdk").display().to_string();
+        for name in ["--sysroot", "--gcc-toolchain", "--gcc-install-dir"] {
+            for dir in [in_tree.as_str(), "../sdk", "./sdk"] {
+                let expected = (vec!["-DMODE=3".to_owned()], true);
+                assert_eq!(flags_of(&[&format!("{name}={dir}")]), expected);
+                assert_eq!(flags_of(&[name, dir]), expected, "{name} {dir}");
+            }
+            let sdk = absolute("/opt/sdk");
+            let joined = format!("{name}={sdk}");
+            let kept = |flags: &[&str]| {
+                let flags = [flags, &["-DMODE=3"]].concat();
+                (flags.iter().map(|flag| (*flag).to_owned()).collect(), false)
+            };
+            assert_eq!(flags_of(&[&joined]), kept(&[&joined]));
+            assert_eq!(flags_of(&[name, &sdk]), kept(&[name, &sdk]));
+        }
+        for options in [
+            &["-B../sdk"][..],
+            &["-B", "../sdk"],
+            &["-isysroot", "../sdk"],
+        ] {
+            let expected = (vec!["-DMODE=3".to_owned()], true);
+            assert_eq!(flags_of(options), expected, "{options:?}");
+        }
     }
 
     /// A database row written by an MSVC build (`cl.exe`, or `clang-cl`) uses

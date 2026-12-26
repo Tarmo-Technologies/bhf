@@ -550,8 +550,15 @@ enum ListCommand {
 
 /// The `bhf` executable answers to other names: `bhf-cl` is the MSVC front
 /// end of the cl harness lane, and a compiler's name (`cl.exe`, `clang.exe`)
-/// inside a Windows build-capture shim directory is that capture shim.
+/// inside a Windows build-capture shim directory is that capture shim. And bhf
+/// starts itself in a harness's sandbox to run it there.
 fn run_multicall(argv: &[std::ffi::OsString]) -> Option<i32> {
+    #[cfg(unix)]
+    match argv.get(1).and_then(|arg| arg.to_str()) {
+        Some(fuzz::sandboxed::SERVE) => return Some(fuzz::sandboxed::serve()),
+        Some(fuzz::sandbox_keeper::KEEP) => return Some(fuzz::sandbox_keeper::keep()),
+        _ => {}
+    }
     let stem = std::path::Path::new(argv.first()?)
         .file_stem()?
         .to_str()?
@@ -621,6 +628,8 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    #[cfg(unix)]
+    fuzz::sandboxed::remember_bhf(&argv);
     if let Some(code) = run_multicall(&argv) {
         return code;
     }

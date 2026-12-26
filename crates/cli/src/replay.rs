@@ -72,16 +72,17 @@ pub struct ReplayArgs {
     pub qemu_args: Vec<String>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one when neither works on this host.
+    /// runs without one, which it says, when neither works on this host.
     #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
     pub sandbox: SandboxModeArg,
 
-    /// The firejail or bubblewrap executable to use.
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     pub sandbox_tool: Option<PathBuf>,
 
-    /// Fail when the requested sandbox is unavailable, in place of running
-    /// without it.
+    /// Fail when `auto` finds no sandbox that works, in place of running without
+    /// one. A sandbox that is named always has to work.
     #[arg(long)]
     pub sandbox_strict: bool,
 
@@ -683,7 +684,7 @@ impl CRun {
 /// launchers do as a shell does: for a harness that signal N killed, they exit
 /// with status 128 + N.
 #[cfg(unix)]
-fn harness_status(
+pub(crate) fn harness_status(
     runner: &HarnessRunner,
     status: std::process::ExitStatus,
 ) -> std::process::ExitStatus {
@@ -697,7 +698,7 @@ fn harness_status(
 }
 
 #[cfg(not(unix))]
-fn harness_status(
+pub(crate) fn harness_status(
     _runner: &HarnessRunner,
     status: std::process::ExitStatus,
 ) -> std::process::ExitStatus {
@@ -896,16 +897,7 @@ pub(crate) fn run_c_harness(
 /// ([`crate::auto::msan::msan_could_not_start`]), or firejail gave up. The next
 /// try may do better.
 pub(crate) fn never_started(stderr: &[u8]) -> bool {
-    crate::auto::msan::msan_could_not_start(stderr) || firejail_gave_up(stderr)
-}
-
-/// Whether firejail ended before it started the harness. It compares each of
-/// its mounts with the newest one on the host, and takes one that another
-/// process has made since, a container that starts for example, for a failure
-/// of its own.
-fn firejail_gave_up(stderr: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("Access error: uid ") && stderr.contains("cannot sync with peer")
+    crate::auto::msan::msan_could_not_start(stderr) || replay_min::firejail_gave_up(stderr)
 }
 
 /// One run of [`run_c_harness`].
@@ -927,13 +919,11 @@ fn run_c_harness_once(
         ),
         CInput::ArgvFile => None,
     };
-    // Firejail takes the loader's variables out of the environment it starts
-    // the harness with, so they go to it as `--env=` arguments too, as when
-    // fuzzing: without them a replay under firejail ran without the runtrace
-    // shim the finding was recorded with.
+    // `env` is not set on `std::env`: the parent env is untouched between
+    // replays in one process.
     let mut cmd = runner
         .clone()
-        .with_sandbox_env(crate::fuzz::sandbox_loader_env(env))
+        .with_env(env.iter().cloned())
         .command_wrapped(testcase_path)
         .map_err(|error| format!("replay runner: {}", error_chain(&error)))?;
     if input == CInput::ArgvFile {
@@ -946,11 +936,6 @@ fn run_c_harness_once(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    // Command::env (not std::env::set_var) so the parent env is untouched
-    // between replays in one process.
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
     replay_min::process::isolate_process_group(&mut cmd);
     let started = Instant::now();
     let mut child =

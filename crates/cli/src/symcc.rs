@@ -1329,9 +1329,15 @@ mod tests {
         // The wrapper is first asked whether it takes the option that keeps
         // the solver's exit status (it runs `true` with it), then runs the
         // solver, once, with it.
-        let solver_runs: Vec<&str> = calls
+        // What bhf's own environment has for the loader goes in as options.
+        let options = |call: &str| -> Vec<String> {
+            let words = call.split(' ').map(str::to_owned);
+            words.filter(|word| !word.starts_with("--env=")).collect()
+        };
+        let solver_runs: Vec<String> = calls
             .lines()
             .filter(|call| !call.ends_with("/true"))
+            .map(|call| options(call).join(" "))
             .collect();
         assert_eq!(
             solver_runs,

@@ -65,6 +65,7 @@ mod permits;
 pub mod php;
 pub mod php_build;
 pub mod preflight;
+pub(crate) mod private_dir;
 pub mod progress;
 pub mod provenance;
 pub mod provided;

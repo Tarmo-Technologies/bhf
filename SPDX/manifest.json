@@ -1751,6 +1751,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/private_dir.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/progress.rs",
       "license": "Apache-2.0"
     },
@@ -2168,6 +2172,14 @@
     },
     {
       "path": "crates/cli/src/fuzz/resident.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/sandbox_keeper.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/sandboxed.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3859,6 +3871,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/sandbox.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/sanitizer_set_validation.rs",
       "license": "Apache-2.0"
     },
@@ -5247,7 +5263,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/remembered.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/replay.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/sandbox.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/sanitizer_runtime.rs",
       "license": "Apache-2.0"
     },
     {

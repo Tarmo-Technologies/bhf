@@ -1382,12 +1382,11 @@ pub(crate) fn ingest(
         record_finding_arguments(
             &prepared.work_dir,
             &id.0,
-            &prepared.harness_path,
+            &replay_min::HarnessRunner::direct(&prepared.harness_path),
             input,
             TraceInput::ArgvFile,
             &prepared.extra_env,
             TraceLimits::of(&report, replay_timeout, prepared.rss_limit_mb),
-            None,
         );
         stamp_discovery(
             &prepared.work_dir,
