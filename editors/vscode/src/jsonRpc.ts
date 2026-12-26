@@ -89,6 +89,7 @@ export class StdioJsonRpcClient {
     this.child = spawn(command, args, {
       cwd,
       stdio: "pipe",
+      windowsHide: true,
     });
     this.child.stdout.on("data", (chunk: Buffer) => {
       try {

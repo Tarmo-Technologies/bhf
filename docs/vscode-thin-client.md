@@ -78,7 +78,7 @@ The extension contributes Ada file associations for `.adb`, `.ads`, and `.ada` f
 | `bhf.jobs` | empty (half of the cores, at most 8) | Targets to build and fuzz at the same time: `--jobs`. |
 | `bhf.vscodeConfig` | empty (the one for this system) | Configuration to build with: `--vscode-config`. It names one in `.vscode/c_cpp_properties.json`, or a configure preset of `CMakePresets.json`; see [VS Code workspaces](site/c-cpp.md#vs-code-workspaces). |
 | `bhf.workDir` | `bhf_work` | Work directory of the runs: `--work-dir`. It is relative to the workspace folder unless absolute. |
-| `bhf.extraArgs` | none | List of more arguments for `bhf auto`, each one an item of its own, for example `["--include-dir", "tools"]`. VS Code replaces its variables in them, such as `${workspaceFolder}`. |
+| `bhf.extraArgs` | none | List of more arguments for `bhf auto`, each one an item of its own, for example `["--include-dir", "tools"]`. VS Code replaces its variables in them, such as `${workspaceFolder}`. Rust and C# projects need `["--run-untrusted"]`, your consent to the code that their builds run (build scripts, macros, MSBuild targets); see [the flag](site/auto.md#flags). |
 | `bhf.findingsDir` | empty (`results/findings` in the work directory) | Directory to load findings from, relative to the workspace folder unless absolute. Set it only to look at findings from elsewhere; for a workspace opened on a work directory it is `results/findings`. |
 | `bhf.harnessPath` | empty | Harness path passed as `--harness` to replay and minimize. |
 | `bhf.minimizeStrategy` | `bytes` | `bytes` or `typed`, passed as `--strategy` to minimize. |
