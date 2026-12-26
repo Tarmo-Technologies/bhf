@@ -5,7 +5,7 @@
 
 use std::os::windows::io::AsRawHandle;
 use std::process::Child;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 type Handle = *mut core::ffi::c_void;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
@@ -66,6 +66,36 @@ extern "system" {
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetCurrentProcess() -> Handle;
+}
+
+/// The job that [`hold_all`] made, and 0 when Windows refused one.
+static ALL: OnceLock<usize> = OnceLock::new();
+
+/// Put this process in a job, with all that is started from now on, by whatever
+/// part of bhf, and below that.
+pub(crate) fn hold_all() {
+    ALL.get_or_init(|| {
+        // SAFETY: plain Win32 calls; the handle stays open for as long as this
+        // process runs.
+        unsafe {
+            let job = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
+            if !job.is_null() {
+                AssignProcessToJobObject(job, GetCurrentProcess());
+            }
+            job as usize
+        }
+    });
+}
+
+/// End this process and all that [`hold_all`] holds. Returns only when Windows
+/// refused the job, with the harnesses killed.
+pub(crate) fn end_all(exit_code: u32) {
+    if let Some(&job) = ALL.get().filter(|&&job| job != 0) {
+        // SAFETY: the handle is never closed.
+        unsafe { TerminateJobObject(job as Handle, exit_code) };
+    }
+    terminate_all();
 }
 
 /// A job alive in this process: the child it was made for, and its handle, which
@@ -190,6 +220,7 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::{output_within, Keep};
     use crate::process::{guard_process_group, kill_process_group, tree_of, Ended};
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::process::{Command, Stdio};
@@ -235,12 +266,12 @@ mod tests {
         command.spawn().unwrap()
     }
 
-    /// The process below `child`, once it runs.
-    fn below(child: &Child) -> Below {
+    /// The process below the child `child`, once it runs.
+    fn below(child: u32) -> Below {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let others = processes_of(child.id());
-            if let Some(&pid) = others.iter().find(|&&pid| pid != child.id()) {
+            let others = processes_of(child);
+            if let Some(&pid) = others.iter().find(|&&pid| pid != child) {
                 // SAFETY: a new handle, which the value made of it owns.
                 unsafe {
                     let handle = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
@@ -260,7 +291,7 @@ mod tests {
     fn a_child_is_killed_with_what_it_started() {
         let mut child = start(WAITS);
         let _tree = tree_of(&child);
-        let below = below(&child);
+        let below = below(child.id());
         kill_process_group(&mut child);
         assert!(below.ended_within(SOON));
         child.wait().unwrap();
@@ -272,7 +303,7 @@ mod tests {
     fn what_a_child_leaves_running_is_killed_when_it_has_ended() {
         let mut child = start(&format!("start /b {WAITS}"));
         let mut group = guard_process_group(&child);
-        let below = below(&child);
+        let below = below(child.id());
         let (status, ended) = group
             .wait_then_kill_unless(&mut child, SOON, |_| false)
             .unwrap();
@@ -284,7 +315,7 @@ mod tests {
     fn a_run_ends_when_its_watchdog_says_so() {
         let mut child = start(WAITS);
         let mut group = guard_process_group(&child);
-        let below = below(&child);
+        let below = below(child.id());
         let started = Instant::now();
         let (_, ended) = group
             .wait_then_kill_unless(&mut child, SOON, |_| {
@@ -296,11 +327,21 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_takes_too_long_is_killed_with_what_it_started() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let found = std::thread::spawn(move || below(told.recv().unwrap()));
+        let child = start(WAITS);
+        tell.send(child.id()).unwrap();
+        let output = output_within(child, SOON / 5, Keep::Ends(1 << 10), false).unwrap();
+        assert!(output.timed_out && found.join().unwrap().ended_within(SOON));
+    }
+
+    #[test]
     fn a_job_that_is_let_go_of_takes_its_processes_along_or_not() {
         for left in [Left::Killed, Left::Running] {
             let mut child = start(WAITS);
             let job = Job::of(&child, left).unwrap();
-            let below = below(&child);
+            let below = below(child.id());
             drop(job);
             let time = if left == Left::Killed {
                 SOON

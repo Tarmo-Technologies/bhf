@@ -297,6 +297,7 @@ pub fn output_within(
     keep: Keep,
     tee: bool,
 ) -> std::io::Result<ChildOutput> {
+    let _tree = crate::process::tree_of_command(&child);
     let stdout = child.stdout.take().map(|pipe| match tee {
         true => Capture::teed(pipe, keep, std::io::stdout()),
         false => Capture::start(pipe, keep),

@@ -110,7 +110,9 @@ fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(unix))]
-fn apply_runaway_rlimits(_cmd: &mut std::process::Command) {}
+fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
+    replay_min::process::isolate_process_group(cmd);
+}
 
 /// SIGKILL a child's entire process group, then the child, for a hard timeout
 /// kill. The child must have been spawned with `process_group(0)` so its PID is
@@ -10505,7 +10507,9 @@ fn own_priority_class() -> u32 {
 #[cfg(windows)]
 fn lower_spawn_priority(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
-    command.creation_flags(priority_class::lowered(own_priority_class()));
+    // They take the place of the ones that were set before.
+    let priority = priority_class::lowered(own_priority_class());
+    command.creation_flags(replay_min::process::OWN_CONSOLE | priority);
 }
 
 #[cfg(not(any(unix, windows)))]

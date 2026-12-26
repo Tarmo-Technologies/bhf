@@ -2052,11 +2052,7 @@ pub(crate) fn run_on_host(
             .env("AFL_SKIP_CRASHES", "1")
             // Concurrent campaigns (auto --jobs) must not fight over one core.
             .env("AFL_NO_AFFINITY", "1");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
+        replay_min::process::isolate_process_group(&mut command);
         let session_start = Instant::now();
         let mut child = command
             .spawn()

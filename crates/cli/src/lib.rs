@@ -943,6 +943,8 @@ where
 /// A child that an orchestrator spawned ends with its exit code then too: it
 /// did all it was asked to.
 pub fn main() -> ! {
+    #[cfg(windows)]
+    replay_min::interrupt::end_with_all_that_was_started();
     let code = run_from(std::env::args());
     if !results_are_deferred() {
         replay_min::interrupt::end_if_requested();

@@ -28,7 +28,21 @@ pub fn isolate_process_group(command: &mut Command) {
     }
 }
 
-#[cfg(not(unix))]
+/// Start `command` in a console of its own, without a window. A console tells its
+/// processes about Ctrl-C one after another and stops at one that is just starting
+/// or ending, so those that bhf starts all the time would keep it from bhf.
+#[cfg(windows)]
+pub fn isolate_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(OWN_CONSOLE);
+}
+
+/// `CREATE_NO_WINDOW`: the creation flag of [`isolate_process_group`], for a caller
+/// that sets others too.
+#[cfg(windows)]
+pub const OWN_CONSOLE: u32 = 0x0800_0000;
+
+#[cfg(not(any(unix, windows)))]
 pub fn isolate_process_group(_command: &mut Command) {}
 
 /// Do not let an emulated child write a core dump: a guest crash under
@@ -87,6 +101,17 @@ pub fn tree_of(child: &Child) -> Tree {
     Tree {
         #[cfg(windows)]
         _job: crate::job::Job::of(child, crate::job::Left::Killed),
+    }
+}
+
+/// [`tree_of`] a command that is no harness: what it left running when it ended goes
+/// on. A compiler starts servers that other builds use, too.
+pub fn tree_of_command(child: &Child) -> Tree {
+    #[cfg(not(windows))]
+    let _ = child;
+    Tree {
+        #[cfg(windows)]
+        _job: crate::job::Job::of(child, crate::job::Left::Running),
     }
 }
 
