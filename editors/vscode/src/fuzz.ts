@@ -2,7 +2,7 @@
 
 import path from "node:path";
 
-import type { ProcessCommand } from "./commands";
+import { literal, type ProcessCommand } from "./commands";
 
 /** The work directory of `bhf auto`, which it leaves out when it looks for targets. */
 export const DEFAULT_WORK_DIR = "bhf_work";
@@ -57,15 +57,17 @@ export interface UserMessage {
 /** Runs `bhf auto` on the current directory; every setting is an argument of its own. */
 export function buildFuzzProcess(selection: FuzzSelection, config: FuzzConfig): ProcessCommand {
   const options = [
-    ["--work-dir", config.workDir],
+    ["--work-dir", literal(config.workDir)],
     ["--per-target-time", config.perTargetTime],
     ["--campaign-time", config.campaignTime],
     ["--engine", config.engine],
     ["--sanitizers", stringList("bhf.sanitizers", config.sanitizers).join(",")],
     ["--jobs", config.jobs],
     ["--vscode-config", config.vscodeConfig],
-    ...selection.files.map((file) => ["--target-file", file.startsWith("-") ? `./${file}` : file]),
-    ...selection.targets.map((target) => ["--target", target]),
+    ...selection.files
+      .map(literal)
+      .map((file) => ["--target-file", file.startsWith("-") ? `./${file}` : file]),
+    ...selection.targets.map((target) => ["--target", literal(target)]),
   ];
   const args = options.filter(([, value]) => value !== null && value !== "").flat().map(String);
   return {

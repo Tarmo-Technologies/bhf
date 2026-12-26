@@ -6,7 +6,7 @@ import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
 import { editor } from "./fakeVscode";
-import { fakeDaemon, project } from "./fakeBhf";
+import { FakeDaemon, project } from "./fakeBhf";
 import * as vscode from "vscode";
 import { FindingsView } from "../findingsView";
 
@@ -14,7 +14,7 @@ let view: FindingsView;
 
 beforeEach(() => {
   editor.reset();
-  editor.settings = { daemonPath: fakeDaemon() };
+  editor.settings = { daemonPath: new FakeDaemon().program };
   view = new FindingsView();
 });
 

@@ -29,6 +29,20 @@
     "onCommand:bhf.openReproducer"
   ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "BHF shows the findings that are saved in the folder and runs nothing. To fuzz, replay and minimize, it builds and runs the project's code.",
+      "restrictedConfigurations": [
+        "bhf.cliPath",
+        "bhf.daemonPath",
+        "bhf.harnessPath",
+        "bhf.extraArgs",
+        "bhf.workDir",
+        "bhf.findingsDir"
+      ]
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -47,15 +61,18 @@
     "commands": [
       {
         "command": "bhf.fuzzWorkspace",
-        "title": "BHF: Fuzz Workspace"
+        "title": "BHF: Fuzz Workspace",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.fuzzFile",
-        "title": "BHF: Fuzz This File"
+        "title": "BHF: Fuzz This File",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.fuzzFunction",
-        "title": "BHF: Fuzz Function at Cursor"
+        "title": "BHF: Fuzz Function at Cursor",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.stopFuzzing",
@@ -67,15 +84,18 @@
       },
       {
         "command": "bhf.replayFinding",
-        "title": "BHF: Replay Finding"
+        "title": "BHF: Replay Finding",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.minimizeFinding",
-        "title": "BHF: Minimize Finding"
+        "title": "BHF: Minimize Finding",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "bhf.openReproducer",
-        "title": "BHF: Open Reproducer"
+        "title": "BHF: Open Reproducer",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
     "menus": {
@@ -105,12 +125,14 @@
         "bhf.cliPath": {
           "type": "string",
           "default": "bhf",
-          "description": "Path to the BHF CLI executable."
+          "description": "Path to the BHF CLI executable.",
+          "scope": "machine-overridable"
         },
         "bhf.daemonPath": {
           "type": "string",
           "default": "bhf-daemon",
-          "description": "Path to the BHF daemon executable."
+          "description": "Path to the BHF daemon executable.",
+          "scope": "machine-overridable"
         },
         "bhf.perTargetTime": {
           "type": [
@@ -221,7 +243,7 @@
           "type": "string",
           "default": "",
           "description": "Optional harness path used by replay and minimize actions.",
-          "scope": "resource"
+          "scope": "machine-overridable"
         },
         "bhf.minimizeStrategy": {
           "type": "string",

@@ -82,6 +82,16 @@ test("buildReplayProcess rejects finding IDs that escape the findings directory"
   assert.throws(() => buildReplayProcess({ ...finding, id: "..\\outside" }, config), /invalid ID/);
 });
 
+test("a finding path with a variable in it is refused, as the editor would replace it", () => {
+  for (const build of [buildReplayProcess, buildMinimizeProcess]) {
+    assert.throws(() => build({ ...finding, id: "F-${file}" }, config), /\$\{file\}/);
+    assert.throws(
+      () => build(finding, { ...config, findingsDir: "/work/${command:x}/findings" }),
+      /command:x/,
+    );
+  }
+});
+
 test("buildMinimizeProcess includes strategy and harness as arguments", () => {
   assert.deepEqual(
     buildMinimizeProcess(finding, config),

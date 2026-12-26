@@ -15,28 +15,35 @@ import { FindingsView, type LoadedFinding } from "./findingsView";
 import { fuzzFile, fuzzFunction, fuzzWorkspace } from "./fuzzCommands";
 import { FuzzRuns } from "./fuzzRuns";
 import { errorMessage } from "./messages";
+import { requireTrust, startTask } from "./processes";
+
+type Command = (...args: any[]) => Promise<void>;
 
 export function activate(context: vscode.ExtensionContext): void {
   const view = new FindingsView();
   const runs = new FuzzRuns((folder) => view.refreshFolder(folder));
 
-  const commands: Record<string, (...args: any[]) => Promise<void>> = {
-    "bhf.fuzzWorkspace": () => fuzzWorkspace(runs),
-    "bhf.fuzzFile": (clicked?: vscode.Uri, selected?: unknown) =>
+  const commands: Record<string, Command> = {
+    "bhf.fuzzWorkspace": ifTrusted(() => fuzzWorkspace(runs)),
+    "bhf.fuzzFile": ifTrusted((clicked?: vscode.Uri, selected?: unknown) =>
       fuzzFile(runs, clicked, selected),
-    "bhf.fuzzFunction": () => fuzzFunction(runs),
+    ),
+    "bhf.fuzzFunction": ifTrusted(() => fuzzFunction(runs)),
     "bhf.stopFuzzing": () => runs.stop(),
     "bhf.refreshFindings": () => refreshFindings(view),
-    "bhf.replayFinding": (findingId: string, folder?: string) =>
+    "bhf.replayFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
         runProcessAction(loaded, "Replay", buildReplayProcess),
       ),
-    "bhf.minimizeFinding": (findingId: string, folder?: string) =>
+    ),
+    "bhf.minimizeFinding": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, (loaded) =>
         runProcessAction(loaded, "Minimize", buildMinimizeProcess),
       ),
-    "bhf.openReproducer": (findingId: string, folder?: string) =>
+    ),
+    "bhf.openReproducer": ifTrusted((findingId: string, folder?: string) =>
       withFinding(view, findingId, folder, openReproducer),
+    ),
   };
 
   context.subscriptions.push(
@@ -45,6 +52,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ...Object.entries(commands).map(([name, run]) => vscode.commands.registerCommand(name, run)),
     vscode.languages.registerCodeLensProvider({ scheme: "file" }, view),
     vscode.workspace.onDidChangeWorkspaceFolders(() => view.refresh()),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => view.refresh()),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("bhf")) {
         view.stopDaemons();
@@ -54,6 +62,18 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void view.refresh();
+}
+
+/**
+ * Keeps a command from a workspace that is not trusted. The manifest turns it
+ * off there too, but only in menus and for keys.
+ */
+function ifTrusted(command: Command): Command {
+  return async (...args) => {
+    if (await requireTrust()) {
+      await command(...args);
+    }
+  };
 }
 
 async function refreshFindings(view: FindingsView): Promise<void> {
@@ -92,20 +112,13 @@ async function runProcessAction(
   action: string,
   buildCommand: (finding: BhfFinding, config: CommandConfig) => ProcessCommand,
 ): Promise<void> {
-  const config = readConfig(folder);
-  const { executable, args } = buildCommand(finding, config);
-  const task = new vscode.Task(
-    { type: "bhf", action: action.toLowerCase(), findingId: finding.id },
+  await startTask({
+    definition: { type: "bhf", action: action.toLowerCase(), findingId: finding.id },
     folder,
-    `BHF ${action} ${finding.id}`,
-    "BHF",
-    new vscode.ProcessExecution(executable, args, { cwd: config.workspaceRoot }),
-  );
-  task.presentationOptions = {
-    reveal: vscode.TaskRevealKind.Always,
-    panel: vscode.TaskPanelKind.New,
-  };
-  await vscode.tasks.executeTask(task);
+    name: `BHF ${action} ${finding.id}`,
+    command: buildCommand(finding, readConfig(folder)),
+    presentation: { panel: vscode.TaskPanelKind.New },
+  });
 }
 
 async function openReproducer({ folder, finding }: LoadedFinding): Promise<void> {

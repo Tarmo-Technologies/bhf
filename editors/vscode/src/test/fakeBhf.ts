@@ -99,6 +99,7 @@ export class FakeBhf {
 const DAEMON = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
+fs.writeFileSync(__dirname + "/started", "");
 const { encodeFrame, FrameDecoder } = require(${JSON.stringify(path.join(__dirname, "..", "jsonRpc.js"))});
 const decoder = new FrameDecoder(({ id, params }) => {
   const read = (name) => JSON.parse(fs.readFileSync(path.join(params.findings, name, "finding.json"), "utf8"));
@@ -109,11 +110,18 @@ process.stdin.on("data", (chunk) => decoder.push(chunk));
 `;
 
 /** A `bhf-daemon` that answers every request with the findings of a directory. */
-export function fakeDaemon(): string {
-  const program = path.join(temporaryDirectory(), "bhf-daemon");
-  writeFileSync(program, DAEMON);
-  chmodSync(program, 0o755);
-  return program;
+export class FakeDaemon {
+  private readonly directory = temporaryDirectory();
+  readonly program = path.join(this.directory, "bhf-daemon");
+
+  constructor() {
+    writeFileSync(this.program, DAEMON);
+    chmodSync(this.program, 0o755);
+  }
+
+  wasStarted(): boolean {
+    return existsSync(path.join(this.directory, "started"));
+  }
 }
 
 /** A project directory with the given files, by relative path. */

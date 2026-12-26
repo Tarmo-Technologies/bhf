@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import * as vscode from "vscode";
 
@@ -21,6 +19,7 @@ import {
   type UserMessage,
 } from "./fuzz";
 import { errorMessage } from "./messages";
+import { runToEnd, startTask } from "./processes";
 
 const FUZZ_TASK = { type: "bhf", action: "fuzz" };
 const TASK_NAME_PREFIX = "Fuzz ";
@@ -72,26 +71,20 @@ export class FuzzRuns implements vscode.Disposable {
     const config = readConfig(folder);
     const workDir = path.resolve(root, config.workDir);
     try {
-      const { executable, args } = buildFuzzProcess(selection, config);
+      const command = buildFuzzProcess(selection, config);
       const problem = workDirProblem(root, workDir);
       if (problem) {
         throw new Error(problem);
       }
       makeWorkDir(root, workDir);
       this.before = snapshot(workDir);
-      const task = new vscode.Task(
-        FUZZ_TASK,
+      await startTask({
+        definition: FUZZ_TASK,
         folder,
-        TASK_NAME_PREFIX + selection.what,
-        "BHF",
-        new vscode.ProcessExecution(executable, args, { cwd: root }),
-      );
-      task.presentationOptions = {
-        reveal: vscode.TaskRevealKind.Always,
-        panel: vscode.TaskPanelKind.Dedicated,
-        clear: true,
-      };
-      await vscode.tasks.executeTask(task);
+        name: TASK_NAME_PREFIX + selection.what,
+        command,
+        presentation: { panel: vscode.TaskPanelKind.Dedicated, clear: true },
+      });
     } catch (error) {
       this.before = undefined;
       const action = await vscode.window.showErrorMessage(
@@ -228,13 +221,8 @@ function snapshot(workDir: string): Snapshot {
 }
 
 async function writeReport(run: FuzzRun): Promise<void> {
-  const { executable, args } = buildReportProcess(run.cliPath, run.workDir);
   try {
-    await promisify(execFile)(executable, args, {
-      cwd: run.folder.uri.fsPath,
-      timeout: 60_000,
-      windowsHide: true,
-    });
+    await runToEnd(buildReportProcess(run.cliPath, run.workDir), run.folder);
   } catch {
     // The findings are on disk without the report, and the message tells of them.
   }

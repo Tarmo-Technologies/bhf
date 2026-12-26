@@ -12,6 +12,7 @@ The VS Code extension (`editors/vscode/`) and the GNAT Studio plugin (`editors/g
 | Findings directory | `bhf.findingsDir` | `BHF/findings-dir` | In VS Code it follows the work directory of the fuzz runs (`bhf.workDir`, default `bhf_work`) unless it is set. In GNAT Studio the default is `results/findings`, the place in a work directory. A relative path resolves from the workspace or project root |
 | Harness override | `bhf.harnessPath` | `BHF/harness-path` | Optional. Both editors build the replay arguments from the configured CLI and the finding ID, and ignore any command text stored in a finding |
 | Minimize strategy | `bhf.minimizeStrategy` | `BHF/minimize-strategy` | `bytes` (default) or `typed` |
+| Untrusted projects | In a workspace that is not trusted nothing runs, and the settings that name programs, directories or arguments take no value from it; see [Workspace trust](vscode-thin-client.md#workspace-trust) | none | The GNAT Studio plugin takes its settings from the user's preferences, not from the project |
 | Request deadline | none | `BHF/daemon-timeout-seconds` | GNAT Studio default 30 seconds; see [Daemon reliability](enterprise-daemon-reliability.md) |
 | Refresh findings | Command palette action | `/Tools/BHF/Refresh Findings` | Both call the daemon's `findings` method |
 | Finding location | Diagnostics | Locations window messages | Both use the handler, then the last breadcrumb, then the explicit raise |

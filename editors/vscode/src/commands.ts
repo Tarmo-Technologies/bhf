@@ -17,6 +17,18 @@ export interface ProcessCommand {
   args: string[];
 }
 
+/**
+ * The value as an argument that reaches the program unchanged. The editor
+ * replaces variables in the arguments of a task, and `${command:...}` runs a
+ * command, so a name from the project with one in it is refused.
+ */
+export function literal(value: string): string {
+  if (/\$\{.*\}/s.test(value)) {
+    throw new Error(`VS Code would replace the variable in "${value}"`);
+  }
+  return value;
+}
+
 export function buildReplayProcess(
   finding: BhfFinding,
   config: CommandConfig,
@@ -73,5 +85,5 @@ function findingPath(finding: BhfFinding, config: CommandConfig): string {
   ) {
     throw new Error("BHF finding has an invalid ID");
   }
-  return path.resolve(config.findingsDir, finding.id);
+  return literal(path.resolve(config.findingsDir, finding.id));
 }

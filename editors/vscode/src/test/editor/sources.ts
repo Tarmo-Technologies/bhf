@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/** The files of the first folder of the workspace that the editor test opens. */
+/** The files of the first folder of the workspace that the suite opens. */
 export const SOURCES = {
   "src/codec.js": `class Codec {
   decode(data) {
@@ -16,4 +16,10 @@ module.exports = { Codec, scan };
   return size ? data[0] : 0;
 }
 `,
+};
+
+/** A finding in the first line of `a.c`. */
+export const FINDING = {
+  id: "F-0000-aa",
+  exception: { handler: { file: "a.c", line: 1 } },
 };

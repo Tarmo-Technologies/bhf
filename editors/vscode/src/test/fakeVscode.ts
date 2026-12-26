@@ -158,11 +158,13 @@ const startProcess = new EventEmitter<{ execution: Execution; processId: number 
 const endProcess = new EventEmitter<{ execution: Execution; exitCode: number | undefined }>();
 const endTask = new EventEmitter<{ execution: Execution }>();
 const never = new EventEmitter<unknown>();
+const grantTrust = new EventEmitter<void>();
 const waiting: ((message: Message) => void)[] = [];
 
 /** What a test sets up and looks at. */
 export const editor = {
   settings: {} as Record<string, unknown>,
+  isTrusted: true,
   folders: [] as { uri: Uri; name: string; index: number }[],
   pickedFolder: undefined as { uri: Uri; name: string; index: number } | undefined,
   activeTextEditor: undefined as unknown,
@@ -188,6 +190,11 @@ export const editor = {
     }));
   },
 
+  trust(): void {
+    editor.isTrusted = true;
+    grantTrust.fire();
+  },
+
   /** Puts the cursor at the first place in the text that says `at`. */
   edit(file: string, text: string, at: string): void {
     const before = text.slice(0, text.indexOf(at)).split("\n");
@@ -207,6 +214,7 @@ export const editor = {
   reset(): void {
     Object.assign(editor, {
       settings: {},
+      isTrusted: true,
       folders: [],
       pickedFolder: undefined,
       activeTextEditor: undefined,
@@ -342,6 +350,10 @@ const vscode = {
     getConfiguration: () => ({
       get: (key: string, otherwise: unknown) => editor.settings[key] ?? otherwise,
     }),
+    get isTrusted() {
+      return editor.isTrusted;
+    },
+    onDidGrantWorkspaceTrust: grantTrust.event,
     onDidChangeConfiguration: never.event,
     onDidChangeWorkspaceFolders: never.event,
   },

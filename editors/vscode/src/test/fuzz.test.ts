@@ -77,6 +77,15 @@ test("each setting becomes arguments of its own, and an empty one none", () => {
   ]);
 });
 
+test("a name from the project with a variable in it is refused, as the editor would run it", () => {
+  const name = "${command:workbench.action.quit}";
+  assert.throws(() => buildFuzzProcess({ ...everything, files: [`${name}.c`] }, config), /command:/);
+  assert.throws(() => buildFuzzProcess({ ...everything, targets: [name] }, config), /command:/);
+  assert.throws(() => buildFuzzProcess(everything, { ...config, workDir: name }), /command:/);
+  const extraArgs = ["--seed-dir", "${workspaceFolder}/seeds"];
+  assert.deepEqual(buildFuzzProcess(everything, { ...config, extraArgs }).args.slice(-2), extraArgs);
+});
+
 test("a list setting that is one string is refused instead of taken apart", () => {
   for (const name of ["extraArgs", "sanitizers"] as const) {
     for (const value of ["--force --jobs 2", [1], null]) {

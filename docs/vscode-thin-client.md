@@ -25,6 +25,14 @@ The commands are in the command palette. The context menus of the editor and the
 
 **The work directory.** `bhf_work` in the workspace folder is where `bhf auto` puts its results when it runs there from a terminal, so runs from both add to the same results. `bhf.workDir` names another one. bhf leaves the directory of the run out when it looks for targets, so it can be in the folder, but it cannot be the folder itself or one above it. After a change of the setting, delete the old directory if it was in the folder and had another name than `bhf_work`: bhf reads the replay scripts in it as sources otherwise. Give each project its own directory: a run over other sources moves the results that it finds to `archived/`. The extension puts a `.gitignore` in a work directory that it makes in the folder, so that the files of a run do not show up in source control.
 
+## Workspace trust
+
+A fuzz run builds and runs the project's code, and `.vscode/settings.json` in a folder can name the programs that the extension runs. So the extension runs nothing in a workspace that is not [trusted](https://code.visualstudio.com/docs/editor/workspace-trust): the commands to fuzz, replay, minimize and open a reproducer are off there, and `bhf-daemon` is not started. The settings that name programs, directories and extra arguments (`bhf.cliPath`, `bhf.daemonPath`, `bhf.harnessPath`, `bhf.workDir`, `bhf.findingsDir` and `bhf.extraArgs`) take no value from such a workspace, only from the user's own settings.
+
+In a trusted workspace the folder's settings count. No shell is started, so metacharacters in names and settings are plain text. VS Code itself replaces variables such as `${workspaceFolder}` in the arguments of a task, and `${command:...}` runs one of its commands. That works in `bhf.extraArgs`; a file, a function, a finding or a folder with such a text in its name is refused.
+
+The paths of the programs belong to the machine: Settings Sync does not carry them to another one.
+
 ## Development
 
 Install and test the extension package:
@@ -34,7 +42,7 @@ npm ci --prefix editors/vscode
 npm test --prefix editors/vscode
 ```
 
-These tests run without an editor. The parts that depend on what VS Code does (task terminals, exit codes, the keys that a run takes, document symbols) have a test of their own, which runs the extension in a VS Code that you have, with settings of its own and a stand-in for `bhf`. Give it the path of the `code` program that is in the installation directory, not of the launcher script, and any options for it after the path. On Linux without a display, run it under `xvfb-run -a`:
+These tests run without an editor. The parts that depend on what VS Code does (task terminals, exit codes, the keys that a run takes, document symbols, Restricted Mode) have a test of their own, which runs the extension in a VS Code that you have, with settings of its own and a stand-in for `bhf`. Give it the path of the `code` program that is in the installation directory, not of the launcher script, and any options for it after the path. On Linux without a display, run it under `xvfb-run -a`:
 
 ```sh
 npm run test:editor --prefix editors/vscode -- /usr/share/code/code
@@ -55,7 +63,7 @@ The extension contributes Ada file associations for `.adb`, `.ads`, and `.ada` f
 | `bhf.jobs` | empty (half of the cores, at most 8) | Targets to build and fuzz at the same time: `--jobs`. |
 | `bhf.vscodeConfig` | empty (the one for this system) | Configuration to build with: `--vscode-config`. It names one in `.vscode/c_cpp_properties.json`, or a configure preset of `CMakePresets.json`; see [VS Code workspaces](site/c-cpp.md#vs-code-workspaces). |
 | `bhf.workDir` | `bhf_work` | Work directory of the runs: `--work-dir`. It is relative to the workspace folder unless absolute. |
-| `bhf.extraArgs` | none | List of more arguments for `bhf auto`, each one an item of its own, for example `["--include-dir", "tools"]`. |
+| `bhf.extraArgs` | none | List of more arguments for `bhf auto`, each one an item of its own, for example `["--include-dir", "tools"]`. VS Code replaces its variables in them, such as `${workspaceFolder}`. |
 | `bhf.findingsDir` | empty (`results/findings` in the work directory) | Directory to load findings from, relative to the workspace folder unless absolute. Set it only to look at findings from elsewhere; for a workspace opened on a work directory it is `results/findings`. |
 | `bhf.harnessPath` | empty | Harness path passed as `--harness` to replay and minimize. |
 | `bhf.minimizeStrategy` | `bytes` | `bytes` or `typed`, passed as `--strategy` to minimize. |

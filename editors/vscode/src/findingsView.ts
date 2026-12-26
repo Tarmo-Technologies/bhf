@@ -13,8 +13,9 @@ import {
   type DiagnosticSeverityName,
   type TextRange,
 } from "./findings";
-import { StdioJsonRpcClient } from "./jsonRpc";
+import type { StdioJsonRpcClient } from "./jsonRpc";
 import { errorMessage } from "./messages";
+import { startDaemon } from "./processes";
 
 /** A finding with the folder whose findings directory it is in. */
 export interface LoadedFinding {
@@ -75,6 +76,9 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
   }
 
   provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
+    if (!vscode.workspace.isTrusted) {
+      return [];
+    }
     return [...this.loaded].flatMap(([key, { folder, findings }]) =>
       codeLensDescriptors(findings, document.uri.fsPath, folder.uri.fsPath).map(
         ({ title, command, findingId, range }) =>
@@ -90,7 +94,7 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
 
   private async load(folder: vscode.WorkspaceFolder): Promise<void> {
     const config = readConfig(folder);
-    if (!fs.existsSync(config.findingsDir)) {
+    if (!vscode.workspace.isTrusted || !fs.existsSync(config.findingsDir)) {
       this.loaded.delete(keyOf(folder));
       return;
     }
@@ -111,7 +115,7 @@ export class FindingsView implements vscode.CodeLensProvider, vscode.Disposable 
 
   private clientFor({ daemonPath, workspaceRoot }: ExtensionConfig): StdioJsonRpcClient {
     const key = `${daemonPath}\0${workspaceRoot}`;
-    const client = this.clients.get(key) ?? new StdioJsonRpcClient(daemonPath, [], workspaceRoot);
+    const client = this.clients.get(key) ?? startDaemon(daemonPath, workspaceRoot);
     this.clients.set(key, client);
     return client;
   }

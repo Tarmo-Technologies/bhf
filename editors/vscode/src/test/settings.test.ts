@@ -57,14 +57,6 @@ test("the findings directory follows the work directory unless it is set", () =>
   assert.equal(findingsDir({ workDir: "out", findingsDir: "/var/f" }), "/var/f");
 });
 
-test("the settings of a run can be set for one folder of a workspace", () => {
-  for (const [name, { scope }] of Object.entries(settings())) {
-    if (!["bhf.cliPath", "bhf.daemonPath"].includes(name)) {
-      assert.equal(scope, "resource", name);
-    }
-  }
-});
-
 test("every setting is described in the manifest and in the documentation", () => {
   const page = readFileSync(
     path.join(extensionRoot, "..", "..", "docs", "vscode-thin-client.md"),
