@@ -8437,9 +8437,13 @@ fn run_builtin_with_progress(
     // findings/ tree; returning Err here would make the attempt loop discard them
     // and downgrade the target to a finding-less `Built`. A run that produced any
     // finding produced signal — return Ok so the crashes survive into the report.
-    if executions > 0 && rejected_count == executions && finding_ids.is_empty() {
+    // An input that the pass was over before it had finished is no exception.
+    if rejected_count > 0
+        && rejected_count + hangs.not_rerun == executions
+        && finding_ids.is_empty()
+    {
         return Err(format!(
-            "harness rejected all {executions} executed input(s) (assert/abort/non-zero exit, \
+            "harness rejected all {rejected_count} executed input(s) (assert/abort/non-zero exit, \
              including the empty seed) — it cannot fuzz: it needs a valid seed past its input \
              gate, or the harness is broken"
         ));
@@ -20242,6 +20246,35 @@ mod auto_path_tests {
             err.contains("rejected all") && err.contains("cannot fuzz"),
             "built-not-fuzzed reason must be explicit: {err}"
         );
+    }
+
+    /// An input that the end of the pass cut off is none that the harness took.
+    #[test]
+    #[cfg(unix)]
+    fn a_harness_that_rejects_every_input_it_finishes_is_built_not_fuzzed() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        write_c_libfuzzer_harness(
+            &work_dir,
+            "H-CUT-OFF",
+            "#!/bin/sh\nif mkdir \"$0.tried\" 2>/dev/null; then exit 1; fi\nexec sleep 20\n",
+        );
+        let result = run_one_target_programmatic(
+            &work_dir,
+            "H-CUT-OFF",
+            vec![b"seed".to_vec(), b"another".to_vec()],
+            5,
+            Some(Duration::from_millis(400)),
+            None,
+            0,
+            &[],
+            actionability::RunMode::Reporting,
+            None,
+            &[],
+            None,
+        );
+        let err = result.expect_err("it took no input");
+        assert!(err.contains("rejected all 1 "), "{err}");
     }
 
     #[test]

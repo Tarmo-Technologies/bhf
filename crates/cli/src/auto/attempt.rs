@@ -620,6 +620,16 @@ pub struct PassRun {
     pub hangs: Option<crate::fuzz::HangRunSummary>,
 }
 
+impl PassRun {
+    /// Whether an input finished, or one was in the target when the pass was
+    /// over. A pass that began with next to none of the target's time left can be
+    /// over before its first input is.
+    fn shows_something(&self) -> bool {
+        let cut_off = self.hangs.as_ref().map_or(0, |hangs| hangs.not_rerun);
+        self.target_entry_observed || self.executions > cut_off
+    }
+}
+
 /// Target-level throughput across a cascade: total executions ÷ total measured
 /// fuzz wall (seconds). Summing then dividing — rather than averaging per-pass
 /// rates — weights each pass by its actual run time, matching libFuzzer's
@@ -4045,10 +4055,7 @@ fn run_attempt(
                         Some(&tick),
                     );
                     let (summary, ev) = match result {
-                        Ok(p) => {
-                            consecutive_crashes = 0;
-                            p
-                        }
+                        Ok(p) => p,
                         Err(error) => {
                             last_fuzz_error = Some(error.clone());
                             bhfeprintln!(
@@ -4132,6 +4139,9 @@ fn run_attempt(
                         findings: summary.findings.clone(),
                         hangs: summary.hangs.clone(),
                     });
+                    if pass_runs.last().is_some_and(PassRun::shows_something) {
+                        consecutive_crashes = 0;
+                    }
 
                     // Stamp every finding this pass produced with its
                     // runtime_mode so `bhf replay` can replay it
@@ -4445,7 +4455,7 @@ fn run_attempt(
                     }
                 }
 
-                if pass_runs.is_empty() {
+                if !pass_runs.iter().any(PassRun::shows_something) {
                     if let Some(reason) = last_fuzz_error {
                         return Ok(AttemptResult {
                             candidate: candidate.clone(),
@@ -13075,6 +13085,36 @@ mod throughput_tests {
             findings: vec![],
             hangs: None,
         }
+    }
+
+    /// What passes that failed say of a target stands when the ones that did not
+    /// fail ran out of time over their first input.
+    #[test]
+    fn a_pass_that_finished_no_input_shows_nothing() {
+        let hangs = |observed: usize, not_rerun: usize| {
+            Some(crate::fuzz::HangRunSummary {
+                timeout_ms: 2,
+                observed,
+                confirmed: 0,
+                cleared: observed - not_rerun,
+                not_rerun,
+            })
+        };
+        let of = |executions, hangs| PassRun {
+            hangs,
+            ..pass(executions, 0.002)
+        };
+        assert!(!of(0, None).shows_something());
+        assert!(!of(1, hangs(1, 1)).shows_something());
+        assert!(of(2, hangs(1, 1)).shows_something());
+        assert!(of(1, hangs(1, 0)).shows_something());
+        assert!(of(1, None).shows_something());
+        // It was in the target when the time was over.
+        let entered = PassRun {
+            target_entry_observed: true,
+            ..of(1, hangs(1, 1))
+        };
+        assert!(entered.shows_something());
     }
 
     fn pass_entered(executions: usize) -> PassRun {
