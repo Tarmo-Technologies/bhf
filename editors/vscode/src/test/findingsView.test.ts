@@ -66,6 +66,15 @@ test("an action above a finding names the folder that the finding is in", async 
   assert.equal(view.find(id, folder)?.folder, editor.folders[1]);
 });
 
+test("there is no action above a finding in a workspace that is not trusted", async () => {
+  editor.isTrusted = false;
+  const root = projectWithFinding("F-0000-aa", "a.c", 1);
+  editor.open(root);
+  await view.refresh();
+  assert.equal(shown().length, 1);
+  assert.deepEqual(lensesIn(path.join(root, "a.c")), []);
+});
+
 test("the findings of a closed folder or a deleted directory go away", async () => {
   const [one, two] = [
     projectWithFinding("F-0000-aa", "a.c", 1),
@@ -154,6 +163,26 @@ test("a daemon that does not answer is given up after 30 seconds", { timeout: 10
 
   assert.equal(shown().length, 1);
   assert.match((await editor.message()).text, /bhf-daemon.*did not answer in 30 seconds/);
+});
+
+test("of two loads at the same time the later one counts, whichever ends first", async () => {
+  const root = projectWithFinding("F-0000-aa", "a.c", 1);
+  const other = path.join(root, "other/results/findings/F-MEM-0000");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(path.join(other, "finding.json"), "{}");
+  editor.open(root);
+  const slow = new FakeDaemon({ answersAfter: 300 }).program;
+  for (const [first, second] of [[slow, "none"], ["none", slow]]) {
+    editor.settings = { daemonPath: first };
+    const overtaken = view.refreshFolder(editor.folders[0] as unknown as vscode.WorkspaceFolder);
+    editor.settings = { daemonPath: second, workDir: "other" };
+    const latest = view.refresh();
+    assert.equal(await overtaken, 1);
+    await latest;
+    assert.deepEqual(shown(), []);
+    view.dispose();
+    view = new FindingsView();
+  }
 });
 
 test("a finding without a place is shown at the function that its harness fuzzes", async () => {

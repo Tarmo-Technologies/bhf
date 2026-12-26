@@ -192,8 +192,9 @@ export interface Message {
 const startProcess = new EventEmitter<{ execution: Execution; processId: number }>();
 const endProcess = new EventEmitter<{ execution: Execution; exitCode: number | undefined }>();
 const endTask = new EventEmitter<{ execution: Execution }>();
-const never = new EventEmitter<unknown>();
 const grantTrust = new EventEmitter<void>();
+const changeSettings = new EventEmitter<{ affectsConfiguration(section: string): boolean }>();
+const changeFolders = new EventEmitter<void>();
 const waiting: ((message: Message) => void)[] = [];
 
 /**
@@ -233,6 +234,18 @@ export const editor = {
       name: path.basename(directory),
       index,
     }));
+  },
+
+  /** Closes the folders that are open and opens others, while the extension runs. */
+  reopen(...directories: string[]): void {
+    editor.open(...directories);
+    changeFolders.fire();
+  },
+
+  /** Changes settings of the section while the extension runs. */
+  configure(settings: Record<string, unknown>, section = "bhf"): void {
+    Object.assign(editor.settings, settings);
+    changeSettings.fire({ affectsConfiguration: (name) => name === section });
   },
 
   trust(): void {
@@ -413,8 +426,8 @@ const vscode = {
       return editor.isTrusted;
     },
     onDidGrantWorkspaceTrust: grantTrust.event,
-    onDidChangeConfiguration: never.event,
-    onDidChangeWorkspaceFolders: never.event,
+    onDidChangeConfiguration: changeSettings.event,
+    onDidChangeWorkspaceFolders: changeFolders.event,
   },
 };
 

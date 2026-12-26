@@ -9,6 +9,7 @@ import { editor, until } from "./fakeVscode";
 import { FakeBhf, FakeDaemon, project } from "./fakeBhf";
 import * as vscode from "vscode";
 import { activate } from "../extension";
+import { runToEnd, startDaemon, startTask } from "../processes";
 
 const manifest = JSON.parse(
   readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"),
@@ -50,6 +51,19 @@ test("no command runs anything in a workspace that is not trusted", async () => 
   assert.ok(!daemon.wasStarted());
   const refusals = editor.unread.filter(({ text }) => /Trust the workspace/.test(text));
   assert.equal(refusals.length, names.length - ["refreshFindings", "stopFuzzing"].length);
+});
+
+test("nothing can start a program in a workspace that is not trusted", async () => {
+  editor.isTrusted = false;
+  const folder = editor.folders[0] as unknown as vscode.WorkspaceFolder;
+  const command = { executable: bhf.program, args: ["auto"] };
+  const definition = { type: "bhf" };
+  await assert.rejects(runToEnd(command, folder), /not trusted/);
+  await assert.rejects(
+    startTask({ definition, folder, name: "Fuzz", command, presentation: {} }),
+    /not trusted/,
+  );
+  assert.throws(() => startDaemon(daemon.program, folder.uri.fsPath), /not trusted/);
 });
 
 test("the refusal leads to the page where the workspace can be trusted", async () => {

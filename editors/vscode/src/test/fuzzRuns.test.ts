@@ -182,6 +182,7 @@ test("stopping lets the run write its report", async () => {
   const asked = await editor.message();
   assert.deepEqual(asked.actions, ["Stop Now"]);
   assert.deepEqual(editor.terminals[0].typed, ["q"]);
+  assert.ok(editor.terminals[0].shown, "the user sees what the key does");
   assert.equal((await editor.message()).text, "BHF was stopped while fuzzing demo: 1 finding.");
   assert.equal(bhf.calls().length, 1);
 });

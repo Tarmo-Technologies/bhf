@@ -78,7 +78,9 @@ test("a workspace of several folders asks which one", async () => {
   assert.deepEqual(started.map(({ folder }) => folder), [editor.folders[1]]);
 });
 
-test("without a folder the message says to open one", async () => {
+test("without a folder on this system the message says to open one", async () => {
+  editor.open("/remote");
+  editor.folders[0].uri = vscode.Uri.parse("vscode-vfs://remote") as never;
   await fuzzWorkspace(runs);
   const message = await editor.message();
   assert.match(message.text, /Open the folder/);
@@ -147,6 +149,22 @@ test("the function comes from the symbols of the language extension", async () =
 test("without a language extension the function is the word at the cursor", async () => {
   const run = await functionRun("a.cpp", "int Codec::decode(int n) {\n}\n", "decode");
   assert.deepEqual(run.targets, ["Codec::decode"]);
+});
+
+test("a language extension that does not answer in five seconds is not waited for", async (t) => {
+  editor.symbols = new Promise(() => undefined);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let isOver = false;
+  const run = functionRun("a.c", "int parse(int n) {\n}\n", "parse").finally(() => {
+    isOver = true;
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  t.mock.timers.tick(4999);
+  await settle();
+  assert.ok(!isOver);
+  t.mock.timers.tick(1);
+  assert.deepEqual((await run).targets, ["parse"]);
 });
 
 test("the namespace of a PHP function comes from the text before it", async () => {
