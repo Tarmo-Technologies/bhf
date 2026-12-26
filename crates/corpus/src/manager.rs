@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The directory beside a harness's corpus queue (`corpus/<harness>/`) that
 /// holds inputs a fuzz pass kept for their coverage but could not re-run in a
@@ -48,6 +49,28 @@ struct RetentionLimits {
 struct RetentionUsage {
     queue_entries: usize,
     bytes: u64,
+}
+
+/// Whether `path` holds `bytes`, after which it is named. A file that was cut short,
+/// when the disk was full or bhf was killed, does not.
+pub fn is_whole(path: &Path, bytes: &[u8]) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == bytes.len() as u64)
+}
+
+/// Write `bytes` to `path` so that it is there whole or not at all. Until then they
+/// are in a file beside its directory, which nothing takes for an input.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let nth = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    let beside = path.parent().and_then(Path::parent);
+    let part = beside
+        .unwrap_or(Path::new("."))
+        .join(format!(".part-{}-{nth}", std::process::id()));
+    let written = fs::write(&part, bytes).and_then(|()| fs::rename(&part, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    written
 }
 
 impl CorpusManager {
@@ -207,14 +230,16 @@ impl CorpusManager {
             let name = format!("{}.bin", content_hex(&Sha256::digest(bytes)));
             let path = queue_dir.join(&name);
             let shared = self.shared_queue.as_ref();
-            if path.exists() || shared.is_some_and(|queue| queue.join(&name).exists()) {
+            if is_whole(&path, bytes)
+                || shared.is_some_and(|queue| is_whole(&queue.join(&name), bytes))
+            {
                 continue;
             }
             if !self.reserve(harness_id, 1, &[bytes.len()])? {
                 self.left_out += 1;
                 continue;
             }
-            fs::write(&path, bytes)?;
+            write_whole(&path, bytes)?;
             written += 1;
         }
         Ok(written)
@@ -471,10 +496,10 @@ fn group_events(events: &[Event]) -> Vec<Testcase> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CorpusManager, SignatureClass};
+    use super::{is_whole, write_whole, CorpusManager, SignatureClass};
     use event_log::Event;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -588,6 +613,45 @@ mod tests {
         assert!(root.join("corpus/harness/sigs").is_dir());
         assert!(root.join("corpus/harness/queue").is_dir());
         assert!(root.join("corpus/harness/swallowed").is_dir());
+    }
+
+    #[test]
+    fn a_queue_file_that_was_cut_short_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = CorpusManager::new(dir.path().to_path_buf());
+        let queue = dir.path().join("corpus/harness/queue");
+        assert_eq!(
+            manager
+                .persist_coverage_corpus("harness", [b"input"])
+                .unwrap(),
+            1
+        );
+        let file = fs::read_dir(&queue).unwrap().next().unwrap().unwrap();
+        // The disk was full, or bhf was killed.
+        for left in [&b""[..], b"in"] {
+            fs::write(file.path(), left).unwrap();
+            assert!(!is_whole(&file.path(), b"input"));
+            assert_eq!(
+                manager
+                    .persist_coverage_corpus("harness", [b"input"])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(fs::read(file.path()).unwrap(), b"input");
+        }
+        assert_eq!(
+            manager
+                .persist_coverage_corpus("harness", [b"input"])
+                .unwrap(),
+            0
+        );
+        let count = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        assert_eq!((count(&queue), count(queue.parent().unwrap())), (1, 1));
+        // A write that fails leaves nothing.
+        assert!(write_whole(&queue.join("none/file"), b"input").is_err());
+        assert!(write_whole(&queue, b"input").is_err());
+        assert_eq!((count(&queue), count(queue.parent().unwrap())), (1, 1));
+        assert_eq!(count(&dir.path().join("corpus")), 1);
     }
 
     #[test]

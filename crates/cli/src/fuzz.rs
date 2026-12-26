@@ -7529,8 +7529,9 @@ fn run_builtin_with_progress(
         });
         let input = if let Some(saved) = saved_input.as_mut() {
             parents = crate::fuzz_lineage::InputParents::Saved;
-            // Every other worker has it too.
-            if let Some(sync) = peer_sync.as_mut() {
+            // Every other worker has it too, but for one that no run has checked yet:
+            // those are shared out.
+            if let Some(sync) = peer_sync.as_mut().filter(|_| !saved.cleared) {
                 sync.knows(&saved.bytes);
             }
             std::mem::take(&mut saved.bytes)
@@ -15351,14 +15352,14 @@ fn save_unchecked_inputs(dir: &Path, inputs: &[Vec<u8>]) -> std::io::Result<usiz
     let mut left_out = 0;
     for input in inputs {
         let path = unchecked_input_path(dir, input);
-        if path.exists() {
+        if corpus::is_whole(&path, input) {
             continue;
         }
         if held >= MAX_SAVED_UNCHECKED_INPUTS {
             left_out += 1;
             continue;
         }
-        fs::write(&path, input)?;
+        corpus::write_whole(&path, input)?;
         held += 1;
     }
     Ok(left_out)
