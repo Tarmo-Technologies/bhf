@@ -24411,11 +24411,11 @@ exit 0
         run_afl_plus_plus(prepared).expect("the AFL pass runs");
         let options = fs::read_to_string(seen).unwrap();
         let last = |key: &str| {
-            let values = options
+            let mut values = options
                 .trim()
                 .split(':')
                 .filter_map(|item| item.split_once('='));
-            values.filter(|(name, _)| *name == key).last().unwrap().1
+            values.rfind(|(name, _)| *name == key).unwrap().1
         };
         assert_eq!(last("abort_on_error"), "1", "{options}");
         assert_eq!(last("symbolize"), "0", "{options}");

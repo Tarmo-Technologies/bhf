@@ -131,6 +131,9 @@ pub(super) struct ForkServer {
     began: Instant,
     lifetime: Duration,
     in_step: bool,
+    rss_limit_mb: usize,
+    /// Its next process is stopped before `--timeout` ([`Self::expect_hangs`]).
+    early: bool,
     /// The inputs sent to it since [`Self::take_sent`] last took them, when a
     /// second build's process follows this one
     /// (`bhf fuzz --differential-harness`, [`Self::followed`]); `None`
@@ -194,6 +197,8 @@ impl ForkServer {
             began: Instant::now(),
             lifetime: LIFETIME.max(start * STARTS_PER_LIFETIME),
             in_step: plan.in_step,
+            rss_limit_mb: plan.rss_limit_mb,
+            early: false,
             sent: None,
             recent: Recent::default(),
             ends: Arc::clone(plan.ends),
@@ -248,6 +253,7 @@ impl ForkServer {
         if let Process::Forked(process) = &mut self.process {
             let to_load = process.slowest_first().max(longest);
             process.hold_to(patience(first, to_load), patience(each, longest));
+            self.early = patience(each, longest) < each;
         }
     }
 
@@ -366,7 +372,14 @@ impl ForkServer {
                 ForkOutcome::Died
             }
             zygote::Fed::Crashed(output) => ForkOutcome::Crashed(output),
-            zygote::Fed::TimedOut => ForkOutcome::TimedOut,
+            // It may have been filling the memory, which takes longer than the inputs
+            // of the queue do.
+            zygote::Fed::TimedOut { resident_mb }
+                if self.early && self.ends.outgrown.may_be(resident_mb, self.rss_limit_mb) =>
+            {
+                ForkOutcome::Died
+            }
+            zygote::Fed::TimedOut { .. } => ForkOutcome::TimedOut,
             zygote::Fed::TooBig | zygote::Fed::Gone => ForkOutcome::Died,
         };
         self.counted(outcome)

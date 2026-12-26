@@ -220,8 +220,11 @@ pub(super) enum Fed {
     /// The process ended with a signal, or with an error: its status, and a
     /// sanitizer's report if it wrote one. Nothing else it printed is in it.
     Crashed(std::process::Output),
-    /// It was ended at one of its limits.
-    TimedOut,
+    /// It was ended at one of its limits: at that of time, with `resident_mb` in
+    /// memory, in MiB, 0 where that has no limit.
+    TimedOut {
+        resident_mb: usize,
+    },
     TooBig,
     /// It, and the one it was forked from, are gone: for another reason than the
     /// input, as far as is known.
@@ -786,7 +789,9 @@ mod linux {
                         stderr,
                     })
                 }
-                Ended::As(TIMED_OUT, ..) => Fed::TimedOut,
+                Ended::As(TIMED_OUT, resident_mb, _) => Fed::TimedOut {
+                    resident_mb: resident_mb as usize,
+                },
                 Ended::As(TOO_BIG, ..) => Fed::TooBig,
                 Ended::As(..) | Ended::Unknown => Fed::Gone,
             }

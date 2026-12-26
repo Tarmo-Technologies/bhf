@@ -1408,6 +1408,7 @@ fn a_persistent_process_is_held_to_the_limits_of_each_input() {
     let hung = zygote.feed(b"h").expect("it ended");
     let took = started.elapsed();
     assert_eq!(hung.how, TIMED_OUT);
+    assert!((1..=128).contains(&hung.value), "{} MiB", hung.value);
     assert!(
         took >= Duration::from_millis(390) && took < Duration::from_secs(10),
         "{took:?}"

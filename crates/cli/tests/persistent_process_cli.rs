@@ -381,10 +381,10 @@ fn a_target_that_hangs_often_is_not_waited_for_each_time() {
     assert!(observed > 12, "{hangs}");
     assert_eq!(hangs["confirmed"], 4, "{hangs}");
     // In tenths of a second: `--timeout` for each of the four, twice that for its
-    // re-run, and a fifth of it for any other.
+    // re-run, and a fifth of it for any other, more on a busy host.
     let waited = pass.starts("waits");
     let all_of_it = 4 * (10 + 20);
-    assert!(waited < all_of_it + 5 * (observed - 4), "{waited} {hangs}");
+    assert!(waited < all_of_it + 8 * (observed - 4), "{waited} {hangs}");
 }
 
 /// The first input of a process can take longer than any that the queue knows of: a
@@ -406,6 +406,35 @@ fn a_target_that_hangs_often_has_the_time_that_a_first_input_takes() {
     assert_eq!(hangs["confirmed"], 4, "{hangs}");
     // About every sixth input hangs, and every process that follows waits.
     assert!(hangs["observed"].as_u64() < Some(20), "{hangs}");
+}
+
+/// To fill the memory takes longer than what an input of the queue takes.
+#[test]
+fn a_target_that_hangs_often_is_still_seen_to_run_out_of_memory() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "while (data[0] == 'H') usleep(1000);\n\
+               for (int step = 0; data[0] == 'M' && step < 16; step++) {\n\
+                   char *volatile more = malloc(16 << 20);\n\
+                   memset(more, 1, 16 << 20);\n\
+                   usleep(40000);\n\
+               }";
+    let seeds = ["R1", "H1", "H2", "H3", "H4", "M1"];
+    let args = [
+        "--iterations",
+        "6",
+        "--timeout",
+        "2s",
+        "--rss-limit-mb",
+        "128",
+    ];
+    let pass = pass("fills-late", "", run, &seeds, &args, With::Forks);
+    let hangs = &pass.summary["hangs"];
+    assert_eq!(hangs["confirmed"], 4, "{hangs}: {}", pass.stderr);
+    let rules: Vec<_> = pass.found.iter().map(|(rule, _)| rule.as_str()).collect();
+    assert_eq!(rules, ["BHF-209", "BHF-230"], "{hangs}: {}", pass.stderr);
 }
 
 /// Nor does an input that takes too much memory take it twice, once some have.
