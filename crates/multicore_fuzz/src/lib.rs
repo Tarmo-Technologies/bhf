@@ -1313,6 +1313,7 @@ mod tests {
         let running = std::path::PathBuf::from(format!("/proc/{pid}"));
         assert!(running.exists());
         let workers = super::RunningWorkers(vec![super::RunningWorker {
+            _tree: replay_min::process::tree_of(&child),
             worker_id: 0,
             work_dir: dir.path().to_path_buf(),
             env_keys: Vec::new(),
