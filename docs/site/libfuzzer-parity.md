@@ -8,7 +8,7 @@ bhf's built-in engine is coverage-guided and runs offline without the libFuzzer 
 
 | libFuzzer | bhf | Notes |
 |---|---|---|
-| `-max_len=N` | `--max-len N` | Maximum generated input length. Default 4096. |
+| `-max_len=N` | `--max-len N` | Maximum generated input length. Default 4096, or the length of the longest seed or saved input, up to 1 MiB. |
 | `-len_control=N` | `--len-control N` | Adaptive length growth: the effective mutation length starts at the longest seed's, 64 bytes at least, and doubles toward `--max-len` after `N` executions without a new corpus signature. `0` disables it. Default 100. |
 | `-timeout=N` | `--timeout 10s` | Per-input timeout for C/C++ harnesses (default 10s). The slow input is killed, and one that hangs again at twice the timeout is a hang finding (BHF-230), as libFuzzer saves a `timeout-` unit. Separate from `--time`, the whole-campaign budget. The Ada lane bounds runaway inputs with CPU rlimits. |
 | `-rss_limit_mb=N` | `--rss-limit-mb N` | Per-input RSS ceiling. RSS is polled from `/proc/<pid>/statm`, and a breach is reported as an out-of-memory finding. It defaults to a quarter of available host or cgroup memory, clamped to 512–8192 MiB, where libFuzzer has 2048; `0` disables it. bhf polls RSS instead of setting an `RLIMIT_AS` cap, which would break ASan's large virtual-address reservation. |

@@ -835,13 +835,14 @@ fn resolve_duration(spec: &Option<String>) -> Result<Option<Duration>> {
     }
 }
 
-/// Resolve the manifest `max-len` (`"auto"` or a byte count) to the engine's
-/// `usize`. Unset or `"auto"` keeps the built-in mutator's adaptive default.
-fn resolve_max_len(max_len: &Option<String>) -> Result<usize> {
+/// Resolve the manifest `max-len` (`"auto"` or a byte count) to that of `bhf
+/// fuzz`. Unset or `"auto"` leaves it to what the run starts from.
+fn resolve_max_len(max_len: &Option<String>) -> Result<Option<usize>> {
     match max_len.as_deref() {
-        None | Some("auto") => Ok(crate::fuzz::DEFAULT_MAX_LEN),
+        None | Some("auto") => Ok(None),
         Some(n) => n
             .parse::<usize>()
+            .map(Some)
             .map_err(|_| anyhow!("invalid max-len '{n}' (expected 'auto' or a byte count)")),
     }
 }
@@ -1003,7 +1004,7 @@ mod tests {
             vec![("PROFILE".to_owned(), "release".to_owned())]
         );
         assert_eq!(args.time, Some(Duration::from_secs(30)));
-        assert_eq!(args.max_len, 4096);
+        assert_eq!(args.max_len, Some(4096));
         assert_eq!(args.rss_limit_mb, Some(512));
         // sandbox = true opts into the best available sandbox.
         assert!(matches!(args.sandbox, SandboxModeArg::Auto));
@@ -1123,15 +1124,12 @@ mod tests {
 
     #[test]
     fn max_len_auto_keeps_default() {
+        assert_eq!(resolve_max_len(&Some("auto".to_owned())).unwrap(), None);
+        assert_eq!(resolve_max_len(&None).unwrap(), None);
         assert_eq!(
-            resolve_max_len(&Some("auto".to_owned())).unwrap(),
-            crate::fuzz::DEFAULT_MAX_LEN
+            resolve_max_len(&Some("8192".to_owned())).unwrap(),
+            Some(8192)
         );
-        assert_eq!(
-            resolve_max_len(&None).unwrap(),
-            crate::fuzz::DEFAULT_MAX_LEN
-        );
-        assert_eq!(resolve_max_len(&Some("8192".to_owned())).unwrap(), 8192);
         assert!(resolve_max_len(&Some("huge".to_owned())).is_err());
     }
 }

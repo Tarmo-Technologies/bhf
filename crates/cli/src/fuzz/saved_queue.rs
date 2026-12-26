@@ -64,7 +64,9 @@ pub(super) struct EarlierInputs {
     executions: usize,
     time: Option<Duration>,
     began: Instant,
-    /// The bytes an input of the run may have.
+    /// The bytes of the longest one in the queue, and what an input of the run
+    /// may have.
+    longest: usize,
     max_len: usize,
     /// How many ran.
     runs: usize,
@@ -93,7 +95,9 @@ impl EarlierInputs {
             })
             .collect();
         files.sort_unstable_by(|a, b| b.cmp(a));
+        let longest = files.first().map_or(0, |(len, _)| *len);
         Self {
+            longest: usize::try_from(longest).unwrap_or(usize::MAX),
             summary: SavedCorpusSummary {
                 inputs: files.len(),
                 run: 0,
@@ -112,6 +116,11 @@ impl EarlierInputs {
             seeds: HashSet::new(),
             ran: HashSet::new(),
         }
+    }
+
+    /// The bytes of the longest one in the queue.
+    pub(super) fn longest(&self) -> usize {
+        self.longest
     }
 
     /// The run begins now, with this budget, and for inputs of up to `max_len`

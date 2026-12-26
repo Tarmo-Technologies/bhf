@@ -387,9 +387,10 @@ pub struct FuzzArgs {
     /// Maximum generated input length in bytes (libFuzzer's `-max_len`). The
     /// built-in mutator never produces an input longer than this. With adaptive
     /// length control on (the default) this is the *ceiling*; the effective
-    /// length starts small and grows as coverage plateaus.
-    #[arg(long = "max-len", default_value_t = DEFAULT_MAX_LEN)]
-    pub max_len: usize,
+    /// length starts small and grows as coverage plateaus. Default 4096, or as
+    /// much as the longest seed or saved input has, up to 1 MiB.
+    #[arg(long = "max-len")]
+    pub max_len: Option<usize>,
 
     /// Adaptive length control (libFuzzer's `-len_control`). The effective
     /// mutation length starts small and doubles toward `--max-len` after this
@@ -778,6 +779,17 @@ impl FuzzArgs {
         resolve_iterations(self.iterations, self.time.is_some())
     }
 
+    /// The bytes an input may have as long as no seed is known:
+    /// [`default_max_len`] goes on from there.
+    pub(crate) fn max_len(&self) -> usize {
+        self.max_len.unwrap_or(DEFAULT_MAX_LEN).max(1)
+    }
+
+    /// The bytes to read of a seed before it is known what an input may have.
+    fn seed_cap(&self) -> usize {
+        self.max_len.unwrap_or(LONGEST_DEFAULT_MAX_LEN).max(1)
+    }
+
     /// The memory limit of a harness process, `0` for none: `--rss-limit-mb`, or
     /// what `bhf auto` gives one. WinAFL limits what its target reserves instead,
     /// of which there is no telling how much DynamoRIO adds to it.
@@ -823,6 +835,8 @@ const PORTFOLIO_FEEDBACK_FILE: &str = "portfolio-feedback.json";
 /// Default maximum generated input length, matching the built-in mutator's
 /// historical fixed cap (and libFuzzer's default).
 pub(crate) const DEFAULT_MAX_LEN: usize = 4096;
+/// What it goes up to for the seeds there are: see [`default_max_len`].
+const LONGEST_DEFAULT_MAX_LEN: usize = 1024 * 1024;
 
 /// Memory/disk retention bounds for one active target's coverage corpus. The byte
 /// budget is derived from available host/cgroup memory; the entry count follows
@@ -860,7 +874,9 @@ pub(crate) fn corpus_limits(max_len: usize) -> CorpusLimits {
             2 * 1024 * crate::resource_limits::MIB,
         )
     };
-    let estimated_entry_bytes = max_len.clamp(1024, 64 * 1024);
+    // Most inputs are far shorter than the longest there may be, and `bytes`
+    // holds for those that are not.
+    let estimated_entry_bytes = max_len.clamp(1024, 4096);
     let derived_entries = (bytes / estimated_entry_bytes).clamp(4096, 262_144);
     let entries =
         crate::resource_limits::env_usize("BHF_MAX_CORPUS_ENTRIES").unwrap_or(derived_entries);
@@ -930,6 +946,62 @@ pub(crate) fn read_seed_file_prefix(path: &Path, cap: usize) -> std::io::Result<
     Ok((bytes, len))
 }
 
+/// Those of `files` that the run has room for in memory, `budget` bytes with
+/// `cap` of each at most: all of them, or else the shortest.
+fn seed_files_within(files: Vec<PathBuf>, cap: usize, budget: usize) -> Vec<PathBuf> {
+    let mut sizes: Vec<(usize, usize)> = files
+        .iter()
+        .enumerate()
+        .map(|(at, file)| {
+            let len = fs::metadata(file).map_or(0, |file| file.len());
+            (usize::try_from(len).unwrap_or(cap).min(cap), at)
+        })
+        .collect();
+    if sizes.iter().map(|(size, _)| size).sum::<usize>() <= budget {
+        return files;
+    }
+    sizes.sort_unstable();
+    let mut room = budget;
+    let mut kept: Vec<usize> = sizes
+        .into_iter()
+        .enumerate()
+        // One seed, however long, is better than none.
+        .take_while(|(n, (size, _))| {
+            let fits = *n == 0 || *size <= room;
+            room = room.saturating_sub(*size);
+            fits
+        })
+        .map(|(_, (_, at))| at)
+        .collect();
+    kept.sort_unstable();
+    bhfeprintln!(
+        "bhf: {} of the {} seed files are left out, the longest ones: the rest fills the {} MiB \
+         that seeds may take in memory (BHF_MAX_CORPUS_BYTES)",
+        files.len() - kept.len(),
+        files.len(),
+        budget / crate::resource_limits::MIB,
+    );
+    kept.into_iter().map(|at| files[at].clone()).collect()
+}
+
+/// What the files of a run's seeds may take in memory, for inputs of up to
+/// `max_len` bytes: see [`leave_room_for_finds`].
+fn seed_budget(max_len: usize) -> usize {
+    let bytes = corpus_limits(max_len).bytes;
+    bytes - bytes / 4
+}
+
+/// The bytes an input of a run may have when `--max-len` does not say:
+/// [`DEFAULT_MAX_LEN`], or as many as its longest seed or saved input, as in
+/// libFuzzer. A sample of the target's format that is cut short is none any
+/// more: an image or an archive is over well past 4096 bytes.
+fn default_max_len(lengths: impl Iterator<Item = usize>) -> usize {
+    lengths
+        .max()
+        .unwrap_or(0)
+        .clamp(DEFAULT_MAX_LEN, LONGEST_DEFAULT_MAX_LEN)
+}
+
 /// A `--seed-file`'s bytes, up to `max_len` (at least 1), saying when the
 /// file was longer.
 fn read_seed_file_within(seed_file: &Path, max_len: usize) -> Result<Vec<u8>, String> {
@@ -938,7 +1010,7 @@ fn read_seed_file_within(seed_file: &Path, max_len: usize) -> Result<Vec<u8>, St
     if original_len > bytes.len() as u64 {
         bhfeprintln!(
             "bhf: seed '{}' is {original_len} bytes; using its first {} bytes \
-             to honor --max-len",
+             (see --max-len)",
             seed_file.display(),
             bytes.len()
         );
@@ -2651,7 +2723,7 @@ pub(crate) fn run_one_target_programmatic_with_runner(
         time: time_budget,
         timeout: resolve_env_timeout(),
         deadline: resolve_env_deadline(),
-        max_len: resolve_env_max_len(largest_seed),
+        max_len: Some(resolve_env_max_len(largest_seed)),
         len_control: DEFAULT_LEN_CONTROL,
         print_final_stats: false,
         quiet: true,
@@ -2830,7 +2902,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         kill_grace: Some(campaign_kill_grace(args.timeout)),
         harness_dirs,
         harness_executable,
-        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len.max(1)).entries),
+        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len()).entries),
     };
     let campaign = multicore_fuzz::run_multicore(&config).map_err(|error| error.to_string())?;
     report_failed_workers(&campaign);
@@ -3384,7 +3456,7 @@ fn afl_programmatic_args(
         time: time_budget,
         timeout: None,
         deadline: None,
-        max_len,
+        max_len: Some(max_len),
         len_control: DEFAULT_LEN_CONTROL,
         print_final_stats: false,
         quiet: true,
@@ -3485,7 +3557,7 @@ pub(crate) fn given_flags(args: &FuzzArgs) -> Vec<&'static str> {
         ("--seed-input", !args.seed_inputs.is_empty()),
         ("--seed-file", !args.seed_files.is_empty()),
         ("--no-saved-corpus", args.no_saved_corpus),
-        ("--max-len", args.max_len != DEFAULT_MAX_LEN),
+        ("--max-len", args.max_len.is_some()),
         ("--timeout", args.timeout.is_some()),
         ("--deadline", args.deadline.is_some()),
         ("--target-transport", args.target_transport.is_some()),
@@ -3759,7 +3831,7 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
         harness_executable,
         // The cap each worker's pass trims its lineage to, so the merge
         // keeps no more.
-        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len.max(1)).entries),
+        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len()).entries),
     };
 
     let _finishes_first = interrupt::finish_first(CAMPAIGN_STOP_GRACE);
@@ -4274,11 +4346,12 @@ fn worker_seed_files(args: &mut FuzzArgs, harness: &Path) -> Result<(), String> 
                 .iter()
                 .map(|seed| seed.as_bytes().to_vec())
                 .collect();
-            for seed_file in &args.seed_files {
-                let (bytes, _) =
-                    read_seed_file_prefix(seed_file, args.max_len.max(1)).map_err(|error| {
-                        format!("read seed file '{}': {error}", seed_file.display())
-                    })?;
+            let cap = args.seed_cap();
+            let files = seed_files_within(args.seed_files.clone(), cap, seed_budget(cap));
+            for seed_file in &files {
+                let (bytes, _) = read_seed_file_prefix(seed_file, cap).map_err(|error| {
+                    format!("read seed file '{}': {error}", seed_file.display())
+                })?;
                 given.push(bytes);
             }
             let variants = layout_prefixed_seeds(&given, prefix);
@@ -4346,8 +4419,10 @@ fn worker_passthrough_args(args: &FuzzArgs) -> Vec<String> {
     }
     out.push("--structured-inputs".to_owned());
     out.push(structured_input_mode_arg_name(args.structured_inputs).to_owned());
-    out.push("--max-len".to_owned());
-    out.push(args.max_len.to_string());
+    if let Some(max_len) = args.max_len {
+        out.push("--max-len".to_owned());
+        out.push(max_len.to_string());
+    }
     out.push("--len-control".to_owned());
     out.push(args.len_control.to_string());
     if let Some(timeout) = args.timeout {
@@ -4533,6 +4608,7 @@ fn prepare_with_runner(
 ) -> Result<PreparedFuzzRun, String> {
     let iterations = args.effective_iterations();
     let rss_limit_mb = args.rss_limit_mb();
+    let seed_cap = args.seed_cap();
     let sanitizers = parse_sanitizer_args(&args.sanitizers)?
         .runtime_set()
         .to_vec();
@@ -4593,8 +4669,8 @@ fn prepare_with_runner(
         .into_iter()
         .map(String::into_bytes)
         .collect::<Vec<_>>();
-    for seed_file in args.seed_files {
-        let bytes = read_seed_file_within(&seed_file, args.max_len)?;
+    for seed_file in seed_files_within(args.seed_files, seed_cap, seed_budget(seed_cap)) {
+        let bytes = read_seed_file_within(&seed_file, seed_cap)?;
         let named = std::path::absolute(&seed_file).unwrap_or_else(|_| seed_file.clone());
         operator_seeds.push((
             corpus::lineage::digest(&bytes),
@@ -4616,8 +4692,9 @@ fn prepare_with_runner(
     seeds.extend(args.seed_bytes);
     // The campaign's own copies: not seeds given to this `bhf fuzz`, so not
     // `operator_seeds`, and not prefixed again.
-    for seed_file in campaign_seed_files(&args.campaign_seed_files)? {
-        seeds.push(read_seed_file_within(&seed_file, args.max_len)?);
+    let campaign_seeds = campaign_seed_files(&args.campaign_seed_files)?;
+    for seed_file in seed_files_within(campaign_seeds, seed_cap, seed_budget(seed_cap)) {
+        seeds.push(read_seed_file_within(&seed_file, seed_cap)?);
     }
     let mut symbolic_sources = Vec::new();
     let mut symbolic_source_bytes = 0usize;
@@ -4663,7 +4740,22 @@ fn prepare_with_runner(
     seeds.extend(crate::auto::provided::load_seeds(
         &crate::auto::layout::harness_dir(&work_dir, &args.harness),
     ));
-    bound_seed_corpus(&mut seeds, args.max_len.max(1));
+    let shared_queue = std::env::var_os(multicore_fuzz::SHARED_QUEUE_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let saved_queue = shared_queue
+        .clone()
+        .unwrap_or_else(|| work_dir.join("corpus").join(&args.harness).join("queue"));
+    let from_saved = args.engine == FuzzEngine::Builtin && !args.no_saved_corpus;
+    let earlier_inputs = EarlierInputs::in_queue(from_saved.then_some(saved_queue));
+    let max_len = args.max_len.map_or_else(
+        || {
+            let seeds = seeds.iter().map(Vec::len);
+            default_max_len(seeds.chain([earlier_inputs.longest()]))
+        },
+        |max_len| max_len.max(1),
+    );
+    bound_seed_corpus(&mut seeds, max_len);
     let mut extra_env = expand_work_dir_token(args.extra_env, &work_dir);
     extra_env.extend(sanitizer_env.clone());
     apply_fuzz_child_env_overrides(&mut extra_env);
@@ -4881,13 +4973,6 @@ fn prepare_with_runner(
         None => None,
     };
 
-    let shared_queue = std::env::var_os(multicore_fuzz::SHARED_QUEUE_ENV)
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    let saved_queue = shared_queue
-        .clone()
-        .unwrap_or_else(|| work_dir.join("corpus").join(&args.harness).join("queue"));
-    let from_saved = args.engine == FuzzEngine::Builtin && !args.no_saved_corpus;
     let rng_seed = args
         .rng_seed
         .unwrap_or_else(|| next_rng_seed(&run_summary_path(&work_dir, &args.harness)));
@@ -4911,7 +4996,7 @@ fn prepare_with_runner(
         runtrace_oracles,
         seeds,
         operator_seeds,
-        earlier_inputs: EarlierInputs::in_queue(from_saved.then_some(saved_queue)),
+        earlier_inputs,
         shared_queue,
         iterations,
         time: args.time,
@@ -4952,7 +5037,7 @@ fn prepare_with_runner(
         sanitizers,
         sanitizer_env,
         fork_server: resolve_fork_server(args.fork_server, args.no_fork_server),
-        max_len: args.max_len.max(1),
+        max_len,
         len_control: args.len_control,
         per_input_timeout: args.timeout.unwrap_or(PER_INPUT_TIMEOUT),
         first_input_timeout: args.timeout.unwrap_or(PER_INPUT_TIMEOUT),
@@ -21800,7 +21885,7 @@ exit 0
         args.seed_inputs = vec!["A".to_owned()];
         args.seed_files = vec![args_dir.join("seed.bin")];
         args.no_saved_corpus = true;
-        args.max_len = DEFAULT_MAX_LEN + 1;
+        args.max_len = Some(32);
         args.timeout = Some(Duration::from_secs(1));
         args.deadline = Some(Duration::from_secs(2));
 
@@ -22094,7 +22179,7 @@ exit 0
     fn worker_passthrough_includes_max_len() {
         let args_dir = tmpdir();
         let mut args = fuzz_args_for_worker_passthrough(&args_dir, StructuredInputMode::Auto);
-        args.max_len = 128;
+        args.max_len = Some(128);
         let passthrough = worker_passthrough_args(&args);
         assert!(
             passthrough
@@ -23587,6 +23672,79 @@ exit 0
 
     #[test]
     #[cfg(unix)]
+    fn an_input_may_be_as_long_as_the_longest_sample_unless_max_len_says() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        write_c_libfuzzer_harness(&work_dir, "H-SAMPLES", "#!/bin/sh\nexit 0\n");
+        let sample = |name: &str, len: usize| {
+            let path = root.join(name);
+            fs::write(&path, vec![b'S'; len]).unwrap();
+            path
+        };
+        let short = sample("short", 10);
+        let prepared = |max_len: Option<usize>, samples: &[&PathBuf]| {
+            let mut args = afl_programmatic_args(
+                &work_dir,
+                "H-SAMPLES",
+                Vec::new(),
+                Some(Duration::from_secs(1)),
+                &[],
+                actionability::RunMode::Reporting,
+                0,
+                &[],
+                4096,
+            );
+            args.engine = FuzzEngine::Builtin;
+            args.max_len = max_len;
+            args.seed_files = samples.iter().map(|&sample| sample.clone()).collect();
+            let run = prepare(args).unwrap();
+            let longest = run.seeds.iter().map(Vec::len).max().unwrap();
+            (run.max_len, longest)
+        };
+        assert_eq!(prepared(None, &[&short]), (DEFAULT_MAX_LEN, 10));
+        let image = sample("image", 10_000);
+        assert_eq!(prepared(None, &[&short, &image]), (10_000, 10_000));
+        assert_eq!(prepared(Some(64), &[&short, &image]), (64, 64));
+        let film = sample("film", LONGEST_DEFAULT_MAX_LEN + 5);
+        assert_eq!(
+            prepared(None, &[&film]),
+            (LONGEST_DEFAULT_MAX_LEN, LONGEST_DEFAULT_MAX_LEN)
+        );
+        // What an earlier run saved is as good a sample as a seed.
+        let queue = work_dir.join("corpus/H-SAMPLES/queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("saved"), vec![b'Q'; 20_000]).unwrap();
+        assert_eq!(prepared(None, &[&image]), (20_000, 10_000));
+        assert_eq!(prepared(Some(12_000), &[&image]), (12_000, 10_000));
+    }
+
+    #[test]
+    fn of_seed_files_that_do_not_fit_in_memory_the_longest_are_left_out() {
+        let root = tmpdir();
+        let files: Vec<PathBuf> = [50, 400, 20, 300, 10]
+            .into_iter()
+            .map(|len| {
+                let path = root.join(len.to_string());
+                fs::write(&path, vec![b'S'; len]).unwrap();
+                path
+            })
+            .collect();
+        let within = |cap, budget| -> Vec<String> {
+            seed_files_within(files.clone(), cap, budget)
+                .iter()
+                .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(within(1000, 780), ["50", "400", "20", "300", "10"]);
+        assert_eq!(within(1000, 779), ["50", "20", "300", "10"]);
+        assert_eq!(within(1000, 40), ["20", "10"]);
+        // As much of a file counts as an input may have.
+        assert_eq!(within(30, 130), ["50", "400", "20", "300", "10"]);
+        assert_eq!(within(1000, 5), ["10"], "one is better than none");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn afl_programmatic_prepare_keeps_a_numeric_max_len_for_afl_fuzz() {
         let root = tmpdir();
         let work_dir = root.join("bhf_work");
@@ -24285,7 +24443,7 @@ computed = "crc16(op, len, seq, body, opt)"
             time: None,
             timeout: None,
             deadline: None,
-            max_len: DEFAULT_MAX_LEN,
+            max_len: None,
             len_control: DEFAULT_LEN_CONTROL,
             print_final_stats: false,
             quiet: true,
