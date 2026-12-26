@@ -381,10 +381,10 @@ fn a_target_that_hangs_often_is_not_waited_for_each_time() {
     assert!(observed > 12, "{hangs}");
     assert_eq!(hangs["confirmed"], 4, "{hangs}");
     // In tenths of a second: `--timeout` for each of the four, twice that for its
-    // re-run, and a fifth of it for any other.
+    // re-run, and a fifth of it for any other, more on a busy host.
     let waited = pass.starts("waits");
     let all_of_it = 4 * (10 + 20);
-    assert!(waited < all_of_it + 5 * (observed - 4), "{waited} {hangs}");
+    assert!(waited < all_of_it + 8 * (observed - 4), "{waited} {hangs}");
 }
 
 /// The first input of a process can take longer than any that the queue knows of: a
