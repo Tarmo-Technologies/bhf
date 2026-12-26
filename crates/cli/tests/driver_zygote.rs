@@ -727,6 +727,33 @@ fn memory_sanitizer_reports_the_target_and_not_the_driver() {
     zygote.run_out();
 }
 
+/// A harness built by hand in one command has the target's sanitizer in the
+/// driver too. The driver reads the program's code for the calls it takes out,
+/// and where the code shares its segment with the constants, as on AArch64 by
+/// default, AddressSanitizer reported that: no harness built so got ready.
+#[test]
+fn a_driver_built_with_address_sanitizer_gets_ready() {
+    for compiler in ["clang", "gcc"] {
+        if !compiler_runs(compiler) {
+            continue;
+        }
+        let harness = Harness::with_driver(
+            &["-fsanitize=address"],
+            compiler,
+            &["-fsanitize=address", "-Wl,-z,noseparate-code"],
+            "void bhf_run_one(const uint8_t *data, size_t size) {\n\
+                 if (size && data[0] == 'x') puts(\"a constant\");\n\
+             }\n",
+        );
+        let mut zygote = harness.start();
+        let run = zygote.run(b"x");
+        assert_eq!(run.code(), 0, "{compiler}: {}", run.stderr);
+        zygote.persist(Duration::from_secs(10), Limits::default());
+        assert!(zygote.feed(b"x").is_none(), "{compiler}");
+        zygote.run_out();
+    }
+}
+
 #[test]
 fn a_run_past_its_memory_limit_is_ended() {
     if !clang_runs() {

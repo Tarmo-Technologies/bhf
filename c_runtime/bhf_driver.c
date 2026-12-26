@@ -205,11 +205,18 @@ BHF_NOCOV void __asan_on_error(void) {
 }
 #endif
 
-/* For the functions that read a module's counters as one array: a build that
- * compiles this file with the target's own flags must not check them. */
+/* For the functions that read a module's counters, or the program's code, as one
+ * array: a build that compiles this file with the target's own flags must not
+ * check them. */
 #if defined(__clang__)
+#if __has_feature(hwaddress_sanitizer)
+#define BHF_UNCHECKED __attribute__((no_sanitize("coverage", "hwaddress")))
+#else
 #define BHF_UNCHECKED \
     __attribute__((no_sanitize("coverage", "address", "undefined", "memory", "thread")))
+#endif
+#elif defined(__GNUC__)
+#define BHF_UNCHECKED BHF_NOCOV __attribute__((no_sanitize_address))
 #else
 #define BHF_UNCHECKED BHF_NOCOV
 #endif
@@ -2943,8 +2950,10 @@ BHF_NOCOV static int bhf_text_has(struct dl_phdr_info *info, size_t size, void *
 }
 /* The number of the hook that the instruction at `at` calls, or BHF_HOOKS. An
  * instruction that is not one, or the middle of one, could look like a call to
- * exactly there: once in some ten thousand programs. */
-BHF_NOCOV static unsigned bhf_call_at(const unsigned char *at) {
+ * exactly there: once in some ten thousand programs. Where the linker has no
+ * segment for the code alone, as on AArch64, the constants are there as well, and
+ * what AddressSanitizer keeps free around them. */
+BHF_UNCHECKED static unsigned bhf_call_at(const unsigned char *at) {
     uintptr_t to;
     unsigned hook;
 #if defined(__x86_64__)
