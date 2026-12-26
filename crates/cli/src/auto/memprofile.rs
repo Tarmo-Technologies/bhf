@@ -160,7 +160,9 @@ fn run_and_peak_rss_kb_with_timeout(bin: &Path, input: &Path, timeout: Duration)
         .process_group(0)
         .spawn()
         .ok()?;
-    let usage = replay_min::process::wait_for_usage(child, timeout).ok()??;
+    // One that takes more than a target may is stopped there, which is its peak.
+    let stop = crate::command_output::is_over_replay_memory;
+    let usage = replay_min::process::wait_for_usage(child, timeout, stop).ok()??;
     Some(usage.ru_maxrss.max(0) as u64)
 }
 
@@ -354,18 +356,22 @@ mod tests {
         );
     }
 
-    /// A replay is measured as soon as the harness exits.
+    /// A replay is measured as soon as the harness exits. Until then bhf wakes up
+    /// for the looks at what it takes, one in 10 ms, and for nothing else.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_profiled_replay_blocks_until_the_harness_exits() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input.sh");
         std::fs::write(&input, "sleep 0.4\n").unwrap();
+        let started = std::time::Instant::now();
         let waits = crate::test_support::waits_during(|| {
             let peak = run_and_peak_rss_kb(Path::new("/bin/sh"), &input);
             assert!(peak.is_some_and(|kb| kb > 0), "{peak:?}");
         });
-        assert!(waits <= 8, "a 400 ms replay took {waits} waits to measure");
+        let took = started.elapsed();
+        let looks = took.as_millis() as u64 / 10;
+        assert!(waits <= looks + 8, "{waits} waits in the {took:?} it took");
     }
 
     /// The memory finding's testcase is the queue entry it profiled, and its

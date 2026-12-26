@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
 use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't stall
 /// the run; the coverage-diverse queue front is what matters for race detection.
@@ -72,8 +73,8 @@ const TSAN_CLEAN_RECHECKS: usize = 1;
 pub struct TsanReplay {
     /// BHF-556 findings written.
     pub findings: usize,
-    /// Corpus inputs whose TSan execution never completed (timeout or spawn
-    /// failure), after retries.
+    /// Corpus inputs whose TSan execution never completed (a limit on its time or
+    /// memory, or a spawn failure), after retries.
     pub unmeasured: usize,
     /// Inputs where ThreadSanitizer DID report a data race that could not be
     /// attributed to any source location at all, because no frame in the report
@@ -166,7 +167,7 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay<Races
         let mut never_completed = false;
         loop {
             let run_started = Instant::now();
-            let run = crate::command_output::output_with_timeout_flagged(
+            let run = crate::command_output::replay_output(
                 sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("TSAN_OPTIONS", "halt_on_error=1:exitcode=86"),
@@ -180,21 +181,23 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay<Races
             // dropped — leaving the harness reported race-free on evidence that
             // does not exist.
             let out = match run {
-                Ok((out, false)) => {
+                Ok((out, None)) => {
                     bounds.log_run("tsan", harness_id, &path, elapsed, RunOutcome::Completed);
                     out
                 }
-                // Past the run timeout: the input hangs under TSan. Running it
-                // again costs another timeout for the same answer.
-                Ok((_, true)) => {
-                    bounds.log_run("tsan", harness_id, &path, elapsed, RunOutcome::TimedOut);
+                // Past the run timeout, or the memory a target may take: running
+                // the input again under TSan costs as much for the same answer.
+                Ok((_, Some(cut_off))) => {
+                    bounds.log_run("tsan", harness_id, &path, elapsed, cut_off.into());
                     harness_timeouts += 1;
                     // A re-run of a clean input that does not complete leaves
                     // the clean run it was checking: the input was measured.
                     if clean_rechecks > 0 {
                         break;
                     }
-                    bounds.note_hang(harness_id, &bytes);
+                    if cut_off == CutOff::Time {
+                        bounds.note_hang(harness_id, &bytes);
+                    }
                     never_completed = true;
                     break;
                 }

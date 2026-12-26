@@ -1765,6 +1765,7 @@ impl<'a> Runner<'a> {
         if armed_log.is_some() {
             command.stderr(std::process::Stdio::piped());
         }
+        replay_min::process::isolate_process_group(&mut command);
         let mut child = command.spawn().map_err(|error| match &self.emulator {
             Some(runner) => format!(
                 "cannot run {} under {}: {error}",
@@ -1783,13 +1784,13 @@ impl<'a> Runner<'a> {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_secs(1)),
         );
-        // The exit status of a run that ended on its own, not on the limit.
-        let status = replay_min::process::wait_exit_within(&mut child, limit)
+        // An input that never ends, or takes all memory, has made its comparisons.
+        let stop = crate::command_output::is_over_replay_memory;
+        let (status, ended) = replay_min::process::guard_process_group(&child)
+            .wait_then_kill_unless(&mut child, limit, stop)
             .map_err(|error| format!("wait for the harness: {error}"))?;
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // That of a run that ended on its own.
+        let status = status.filter(|_| ended == replay_min::process::Ended::Exited);
         let exited = Instant::now();
         let _ = std::fs::remove_file(&input_path);
         let report = report_reader

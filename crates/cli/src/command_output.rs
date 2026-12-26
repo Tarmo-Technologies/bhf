@@ -4,7 +4,7 @@
 //! stdout or stderr. Source-controlled build/import code can print forever, so
 //! `Command::output` is not safe at this trust boundary.
 
-use replay_min::capture::{output_within, Keep};
+use replay_min::capture::{output_unless, output_within, Keep};
 use replay_min::process;
 use std::io;
 use std::process::{Command, Output, Stdio};
@@ -13,6 +13,16 @@ use std::time::{Duration, Instant};
 
 /// The last line of the stderr of a subprocess that was killed at its bound.
 pub(crate) const TIMED_OUT: &str = "bhf: subprocess exceeded its wall-clock timeout";
+
+/// What cut a replay off. It saw part of what the input does, so it stands for no
+/// crash, coverage or behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CutOff {
+    /// It ran past its timeout.
+    Time,
+    /// It took more than the [`replay_memory_mb`].
+    Memory,
+}
 
 fn max_stream_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
@@ -29,6 +39,32 @@ pub(crate) struct BoundedOutput {
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
     pub(crate) timed_out: bool,
+}
+
+/// See [`replay_memory_mb`]; 0 for no limit.
+static REPLAY_MEMORY_MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Hold the replays of this process to `limit_mb` MiB each, as `--rss-limit-mb` says
+/// it: 0 is no limit. The first limit set stays.
+pub(crate) fn set_replay_memory(limit_mb: usize) {
+    let _ = REPLAY_MEMORY_MB.set(limit_mb);
+}
+
+/// The resident memory, in MiB, that a target may take when one of its inputs is
+/// replayed, if that is limited. A fuzz pass holds the target to it, too, but the
+/// same input can take more in another build of the target, or in another state of it.
+/// `RLIMIT_AS` is no such limit: a sanitizer's shadow takes terabytes of it.
+pub(crate) fn replay_memory_mb() -> Option<usize> {
+    let limit = *REPLAY_MEMORY_MB.get_or_init(crate::auto::cli::default_auto_rss_limit_mb);
+    (limit > 0).then_some(limit)
+}
+
+/// Whether the process `started`, or one that it started, takes more than a
+/// replayed target may.
+pub(crate) fn is_over_replay_memory(started: u32) -> bool {
+    replay_memory_mb().is_some_and(|limit| {
+        crate::fuzz::process_rss_mb(started).is_some_and(|resident| resident > limit)
+    })
 }
 
 /// A whole-run deadline that every subprocess is clamped to.
@@ -262,20 +298,44 @@ pub(crate) fn output_with_timeout_flagged(
         .map(|captured| (captured.output, captured.timed_out))
 }
 
-/// Run a [`killed_after`] command bounded by `timeout`, which should exceed
-/// the wrapper's seconds; the flag is true when the run was CUT OFF rather
-/// than finished: killed at `timeout` (the only bound on Windows, or on a Unix
-/// host without coreutils `timeout`, where the killed child's status is an
-/// ordinary failure or a signal), or by the wrapper (exit 124, or 137 for its
-/// SIGKILL). A cut-off replay saw only part of what the input does, so it
-/// stands for no crash, coverage or behaviour.
+/// Run a command that replays an input on a target, bounded like
+/// [`output_with_timeout`] and by the [`replay_memory_mb`], and what cut it off, if
+/// that did.
+pub(crate) fn replay_output(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<(Output, Option<CutOff>)> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    process::isolate_process_group(command);
+    let child = spawn_riding_out_transients(command)?;
+    let timeout = clamp_to_campaign(timeout);
+    let keep = Keep::Ends(max_stream_bytes());
+    let ran = output_unless(child, timeout, keep, is_over_replay_memory)?;
+    let cut_off = if ran.stopped {
+        Some(CutOff::Memory)
+    } else {
+        ran.timed_out.then_some(CutOff::Time)
+    };
+    let output = Output {
+        status: ran.status,
+        stdout: ran.stdout.bytes,
+        stderr: ran.stderr.bytes,
+    };
+    Ok((output, cut_off))
+}
+
+/// [`replay_output`] of a [`killed_after`] command, whose own seconds `timeout`
+/// should exceed. `timeout` is the only bound on Windows, and on a Unix host without
+/// coreutils `timeout`; a run that the wrapper ended (exit 124, or 137 for its
+/// SIGKILL) was cut off as well.
 pub(crate) fn bounded_replay_output(
     command: &mut Command,
     timeout: Duration,
-) -> io::Result<(Output, bool)> {
-    let (output, timed_out) = output_with_timeout_flagged(command, timeout)?;
+) -> io::Result<(Output, Option<CutOff>)> {
+    let (output, cut_off) = replay_output(command, timeout)?;
     let wrapper_killed = cfg!(unix) && matches!(output.status.code(), Some(124 | 137));
-    Ok((output, timed_out || wrapper_killed))
+    let cut_off = cut_off.or(wrapper_killed.then_some(CutOff::Time));
+    Ok((output, cut_off))
 }
 
 /// As [`output_with_timeout`], but the child's stdout and stderr are also
@@ -361,6 +421,29 @@ fn capture_impl(
     })
 }
 
+/// A target that takes much memory on one input, for the tests of what bounds a
+/// replay.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod greedy {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// What a test allows it.
+    pub(crate) const LIMIT_MB: usize = 300;
+    /// The input it takes 600 MB on, for as long as it is let.
+    pub(crate) const INPUT: &str = "MORE";
+
+    pub(crate) fn write_target(path: &Path) {
+        let script = format!(
+            "#!/bin/sh\ncase \"$(cat \"$1\")\" in\n\
+             {INPUT}) exec dd if=/dev/zero of=/dev/null bs=600M count=1000 ;;\n\
+             esac\nexit 0\n"
+        );
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,7 +491,7 @@ mod tests {
         let started = Instant::now();
         let (output, cut_off) =
             bounded_replay_output(&mut sleeper, Duration::from_millis(500)).unwrap();
-        assert!(cut_off, "{output:?}");
+        assert_eq!(cut_off, Some(CutOff::Time), "{output:?}");
         assert!(started.elapsed() < Duration::from_secs(20), "{output:?}");
     }
 
@@ -417,7 +500,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_replay_the_timeout_wrapper_killed_is_cut_off() {
-        for (code, cut) in [(124, true), (137, true), (1, false), (0, false)] {
+        let time = Some(CutOff::Time);
+        for (code, cut) in [(124, time), (137, time), (1, None), (0, None)] {
             let (output, cut_off) = bounded_replay_output(
                 Command::new("sh").args(["-c", &format!("exit {code}")]),
                 Duration::from_secs(20),
@@ -425,6 +509,28 @@ mod tests {
             .unwrap();
             assert_eq!(cut_off, cut, "exit {code}: {output:?}");
         }
+    }
+
+    /// A replay that takes more memory than a target may is killed long before its
+    /// timeout, with the wrapper that runs it, and one that takes less is not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_replay_is_cut_off_at_the_memory_limit() {
+        set_replay_memory(greedy::LIMIT_MB);
+        let dir = crate::test_support::TestDir::new("replay-memory");
+        let target = dir.join("target.sh");
+        greedy::write_target(&target);
+        let input = dir.join("input");
+        let started = Instant::now();
+        for (bytes, cut) in [(greedy::INPUT, Some(CutOff::Memory)), ("less", None)] {
+            std::fs::write(&input, bytes).unwrap();
+            let mut replay = killed_after(&target, 100);
+            let (output, cut_off) =
+                bounded_replay_output(replay.arg(&input), Duration::from_secs(120)).unwrap();
+            assert_eq!(cut_off, cut, "{bytes}: {output:?}");
+            assert_eq!(output.status.success(), cut.is_none(), "{output:?}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     #[test]

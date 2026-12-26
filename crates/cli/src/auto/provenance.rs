@@ -199,11 +199,11 @@ fn classify(prov_bin: &Path, input: &Path, poisoned_names: &[String]) -> Provena
     };
     let fired = read_fired_stubs(&trace, poisoned_names);
     let _ = std::fs::remove_file(&trace);
-    if !fired.is_empty() || (!cut_off && out.status.code() == Some(STUB_FIRED_EXIT)) {
+    if !fired.is_empty() || (cut_off.is_none() && out.status.code() == Some(STUB_FIRED_EXIT)) {
         return Provenance::StubArtifact(fired);
     }
     // A run killed at its bound died of the kill, not of a sanitizer report.
-    if cut_off {
+    if cut_off.is_some() {
         return Provenance::Inconclusive;
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -252,7 +252,7 @@ fn is_sanitizer_crash(stderr: &str, status: &std::process::ExitStatus) -> bool {
 
 /// Does the real ASan build crash on this input in a fresh process?
 fn reproduces_crash(bin: &Path, input: &Path) -> bool {
-    let Ok((out, false)) = crate::command_output::bounded_replay_output(
+    let Ok((out, None)) = crate::command_output::bounded_replay_output(
         replay_command(bin)
             .arg(input)
             .env("ASAN_OPTIONS", "abort_on_error=1:symbolize=0"),

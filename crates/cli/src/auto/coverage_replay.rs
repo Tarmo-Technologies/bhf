@@ -35,11 +35,15 @@ use std::time::{Duration, Instant};
 
 use crate::auto::build_probe;
 use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::ReplayBounds;
+use crate::command_output::CutOff;
 
 const MAX_INPUTS: usize = 2000;
 const REPLAY_BUDGET: Duration = Duration::from_secs(30);
 const BUILD_RECIPE_FILE: &str = "coverage-build-recipe.json";
 const COVERAGE_DIAGNOSTIC_FILE: &str = "coverage-replay-diagnostic.txt";
+/// What a run says is unmeasured when a replay is cut off.
+const MEASURES: &str = "source coverage";
 const EXPERT_ORACLE_FILE: &str = "expert-oracle.json";
 const EXPERT_HARNESS_ENV: &str = "BHF_EXPERT_HARNESS";
 const EXPERT_COVERAGE_ENV: &str = "BHF_EXPERT_COVERED_LINES";
@@ -278,22 +282,26 @@ pub(crate) fn llvm_tools() -> Option<(String, String)> {
 /// already own `covered-lines.txt`, however, and a caller can supply an expert
 /// covered-line sidecar for any language. That portable oracle does not
 /// disappear merely because llvm-cov is unavailable.
+///
+/// A native target is not measured when a run of its corpus is cut off, and
+/// `bounds` is told.
 pub(crate) fn measure(
     work_dir: &Path,
     target: &Target,
     llvm: Option<&(String, String)>,
     source_root: Option<&Path>,
+    bounds: &ReplayBounds,
 ) -> CoverageTotals {
     let mut totals = CoverageTotals::default();
-    if let Some((covered, instrumented, blockers)) =
-        llvm.and_then(|(profdata, cov)| replay_one(work_dir, target, profdata, cov, source_root))
-    {
+    if let Some((covered, instrumented, blockers)) = llvm.and_then(|(profdata, cov)| {
+        replay_one(work_dir, target, profdata, cov, source_root, bounds)
+    }) {
         totals.harnesses += 1;
         totals.covered_lines += covered;
         totals.instrumented_lines += instrumented;
         totals.blockers += blockers;
     }
-    if let Some((covered, instrumented)) = replay_ada(work_dir, target, source_root) {
+    if let Some((covered, instrumented)) = replay_ada(work_dir, target, source_root, bounds) {
         totals.harnesses += 1;
         totals.covered_lines += covered;
         totals.instrumented_lines += instrumented;
@@ -357,6 +365,7 @@ fn replay_one(
     profdata: &str,
     cov: &str,
     source_root: Option<&Path>,
+    bounds: &ReplayBounds,
 ) -> Option<(usize, usize, usize)> {
     let Target {
         harness_id,
@@ -399,15 +408,16 @@ fn replay_one(
         }
         replayed += 1;
         // Fresh process per input (argv[1]) so the profile flushes at exit.
-        let completed = crate::command_output::bounded_replay_output(
+        let (_, cut_off) = crate::command_output::bounded_replay_output(
             replay_command(&bin).arg(path).env(
                 "LLVM_PROFILE_FILE",
                 prof_dir.join(format!("cov-{i}.profraw")),
             ),
             Duration::from_secs(15),
         )
-        .is_ok_and(|(_, cut_off)| !cut_off);
-        if !completed {
+        .ok()?;
+        if let Some(cut_off) = cut_off {
+            bounds.note_cut_off(MEASURES, harness_id, cut_off);
             return None;
         }
     }
@@ -1354,8 +1364,14 @@ fn replay_expert_coverage(
             Duration::from_secs(15),
         )
         .map_err(|error| format!("replay expert harness: {error}"))?;
-        if cut_off {
-            return Err("expert harness timed out during corpus replay".to_owned());
+        match cut_off {
+            None => {}
+            Some(CutOff::Time) => {
+                return Err("expert harness timed out during corpus replay".to_owned())
+            }
+            Some(CutOff::Memory) => {
+                return Err("expert harness ran out of memory during corpus replay".to_owned())
+            }
         }
         replayed += 1;
     }
@@ -1643,6 +1659,7 @@ fn replay_ada(
     work_dir: &Path,
     target: &Target,
     source_root: Option<&Path>,
+    bounds: &ReplayBounds,
 ) -> Option<(usize, usize)> {
     let Target {
         harness_id,
@@ -1682,8 +1699,8 @@ fn replay_ada(
         let mut command = Command::new(&bin);
         crate::command_output::run_target_beside_binary(&mut command, &bin);
         // One input per process, from stdin (the harness's raw mode). A
-        // crash or a timeout still leaves the edges it reached.
-        let _ = crate::command_output::bounded_replay_output(
+        // crash or a run cut off still leaves the edges it reached.
+        let ran = crate::command_output::bounded_replay_output(
             command
                 .env("BHF_COV_PCS", &pcs)
                 .env_remove("BHF_FRAMED")
@@ -1691,6 +1708,9 @@ fn replay_ada(
                 .stdin(stdin),
             Duration::from_secs(15),
         );
+        if let Ok((_, Some(cut_off))) = ran {
+            bounds.note_cut_off(MEASURES, harness_id, cut_off);
+        }
     }
     let hit: std::collections::BTreeSet<u64> = std::fs::read_to_string(&pcs)
         .unwrap_or_default()

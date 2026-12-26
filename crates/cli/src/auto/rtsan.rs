@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
 use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome, Sites};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness.
 const MAX_INPUTS: usize = 2000;
@@ -183,7 +184,7 @@ pub(crate) fn replay(
             continue;
         }
         let run_started = Instant::now();
-        let run = crate::command_output::output_with_timeout_flagged(
+        let run = crate::command_output::replay_output(
             sanitizer_replay::replay_command(&bin).arg(&path).env(
                 "RTSAN_OPTIONS",
                 sanitizer_replay::with_symbolizer("halt_on_error=1:print_stacktrace=1"),
@@ -192,13 +193,16 @@ pub(crate) fn replay(
         );
         let elapsed = run_started.elapsed();
         let out = match run {
-            Ok((out, false)) => {
+            Ok((out, None)) => {
                 bounds.log_run("rtsan", harness_id, &path, elapsed, RunOutcome::Completed);
                 out
             }
-            Ok((_, true)) => {
-                bounds.log_run("rtsan", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(harness_id, &bytes);
+            Ok((_, Some(cut_off))) => {
+                bounds.log_run("rtsan", harness_id, &path, elapsed, cut_off.into());
+                bounds.note_cut_off("real-time unsafe calls", harness_id, cut_off);
+                if cut_off == CutOff::Time {
+                    bounds.note_hang(harness_id, &bytes);
+                }
                 continue;
             }
             Err(_) => {

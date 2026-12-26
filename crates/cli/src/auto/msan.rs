@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::auto::replays::{Replayed, Target};
 use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome, Sites};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't
 /// stall the run; the coverage-diverse queue front is what matters for MSan.
@@ -100,25 +101,28 @@ pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
         let run_started = Instant::now();
         let mut run = Err(std::io::Error::other("not run"));
         for _ in 0..MSAN_START_ATTEMPTS {
-            run = crate::command_output::output_with_timeout_flagged(
+            run = crate::command_output::replay_output(
                 sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("MSAN_OPTIONS", "halt_on_error=1:exitcode=86:print_stats=0"),
                 bounds.run_timeout,
             );
-            if !matches!(&run, Ok((out, false)) if msan_could_not_start(&out.stderr)) {
+            if !matches!(&run, Ok((out, None)) if msan_could_not_start(&out.stderr)) {
                 break;
             }
         }
         let elapsed = run_started.elapsed();
         let out = match run {
-            Ok((out, false)) => {
+            Ok((out, None)) => {
                 bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::Completed);
                 out
             }
-            Ok((_, true)) => {
-                bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(harness_id, &bytes);
+            Ok((_, Some(cut_off))) => {
+                bounds.log_run("msan", harness_id, &path, elapsed, cut_off.into());
+                bounds.note_cut_off("uninitialized reads", harness_id, cut_off);
+                if cut_off == CutOff::Time {
+                    bounds.note_hang(harness_id, &bytes);
+                }
                 continue;
             }
             Err(_) => {
