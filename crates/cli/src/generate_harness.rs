@@ -15830,7 +15830,7 @@ mod tests {
         }
         // One beside the tree is the operator's, unless both are of one
         // repository.
-        let beside = format!("--sysroot={}", temp.path().join("sdk").display());
+        let beside = format!("--sysroot={}", temp.path().join("sdk").display()).replace('\\', "/");
         let mode = "-DMODE=3".to_owned();
         assert_eq!(
             flags_of(&[&beside]),
@@ -23468,6 +23468,10 @@ int parse_record(const unsigned char *data, size_t size) {
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&third_party).unwrap();
         let source = src.join("parser.cpp");
+        let gcc = format!(
+            "--gcc-install-dir={}",
+            absolute("/usr/lib/gcc/x86_64-linux-gnu/13")
+        );
         fs::write(
             &source,
             "#include <string>\nint parse_packet(const std::string &input) { return (int)input.size(); }\n",
@@ -23476,7 +23480,7 @@ int parse_record(const unsigned char *data, size_t size) {
         fs::write(
             root.join("compile_commands.json"),
             format!(
-                r#"[{{"directory":"{}","file":"{}","command":"clang++ --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 -isystem ../third_party/include -DCPP_LEGACY=1 -std=gnu++20 -c {}" }}]"#,
+                r#"[{{"directory":"{}","file":"{}","command":"clang++ {gcc} -isystem ../third_party/include -DCPP_LEGACY=1 -std=gnu++20 -c {}" }}]"#,
                 json_text(&src),
                 json_text(&source),
                 json_text(&source)
@@ -23523,7 +23527,7 @@ int parse_record(const unsigned char *data, size_t size) {
             !recovered_flags.contains("-std="),
             "recovered standard must not override CXX_STD retries: {recovered_flags}"
         );
-        assert!(makefile.contains("--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13"));
+        assert!(makefile.contains(&gcc));
     }
 
     #[test]
