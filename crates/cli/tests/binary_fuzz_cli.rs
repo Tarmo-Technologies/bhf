@@ -40,6 +40,43 @@ fn binary_fuzz_refuses_unsupported_sandbox_modes_before_creating_results() {
     }
 }
 
+/// A hook finds the case directory by the name it is given, also when the work
+/// dir is named from where bhf is, and `bhf replay` and `bhf minimize` run the
+/// target and the hooks again for what the hook found.
+#[cfg(unix)]
+#[test]
+fn a_postcondition_finding_is_found_replayed_and_minimized() {
+    let root = temp_dir("postcondition");
+    write_executable(
+        &root.join("target.sh"),
+        "#!/bin/sh\ncase \"$(cat)\" in *LEAK*) echo out > \"$BHF_CASE_DIR/leaked\";; esac\n",
+    );
+    let bhf = |args: &[&str]| {
+        Command::new(bhf_bin())
+            .args(args)
+            .current_dir(&*root)
+            .output()
+            .unwrap()
+    };
+    let hook = "if [ -e \"$BHF_CASE_DIR/leaked\" ] && [ -s \"$1\" ]; then echo leaked; exit 1; fi";
+    let run = ["binary", "fuzz", "./target.sh", "--engine", "builtin"];
+    let seed = ["--seed-input", "a LEAK here", "--iterations", "1"];
+    let output = bhf(&[&run[..], &seed, &["--oracle-command", hook]].concat());
+    assert_success(output);
+    let dir = "bhf_work/results/findings/BF-0001";
+    let finding = read_json(&root.join(dir).join("finding.json"));
+    assert_eq!(finding["kind"], "binary_postcondition");
+    assert_eq!(finding["postcondition"]["signature"], "leaked");
+
+    let output = bhf(&["replay", dir, "--harness", "./target.sh"]);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("MATCH"), "{stdout}");
+    assert_success(output);
+    assert_success(bhf(&["minimize", dir, "--harness", "./target.sh"]));
+    let minimized = fs::read(root.join(dir).join("min_testcase.bin")).unwrap();
+    assert_eq!(minimized, b"LEAK");
+}
+
 #[cfg(unix)]
 #[test]
 fn binary_fuzz_finds_replayable_stdin_and_file_crashes() {

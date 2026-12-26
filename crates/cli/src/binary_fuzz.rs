@@ -445,7 +445,8 @@ fn run_inner(args: BinaryFuzzArgs) -> anyhow::Result<Value> {
         .unwrap_or_default();
     let mut havoc = BlindHavoc::new(&seeds, args.rng_seed, tokens);
 
-    let tmp_dir = args.work_dir.join("binary_fuzz/tmp");
+    // From the root: a postcondition hook starts in a directory in it.
+    let tmp_dir = std::path::absolute(args.work_dir.join("binary_fuzz/tmp"))?;
     fs::create_dir_all(&tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
 
     // #59: resolve the runtime sink oracles for the builtin engine.
@@ -1640,12 +1641,17 @@ fn afl_queue_replays(
         .collect()
 }
 
+/// Whether `bhf binary fuzz` wrote the finding: a crash, or a violation that a
+/// runtime oracle or the user's postcondition saw. A collector's finding has its
+/// own replay, although its kind is a runtime oracle's.
 pub(crate) fn is_binary_finding(finding_dir: &Path) -> bool {
+    const KINDS: [&str; 3] = ["binary_crash", "binary_semantic", "binary_postcondition"];
     fs::read(finding_dir.join("finding.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|finding| finding.get("collector").is_none())
         .and_then(|value| value.get("kind").and_then(Value::as_str).map(str::to_owned))
-        .is_some_and(|kind| kind == "binary_crash")
+        .is_some_and(|kind| KINDS.contains(&kind.as_str()))
 }
 
 /// `bhf replay` of a binary finding with the default output.
@@ -1748,7 +1754,8 @@ pub(crate) fn minimize_binary_finding(
         .with_context(|| format!("read {}", finding_dir.join("testcase.bin").display()))?;
     let invocation = finding_invocation(&finding, binary);
     invocation.prepare_runner()?;
-    let scratch = crate::minimize::ScratchDir::create(finding_dir.join("binary_minimize_tmp"))?;
+    let scratch = std::path::absolute(finding_dir.join("binary_minimize_tmp"))?;
+    let scratch = crate::minimize::ScratchDir::create(scratch)?;
     let tmp_dir = scratch.path().to_path_buf();
     // Reduce against the finding's OWN oracle: a crash signature, a runtime-oracle
     // signature (#59), or a user postcondition signature (#55).
@@ -1848,7 +1855,8 @@ fn replay_binary_finding_inner(finding_dir: &Path, binary: &Path) -> anyhow::Res
     let finding = read_finding(finding_dir)?;
     let input = fs::read(finding_dir.join("testcase.bin"))
         .with_context(|| format!("read {}", finding_dir.join("testcase.bin").display()))?;
-    let scratch = crate::minimize::ScratchDir::create(finding_dir.join("binary_replay_tmp"))?;
+    let scratch = std::path::absolute(finding_dir.join("binary_replay_tmp"))?;
+    let scratch = crate::minimize::ScratchDir::create(scratch)?;
     let tmp_dir = scratch.path().to_path_buf();
     let invocation = finding_invocation(&finding, binary);
     invocation.prepare_runner()?;
