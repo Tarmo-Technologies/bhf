@@ -5583,6 +5583,8 @@ struct CoverageTracker {
     discarded: std::collections::BTreeSet<u32>,
     /// What the last credited run showed that none before it did.
     news: CoverageNews,
+    /// One of its re-runs so far reached an edge that no run had.
+    reruns_reached_more: bool,
     /// The harness counts the hits of every edge in `news`, which tells one
     /// run's edges from those of the runs before it. The edge map gains edges
     /// and loses none.
@@ -5753,6 +5755,7 @@ impl CoverageTracker {
             edges: 0,
             discarded: std::collections::BTreeSet::new(),
             news: CoverageNews::default(),
+            reruns_reached_more: false,
             counted: false,
             emptied: false,
             extent_map,
@@ -5879,10 +5882,11 @@ impl CoverageTracker {
     /// Count what the run since [`Self::begin_run`] showed as seen, without an
     /// input to credit it to: the run was of an input that ran before, so what
     /// was new in it is a matter of what ran in between.
-    fn note_run(&mut self) {
+    fn note_run(&mut self) -> CoverageNovelty {
         let news = std::mem::take(&mut self.news);
-        self.credit_run();
+        let noted = self.credit_run();
         self.news = news;
+        noted
     }
 
     /// Take the edges of a run out of the edge map: it crashed or hung, or it
@@ -6054,17 +6058,21 @@ impl CoverageTracker {
             });
         }
         self.news.deeper_stack &= self.stack_reached() >= self.deepest;
-        self.note_run();
+        // Only an edge says something here. How often a loop runs can grow for ever
+        // with what the target keeps.
+        self.reruns_reached_more |= self.note_run().new_edges > 0;
         Some(edges)
     }
 
-    /// End a series of re-runs. Whether something new the input showed was
-    /// there in all of them.
-    fn end_recheck(&mut self) -> bool {
+    /// End a series of re-runs.
+    fn end_recheck(&mut self) -> RerunsShowed {
         if std::mem::take(&mut self.emptied) {
             self.fill_in_edges();
         }
-        !std::mem::take(&mut self.news).is_empty()
+        RerunsShowed {
+            the_same: !std::mem::take(&mut self.news).is_empty(),
+            more: std::mem::take(&mut self.reruns_reached_more),
+        }
     }
 
     /// The set bytes of the edge map from byte `from` up to byte `to`, both
@@ -6326,7 +6334,9 @@ impl CoverageTracker {
     fn credit_run(&mut self) -> CoverageNovelty {
         CoverageNovelty::default()
     }
-    fn note_run(&mut self) {}
+    fn note_run(&mut self) -> CoverageNovelty {
+        CoverageNovelty::default()
+    }
     fn discard_run(&mut self) {}
     fn reached(&self) -> usize {
         0
@@ -6342,9 +6352,22 @@ impl CoverageTracker {
     fn end_rerun(&mut self) -> Option<Vec<u8>> {
         None
     }
-    fn end_recheck(&mut self) -> bool {
-        true
+    fn end_recheck(&mut self) -> RerunsShowed {
+        RerunsShowed {
+            the_same: true,
+            more: false,
+        }
     }
+}
+
+/// What the re-runs of an input that showed something new came to
+/// ([`CoverageTracker::end_recheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RerunsShowed {
+    /// Something of that was there in all of them.
+    the_same: bool,
+    /// One of them reached an edge that no run had.
+    more: bool,
 }
 
 /// Quantitative marginal feedback from one execution. Keeping the channel
@@ -8326,10 +8349,12 @@ fn run_builtin_with_progress(
             time = time.into_iter().chain(rechecked.time).min();
             edges_hit = rechecked.edges;
             if let (true, Some(watch), Some(edges)) = (
-                rechecked.settled && rechecked.holds,
+                rechecked.settled && rechecked.holds && !rechecked.moved_on,
                 state_watch.as_mut(),
                 &edges_hit,
             ) {
+                // Of a run that can be repeated, the clock is to decide nothing.
+                let time = prepared.time.and(time);
                 watch.kept(&input, edges, time, pool.typical_time());
             }
             // It was new to the second build, or to the events it raised.
@@ -18547,7 +18572,8 @@ mod coverage_tracker_tests {
         assert_eq!((again[1], again[2], again[3], again[50]), (1, 0, 8, 1));
         assert_eq!(tracker.news.edges, [1, 3]);
         assert_eq!(tracker.news.buckets, [(1, BUCKET_BITS[1])]);
-        assert!(tracker.end_recheck());
+        let showed = tracker.end_recheck();
+        assert!(showed.the_same && showed.more, "{showed:?}");
         assert_eq!(maps.edges(), [1, 2, 3, 50], "the map was not emptied");
         // What the re-run reached is known from then on, and no input's news.
         assert_eq!(run(&mut tracker, || maps.hit(&[(50, 1)])), (0, 0));
@@ -18557,7 +18583,29 @@ mod coverage_tracker_tests {
         tracker.begin_rerun();
         maps.hit(&[(1, 1)]);
         assert!(tracker.end_rerun().is_some());
-        assert!(!tracker.end_recheck(), "nothing of it came back");
+        let showed = tracker.end_recheck();
+        assert!(!showed.the_same, "nothing of it came back");
+        assert!(!showed.more, "{showed:?}");
+    }
+
+    /// An input that changes the state of the target does something else when it runs
+    /// again. An edge that it reaches then tells; how often a loop runs does not.
+    #[test]
+    fn reruns_say_whether_they_reached_an_edge_that_no_run_had() {
+        let maps = Maps::counted("cov-rerun-more");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        run(&mut tracker, || maps.hit(&[(1, 1)]));
+        for (first, again, more) in [((60, 1), (61, 1), true), ((62, 1), (1, 40), false)] {
+            assert_eq!(run(&mut tracker, || maps.hit(&[first])), (1, 1));
+            assert!(tracker.edges_of_run().is_some());
+            for _ in 0..3 {
+                tracker.begin_rerun();
+                maps.hit(&[again]);
+                assert!(tracker.end_rerun().is_some());
+            }
+            let showed = tracker.end_recheck();
+            assert_eq!((showed.the_same, showed.more), (false, more), "{again:?}");
+        }
     }
 
     /// The other channels are held to their re-runs as the edges are: a
@@ -18595,7 +18643,8 @@ mod coverage_tracker_tests {
             tracker.begin_rerun();
             show(progress.1, depth.1);
             assert!(tracker.end_rerun().is_some());
-            assert_eq!(tracker.end_recheck(), holds, "{progress:?} {depth:?}");
+            let showed = tracker.end_recheck();
+            assert_eq!(showed.the_same, holds, "{progress:?} {depth:?}");
         }
     }
 
@@ -18625,7 +18674,7 @@ mod coverage_tracker_tests {
             let edges = tracker.end_rerun().expect("the re-run's edges");
             assert_eq!((edges[1], edges[2], edges[3], edges[4]), (1, 0, 0, 1));
             assert_eq!(tracker.news.edges, [4]);
-            assert!(tracker.end_recheck());
+            assert!(tracker.end_recheck().the_same);
             assert_eq!(maps.edges(), [1, 2, 3, 4]);
             assert_eq!(tracker.reached(), 4);
         }
@@ -18642,7 +18691,7 @@ mod coverage_tracker_tests {
         assert!(tracker.edges_of_run().is_none());
         tracker.begin_rerun();
         assert!(tracker.end_rerun().is_none());
-        assert!(tracker.end_recheck());
+        assert!(tracker.end_recheck().the_same);
         assert_eq!(maps.edges(), [1, 9]);
         assert_eq!(run(&mut tracker, || maps.hit(&[(9, 1)])), (0, 0));
     }

@@ -306,6 +306,11 @@ impl StateWatch {
                 *server = restart(server.take());
             }
         }
+        // Not from the next call on: how many inputs run until then depends on the time
+        // they take, and a run of so many of them is to do the same each time.
+        if let Some(running) = server.as_ref() {
+            self.is_about(running.serial(), running.forks(), executions);
+        }
         true
     }
 

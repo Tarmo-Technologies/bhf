@@ -97,6 +97,8 @@ struct Pass {
     stderr: String,
     /// How many processes ran input after input.
     processes: usize,
+    /// The inputs it saved.
+    queue: Vec<Vec<u8>>,
 }
 
 impl Pass {
@@ -141,6 +143,7 @@ fn pass(name: &str, first: &str, forks: bool, args: &[&str]) -> Pass {
         summary: serde_json::from_slice(&summary).unwrap(),
         stderr,
         processes: fs::read(&processes).map_or(0, |log| log.len()),
+        queue: support::saved_queue(&work, "H-STATE"),
     }
 }
 
@@ -217,6 +220,69 @@ fn a_target_that_does_as_a_new_one_would_keeps_its_process() {
         assert_eq!(pass.renewed(), 0, "{name}: {:#}", pass.summary);
         assert_eq!(pass.processes, 1, "{name}: {:#}", pass.summary);
     }
+}
+
+/// An input that takes the target from one state to the next, as one that logs in, does
+/// something else when it runs again. It is kept all the same, with the comparisons it
+/// comes to then: only it gets a target there.
+#[test]
+fn an_input_that_changes_the_state_is_kept() {
+    if !clang_runs() {
+        return;
+    }
+    let session = "static int state;\n\
+                   if (size >= 4) {\n\
+                       if (state == 0 && !memcmp(data, \"LOGI\", 4)) { state = 1; return 1; }\n\
+                       if (state == 1 && !memcmp(data, \"OPEN\", 4)) { state = 2; return 2; }\n\
+                       if (state == 2 && !memcmp(data, \"DATA\", 4)) { step_11(); return 3; }\n\
+                   }";
+    for forks in [true, false] {
+        let pass = pass("session", session, forks, &["--iterations", "60000"]);
+        for command in ["LOGI", "OPEN", "DATA"] {
+            let kept = |input: &Vec<u8>| input.starts_with(command.as_bytes());
+            let told = format!("{command}: {:?}\n{:#}", pass.queue, pass.summary);
+            assert!(pass.queue.iter().any(kept), "{told}");
+        }
+    }
+}
+
+/// A run of so many inputs does the same each time, however long they take: what it
+/// makes of a target that keeps state has nothing to do with the clock.
+#[test]
+fn a_run_of_so_many_inputs_can_be_repeated() {
+    if !clang_runs() {
+        return;
+    }
+    let rolls = "static unsigned state;\n\
+                 state = (state * 31 + data[0]) & 15;\n\
+                 if (data[0] & 1) usleep(1000);\n\
+                 switch (state) {\n\
+                 case 1: step_1(); break; case 2: step_2(); break; case 3: step_3(); break;\n\
+                 case 4: step_4(); break; case 5: step_5(); break; case 6: step_6(); break;\n\
+                 case 7: step_7(); break; case 8: step_8(); break; case 9: step_9(); break;\n\
+                 }";
+    let runs: Vec<_> = std::thread::scope(|scope| {
+        let run = |n: usize| {
+            scope.spawn(move || {
+                let mut pass = pass(
+                    &format!("rolls-{n}"),
+                    rolls,
+                    true,
+                    &["--iterations", "5000"],
+                );
+                pass.queue.sort();
+                (
+                    pass.queue.clone(),
+                    pass.edges(),
+                    pass.renewed(),
+                    pass.stuck(),
+                )
+            })
+        };
+        let runs = [run(0), run(1), run(2), run(3)];
+        runs.map(|run| run.join().unwrap()).into()
+    });
+    assert!(runs.windows(2).all(|two| two[0] == two[1]), "{runs:?}");
 }
 
 /// Nor is one stuck that some input brings back: a mode that is switched on and

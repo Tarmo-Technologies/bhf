@@ -12,7 +12,9 @@
 //!
 //! What a process does once in its life, such as setting up a table, is no
 //! instability: the run that does it differs from all that follow, and those
-//! agree.
+//! agree. When they agree on an edge that was new as well, the input took the target
+//! from one state to the next, as one that logs in does, and does something else in
+//! that. It is kept: nothing else gets the target there.
 
 use super::comparisons::CmpShmReader;
 use super::{CoverageTracker, ForkOutcome, ForkServer};
@@ -32,8 +34,11 @@ const STABILITY_HINT_PCT: f64 = 90.0;
 
 /// What re-running an input that showed something new came to.
 pub(super) struct Rechecked {
-    /// Something new it showed was there in every run.
+    /// Something new it showed was there in every run, or it [`Self::moved_on`].
     pub(super) holds: bool,
+    /// Nothing of that was, and the re-runs all did one other thing, which was new
+    /// too: the input changes the state of the target.
+    pub(super) moved_on: bool,
     /// The replacements its comparisons suggest, when a re-run recorded them.
     pub(super) suggested: Option<Splices>,
     /// The harness died or hung on a re-run: it has to be started again.
@@ -41,7 +46,8 @@ pub(super) struct Rechecked {
     /// The shortest of the re-runs.
     pub(super) time: Option<Duration>,
     /// The edges its last run hit, as [`CoverageTracker::edges_of_run`] gives
-    /// them: without those of what the process did once, in the first of them.
+    /// them: without those of what the process did once, in the first of them. Of
+    /// an input that [`Self::moved_on`], those of the first, which are the way there.
     pub(super) edges: Option<Vec<u8>>,
     /// Those are the edges it hits each time.
     pub(super) settled: bool,
@@ -81,6 +87,8 @@ pub(super) fn recheck(
             ring.disarm();
         }
         if !matches!(outcome, ForkOutcome::Ran(_)) {
+            // What it reached until then is not known, for a later input to be kept for.
+            cov.discard_run();
             stopped = true;
             break;
         }
@@ -93,15 +101,21 @@ pub(super) fn recheck(
             break;
         }
     }
-    let holds = cov.end_recheck();
-    calibration.observe(&runs, holds);
+    let showed = cov.end_recheck();
     let settled = settled(&runs);
+    let moved_on = !showed.the_same && showed.more && settled;
+    let holds = showed.the_same || moved_on;
+    calibration.observe(&runs, holds);
     Rechecked {
         holds,
+        moved_on,
         suggested,
         stopped,
         time,
-        edges: runs.pop(),
+        edges: match moved_on {
+            true => runs.into_iter().next(),
+            false => runs.pop(),
+        },
         settled,
     }
 }
