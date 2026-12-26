@@ -350,10 +350,14 @@ struct bhf_object {
     int program;     /* the object is the program, which is never unloaded */
     int seen;
 };
+BHF_NOCOV static uint64_t bhf_path_hash(const char *path) {
+    uint64_t hash = 1469598103934665603ull;
+    for (; path && *path; path++) hash = (hash ^ (unsigned char)*path) * 1099511628211ull;
+    return hash;
+}
 #if defined(__linux__)
 BHF_NOCOV static int bhf_object_has(struct dl_phdr_info *info, size_t size, void *data) {
     struct bhf_object *object = (struct bhf_object *)data;
-    const char *name;
     int i;
     (void)size;
     object->seen++;
@@ -366,12 +370,27 @@ BHF_NOCOV static int bhf_object_has(struct dl_phdr_info *info, size_t size, void
         /* The program is the first object reported. Some C libraries name it
          * by the path it was started with, which is no part of what it is. */
         object->program = object->seen == 1;
-        object->name = 1469598103934665603ull;
-        for (name = object->program ? 0 : info->dlpi_name; name && *name; name++)
-            object->name = (object->name ^ (unsigned char)*name) * 1099511628211ull;
+        object->name = bhf_path_hash(object->program ? 0 : info->dlpi_name);
         return 1;
     }
     return 0;
+}
+#elif defined(_WIN32)
+BHF_NOCOV static void bhf_object_ask(struct bhf_object *object) {
+    const IMAGE_NT_HEADERS *head;
+    char path[MAX_PATH];
+    HMODULE module;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)object->at, &module))
+        return;
+    head = (const IMAGE_NT_HEADERS *)((const char *)module
+                                      + ((const IMAGE_DOS_HEADER *)module)->e_lfanew);
+    object->load = (uintptr_t)module;
+    object->end = object->load + head->OptionalHeader.SizeOfImage;
+    object->program = module == GetModuleHandleA(NULL);
+    path[GetModuleFileNameA(module, path, sizeof path - 1)] = 0;
+    object->name = bhf_path_hash(object->program ? 0 : path);
 }
 #endif
 BHF_NOCOV static void bhf_object_of(const void *address, struct bhf_object *object) {
@@ -379,6 +398,8 @@ BHF_NOCOV static void bhf_object_of(const void *address, struct bhf_object *obje
     object->at = (uintptr_t)address;
 #if defined(__linux__)
     dl_iterate_phdr(bhf_object_has, object);
+#elif defined(_WIN32)
+    bhf_object_ask(object);
 #endif
 }
 
@@ -1348,7 +1369,7 @@ BHF_NOCOV static int bhf_unloads_read(struct dl_phdr_info *info, size_t size, vo
 }
 #endif
 /* Forget the counters of the libraries that were unloaded: their memory is
- * gone, or something else's. */
+ * gone, or something else's. (On Windows the loader says so: bhf_on_dll.) */
 BHF_NOCOV static void bhf_modules_check(void) {
     if (!bhf_counter_libraries) return;
 #if defined(__linux__)
@@ -1407,6 +1428,14 @@ BHF_NOCOV static void bhf_maps_open(void) {
     bhf_ev_open();
 }
 
+/* Whether the driver learns of a library that is unloaded, before it reads the
+ * counters again that were the library's. */
+#if defined(_WIN32)
+static int bhf_unloads_told(void);
+#define BHF_UNLOADS_KNOWN() bhf_unloads_told()
+#else
+#define BHF_UNLOADS_KNOWN() 1
+#endif
 /* Inline 8-bit counters (`-fsanitize-coverage=inline-8bit-counters`): the
  * instrumented code increments one byte per edge itself, which costs a target a
  * fraction of what a call per edge does. The counters are the module's own
@@ -1418,6 +1447,7 @@ BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *star
     if (start == stop) return;
     module = bhf_module_of(start, (size_t)(stop - start), 1);
     if (!module || module->counters == start) return;
+    if (module->library && !BHF_UNLOADS_KNOWN()) return;
     module->counters = start;
     bhf_maps_open();
 }
@@ -1477,6 +1507,47 @@ BHF_NOCOV static void bhf_c8_flush(void) {
     for (i = 0; i < bhf_module_count; i++)
         if (bhf_modules[i].counters) bhf_c8_fold(&bhf_modules[i], 1);
 }
+#if defined(_WIN32)
+/* What the loader tells of a DLL, as LdrRegisterDllNotification() is documented:
+ * no header has it. */
+struct bhf_dll_notice {
+    ULONG flags;
+    const void *path, *name;
+    void *base;
+    ULONG size;
+};
+#define BHF_DLL_UNLOADED 2u
+typedef void(NTAPI *bhf_dll_callback)(ULONG what, const struct bhf_dll_notice *dll, void *context);
+typedef LONG(NTAPI *bhf_dll_register)(ULONG flags, bhf_dll_callback told, void *context, void **cookie);
+/* A DLL goes, and its counters with it: add them to the maps now. Whether it is
+ * still mapped then is not documented, so that is asked. */
+BHF_NOCOV static void NTAPI bhf_on_dll(ULONG what, const struct bhf_dll_notice *dll, void *context) {
+    unsigned i;
+    (void)context;
+    if (what != BHF_DLL_UNLOADED) return;
+    for (i = 0; i < bhf_module_count; i++) {
+        struct bhf_module *module = &bhf_modules[i];
+        MEMORY_BASIC_INFORMATION memory;
+        if (!module->counters || (uintptr_t)module->counters - (uintptr_t)dll->base >= dll->size)
+            continue;
+        if (bhf_cov_wanted() && VirtualQuery(module->counters, &memory, sizeof memory)
+            && memory.State == MEM_COMMIT)
+            bhf_c8_fold(module, 1);
+        module->counters = 0;
+    }
+}
+/* Whether the loader tells the driver of a DLL that it unloads. */
+BHF_NOCOV static int bhf_unloads_told(void) {
+    static int told = -1;
+    if (told < 0) {
+        void *cookie;
+        bhf_dll_register ask = (bhf_dll_register)(void (*)(void))GetProcAddress(
+            GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+        told = ask && ask(0, bhf_on_dll, NULL, &cookie) == 0;
+    }
+    return told;
+}
+#endif
 /* An input is running, or the target's own start-up is. */
 static volatile int bhf_input_running = 1;
 #if defined(__linux__)

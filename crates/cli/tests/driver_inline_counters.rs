@@ -635,35 +635,62 @@ fn stack_depth_is_measured_without_a_coverage_callback() {
     );
 }
 
+/// A target that loads its plug-in, calls it and unloads it again, with something
+/// else where it was after that, so that it moves.
+#[cfg(target_os = "linux")]
+const LOADS_A_PLUGIN: &str = "#include <dlfcn.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       if (size) mmap(0, 4096 * (size_t)(1 + data[0]), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
+       void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+       if (!library) abort();\n\
+       int (*parse)(const uint8_t *, size_t) = (int (*)(const uint8_t *, size_t))dlsym(library, \"parse\");\n\
+       int result = parse(data, size);\n\
+       dlclose(library);\n\
+       return result;\n\
+     }\n";
+#[cfg(windows)]
+const LOADS_A_PLUGIN: &str = "#include <stdlib.h>\n#include <windows.h>\n\
+     int bhf_run_one(const uint8_t *data, size_t size) {\n\
+       HMODULE library = LoadLibraryA(\"plugin.dll\");\n\
+       if (!library) abort();\n\
+       int (*parse)(const uint8_t *, size_t) =\n\
+           (int (*)(const uint8_t *, size_t))(void (*)(void))GetProcAddress(library, \"parse\");\n\
+       int result = parse(data, size);\n\
+       FreeLibrary(library);\n\
+       if (!VirtualAlloc(library, 4096, MEM_RESERVE, PAGE_NOACCESS)) abort();\n\
+       return result;\n\
+     }\n";
+
 /// A library loaded and unloaded by every input: its counters go away with it,
 /// and come back somewhere else. Its edges are seen, numbered the same each
 /// time, and the driver never reads the memory that is gone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
     if !have("clang") {
         return;
     }
-    for coverage in [COUNTERS, "-fsanitize-coverage=trace-pc-guard,trace-cmp"] {
-        let harness = Harness::clang(
-            &[coverage],
-            &[WRAP_ENDS, "-rdynamic", "-ldl"],
-            "#include <dlfcn.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n\
-             int bhf_run_one(const uint8_t *data, size_t size) {\n\
-               /* Something else in the way, so the library moves. */\n\
-               if (size) mmap(0, 4096 * (size_t)(1 + data[0]), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n\
-               void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
-               if (!library) abort();\n\
-               int (*parse)(const uint8_t *, size_t) = (int (*)(const uint8_t *, size_t))dlsym(library, \"parse\");\n\
-               int result = parse(data, size);\n\
-               dlclose(library);\n\
-               return result;\n\
-             }\n",
-        );
+    // On Windows a DLL gets the driver's functions by way of AddressSanitizer's
+    // runtime, and those for the guards are not among them.
+    #[cfg(target_os = "linux")]
+    let (builds, link, library): (&[&[&str]], &[&str], _) = (
+        &[
+            &["-fPIC", COUNTERS],
+            &["-fPIC", "-fsanitize-coverage=trace-pc-guard,trace-cmp"],
+        ],
+        &[WRAP_ENDS, "-rdynamic", "-ldl"],
+        "plugin.so",
+    );
+    #[cfg(windows)]
+    let (builds, link, library): (&[&[&str]], &[&str], _) =
+        (&[&["-fsanitize=address", COUNTERS]], &[], "plugin.dll");
+    for flags in builds {
+        let harness = Harness::clang(flags, link, LOADS_A_PLUGIN);
         let plugin = harness.map("plugin.c");
         std::fs::write(
             &plugin,
             "#include <stddef.h>\n#include <stdint.h>\n\
+             #if defined(_WIN32)\n__declspec(dllexport)\n#endif\n\
              int parse(const uint8_t *data, size_t size) {\n\
                int n = 0;\n\
                for (size_t i = 0; i < size; i++) { if (data[i] == 'x') n += 2; else n--; }\n\
@@ -673,21 +700,23 @@ fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
         .unwrap();
         run_checked(
             Command::new("clang")
-                .args(["-O1", "-shared", "-fPIC", coverage, "-o"])
-                .arg(harness.map("plugin.so"))
+                .args(["-O1", "-shared"])
+                .args(*flags)
+                .arg("-o")
+                .arg(harness.map(library))
                 .arg(&plugin),
         );
         let mut looped = Loop::start(harness.command());
         harness.take_edges();
         let mut seen = Vec::new();
         for _ in 0..5 {
-            assert!(looped.run(b"xy"), "{coverage}: the harness lives on");
+            assert!(looped.run(b"xy"), "{flags:?}: the harness lives on");
             seen.push(harness.take_edges());
         }
-        assert!(seen[0].len() >= 4, "{coverage}: {:?}", seen[0]);
+        assert!(seen[0].len() >= 4, "{flags:?}: {:?}", seen[0]);
         assert!(
             seen.iter().all(|edges| *edges == seen[0]),
-            "{coverage}: the same input reaches the same edges: {seen:?}"
+            "{flags:?}: the same input reaches the same edges: {seen:?}"
         );
     }
 }
