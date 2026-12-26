@@ -344,6 +344,20 @@ fn an_input_that_ends_the_process_is_found_out() {
     }
 }
 
+/// Windows looks into a process that dies of an exception nobody handles, or of
+/// `abort()`, before that is over, which takes a second. The harness is one that it
+/// leaves alone, and so are the programs that the harness starts.
+#[cfg(windows)]
+#[test]
+fn an_input_that_ends_the_process_is_not_reported_to_windows() {
+    if !clang_runs() {
+        return;
+    }
+    let run = "if (!(GetErrorMode() & SEM_NOGPFAULTERRORBOX)) return past_the_end(data, size);";
+    let pass = pass("unreported", run, USUAL, &["--iterations", "200"]);
+    assert_eq!(pass.found(), BTreeSet::new());
+}
+
 /// An input that takes more memory than it may is the one that is reported: that
 /// takes it longer than a round may go on for, so none runs after it.
 #[test]

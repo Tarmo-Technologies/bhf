@@ -47,9 +47,6 @@ mod capsule;
 mod cartography;
 pub mod ci;
 pub(crate) mod ci_regression;
-pub(crate) mod launch_spec;
-pub mod export_regression;
-pub(crate) mod export_regression_ada;
 mod clean;
 mod cmplog_cli;
 mod collector_run;
@@ -63,6 +60,8 @@ mod differential;
 mod env_capsule;
 mod explain;
 mod export_bundle;
+pub mod export_regression;
+pub(crate) mod export_regression_ada;
 mod extension;
 mod extract_state_machines;
 mod fake_corba;
@@ -78,6 +77,7 @@ mod instrument;
 mod introspect;
 mod kernel;
 mod kernel_guest;
+pub(crate) mod launch_spec;
 mod license_audit;
 pub mod list_fakes;
 pub mod list_oracles;
@@ -944,7 +944,10 @@ where
 /// did all it was asked to.
 pub fn main() -> ! {
     #[cfg(windows)]
-    replay_min::interrupt::end_with_all_that_was_started();
+    {
+        replay_min::interrupt::end_with_all_that_was_started();
+        replay_min::process::die_unreported();
+    }
     let code = run_from(std::env::args());
     if !results_are_deferred() {
         replay_min::interrupt::end_if_requested();
