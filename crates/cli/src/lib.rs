@@ -78,6 +78,7 @@ mod instrument;
 mod introspect;
 mod kernel;
 mod kernel_guest;
+mod leak_check;
 mod license_audit;
 pub mod list_fakes;
 pub mod list_oracles;

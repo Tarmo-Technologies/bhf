@@ -1867,6 +1867,17 @@ struct HarnessRun {
 }
 
 impl HarnessRun {
+    /// That of a process which ended in no crash, and yet not well, and wrote
+    /// `stderr`: the target rejects the input, unless all that failed was the leak
+    /// check after it.
+    fn without_a_crash(stderr: &str) -> Self {
+        if crate::leak_check::was_refused(stderr) {
+            crate::leak_check::say_refused();
+            return Self::default();
+        }
+        Self::rejection(stderr)
+    }
+
     /// That of an input the target rejects, which wrote `stderr`.
     fn rejection(stderr: &str) -> Self {
         Self {
@@ -11000,7 +11011,7 @@ fn single_input_outcome(
         // like a timeout — a clean no-finding run flagged `rejected` so the pass
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
-            return Ok(HarnessRun::rejection(&stderr));
+            return Ok(HarnessRun::without_a_crash(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
         // report is still a reachable crash on THIS input — record it as a BHF-210
@@ -12791,7 +12802,7 @@ fn run_harness_with_protocol(
         // past the bad input instead of aborting.
         let _ = fs::remove_file(&events_path);
         if is_input_rejection(&status, &stderr) {
-            return Ok(HarnessRun::rejection(&stderr));
+            return Ok(HarnessRun::without_a_crash(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no report is a
         // reachable crash on this input — record it as a BHF-210 finding (surfaces
@@ -20258,6 +20269,30 @@ mod auto_path_tests {
         .expect("a diagnosed assertion must be a rejection, not a pass-aborting error");
         assert!(run.sanitizer.is_none());
         assert!(run.rejected);
+    }
+
+    /// Where the harness may not be traced, LeakSanitizer gives up at the end of each
+    /// run that went well.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_whose_leak_check_is_refused_went_well() {
+        let work = tmpdir();
+        for end in ["exit 23", "kill -ABRT $$"] {
+            let script = format!(
+                "#!/bin/sh\n>&2 echo '==7==LeakSanitizer has encountered a fatal error.'\n{end}\n"
+            );
+            let run = run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(write_script(&work, "refused.sh", &script)),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap();
+            assert!(run.sanitizer.is_none() && !run.rejected, "{end}");
+        }
     }
 
     /// A sanitizer that reports an `abort()` ends the process with a status of its

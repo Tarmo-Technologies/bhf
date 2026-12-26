@@ -53,8 +53,9 @@ pub(crate) fn sanitizer_runtime_start_failure(stderr: &str) -> Option<String> {
 }
 
 /// Classify an undiagnosed fatal-signal exit. Plain non-zero exits, external
-/// termination signals, SIGPIPE, diagnosed assertion/panic aborts and a
-/// sanitizer runtime that could not start are not crashes for this purpose.
+/// termination signals, SIGPIPE, diagnosed assertion/panic aborts, a leak check
+/// that was refused and a sanitizer runtime that could not start are not crashes
+/// for this purpose.
 #[cfg(unix)]
 pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Option<FatalSignal> {
     use std::os::unix::process::ExitStatusExt;
@@ -71,7 +72,8 @@ pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Optio
     }
 
     let signal = status.signal()?;
-    if signal == 6 && corpus::abort::is_rejection(stderr) {
+    let no_crash = corpus::abort::is_rejection(stderr) || crate::leak_check::was_refused(stderr);
+    if signal == 6 && no_crash {
         return None;
     }
     let name = match signal {
@@ -125,6 +127,13 @@ mod tests {
         // It is glibc that gives up here, not the target.
         let heap = "debug: assertion of the last record failed\nfree(): invalid pointer\n";
         assert!(classify(&by_signal(6), heap).is_some());
+    }
+
+    #[test]
+    fn an_abort_over_a_refused_leak_check_is_no_crash() {
+        let refused = "==7==LeakSanitizer has encountered a fatal error.\n";
+        assert_eq!(classify(&by_signal(6), refused), None);
+        assert!(classify(&by_signal(11), refused).is_some());
     }
 
     #[test]

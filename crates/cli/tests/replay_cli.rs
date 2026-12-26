@@ -1128,6 +1128,32 @@ fn replay_reports_a_hang_as_a_timeout() {
     assert!(stderr.contains("timed out after 10s"), "{stderr}");
 }
 
+/// A sandbox can keep `ptrace` from the harness, and LeakSanitizer then aborts each
+/// run that went well.
+#[cfg(unix)]
+#[test]
+fn a_replay_whose_leak_check_is_refused_shows_no_crash() {
+    let root = temp_dir("leak-check");
+    let work = root.join("work");
+    let harness = work.join("harnesses/H-1/main");
+    let report = asan_report("Widget::copy_at", 12);
+    write_crashing_harness(&harness, &report);
+    let finding = emit_finding(&work, &harness, &report);
+    let refused = "#!/bin/sh\n# BHF_FRAMED\n\
+                   echo '==7==LeakSanitizer has encountered a fatal error.' >&2\n\
+                   kill -ABRT $$\n";
+    fs::write(&harness, refused).unwrap();
+
+    let output = replay_output(&[finding.to_str().unwrap()]);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("actual=<none>"), "{stderr}");
+    assert!(
+        stderr.contains("LeakSanitizer could not look for leaks"),
+        "{stderr}"
+    );
+}
+
 /// A stdin harness that never reads a testcase larger than the pipe buffer
 /// still times out instead of blocking replay on the write.
 #[cfg(unix)]

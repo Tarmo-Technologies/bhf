@@ -2270,6 +2270,9 @@ pub(crate) fn replay_c(
         } else {
             format!("no crash: {}", run.exit().text)
         });
+        if crate::leak_check::was_refused(&String::from_utf8_lossy(&run.stderr)) {
+            notes.push(crate::leak_check::NOTE.to_owned());
+        }
     }
     if let (crash_identity::Verdict::Unverified, Some(report)) = (verdict, &report) {
         notes.extend(unverified_notes(

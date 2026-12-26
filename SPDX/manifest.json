@@ -2247,6 +2247,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/leak_check.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/lib.rs",
       "license": "Apache-2.0"
     },
