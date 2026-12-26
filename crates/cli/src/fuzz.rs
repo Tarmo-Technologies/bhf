@@ -57,7 +57,7 @@ use heap_watch::HeapWatch;
 use input_length::InputLength;
 use pool::{Pool, PoolEntry};
 pub(crate) use resident::process_rss_mb;
-use resident::ResidentSize;
+use resident::{Growth, ResidentSize};
 use saved_queue::{EarlierInputs, SavedCorpusSummary, SavedQueue};
 use state_watch::StateWatch;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
@@ -1714,7 +1714,7 @@ pub(crate) struct PersistentRuns {
     /// memory each time, or whether the process is stuck.
     run_again: usize,
     /// How many times another process took over from one that had not ended: one
-    /// that was stuck ([`state_watch`]), or that had had its time.
+    /// that was stuck ([`state_watch`]), had grown, or had had its time.
     renewed: usize,
 }
 
@@ -13611,9 +13611,9 @@ struct StartedHarness {
     /// The most event log one input may add ([`max_event_delta_bytes`]),
     /// taken when the process starts.
     event_delta_limit: u64,
-    /// The process's resident size, when the run has an RSS limit to hold
-    /// it to.
+    /// The process's resident size, where the system tells.
     resident: Option<ResidentSize>,
+    growth: Growth,
     /// Per-input RSS ceiling (MB), mirrored from the run so the persistent
     /// process enforces `--rss-limit-mb` too. 0 disables. Without this the
     /// fork-server path (the common driver path since #399) silently ignored the
@@ -15004,9 +15004,7 @@ impl StartedHarness {
                 });
             }
         };
-        let resident = (rss_limit_mb > 0)
-            .then(|| ResidentSize::of(child.id()))
-            .flatten();
+        let resident = ResidentSize::of(child.id());
         Ok(Self {
             child,
             stdin,
@@ -15018,6 +15016,7 @@ impl StartedHarness {
             events_offset: 0,
             event_delta_limit: max_event_delta_bytes(),
             resident,
+            growth: Growth::default(),
             rss_limit_mb,
             run_timeout,
             first_input_timeout: None,
@@ -15044,6 +15043,13 @@ impl StartedHarness {
                 .is_some_and(|rss| rss > self.rss_limit_mb)
     }
 
+    /// Whether the process keeps so much memory of the inputs it ran that
+    /// another had better take its place.
+    fn has_grown(&mut self) -> bool {
+        let resident = self.resident.as_ref();
+        self.growth.is_much(|| resident?.mb())
+    }
+
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
         let framed = if self.text_frames {
             write_hex_frame(&mut self.stdin, &mut self.frame, input)
@@ -15057,7 +15063,7 @@ impl StartedHarness {
     /// others after it: not how much memory it took, which is looked at when the
     /// answer is there.
     fn runs_ahead(&self) -> bool {
-        self.resident.is_none() && !self.text_frames
+        (self.rss_limit_mb == 0 || self.resident.is_none()) && !self.text_frames
     }
 
     /// Have it run the inputs left for it in a file ([`ahead`]).

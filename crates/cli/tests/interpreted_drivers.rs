@@ -212,6 +212,15 @@ impl Driver {
         let answer = self.0.stdout.as_mut().unwrap().read_exact(&mut [0]);
         answer.expect("the driver answers");
     }
+
+    /// Its resident size, in KiB.
+    #[cfg(target_os = "linux")]
+    fn resident(&self) -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.0.id())).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let size = line.and_then(|size| size.split_whitespace().next());
+        size.unwrap().parse().unwrap()
+    }
 }
 
 impl Drop for Driver {
@@ -287,4 +296,32 @@ fn a_cleared_map_has_the_edges_of_the_next_input() {
         );
         assert!(all.is_superset(&both), "{}", lane.program);
     }
+}
+
+/// A target that loads text of its input makes a chunk of each: nothing of them
+/// stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_lua_driver_keeps_none_of_the_text_a_target_loads() {
+    if !LUA.is_there() {
+        return;
+    }
+    let dir = TestDir::new("driver-loaded-text");
+    let target = "\
+return function(data)
+  return load('return ' .. string.format('%q', data))()
+end
+";
+    let mut driver = LUA.start(&dir, target, &edge_map(&dir));
+    let mut run = |inputs: std::ops::Range<u32>| {
+        for n in inputs {
+            let mut input = [b'x'; 4096];
+            input[..4].copy_from_slice(&n.to_le_bytes());
+            driver.run(&input);
+        }
+        driver.resident()
+    };
+    let before = run(0..1000);
+    let after = run(1000..6000);
+    assert!(after < before + 8192, "{before} KiB, then {after} KiB");
 }

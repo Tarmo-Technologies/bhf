@@ -42,21 +42,24 @@ local function fnv_prefix(str)
   return h
 end
 
--- chunk_id[source] is the target chunk's id, or false for any other chunk.
+-- chunk_id[source] is the id of the target chunk from that file, or false for
+-- any other file. The source of a chunk made from a string is the string: a
+-- target that loads text of its input makes a new one for each, so none of them
+-- is kept.
 local chunk_id, chunk_path, chunk_hash = {}, {}, {}
 local own_sources = {}                           -- this driver and the harness
 
 local function chunk_of(source)
   local id = chunk_id[source]
   if id ~= nil then return id end
+  if not source or source:byte() ~= 0x40 then return false end
   id = false
-  if source and source:sub(1, 1) == "@" and not own_sources[source] then
-    local path = source:sub(2)
-    if cov_prefix == "" or path_key(path):sub(1, #cov_prefix) == cov_prefix then
-      id = #chunk_path + 1
-      chunk_path[id] = path
-      chunk_hash[id] = fnv_prefix(path)
-    end
+  local path = source:sub(2)
+  if not own_sources[source]
+      and (cov_prefix == "" or path_key(path):sub(1, #cov_prefix) == cov_prefix) then
+    id = #chunk_path + 1
+    chunk_path[id] = path
+    chunk_hash[id] = fnv_prefix(path)
   end
   chunk_id[source] = id
   return id
