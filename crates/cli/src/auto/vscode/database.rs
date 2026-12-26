@@ -757,6 +757,7 @@ mod tests {
         let page = std::fs::read_to_string(page).unwrap();
         let mut sections = page.split("\n## ");
         let section = sections.find(|section| section.starts_with("VS Code projects"));
+        let section = section.and_then(|section| section.split("\n### ").next());
         let blocks = |language: &str| -> Vec<&str> {
             let blocks = section.unwrap().split("```").skip(1).step_by(2);
             blocks

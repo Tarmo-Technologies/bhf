@@ -545,9 +545,10 @@ mod tests {
     fn pick_over_all(pool: &Pool, rng: &mut MutationRng) -> usize {
         let weights: Vec<u64> = pool.weights.weights.clone();
         for (entry, weight) in pool.iter().zip(&weights) {
-            // One whose time is not known is weighed by the others', which
-            // go on changing.
-            if entry.standing.time.is_some() || pool.budget == Budget::Executions {
+            // One whose time is not known, or can be far longer than the
+            // others', is weighed by theirs, which go on changing.
+            let quick = |time: Duration| time <= SHORTEST * FAR;
+            if entry.standing.time.is_some_and(quick) || pool.budget == Budget::Executions {
                 assert_eq!(*weight, pool.weight(&entry.standing));
             }
         }
