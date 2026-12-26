@@ -5211,6 +5211,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/job.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/lib.rs",
       "license": "Apache-2.0"
     },

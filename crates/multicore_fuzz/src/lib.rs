@@ -331,6 +331,7 @@ struct RunningWorker {
     /// The worker's own queue.
     queue: PathBuf,
     child: std::process::Child,
+    _tree: replay_min::process::Tree,
 }
 
 /// How long the workers of a campaign that was told to stop have to save what
@@ -491,6 +492,7 @@ pub fn run_multicore(config: &MulticoreConfig) -> Result<MulticoreSummary, Multi
         let child = spawn_worker(&mut cmd)
             .map_err(|source| MulticoreError::WorkerSpawn { worker_id, source })?;
         children.0.push(RunningWorker {
+            _tree: replay_min::process::tree_of(&child),
             worker_id,
             queue: queue_dir(&worker_dir, &config.harness_id),
             work_dir: worker_dir,

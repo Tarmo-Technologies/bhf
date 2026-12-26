@@ -262,10 +262,16 @@ fn crash_finding(work: &Path) -> Option<String> {
     ids.into_iter().next()
 }
 
+/// Skips a test whose toolchain is missing. The capsules of all these lanes are
+/// rebuilt with `build.sh`.
 macro_rules! skip_unless {
     ($cond:expr, $why:expr) => {
         if !$cond {
             eprintln!("skipping: {}", $why);
+            return;
+        }
+        if !support::have_posix_shell() {
+            eprintln!("skipping: no sh to rebuild a capsule with");
             return;
         }
     };
@@ -954,6 +960,10 @@ fn ada_finding_extending_the_operator_project_round_trips() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a harness built with GnuCOBOL's MinGW gcc has no capsule yet"
+)]
 #[test]
 fn cobol_finding_round_trips() {
     skip_unless!(

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded runs of a harness (or a launcher in front of one): the child gets
-//! its own process group, so a timeout kills every process it started. What it
-//! writes is read by [`crate::capture`].
+//! its own process group, on Windows a job, so a timeout kills every process it
+//! started. What it writes is read by [`crate::capture`].
 
 use std::process::{Child, Command, ExitStatus};
 use std::thread::JoinHandle;
@@ -28,7 +28,21 @@ pub fn isolate_process_group(command: &mut Command) {
     }
 }
 
-#[cfg(not(unix))]
+/// Start `command` in a console of its own, without a window. A console tells its
+/// processes about Ctrl-C one after another and stops at one that is just starting
+/// or ending, so those that bhf starts all the time would keep it from bhf.
+#[cfg(windows)]
+pub fn isolate_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(OWN_CONSOLE);
+}
+
+/// `CREATE_NO_WINDOW`: the creation flag of [`isolate_process_group`], for a caller
+/// that sets others too.
+#[cfg(windows)]
+pub const OWN_CONSOLE: u32 = 0x0800_0000;
+
+#[cfg(not(any(unix, windows)))]
 pub fn isolate_process_group(_command: &mut Command) {}
 
 /// Do not let an emulated child write a core dump: a guest crash under
@@ -69,8 +83,41 @@ fn dump_no_core_unless(command: &mut Command, operator: Option<&std::ffi::OsStr>
     }
 }
 
+/// A child with what it starts, killed together. On Unix they are its process
+/// group ([`isolate_process_group`]), and this does nothing. On Windows they are a
+/// job, whose processes are killed when this drops, and at the latest when bhf
+/// ends, however it ends.
+#[must_use]
+#[derive(Debug)]
+pub struct Tree {
+    #[cfg(windows)]
+    _job: Option<crate::job::Job>,
+}
+
+/// The [`Tree`] of `child`, which has just been started.
+pub fn tree_of(child: &Child) -> Tree {
+    #[cfg(not(windows))]
+    let _ = child;
+    Tree {
+        #[cfg(windows)]
+        _job: crate::job::Job::of(child, crate::job::Left::Killed),
+    }
+}
+
+/// [`tree_of`] a command that is no harness: what it left running when it ended goes
+/// on. A compiler starts servers that other builds use, too.
+pub fn tree_of_command(child: &Child) -> Tree {
+    #[cfg(not(windows))]
+    let _ = child;
+    Tree {
+        #[cfg(windows)]
+        _job: crate::job::Job::of(child, crate::job::Left::Running),
+    }
+}
+
 /// SIGKILL `child`'s process group (it must have been started with
-/// [`isolate_process_group`]), then the child itself.
+/// [`isolate_process_group`]), then the child itself. On Windows, kill its
+/// [`Tree`].
 #[cfg(unix)]
 pub fn kill_process_group(child: &mut Child) {
     if let Ok(pid) = i32::try_from(child.id()) {
@@ -84,6 +131,8 @@ pub fn kill_process_group(child: &mut Child) {
 
 #[cfg(not(unix))]
 pub fn kill_process_group(child: &mut Child) {
+    #[cfg(windows)]
+    crate::job::terminate_job_of(child);
     let _ = child.kill();
 }
 
@@ -108,10 +157,11 @@ pub struct ProcessGroupGuard {
     pgid: i32,
     #[cfg(unix)]
     slot: Option<usize>,
+    #[cfg(not(unix))]
+    _tree: Tree,
 }
 
 /// How often [`ProcessGroupGuard::wait_then_kill_unless`] asks its watchdog.
-#[cfg(unix)]
 const WATCH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How a guarded run ended.
@@ -137,8 +187,10 @@ pub fn guard_process_group(child: &Child) -> ProcessGroupGuard {
 }
 
 #[cfg(not(unix))]
-pub fn guard_process_group(_child: &Child) -> ProcessGroupGuard {
-    ProcessGroupGuard {}
+pub fn guard_process_group(child: &Child) -> ProcessGroupGuard {
+    ProcessGroupGuard {
+        _tree: tree_of(child),
+    }
 }
 
 impl ProcessGroupGuard {
@@ -172,7 +224,9 @@ impl ProcessGroupGuard {
         child: &mut Child,
         timeout: Duration,
     ) -> std::io::Result<(Option<ExitStatus>, bool)> {
-        wait_with_timeout(child, timeout)
+        let ended = wait_with_timeout(child, timeout)?;
+        kill_process_group(child);
+        Ok(ended)
     }
 
     /// [`Self::wait_then_kill`], also ending the run early when `stop`, asked
@@ -205,23 +259,32 @@ impl ProcessGroupGuard {
         Ok((status, ended))
     }
 
-    /// [`Self::wait_then_kill`]; `stop` is not consulted on this platform.
+    /// [`Self::wait_then_kill`], also ending the run early when `stop` says so.
+    /// It is asked once more when the child has exited: the id is still the
+    /// child's then, and Windows still tells how large it was.
     #[cfg(not(unix))]
     pub fn wait_then_kill_unless(
         &mut self,
         child: &mut Child,
         timeout: Duration,
-        _stop: impl FnMut(u32) -> bool,
+        mut stop: impl FnMut(u32) -> bool,
     ) -> std::io::Result<(Option<ExitStatus>, Ended)> {
-        let (status, timed_out) = wait_with_timeout(child, timeout)?;
-        Ok((
-            status,
-            if timed_out {
+        let deadline = deadline_in(timeout);
+        loop {
+            let look = WATCH_INTERVAL.min(time_left(deadline));
+            let exited = wait_exit_within(child, look)?.is_some();
+            let ended = if stop(child.id()) {
+                Ended::Stopped
+            } else if exited {
+                Ended::Exited
+            } else if time_left(deadline).is_zero() {
                 Ended::TimedOut
             } else {
-                Ended::Exited
-            },
-        ))
+                continue;
+            };
+            kill_process_group(child);
+            return Ok((child.wait().ok(), ended));
+        }
     }
 
     /// SIGKILL the group (once), then take it out of the signal handler's

@@ -301,6 +301,7 @@ pub fn output_within(
     keep: Keep,
     tee: bool,
 ) -> std::io::Result<ChildOutput> {
+    let _tree = crate::process::tree_of_command(&child);
     let pipes = Pipes::of(&mut child, keep, tee);
     let waited = wait_exit_within(&mut child, timeout);
     if !matches!(waited, Ok(Some(_))) {

@@ -6723,7 +6723,7 @@ mod tests {
         );
         assert!(line(".PHONY: all").contains(" symcc "), "{mk}");
         assert!(line("BHF_BINARIES =").ends_with(" main_symcc"), "{mk}");
-        let clean = line("\trm -f main$(EXEEXT)");
+        let clean = line("BHF_OUTPUTS = main$(EXEEXT)");
         for file in [
             "main_symcc$(EXEEXT)",
             " main_symcc ",
@@ -7172,12 +7172,24 @@ mod tests {
         let makefile = fs::read_to_string(out.join("Makefile")).unwrap();
         let clean = makefile
             .lines()
-            .find(|line| line.trim_start().starts_with("rm -f main"))
-            .expect("clean recipe");
+            .find(|line| line.starts_with("BHF_OUTPUTS = main"))
+            .expect("what the clean recipe removes");
         assert!(
             clean.contains("main$(EXEEXT)") && clean.contains("main_cov$(EXEEXT)"),
             "{clean}"
         );
+        let cleaned = |shell: &str| {
+            let output = std::process::Command::new("make")
+                .args(["-n", "clean", "OS=Windows_NT"])
+                .arg(format!("SHELL={shell}"))
+                .current_dir(&out)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(cleaned("/bin/sh").starts_with("rm -f main.exe "));
+        // What make calls its shell where it found none, and has cmd run it all.
+        assert!(cleaned("sh.exe").starts_with("del /f /q main.exe "));
         fs::remove_dir_all(&out).ok();
     }
 

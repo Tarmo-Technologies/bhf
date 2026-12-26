@@ -3,10 +3,10 @@
 //! Memory-aware defaults for retention and capture buffers.
 //!
 //! These are application safeguards, not OS-enforced quotas. Every public
-//! default has an environment override, and Linux derives the default from the
-//! smaller of host-available RAM and remaining cgroup memory. This lets an 8 GiB
-//! workstation stay conservative without imposing the same limits on a 64 GiB
-//! analysis host.
+//! default has an environment override, and is derived from the memory that is
+//! available: on Linux the smaller of the host's and what remains of the cgroup's,
+//! on Windows the host's. This lets an 8 GiB workstation stay conservative without
+//! imposing the same limits on a 64 GiB analysis host.
 
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -29,6 +29,31 @@ fn mem_available_bytes() -> Option<u64> {
             .ok()
             .map(|kb| kb.saturating_mul(1024))
     })
+}
+
+#[cfg(windows)]
+fn mem_available_bytes() -> Option<u64> {
+    /// `MEMORYSTATUSEX`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        available: u64,
+        others: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: std::mem::size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writes no more than the status, whose size it is given.
+    let told = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (told != 0).then_some(status.available)
 }
 
 /// What is left of the memory limit of the cgroups mounted at `mount`, version 2
@@ -68,8 +93,9 @@ fn cgroup_available_bytes(mount: &Path) -> Option<u64> {
 }
 
 /// Memory currently available to this process. On Linux this respects both the
-/// host and the process's cgroup. Other platforms return `None`, causing callers
-/// to use their documented conservative fallback unless explicitly configured.
+/// host and the process's cgroup. Platforms other than that and Windows return
+/// `None`, causing callers to use their documented conservative fallback unless
+/// explicitly configured.
 pub(crate) fn available_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -79,7 +105,11 @@ pub(crate) fn available_memory_bytes() -> Option<u64> {
             (host, cgroup) => host.or(cgroup),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        mem_available_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -128,6 +158,13 @@ mod tests {
             32 * MIB,
         );
         assert!((4 * MIB..=32 * MIB).contains(&value));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn the_memory_that_is_available_is_known() {
+        let available = available_memory_bytes().unwrap();
+        assert!((1 << 24..1 << 50).contains(&available), "{available}");
     }
 
     /// A container that wrote many files is not out of memory.

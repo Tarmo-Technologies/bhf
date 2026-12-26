@@ -334,6 +334,8 @@ mod tests {
         // More records than the ring has room for, and a file an older driver
         // cut back to its own size: only what is there is read.
         ring.fill(BHF_CMP_RECORDS | (BHF_CMP_RECORDS - 1), &records);
+        // Windows lets nobody cut a file that is mapped.
+        #[cfg(unix)]
         std::fs::OpenOptions::new()
             .write(true)
             .open(&ring.path)

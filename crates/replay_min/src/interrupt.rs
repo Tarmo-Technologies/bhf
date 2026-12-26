@@ -7,7 +7,8 @@
 //! killed the process groups it had started
 //! ([`crate::process::guard_process_group`]) and removed the files that are of
 //! no use without it ([`remove_when_stopped`]). A signal whose disposition is
-//! not the default (one ignored under `nohup`) is left alone.
+//! not the default (one ignored under `nohup`) is left alone. On Windows all that
+//! it started ends with it ([`end_with_all_that_was_started`]).
 //!
 //! A command with results to save calls [`finish_first`]. The first signal then
 //! only sets [`requested`], for the command's loop to see, and the process ends
@@ -130,6 +131,16 @@ impl Drop for RemovedWhenStopped {
             platform::release_file(slot);
         }
     }
+}
+
+/// Have a console event end all that this process has started from now on, too. Those
+/// processes are in consoles of their own, where no event reaches them.
+///
+/// To be called before anything else handles console events: the handler that was
+/// added last is asked first, and the one added here ends the process.
+#[cfg(windows)]
+pub fn end_with_all_that_was_started() {
+    platform::install();
 }
 
 /// Have the process group `pgid` killed when a signal ends bhf, until
@@ -279,8 +290,7 @@ mod platform {
     }
 }
 
-/// On Windows a harness is in a job of its own, which ends with bhf, and a
-/// file that is mapped cannot be removed: there is only the flag.
+/// On Windows a file that is mapped cannot be removed: there are only the processes.
 #[cfg(windows)]
 mod platform {
     use super::{request, Request};
@@ -308,28 +318,45 @@ mod platform {
 
     pub(super) fn install() {
         static INSTALL: Once = Once::new();
-        // SAFETY: a handler that is valid for the life of the process.
-        INSTALL.call_once(|| unsafe {
-            SetConsoleCtrlHandler(Some(on_console), 1);
+        INSTALL.call_once(|| {
+            crate::job::hold_all();
+            // SAFETY: a handler that is valid for the life of the process.
+            unsafe { SetConsoleCtrlHandler(Some(on_console), 1) };
         });
     }
 
-    /// Runs in a thread of its own for every event.
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    /// Runs in a thread of its own for every event, but not before the one for the
+    /// last event has returned.
     unsafe extern "system" fn on_console(event: u32) -> i32 {
         // Ctrl-C is event 0, and a request is not.
         match request(event as i32 + 1, GetTickCount64()) {
-            // The default handler ends the process.
-            Request::End => 0,
+            Request::End => {
+                crate::job::end_all(ENDED as u32);
+                // The default handler ends the process, if that did not.
+                0
+            }
             Request::Finishing => 1,
-            // A process whose console closes has until this returns.
             Request::Finish(seconds) => {
-                std::thread::sleep(Duration::from_secs(u64::from(seconds)));
-                std::process::exit(ENDED);
+                let end_later = move || {
+                    std::thread::sleep(Duration::from_secs(u64::from(seconds)));
+                    end_by(event as i32);
+                };
+                if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+                    std::thread::spawn(end_later);
+                } else {
+                    // A process whose console closes has until this returns.
+                    end_later();
+                }
+                1
             }
         }
     }
 
     pub(super) fn end_by(_event: i32) {
+        crate::job::end_all(ENDED as u32);
         std::process::exit(ENDED);
     }
 }
@@ -529,5 +556,207 @@ mod tests {
         assert!(remove_when_stopped(&dir.path().join("again"))
             .slot
             .is_some());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod console_tests {
+    use super::*;
+    use crate::process::{guard_process_group, isolate_process_group};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    type Handle = *mut core::ffi::c_void;
+    const CTRL_C: u32 = 0;
+    const CTRL_BREAK: u32 = 1;
+    /// `STATUS_CONTROL_C_EXIT`.
+    const ENDED: i32 = 0xC000_013A_u32 as i32;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn AttachConsole(pid: u32) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    /// How long the parts that finish first have for it.
+    const WITHIN: Duration = Duration::from_secs(6);
+    /// Names the part the re-executed test binary plays.
+    const PART: &str = "BHF_CONSOLE_TEST_PART";
+
+    fn this_test(part: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "interrupt::console_tests::part", "--nocapture"])
+            .env(PART, part)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        // A console of its own, which no other test is in.
+        isolate_process_group(&mut command);
+        command
+    }
+
+    /// Not a test of its own: what the tests below run in processes of their own.
+    #[test]
+    fn part() {
+        match std::env::var(PART).as_deref() {
+            Err(_) => {}
+            Ok(part) => match part.strip_prefix("presses ") {
+                Some(keys) => press(keys),
+                None if part == "ends" => std::thread::sleep(Duration::from_millis(20)),
+                None => is_told_to_stop(part),
+            },
+        }
+    }
+
+    /// Press Ctrl-C or Ctrl-Break in the console of a process: `<pid> <event>`.
+    fn press(keys: &str) {
+        let (pid, event) = keys.split_once(' ').unwrap();
+        let (pid, event) = (pid.parse().unwrap(), event.parse().unwrap());
+        // SAFETY: plain calls about this process's own console.
+        unsafe {
+            FreeConsole();
+            assert_ne!(AttachConsole(pid), 0, "{}", std::io::Error::last_os_error());
+            SetConsoleCtrlHandler(Some(ignore), 1);
+            assert_ne!(GenerateConsoleCtrlEvent(event, 0), 0);
+        }
+        // The console tells its processes one after another, this one first.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    unsafe extern "system" fn ignore(_event: u32) -> i32 {
+        1
+    }
+
+    fn is_told_to_stop(part: &str) {
+        // SAFETY: heeds Ctrl-C, though whoever started the tests may not: that is
+        // handed down.
+        unsafe { SetConsoleCtrlHandler(None, 0) };
+        end_with_all_that_was_started();
+        let wait = || {
+            let mut command = Command::new("ping");
+            command.args(["-n", "300", "127.0.0.1"]);
+            command.stdin(Stdio::null()).stdout(Stdio::null());
+            isolate_process_group(&mut command);
+            command.spawn().unwrap()
+        };
+        let (harness, tool) = (wait(), wait());
+        let _guard = guard_process_group(&harness);
+        if part == "starts others" {
+            for _ in 0..3 {
+                std::thread::spawn(|| loop {
+                    assert!(this_test("ends").status().unwrap().success());
+                });
+            }
+        }
+        let finishes_first = (part != "ends at once").then(|| finish_first(WITHIN));
+        // On stderr, which the test harness captures nothing of.
+        let say = |line: &str| writeln!(std::io::stderr().lock(), "{line}").unwrap();
+        say(&format!("ready {} {}", harness.id(), tool.id()));
+        let until = Instant::now() + Duration::from_secs(60);
+        while !requested() || part == "hangs" {
+            assert!(Instant::now() < until, "nothing came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(finishes_first);
+        std::thread::sleep(Duration::from_millis(300));
+        say("through");
+        end_if_requested();
+    }
+
+    struct Part {
+        child: Child,
+        lines: std::io::Lines<BufReader<std::process::ChildStderr>>,
+        started: Vec<OwnedHandle>,
+    }
+
+    fn play(part: &str) -> Part {
+        let mut child = this_test(part).stderr(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let ready = lines.next().unwrap().unwrap();
+        let started = ready.strip_prefix("ready ").unwrap().split(' ');
+        let started = started.map(|pid| {
+            // SAFETY: a new handle, which the value made of it owns.
+            unsafe {
+                let handle = OpenProcess(SYNCHRONIZE, 0, pid.parse().unwrap());
+                assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+                OwnedHandle::from_raw_handle(handle.cast())
+            }
+        });
+        let started = started.collect();
+        Part {
+            child,
+            lines,
+            started,
+        }
+    }
+
+    impl Part {
+        fn press(&self, event: u32) {
+            let part = format!("presses {} {event}", self.child.id());
+            assert!(this_test(&part).status().unwrap().success());
+        }
+
+        /// Its exit code, and what it still said. What it had started is gone.
+        fn end(mut self) -> (Option<i32>, Vec<String>) {
+            let status = self.child.wait().unwrap();
+            for started in &self.started {
+                // SAFETY: waits on a handle this value owns.
+                let waited = unsafe { WaitForSingleObject(started.as_raw_handle().cast(), 5_000) };
+                assert_eq!(waited, 0, "a process was left running");
+            }
+            (status.code(), self.lines.map(Result::unwrap).collect())
+        }
+    }
+
+    #[test]
+    fn an_event_ends_the_process_and_what_it_started() {
+        for event in [CTRL_C, CTRL_BREAK] {
+            let part = play("ends at once");
+            part.press(event);
+            assert_eq!(part.end(), (Some(ENDED), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn a_command_that_finishes_first_gets_through_and_then_ends_as_told() {
+        for event in [CTRL_C, CTRL_BREAK] {
+            let part = play("finishes");
+            part.press(event);
+            assert_eq!(part.end(), (Some(ENDED), vec!["through".to_owned()]));
+        }
+    }
+
+    #[test]
+    fn a_later_event_ends_a_command_that_is_finishing() {
+        let mut part = play("hangs");
+        let since = Instant::now();
+        part.press(CTRL_C);
+        std::thread::sleep(SAME_REQUEST);
+        assert_eq!(part.child.try_wait().unwrap(), None, "it goes on finishing");
+        part.press(CTRL_C);
+        assert_eq!(part.end(), (Some(ENDED), Vec::new()));
+        assert!(since.elapsed() < WITHIN, "{:?}", since.elapsed());
+    }
+
+    /// A console tells all its processes, one after another, and stops at the first it
+    /// cannot tell. The ones that bhf starts all the time are to be spared, and not to
+    /// be in the way.
+    #[test]
+    fn an_event_reaches_bhf_and_none_of_the_processes_it_starts() {
+        for _ in 0..3 {
+            let part = play("starts others");
+            part.press(CTRL_C);
+            assert_eq!(part.end(), (Some(ENDED), vec!["through".to_owned()]));
+        }
     }
 }

@@ -3112,7 +3112,7 @@ pub fn load_dependency_manifest(
 /// One stable terminal/summary line. Always names the human file, even when a
 /// filesystem error made the JSON count unavailable.
 pub fn dependency_manifest_pointer(work_dir: &Path) -> String {
-    let path = work_dir.join("auto/missing-deps.txt");
+    let path = work_dir.join("auto").join("missing-deps.txt");
     match load_dependency_manifest(work_dir) {
         Some(manifest) => format!(
             "{} ({} blocking, {} substituted; {} target checkpoint{})",

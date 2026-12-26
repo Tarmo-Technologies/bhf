@@ -41,7 +41,11 @@ fn main() {
     // If the canonical cargo artifact exists but this copy step does
     // not run, the runtime locator can still load libbhf_runtrace_shim.so.
 
-    println!("cargo:rerun-if-changed={}", shim_src.display());
+    // Only Linux has the library: cargo takes a watched file that is missing for
+    // a change, and would compile this crate again at every command.
+    if target.contains("linux") {
+        println!("cargo:rerun-if-changed={}", shim_src.display());
+    }
     println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=BHF_RELEASE_VERSION");
     println!("cargo:rerun-if-env-changed=BHF_VCS_REF");

@@ -8098,7 +8098,7 @@ fn cross_compiler_override_with(
     accepts: impl Fn(&str, &str) -> bool,
     links: impl Fn(&str, &[String]) -> bool,
 ) -> crate::build::CFamilyCompilerOverride {
-    use harness_gen::compiler_family::CompilerFamily;
+    use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
     let mut cflags = vec!["-O1".to_owned(), "-g".to_owned()];
     let mut cxxflags = vec!["-O1".to_owned(), "-g".to_owned(), "-std=gnu++17".to_owned()];
     let family = crate::toolchain::compiler_family(&target.cc, false);
@@ -8122,9 +8122,14 @@ fn cross_compiler_override_with(
         cxxflags.push("-static".to_owned());
     } else {
         let linux = cfg!(target_os = "linux") && target.triple.contains("linux");
+        let system = if linux {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
         let coverage = family
             .unwrap_or(CompilerFamily::Gcc)
-            .coverage_flag_on(linux);
+            .coverage_flag_on(system);
         if accepts(&target.cc, coverage) {
             cflags.push(coverage.to_owned());
             cxxflags.push(coverage.to_owned());
@@ -15365,6 +15370,7 @@ mod platform_stub_tests {
     /// the `[toolchain]`'s published target flags instead of replacing them.
     #[test]
     fn a_clang_lane_builds_for_its_target_and_a_sweep_keeps_the_toolchain_flags() {
+        use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
         if which::which("clang").is_err() {
             eprintln!("skip: clang unavailable");
             return;
@@ -15385,8 +15391,13 @@ mod platform_stub_tests {
             ov.target_flags,
             Some(vec!["--target=aarch64-linux-gnu".to_owned()])
         );
+        let system = if cfg!(target_os = "linux") {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
         for flag in [
-            harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag(),
+            CompilerFamily::Clang.coverage_flag_on(system),
             "-fno-sanitize-link-runtime",
         ] {
             assert!(

@@ -2872,7 +2872,7 @@ mod tests {
         );
         assert!(line(".PHONY: all").contains(" symcc "), "{mk}");
         assert!(line("BHF_BINARIES =").ends_with(" main_symcc"), "{mk}");
-        let clean = line("\trm -f main$(EXEEXT)");
+        let clean = line("BHF_OUTPUTS = main$(EXEEXT)");
         for file in [
             "main_symcc$(EXEEXT)",
             " main_symcc ",

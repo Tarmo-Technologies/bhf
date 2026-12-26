@@ -5,10 +5,9 @@
 //! every input it had kept, and a multi-worker campaign its findings too,
 //! while its workers went on running.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,7 +22,9 @@ mod test_support;
 use test_support::TestDir;
 
 fn start(work: &Path, id: &str, more: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_bhf"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    system::to_be_told(&mut command);
+    command
         .arg("fuzz")
         .arg(work)
         .args(["--harness", id, "--quiet", "--seed-input", "seed"])
@@ -37,6 +38,19 @@ fn start(work: &Path, id: &str, more: &[&str]) -> Child {
 
 fn has_path(queue: &[Vec<u8>]) -> bool {
     queue.iter().any(|input| input.starts_with(b"path"))
+}
+
+/// The inputs a run of harness `id` left in `work` for the next: the queue, and on
+/// Windows, where to check an input takes a process start of a tenth of a second,
+/// those it had no time to check.
+fn left_for_the_next(work: &Path, id: &str) -> Vec<Vec<u8>> {
+    let mut inputs = queue(work, id);
+    if cfg!(windows) {
+        let unchecked = fs::read_dir(work.join("corpus").join(id).join("unchecked"));
+        let files = unchecked.into_iter().flatten().flatten();
+        inputs.extend(files.map(|file| fs::read(file.path()).unwrap()));
+    }
+    inputs
 }
 
 fn findings(work: &Path) -> Vec<PathBuf> {
@@ -57,25 +71,125 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn signal(child: &Child, signal: i32) {
-    let pid = libc::pid_t::try_from(child.id()).unwrap();
-    // SAFETY: signals a child this test owns and has not reaped.
-    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+#[cfg(target_os = "linux")]
+mod system {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    pub fn to_be_told(_command: &mut Command) {}
+
+    fn signal(child: &Child) {
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: signals a child this test owns and has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    }
+
+    /// As `timeout` does it, which signals its command and then the group it is in.
+    pub fn tell_to_stop(child: &Child) {
+        signal(child);
+        std::thread::sleep(Duration::from_millis(5));
+        signal(child);
+    }
+
+    pub fn ended_as_told(status: ExitStatus) -> bool {
+        status.signal() == Some(libc::SIGINT)
+    }
+
+    /// The processes whose command line names `work`.
+    pub fn processes_of(work: &Path) -> Vec<String> {
+        let work = work.to_str().unwrap();
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
+            .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+            .filter(|line| line.contains(work))
+            .collect()
+    }
 }
 
-/// The pids of the processes whose command line names `work`.
-fn processes_of(work: &Path) -> Vec<i32> {
-    let work = work.to_str().unwrap();
-    fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| {
-            fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|line| String::from_utf8_lossy(&line).contains(work))
-        })
-        .collect()
+/// Ctrl-C reaches every process of a console, so bhf gets one of its own here, and
+/// this test, run again as a process in that one, presses the key.
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::ExitStatus;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// Names the process in whose console to press Ctrl-C.
+    const PRESS: &str = "BHF_FUZZ_STOP_TEST_PRESS";
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FreeConsole() -> i32;
+        fn AttachConsole(pid: u32) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    pub fn to_be_told(command: &mut Command) {
+        // Who started this test may ignore Ctrl-C, which is handed down.
+        // SAFETY: about this process alone.
+        unsafe { SetConsoleCtrlHandler(None, 0) };
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    pub fn tell_to_stop(child: &Child) {
+        let pressed = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "system::press", "--nocapture"])
+            .env(PRESS, child.id().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(pressed.status.success(), "{pressed:?}");
+    }
+
+    /// Not a test of its own: what [`tell_to_stop`] runs.
+    #[test]
+    fn press() {
+        let Ok(pid) = std::env::var(PRESS) else {
+            return;
+        };
+        unsafe extern "system" fn ignore(_event: u32) -> i32 {
+            1
+        }
+        // SAFETY: plain calls about this process's own console.
+        unsafe {
+            FreeConsole();
+            assert_ne!(AttachConsole(pid.parse().unwrap()), 0);
+            SetConsoleCtrlHandler(Some(ignore), 1);
+            assert_ne!(GenerateConsoleCtrlEvent(0, 0), 0);
+        }
+        // The console tells its processes one after another, the newest first.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    pub fn ended_as_told(status: ExitStatus) -> bool {
+        // STATUS_CONTROL_C_EXIT
+        status.code() == Some(0xC000_013A_u32 as i32)
+    }
+
+    /// The processes whose command line names `work`.
+    pub fn processes_of(work: &Path) -> Vec<String> {
+        let script = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID \
+                      -and \"$($_.CommandLine)\".Contains($env:BHF_TEST_WORK) } \
+                      | ForEach-Object { $_.CommandLine }";
+        let listed = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .env("BHF_TEST_WORK", work)
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        listed.lines().map(str::to_owned).collect()
+    }
 }
+use system::{ended_as_told, processes_of, tell_to_stop};
 
 /// Ctrl-C: the run ends within seconds of its two minutes, by the signal, and
 /// leaves what one that ran to its end does: the queue, the finding, the
@@ -90,21 +204,19 @@ fn a_run_that_is_told_to_stop_saves_what_it_found() {
     }
     let child = start(&work, "H-STOP", &[]);
     wait_until("a finding", || !findings(&work).is_empty());
-    // As `timeout` sends it, to its command and then to the group it is in.
-    signal(&child, libc::SIGINT);
-    std::thread::sleep(Duration::from_millis(5));
-    signal(&child, libc::SIGINT);
     let told = Instant::now();
+    tell_to_stop(&child);
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(told.elapsed() < Duration::from_secs(9), "{stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGINT), "{stderr}");
+    assert!(ended_as_told(output.status), "{}: {stderr}", output.status);
     assert!(stderr.contains("stopping"), "{stderr}");
 
-    let saved = queue(&work, "H-STOP");
-    assert!(has_path(&saved), "{saved:?}");
+    let left = left_for_the_next(&work, "H-STOP");
+    assert!(has_path(&left), "{left:?}");
     let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(summary["findings"].as_array().unwrap().len(), 1);
+    let saved = queue(&work, "H-STOP");
     assert_eq!(summary["corpus_persisted"], saved.len(), "{saved:?}");
     assert!(work.join("fuzz_runs/H-STOP-latest.json").is_file());
     let manifest: serde_json::Value =
@@ -112,10 +224,10 @@ fn a_run_that_is_told_to_stop_saves_what_it_found() {
     let producer = &manifest["producers"][0];
     assert_eq!(producer["command"], "fuzz", "{manifest}");
     assert_eq!(producer["status"], "partial", "{manifest}");
-    assert_eq!(processes_of(&work), Vec::<i32>::new());
+    assert_eq!(processes_of(&work), Vec::<String>::new());
 }
 
-/// Nothing can be done at a SIGKILL: the queue has what was found and checked
+/// Nothing can be done when it is killed: the queue has what was found and checked
 /// up to then, since each input is saved once it is.
 #[test]
 fn a_killed_run_leaves_the_inputs_it_had_checked() {
@@ -131,6 +243,7 @@ fn a_killed_run_leaves_the_inputs_it_had_checked() {
     assert_eq!(child.try_wait().unwrap(), None);
     child.kill().unwrap();
     child.wait().unwrap();
+    wait_until("the harness's end", || processes_of(&work).is_empty());
     let saved = queue(&work, "H-KILLED");
     assert!(
         !saved.iter().any(|input| input.starts_with(b"path!")),
@@ -157,8 +270,8 @@ fn a_killed_run_leaves_the_inputs_it_checked_for_an_earlier_one() {
     child.wait().unwrap();
 }
 
-/// A signal to the campaign alone: its workers end too, what they found is
-/// merged, and the campaign ends by the signal.
+/// So does a campaign: its workers end, which a signal to it alone does not reach,
+/// what they found is merged, and it ends as it was told.
 #[test]
 fn a_campaign_that_is_told_to_stop_merges_what_its_workers_found() {
     let root = TestDir::new("fuzz-stop-workers");
@@ -172,22 +285,22 @@ fn a_campaign_that_is_told_to_stop_merges_what_its_workers_found() {
         workers.iter().all(|worker| !findings(worker).is_empty())
     });
     assert_eq!(findings(&work), Vec::<PathBuf>::new());
-    signal(&child, libc::SIGTERM);
     let told = Instant::now();
+    tell_to_stop(&child);
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(told.elapsed() < Duration::from_secs(20), "{stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{stderr}");
+    assert!(ended_as_told(output.status), "{}: {stderr}", output.status);
 
     assert_eq!(findings(&work).len(), 1, "{stderr}");
-    assert!(has_path(&queue(&work, "H-MANY")), "{stderr}");
+    assert!(has_path(&left_for_the_next(&work, "H-MANY")), "{stderr}");
     let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(summary["workers_completed"], 2, "{summary}");
-    assert_eq!(processes_of(&work), Vec::<i32>::new());
+    assert_eq!(processes_of(&work), Vec::<String>::new());
 }
 
-/// Workers whose campaign is gone have nobody to work for: they stop, and save
-/// what they had for the next one.
+/// Workers whose campaign is gone have nobody to work for: they stop, and what they
+/// had checked is there for the next one. On Linux they are told, and save the rest.
 #[test]
 fn the_workers_of_a_killed_campaign_stop() {
     let root = TestDir::new("fuzz-killed-workers");
@@ -206,7 +319,8 @@ fn the_workers_of_a_killed_campaign_stop() {
     child.wait().unwrap();
     wait_until("the workers' end", || processes_of(&work).is_empty());
     for worker in &workers {
-        assert!(worker.join("fuzz_runs/H-GONE-latest.json").is_file());
+        let summary = worker.join("fuzz_runs/H-GONE-latest.json");
+        assert_eq!(summary.is_file(), cfg!(target_os = "linux"));
     }
 
     // Which takes it in, and its workers start from it.

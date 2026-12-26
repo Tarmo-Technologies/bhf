@@ -44,3 +44,21 @@ fn this_build_reports_a_dev_or_release_version() {
         "{version}"
     );
 }
+
+/// Cargo takes a watched file that is not there for a change: it runs the build
+/// script, and compiles the crate, at every command. (On Linux the shim's
+/// library is missing until something builds it.)
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn every_file_the_build_script_watches_is_there() {
+    let output = std::path::Path::new(env!("OUT_DIR")).with_file_name("output");
+    let output = std::fs::read_to_string(&output).unwrap();
+    let watched: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("cargo:rerun-if-changed="))
+        .collect();
+    assert!(!watched.is_empty(), "{output}");
+    for file in watched {
+        assert!(std::path::Path::new(file).exists(), "{file}");
+    }
+}

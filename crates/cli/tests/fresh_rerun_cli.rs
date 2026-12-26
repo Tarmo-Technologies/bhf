@@ -257,9 +257,9 @@ fn an_input_reaches_the_queue_only_once_a_fresh_run_clears_it() {
     }
     let root = temp_dir("unchecked");
     let work = root.join("work");
-    // Each fresh run takes 0.7 s: a 2 s pass checks two or three of the five
-    // seeds, in order, and READ, the last, is still pending at its end.
-    build_harness(&work, "H-UNCHECKED", &five_branch_target(700), true);
+    // Each fresh run takes 1.2 s: a 2 s pass checks one on each thread it has for
+    // them, four at most, in order. READ, the fifth, is still pending at its end.
+    build_harness(&work, "H-UNCHECKED", &five_branch_target(1200), true);
     let seeds = seeds(&root, &FIVE_SEEDS);
     let seeds: Vec<&Path> = seeds.iter().map(PathBuf::as_path).collect();
     let queue_dir = work.join("corpus/H-UNCHECKED/queue");
@@ -397,6 +397,55 @@ fn workers_with_slow_fresh_reruns_finish_and_keep_unchecked_inputs_out_of_the_qu
         ));
         assert!(inputs_in(&left).is_empty(), "{left:?} was carried over");
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// `bhf` held to one CPU.
+#[cfg(any(target_os = "linux", windows))]
+fn bhf_on_one_cpu() -> std::process::Command {
+    #[cfg(windows)]
+    let (program, args) = ("cmd", ["/c", "start", "", "/b", "/wait", "/affinity", "1"]);
+    #[cfg(not(windows))]
+    let cpu = one_core::idlest_cpu().to_string();
+    #[cfg(not(windows))]
+    let (program, args) = ("taskset", ["-c", cpu.as_str()]);
+    let mut bhf = std::process::Command::new(program);
+    bhf.args(args).arg(env!("CARGO_BIN_EXE_bhf"));
+    bhf
+}
+
+/// On one CPU a pass with a response deadline runs its re-runs in the loop. One
+/// that the end of the pass cut short had less than the time an input has: it is
+/// not said to have hung, and its input stays unchecked.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_rerun_that_the_end_of_the_pass_cuts_short_has_not_hung() {
+    #[cfg(target_os = "linux")]
+    let one_cpu = one_core::taskset_runs();
+    #[cfg(windows)]
+    let one_cpu = true;
+    if !clang_runs() || !one_cpu {
+        eprintln!("skipping: needs clang and, on Linux, taskset");
+        return;
+    }
+    let root = temp_dir("cut-short");
+    let work = root.join("work");
+    build_harness(&work, "H-CUT", &five_branch_target(3000), true);
+    let mut command = bhf_on_one_cpu();
+    command
+        .arg("fuzz")
+        .arg(&work)
+        .args(["--harness", "H-CUT", "--engine", "builtin", "--fork-server"])
+        .args(["--time", "2s", "--deadline", "9s", "--timeout", "10s"]);
+    for seed in seeds(&root, &FIVE_SEEDS) {
+        command.arg("--seed-file").arg(seed);
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("hung"), "{stderr}");
+    let unchecked = inputs_in(&work.join("corpus/H-CUT/unchecked"));
+    assert!(unchecked.contains(&b"A1".to_vec()), "{unchecked:?}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -544,7 +593,7 @@ mod one_core {
     use super::*;
     use std::process::{Child, Command, Stdio};
 
-    fn taskset_runs() -> bool {
+    pub fn taskset_runs() -> bool {
         let present = {
             Command::new("taskset")
                 .arg("--version")
@@ -574,7 +623,7 @@ mod one_core {
 
     /// The allowed CPU that was idlest over a short sample, so other load
     /// on the machine does not skew a timing measured on one core.
-    fn idlest_cpu() -> u32 {
+    pub fn idlest_cpu() -> u32 {
         let allowed = fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|status| {

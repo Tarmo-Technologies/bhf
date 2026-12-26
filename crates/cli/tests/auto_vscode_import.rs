@@ -275,7 +275,7 @@ fn settings_that_break_a_build_cost_no_target() {
     let broken = format!("#error \"never\"\n{}", function("read_never"));
     workspace.write("src/broken.c", &broken);
     let output = workspace.auto(&["--jobs", "1", "--per-target-time", "2"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
     let report = std::fs::read(workspace.work().join("auto/run.json")).expect("run.json");
     let run: serde_json::Value = serde_json::from_slice(&report).unwrap();
     assert_eq!(run["summary"]["built_and_fuzzed"], 2, "{stderr}");

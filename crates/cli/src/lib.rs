@@ -950,6 +950,8 @@ pub fn main() -> ! {
         std::process::exit(code);
     }
     object_cache::set_program();
+    #[cfg(windows)]
+    replay_min::interrupt::end_with_all_that_was_started();
     let code = run_from(std::env::args());
     if !results_are_deferred() {
         replay_min::interrupt::end_if_requested();

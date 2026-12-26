@@ -23,6 +23,7 @@
 
 use crate::auto::candidate::Candidate;
 use build_classifier::cargo::{classify, RustBuildError};
+use harness_gen::compiler_family::HarnessSystem;
 use harness_gen::rust_generate::{
     generate_rust_direct_harness, generate_rust_existing_fuzz_target, GenerateRustDirectArgs,
 };
@@ -221,13 +222,13 @@ fn persist_build_stderr(auto_dir: &Path, stderr: &str) -> Option<PathBuf> {
 
 /// RUSTFLAGS arming SanitizerCoverage (edges + trace-compares) and ASan on the
 /// harness + target crates, matching the symbols the C driver provides. As in a
-/// clang harness, the crates count their own edges on Linux and note the
-/// deepest frame; elsewhere they call the driver for every edge.
+/// clang harness, the crates count their own edges on Linux and Windows, and on
+/// Linux note the deepest frame; elsewhere they call the driver for every edge.
 pub(crate) fn sancov_rustflags() -> String {
-    sancov_rustflags_for(if cfg!(target_os = "linux") {
-        &["inline-8bit-counters", "stack-depth"]
-    } else {
-        &["trace-pc-guard"]
+    sancov_rustflags_for(match HarnessSystem::HERE {
+        HarnessSystem::Linux => &["inline-8bit-counters", "stack-depth"],
+        HarnessSystem::Windows => &["inline-8bit-counters"],
+        HarnessSystem::Other => &["trace-pc-guard"],
     })
 }
 

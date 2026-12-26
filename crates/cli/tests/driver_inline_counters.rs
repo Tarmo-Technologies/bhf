@@ -18,8 +18,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const COUNTERS: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp";
-#[cfg(target_os = "linux")]
-const COUNTERS_AND_STACK: &str = "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth";
+/// The counters of a generated harness, which come with a measure of the stack: on
+/// Linux a word every function writes, on Windows the driver's look at it at the
+/// comparisons.
+const COUNTERS_AND_STACK: &str = if cfg!(windows) {
+    COUNTERS
+} else {
+    "-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth"
+};
 /// The link options the generated Makefile adds for inline counters.
 #[cfg(target_os = "linux")]
 const WRAP_ENDS: &str = "-Wl,--wrap=_exit,--wrap=_Exit,--wrap=dlclose";
@@ -121,6 +127,7 @@ impl Harness {
             // A crash report asks no server for debug information, as in bhf.
             .env("DEBUGINFOD_URLS", "")
             .env_remove("BHF_COV_MAP_BYTES");
+        support::with_sanitizer_runtime(&mut command);
         command
     }
 
@@ -527,10 +534,75 @@ fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
     }
 }
 
-/// Recursion as deep as the input is long reaches the stack-depth word, from
-/// clang's own instrumentation: with inline counters no callback runs whose
-/// frame could tell.
-#[cfg(target_os = "linux")]
+/// The same of the ends a process has on Windows.
+#[cfg(windows)]
+#[test]
+fn an_input_that_ends_the_process_leaves_its_edges_in_the_maps() {
+    if !have("clang") {
+        return;
+    }
+    const ENDS: &str = "#include <stdlib.h>\n\
+         static volatile int sink;\n\
+         __attribute__((noinline)) static void only_here(int n) { for (int i = 0; i < n; i++) sink += i; }\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size < 2) return 0;\n\
+           char *volatile block = malloc(4);\n\
+           int *volatile nowhere = 0;\n\
+           only_here(data[1]);\n\
+           switch (data[0]) {\n\
+             case 'e': exit(3);\n\
+             case '_': _exit(4);\n\
+             case 'a': abort();\n\
+             case 'n': *nowhere = 1; break;\n\
+             case 'o': block[5] = 1; break;\n\
+             default: break;\n\
+           }\n\
+           free(block);\n\
+           return 0;\n\
+         }\n";
+    const FAILS_FAST: i32 = 0xC000_0409_u32 as i32;
+    for (sanitizers, ends) in [
+        (
+            &[][..],
+            &[(b'e', 3), (b'_', 4), (b'a', FAILS_FAST), (b'n', 0x39)][..],
+        ),
+        (
+            &["-fsanitize=address"],
+            &[
+                (b'e', 3),
+                (b'_', 4),
+                (b'a', FAILS_FAST),
+                (b'n', 1),
+                (b'o', 1),
+            ],
+        ),
+    ] {
+        let mut flags = vec![COUNTERS];
+        flags.extend_from_slice(sanitizers);
+        let harness = Harness::clang(&flags, &[], ENDS);
+        let run = |input: &[u8]| {
+            let status = harness.run_file(input).status;
+            let loops = *harness.read("cnt").iter().max().unwrap();
+            (status.code(), harness.take_edges(), loops)
+        };
+        let (_, clean, iterations) = run(b"-\x07");
+        assert!(clean.len() > 3 && iterations >= 6, "{clean:?}");
+        for &(how, code) in ends {
+            let (status, edges, loops) = run(&[how, 7]);
+            let what = char::from(how);
+            assert_eq!(status, Some(code), "{what} {sanitizers:?}");
+            assert_eq!(loops, iterations, "{what} {sanitizers:?}: counted once");
+            assert!(
+                edges.iter().any(|edge| !clean.contains(edge)),
+                "{what} {sanitizers:?}: its own branch is in the map"
+            );
+        }
+    }
+}
+
+/// Recursion as deep as the input is long reaches the stack-depth word: with
+/// inline counters no callback of an edge runs whose frame could tell.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn stack_depth_is_measured_without_a_coverage_callback() {
     if !have("clang") {
@@ -1664,8 +1736,10 @@ const SEARCHES: &str = "#include <string.h>\n\
        if (size != 64) return 0;\n\
        memcpy(text, data, 64); text[64] = 0;\n\
        if (strstr(text, \"needle-one\")) sink++;\n\
+     #ifndef _WIN32\n\
        if (strcasestr(text, \"Two: \")) sink++;\n\
        if (memmem(data, size, marker, sizeof marker)) sink++;\n\
+     #endif\n\
        if (strstr(text, \"klmn\")) sink++;\n\
        if (strstr(text, \"a needle that is far too long to put into any input\")) sink++;\n\
        if (strstr(text + 60, \"at the end\")) sink++;\n\
@@ -1676,7 +1750,8 @@ const SEARCHES: &str = "#include <string.h>\n\
 /// for in the place of the start of the text, and of its middle, so that a
 /// target which wants to see something before it does. What it looks for is a
 /// token too, found or not. A build without a sanitizer has the same from the
-/// linker's wrappers.
+/// linker's wrappers, except on Windows, whose linker has none and whose C
+/// library has only the first of the three searches.
 #[test]
 fn a_search_is_recorded_with_what_it_looks_for() {
     if !have("clang") {
@@ -1685,10 +1760,12 @@ fn a_search_is_recorded_with_what_it_looks_for() {
     const WRAP: &str = "-Wl,--wrap=strstr,--wrap=strcasestr,--wrap=memmem";
     let input: Vec<u8> = (b'0'..b'0' + 64).collect();
     assert!(input.windows(4).any(|part| part == b"klmn"));
-    for (flags, link) in [
+    let builds = [
         (&[COUNTERS, "-fsanitize=address"][..], &[][..]),
         (&[COUNTERS], &[WRAP]),
-    ] {
+    ];
+    let here = |needle: &[u8]| !cfg!(windows) || needle != b"Two: " && needle != b"\0three\0";
+    for (flags, link) in &builds[..if cfg!(windows) { 1 } else { 2 }] {
         let harness = Harness::clang(flags, link, SEARCHES);
         let mut command = harness.command();
         command
@@ -1719,21 +1796,26 @@ fn a_search_is_recorded_with_what_it_looks_for() {
             (&input[32..39], b"\0three\0"),
             (&input[60..], b"at the end"),
         ];
-        assert_eq!(
-            pairs,
-            expected.map(|(a, b)| (a.to_vec(), b.to_vec())),
-            "{flags:?}"
-        );
+        let wanted: Vec<_> = expected
+            .iter()
+            .filter(|(_, needle)| here(needle))
+            .map(|(a, b)| (a.to_vec(), b.to_vec()))
+            .collect();
+        assert_eq!(pairs, wanted, "{flags:?}");
         let learnt = tokens(&harness.read("tokens"));
         for token in [&b"needle-one"[..], b"Two: ", b"\0three\0", b"klmn"] {
-            assert!(learnt.contains(&token.to_vec()), "{token:?} in {learnt:?}");
+            assert_eq!(
+                learnt.contains(&token.to_vec()),
+                here(token),
+                "{token:?} in {learnt:?}"
+            );
         }
         assert!(learnt.iter().all(|token| token.len() <= 32), "{learnt:?}");
         let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
         let log = String::from_utf8(harness.read("log")).unwrap();
         for (text, needle) in [expected[0], expected[4]] {
             let line = format!("\"a\":\"{}\",\"b\":\"{}\"", hex(text), hex(needle));
-            assert!(log.contains(&line), "{line} in {log}");
+            assert_eq!(log.contains(&line), here(needle), "{line} in {log}");
         }
     }
 }
@@ -1742,6 +1824,7 @@ fn a_search_is_recorded_with_what_it_looks_for() {
 /// program too: the C library has none of them there that only the program's own
 /// calls would have brought in, since those go to the wrapper. The harness of a
 /// cross build with a static toolchain crashed at its first `strcasecmp`.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_wrappers_answer_in_a_static_program() {
     const WRAP: &str = "-Wl,--wrap=memcmp,--wrap=bcmp,--wrap=strcmp,--wrap=strncmp,\

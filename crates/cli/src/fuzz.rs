@@ -24,7 +24,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, PASS_BOUNDS};
+use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, FORKED, PASS_BOUNDS};
 
 mod ahead;
 mod calibration;
@@ -113,14 +113,16 @@ fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(unix))]
-fn apply_runaway_rlimits(_cmd: &mut std::process::Command) {}
+fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
+    replay_min::process::isolate_process_group(cmd);
+}
 
 /// SIGKILL a child's entire process group, then the child, for a hard timeout
 /// kill. The child must have been spawned with `process_group(0)` so its PID is
 /// the group id; `kill(-pid, ...)` then reaps the forked grandchildren (e.g. the
 /// persistent harness afl-fuzz forks) that a plain `child.kill()` would orphan.
 /// Shared with replay and minimization.
-use replay_min::process::kill_process_group;
+use replay_min::process::{kill_process_group, tree_of};
 
 /// SIGKILL any process still executing `exe`. AFL++'s persistent forkserver
 /// `setsid()`s its worker into a fresh session, so a group kill of afl-fuzz can
@@ -7293,7 +7295,7 @@ fn run_builtin_with_progress(
     }
     // In this last part of the pass, the loop stops early enough for the
     // outstanding re-runs to finish inside `--time`.
-    let drain_window = prepared.time.map(fresh_rerun_drain_window);
+    let drain_window = (prepared.time).map(|budget| fresh_rerun_drain_window(budget, FORKED));
     // The empty input always runs in a fresh process (an empty frame ends the
     // framed loop in some drivers). Run it once per pass and reuse the result.
     let mut empty_input_run: Option<HarnessRun> = None;
@@ -9031,6 +9033,7 @@ fn replay_afl_input(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", harness.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -9443,6 +9446,7 @@ fn confirm_external_hang(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", main_afl.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -10677,7 +10681,9 @@ fn own_priority_class() -> u32 {
 #[cfg(windows)]
 fn lower_spawn_priority(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
-    command.creation_flags(priority_class::lowered(own_priority_class()));
+    // They take the place of the ones that were set before.
+    let priority = priority_class::lowered(own_priority_class());
+    command.creation_flags(replay_min::process::OWN_CONSOLE | priority);
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -10828,6 +10834,42 @@ fn too_big_note(rss_limit_mb: usize, rss_mb: usize) -> String {
     format!("\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB (used {rss_mb} MB) - killed\n")
 }
 
+/// The size in MiB of the harness started as the process `pid`, when it is above
+/// the limit; a limit of 0 is none.
+fn above_its_limit(pid: u32, rss_limit_mb: usize) -> Option<usize> {
+    if rss_limit_mb == 0 {
+        return None;
+    }
+    process_rss_mb(pid).filter(|&rss| rss > rss_limit_mb)
+}
+
+/// What the process `pid` wrote, which has ended by itself. Windows still tells how
+/// large it was: one that was too large between two looks at it is as one that was
+/// killed for it.
+#[cfg(windows)]
+fn ended_within_its_limit(
+    mut output: std::process::Output,
+    pid: u32,
+    rss_limit_mb: usize,
+) -> std::process::Output {
+    use std::os::windows::process::ExitStatusExt as _;
+    if let Some(rss) = above_its_limit(pid, rss_limit_mb) {
+        output.status = std::process::ExitStatus::from_raw(1);
+        let note = too_big_note(rss_limit_mb, rss);
+        output.stderr.extend_from_slice(note.as_bytes());
+    }
+    output
+}
+
+#[cfg(not(windows))]
+fn ended_within_its_limit(
+    output: std::process::Output,
+    _pid: u32,
+    _rss_limit_mb: usize,
+) -> std::process::Output {
+    output
+}
+
 /// One run of [`run_with_timeout`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_timeout_once(
@@ -10886,6 +10928,7 @@ fn run_with_timeout_once(
             harness_path.display()
         )
     })?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     let mut lowered = tweaks.low_priority;
 
@@ -10902,7 +10945,10 @@ fn run_with_timeout_once(
             wait = wait.min(PER_SPAWN_CANCEL_CHECK_INTERVAL);
         }
         match replay_min::process::wait_exit_within(&mut child, wait) {
-            Ok(Some(status)) => return Ok(collected_child_output(status, stderr_reader)),
+            Ok(Some(status)) => {
+                let output = collected_child_output(status, stderr_reader);
+                return Ok(ended_within_its_limit(output, child.id(), rss_limit_mb));
+            }
             Ok(None) => {
                 if lowered
                     && tweaks
@@ -10947,23 +10993,19 @@ fn run_with_timeout_once(
                         .extend_from_slice(timed_out_note(timeout).as_bytes());
                     return Ok(output);
                 }
-                if rss_limit_mb > 0 {
-                    if let Some(rss) = process_rss_mb(child.id()) {
-                        if rss > rss_limit_mb {
-                            kill_process_group(&mut child);
-                            let status = child.wait().map_err(|error| {
-                                format!(
-                                    "failed to reap OOM harness '{}': {error}",
-                                    harness_path.display()
-                                )
-                            })?;
-                            let mut output = collected_child_output(status, stderr_reader);
-                            output
-                                .stderr
-                                .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
-                            return Ok(output);
-                        }
-                    }
+                if let Some(rss) = above_its_limit(child.id(), rss_limit_mb) {
+                    kill_process_group(&mut child);
+                    let status = child.wait().map_err(|error| {
+                        format!(
+                            "failed to reap OOM harness '{}': {error}",
+                            harness_path.display()
+                        )
+                    })?;
+                    let mut output = collected_child_output(status, stderr_reader);
+                    output
+                        .stderr
+                        .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
+                    return Ok(output);
                 }
             }
             Err(error) => {
@@ -11008,7 +11050,7 @@ fn run_c_libfuzzer_single_input(
     rss_limit_mb: usize,
     deadline: Option<Duration>,
 ) -> Result<HarnessRun, String> {
-    run_c_libfuzzer_single_input_in(
+    let run = run_c_libfuzzer_single_input_in(
         runner,
         work_dir,
         &ensure_harness_scratch(work_dir)?,
@@ -11018,7 +11060,9 @@ fn run_c_libfuzzer_single_input(
         rss_limit_mb,
         deadline,
         SpawnTweaks::default(),
-    )
+    )?;
+    announce_hang(&run);
+    Ok(run)
 }
 
 /// [`run_c_libfuzzer_single_input`] with the process started in `scratch`
@@ -11122,7 +11166,6 @@ fn single_input_outcome(
             });
         }
         if stderr.contains("exceeded per-input timeout") {
-            bhfeprintln!("bhf: input hung beyond {:?}", per_input_timeout);
             return Ok(HarnessRun {
                 hung: Some(per_input_timeout),
                 ..HarnessRun::default()
@@ -12834,6 +12877,7 @@ fn run_harness_with_protocol(
             runner.harness_path().display()
         )
     })?;
+    let _tree = tree_of(&child);
 
     {
         let stdin = child
@@ -13731,9 +13775,7 @@ fn run_traced_stdin(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
     }
-    let too_big = |pid| {
-        limits.rss_limit_mb > 0 && process_rss_mb(pid).is_some_and(|rss| rss > limits.rss_limit_mb)
-    };
+    let too_big = |pid| above_its_limit(pid, limits.rss_limit_mb).is_some();
     replay_min::process::guard_process_group(&child)
         .wait_then_kill_unless(&mut child, limits.timeout, too_big)
         .map_err(|error| format!("poll '{}': {error}", harness.display()))?;
@@ -13830,6 +13872,7 @@ fn resolve_fork_server(force_on: bool, force_off: bool) -> bool {
 /// reports it precisely) and the caller starts another one.
 struct StartedHarness {
     child: std::process::Child,
+    _tree: replay_min::process::Tree,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
     /// The frame of the input being sent, kept to build the next one in.
@@ -13899,21 +13942,28 @@ const DRAIN_LOOK: Duration = Duration::from_millis(50);
 /// re-runs still out: [`FRESH_RERUN_DRAIN_SHARE`] of it, but at least
 /// [`FRESH_RERUN_DRAIN_FLOOR`], and all of a pass shorter than that. Within it
 /// the loop issues no inputs while their measured re-run time
-/// ([`FreshReruns::drain_estimate`]) needs what is left.
-fn fresh_rerun_drain_window(budget: Duration) -> Duration {
-    (budget / FRESH_RERUN_DRAIN_SHARE).max(budget.min(FRESH_RERUN_DRAIN_FLOOR))
+/// ([`FreshReruns::drain_estimate`]) needs what is left. Where they are not
+/// [`FORKED`] they always need it in a short pass, and get half of that.
+fn fresh_rerun_drain_window(budget: Duration, forked: bool) -> Duration {
+    let most = if forked { budget } else { budget / 2 };
+    (budget / FRESH_RERUN_DRAIN_SHARE).max(most.min(FRESH_RERUN_DRAIN_FLOOR))
 }
 
 #[cfg(test)]
 #[test]
 fn a_short_pass_may_give_all_its_time_to_its_fresh_reruns() {
-    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis));
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), true);
     // A pass of `bhf auto --per-target-time 2`, split three ways.
     assert_eq!(window(333), Duration::from_millis(333));
     assert_eq!(window(4_000), Duration::from_secs(4));
     assert_eq!(window(5_000), Duration::from_secs(5));
     assert_eq!(window(8_000), Duration::from_secs(5));
     // A longer pass keeps three quarters of its time for fuzzing.
+    assert_eq!(window(20_000), Duration::from_secs(5));
+    assert_eq!(window(60_000), Duration::from_secs(15));
+    // Process starts would take all of a short pass, and leave the loop nothing.
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), false);
+    assert_eq!(window(4_000), Duration::from_secs(2));
     assert_eq!(window(20_000), Duration::from_secs(5));
     assert_eq!(window(60_000), Duration::from_secs(15));
 }
@@ -14069,6 +14119,13 @@ fn confirm_deadline(
 /// finding.
 fn announce_deadline_finding(overrun: &str) {
     bhfeprintln!("bhf: input {overrun} - recording BHF-555 finding");
+}
+
+/// Say on stderr that a run did not end within the time an input has.
+fn announce_hang(run: &HarnessRun) {
+    if let Some(timeout) = run.hung {
+        bhfeprintln!("bhf: input hung beyond {timeout:?}");
+    }
 }
 
 /// How long the start of a [`ForkServer`] waits for the ready byte. A harness known to
@@ -14562,7 +14619,7 @@ fn start_fresh_reruns(
     handshake_timeout: Duration,
 ) -> (FreshReruns<FreshRerunResult>, Arc<FreshRerunJob>) {
     let env = quick_report_env(&fresh_rerun_env(&prepared.extra_env), in_loop_symbolize());
-    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some());
+    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some(), FORKED);
     let job = Arc::new(FreshRerunJob {
         runner: prepared.runner.clone(),
         work_dir: prepared.work_dir.clone(),
@@ -14573,7 +14630,7 @@ fn start_fresh_reruns(
             pass_deadline,
             lower_priority: placement.lower_priority,
             drain_from: pass_deadline.zip(prepared.time).map(|(end, budget)| {
-                end.checked_sub(fresh_rerun_drain_window(budget))
+                end.checked_sub(fresh_rerun_drain_window(budget, FORKED))
                     .unwrap_or(end)
             }),
         },
@@ -14661,7 +14718,8 @@ struct FreshRerunPlacement {
 /// - Two or more CPUs: one background worker, its processes at a lower
 ///   priority (nice +10; below-normal on Windows, back to normal once the
 ///   loop stops). On a busy machine they take a CPU only when the loop
-///   leaves one idle.
+///   leaves one idle. Where they are not `forked`, up to four workers, for half
+///   of the CPUs: a new input waits for a process start there.
 /// - One CPU with `--deadline`: inline, as the loop's own step. A re-run
 ///   sharing the only CPU with the loop takes longer than the input does.
 /// - One CPU without a deadline: one background worker at the loop's
@@ -14671,10 +14729,14 @@ struct FreshRerunPlacement {
 /// Whatever the placement, a deadline (BHF-555) report from a background
 /// re-run is re-checked inline, at the loop's priority, before it is a
 /// finding (see `adopt_fresh_reruns!`).
-fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlacement {
+fn fresh_rerun_placement(
+    cpus: usize,
+    response_deadline: bool,
+    forked: bool,
+) -> FreshRerunPlacement {
     match (cpus > 1, response_deadline) {
         (true, _) => FreshRerunPlacement {
-            workers: 1,
+            workers: if forked { 1 } else { (cpus / 2).min(4) },
             lower_priority: true,
         },
         (false, true) => FreshRerunPlacement {
@@ -14691,14 +14753,18 @@ fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlac
 #[cfg(test)]
 #[test]
 fn fresh_reruns_run_inline_only_on_one_cpu_with_a_response_deadline() {
-    let placement = |cpus, deadline| {
-        let placed = fresh_rerun_placement(cpus, deadline);
-        (placed.workers, placed.lower_priority)
-    };
-    assert_eq!(placement(1, true), (0, false));
-    assert_eq!(placement(1, false), (1, false));
-    assert_eq!(placement(2, false), (1, true));
-    assert_eq!(placement(8, true), (1, true));
+    for forked in [true, false] {
+        let placement = |cpus, deadline| {
+            let placed = fresh_rerun_placement(cpus, deadline, forked);
+            (placed.workers, placed.lower_priority)
+        };
+        assert_eq!(placement(1, true), (0, false));
+        assert_eq!(placement(1, false), (1, false));
+        assert_eq!(placement(2, false), (1, true));
+        let several = |workers| (if forked { 1 } else { workers }, true);
+        assert_eq!(placement(6, false), several(3));
+        assert_eq!(placement(16, true), several(4));
+    }
 }
 
 /// The CPUs this process may run on: its affinity and CPU quota (a cgroup's
@@ -14852,6 +14918,7 @@ impl FreshRerunJob {
         if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
             return Ok(None);
         }
+        announce_hang(&run);
         Ok(Some(run))
     }
 
@@ -15209,6 +15276,7 @@ impl StartedHarness {
         let mut child = command
             .spawn()
             .map_err(|error| format!("spawn fork-server harness: {error}"))?;
+        let tree = tree_of(&child);
         std::mem::forget(unstarted);
         let stdin = child
             .stdin
@@ -15242,6 +15310,7 @@ impl StartedHarness {
             .flatten();
         Ok(Self {
             child,
+            _tree: tree,
             stdin,
             stdout,
             frame: Vec::new(),
@@ -15265,9 +15334,9 @@ impl StartedHarness {
         self
     }
 
-    /// Whether the persistent child's RSS now exceeds the configured ceiling.
-    /// Polling `/proc/<pid>/statm` mirrors the per-spawn path; `false` when no
-    /// limit is set or the stat is unavailable.
+    /// Whether the persistent child's RSS now exceeds the configured ceiling, as
+    /// the per-spawn path finds it out; `false` when no limit is set or nothing
+    /// tells.
     fn rss_exceeded(&self) -> bool {
         self.rss_limit_mb > 0
             && self

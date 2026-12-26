@@ -8,7 +8,7 @@ Generated C and C++ harnesses define `LLVMFuzzerTestOneInput`. Their Makefiles b
 
 | Make target | Binary | Links | Run by |
 |---|---|---|---|
-| `make` (default) | `main` | bhf's driver (`c_runtime/bhf_driver.c`), ASan/UBSan, `inline-8bit-counters` / `trace-cmp` coverage (`trace-pc-guard` / `trace-cmp` off Linux); no libFuzzer | `bhf fuzz` (builtin engine, the default) |
+| `make` (default) | `main` | bhf's driver (`c_runtime/bhf_driver.c`), ASan/UBSan, `inline-8bit-counters` / `trace-cmp` coverage (`trace-pc-guard` / `trace-cmp` where neither Linux nor Windows is the target); no libFuzzer | `bhf fuzz` (builtin engine, the default) |
 | `make libfuzzer` | `main_libfuzzer` | `-fsanitize=fuzzer,address,undefined` (libFuzzer's own `main`) | `bhf fuzz --engine libfuzzer`, or libFuzzer-compatible external drivers |
 
 The builtin engine drives `main` through a persistent framed fork server, with single-input file mode as a fallback, and normalizes sanitizer reports into bhf findings. Running `main` by hand runs bhf's driver loop.
