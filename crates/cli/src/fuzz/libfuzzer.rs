@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use super::{
     confirm_external_hang, coverage_from_env, ensure_harness_scratch, find_generated_dictionary,
-    find_learned_dictionary, kill_process_group, load_cmplog_for_run, reset_target_entry,
-    sanitizer_summary, target_entry_from_env, write_run_summary, ExecutionRunSummary,
-    ExternalIngest, FuzzRunSummary, HangConfirmation, HangRunSummary, PreparedFuzzRun, TraceInput,
+    find_learned_dictionary, kill_process_group, load_cmplog_for_run, read_bounded_file_head_tail,
+    reset_target_entry, sanitizer_summary, target_entry_from_env, write_run_summary,
+    ExecutionRunSummary, ExternalIngest, FuzzRunSummary, HangConfirmation, HangRunSummary,
+    PreparedFuzzRun, TraceInput,
 };
 
 /// The libFuzzer build's file name (`.exe` added on Windows).
@@ -101,6 +102,10 @@ impl CampaignDirs {
         Ok(dirs)
     }
 }
+
+/// How much of the campaign's log is read: what libFuzzer says last is at its
+/// end.
+const MAX_LOG_BYTES: usize = 1024 * 1024;
 
 /// What libFuzzer's `-print_final_stats=1` reports: the inputs it ran and
 /// their rate.
@@ -254,7 +259,12 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         ))
         // In process, libFuzzer stops at its first crash, as it does on its
         // own; the artifact it saved is recorded afterwards.
-        .arg("-print_final_stats=1");
+        .arg("-print_final_stats=1")
+        // What the target prints would fill the log, and printing it takes a
+        // good part of the time. libFuzzer's lines and the sanitizers' reports
+        // are printed all the same, and what an assertion says is read when the
+        // artifact is run again.
+        .arg("-close_fd_mask=3");
     if prepared.time.is_none() && prepared.iterations != usize::MAX {
         command.arg(format!("-runs={}", prepared.iterations));
     }
@@ -304,8 +314,8 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         }
     }
     let elapsed = start.elapsed();
-    let log = fs::read_to_string(&log_path).unwrap_or_default();
-    let (executions, per_sec) = final_stats(&log);
+    let log = read_bounded_file_head_tail(&log_path, MAX_LOG_BYTES).unwrap_or_default();
+    let (executions, per_sec) = final_stats(&String::from_utf8_lossy(&log));
 
     let mut ingest = ExternalIngest::new(
         &prepared,

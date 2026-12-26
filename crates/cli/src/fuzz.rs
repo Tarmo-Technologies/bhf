@@ -10402,7 +10402,7 @@ fn read_bounded_file_head_tail(path: &Path, cap: usize) -> std::io::Result<Vec<u
     let tail_cap = cap.saturating_sub(head_cap);
     let mut bytes = Vec::with_capacity(cap.saturating_add(48));
     (&mut file).take(head_cap as u64).read_to_end(&mut bytes)?;
-    bytes.extend_from_slice(b"\n[bhf: AFL output truncated]\n");
+    bytes.extend_from_slice(b"\n[bhf: output truncated]\n");
     file.seek(SeekFrom::Start(len.saturating_sub(tail_cap as u64)))?;
     (&mut file).take(tail_cap as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
