@@ -36,6 +36,8 @@ mod failed_assertion;
 mod fork_server;
 mod heap_watch;
 mod honggfuzz;
+#[cfg(target_os = "linux")]
+mod input_files;
 mod input_length;
 mod libafl;
 mod libfuzzer;
@@ -6940,6 +6942,8 @@ fn run_builtin_with_progress(
     let followed = prepared.differential.is_some();
     let fork_wanted = prepared.fork_server && !c_libfuzzer_harness;
     let starting = Instant::now();
+    #[cfg(target_os = "linux")]
+    let _files = input_files::ClearedUp;
     let mut fork_server = if fork_wanted {
         start_fork_server(&prepared, handshake_timeout, speaks_framed, followed)
     } else {
