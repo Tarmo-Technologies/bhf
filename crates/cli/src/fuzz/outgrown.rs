@@ -16,11 +16,26 @@ pub(super) struct Known {
     on_their_own: AtomicUsize,
     /// One did not.
     adds_up: AtomicBool,
+    /// How many were run alone because of [`Self::may_be`].
+    stopped_early: AtomicUsize,
 }
 
 impl Known {
     /// How many have to.
     const ENOUGH: usize = 4;
+
+    /// The part of the limit that an input on the way there has filled by the time
+    /// that the persistent process is stopped early.
+    const ON_THE_WAY: usize = 16;
+
+    /// Whether an input may be the first to outgrow the limit, on which the persistent
+    /// process was stopped before its time with `resident_mb`. Of a target that hangs
+    /// with as much, no more than a few are worth all of that time.
+    pub(super) fn may_be(&self, resident_mb: usize, limit_mb: usize) -> bool {
+        self.on_their_own.load(Ordering::Relaxed) == 0
+            && resident_mb > limit_mb / Self::ON_THE_WAY
+            && self.stopped_early.fetch_add(1, Ordering::Relaxed) < Self::ENOUGH
+    }
 
     /// The persistent process ended on an input without a word, which then ran
     /// `alone`.
@@ -29,7 +44,7 @@ impl Known {
         let report = alone.sanitizer.as_ref();
         if report.is_some_and(|report| report.rule_id == too_much) {
             self.on_their_own.fetch_add(1, Ordering::Relaxed);
-        } else {
+        } else if alone.hung.is_none() {
             self.adds_up.store(true, Ordering::Relaxed);
         }
     }
@@ -60,5 +75,26 @@ mod tests {
         known.ran(&HarnessRun::default());
         known.ran(&too_much);
         assert!(!known.is_known());
+    }
+
+    #[test]
+    fn an_input_stopped_early_may_be_the_first_to_outgrow_the_limit() {
+        let known = Known::default();
+        assert!(!known.may_be(100, 2048), "a target may be as large");
+        for _ in 0..Known::ENOUGH {
+            assert!(known.may_be(300, 2048));
+            known.ran(&HarnessRun {
+                hung: Some(std::time::Duration::from_secs(1)),
+                ..HarnessRun::default()
+            });
+        }
+        assert!(!known.may_be(300, 2048), "it hangs with that much");
+
+        let known = Known::default();
+        known.ran(&HarnessRun {
+            sanitizer: Some(rss_limit_report()),
+            ..HarnessRun::default()
+        });
+        assert!(!known.may_be(300, 2048), "there is a finding of it");
     }
 }

@@ -408,6 +408,35 @@ fn a_target_that_hangs_often_has_the_time_that_a_first_input_takes() {
     assert!(hangs["observed"].as_u64() < Some(20), "{hangs}");
 }
 
+/// To fill the memory takes longer than what an input of the queue takes.
+#[test]
+fn a_target_that_hangs_often_is_still_seen_to_run_out_of_memory() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "while (data[0] == 'H') usleep(1000);\n\
+               for (int step = 0; data[0] == 'M' && step < 16; step++) {\n\
+                   char *volatile more = malloc(16 << 20);\n\
+                   memset(more, 1, 16 << 20);\n\
+                   usleep(40000);\n\
+               }";
+    let seeds = ["R1", "H1", "H2", "H3", "H4", "M1"];
+    let args = [
+        "--iterations",
+        "6",
+        "--timeout",
+        "2s",
+        "--rss-limit-mb",
+        "128",
+    ];
+    let pass = pass("fills-late", "", run, &seeds, &args, With::Forks);
+    let hangs = &pass.summary["hangs"];
+    assert_eq!(hangs["confirmed"], 4, "{hangs}: {}", pass.stderr);
+    let rules: Vec<_> = pass.found.iter().map(|(rule, _)| rule.as_str()).collect();
+    assert_eq!(rules, ["BHF-209", "BHF-230"], "{hangs}: {}", pass.stderr);
+}
+
 /// Nor does an input that takes too much memory take it twice, once some have.
 #[test]
 fn a_target_that_takes_much_memory_often_does_not_take_it_twice_each_time() {

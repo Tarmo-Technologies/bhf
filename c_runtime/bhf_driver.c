@@ -2796,7 +2796,7 @@ BHF_NOCOV static unsigned char bhf_run_ahead(void) {
 #define BHF_ZYGOTE_KEPT 8u       /* flag: one that is not renewed when it has grown */
 #define BHF_ZYGOTE_ENDED 0u      /* value: the wait status */
 #define BHF_ZYGOTE_EXITED 1u     /* persistent: the target exited; value: the wait status */
-#define BHF_ZYGOTE_TIMED_OUT 2u
+#define BHF_ZYGOTE_TIMED_OUT 2u  /* value: its resident size, MiB, if that has a limit */
 #define BHF_ZYGOTE_TOO_BIG 3u    /* value: its resident size, MiB */
 #define BHF_ZYGOTE_NOT_RUN 4u    /* no directory, or no process, to run it in */
 #define BHF_ZYGOTE_DISMISSED 5u  /* persistent: the engine sent BHF_NO_MORE */
@@ -2881,6 +2881,7 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
         left = bhf_time_left(request, begun, persistent);
         if (left <= 0) {
             answer[0] = BHF_ZYGOTE_TIMED_OUT;
+            if (statm >= 0) answer[1] = bhf_resident_mb(statm);
             break;
         }
         if (statm >= 0) {
