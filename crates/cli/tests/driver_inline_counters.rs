@@ -772,6 +772,120 @@ fn a_library_loaded_for_each_input_keeps_its_edge_numbers() {
     }
 }
 
+/// What an input reached is in the maps too when a shared library ends the
+/// process for the target, whichever way the library has the function's address,
+/// or a plug-in loaded for the input does; and when a library unloads the plug-in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_call_in_a_library_that_ends_a_run_or_a_plugin_loses_no_edges() {
+    if !have("clang") {
+        return;
+    }
+    const TARGET: &str = "#include <dlfcn.h>\n#include <stdlib.h>\n\
+         void leave(int how); void unload(void *library);\n\
+         static volatile int sink;\n\
+         __attribute__((noinline)) static void only_here(int n) { for (int i = 0; i < n; i++) sink += i; }\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {\n\
+           if (size < 2) return 0;\n\
+           only_here(data[1]);\n\
+           if (data[0] == '_' || data[0] == 'E') leave(data[0]);\n\
+           if (data[0] == 'p' || data[0] == 'u') {\n\
+             void *library = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+             if (!library) abort();\n\
+             ((void (*)(int, int))dlsym(library, \"plugin\"))(data[0], data[1]);\n\
+             unload(library);\n\
+           }\n\
+           return 0;\n\
+         }\n";
+    const HELPER: &str = "#include <dlfcn.h>\n#include <stdlib.h>\n#include <unistd.h>\n\
+         void leave(int how) { if (how == '_') _exit(4); _Exit(5); }\n\
+         void unload(void *library) { dlclose(library); }\n";
+    const PLUGIN: &str = "#include <unistd.h>\n\
+         static volatile int sink;\n\
+         void plugin(int how, int n) {\n\
+           for (int i = 0; i < n; i++) sink += i;\n\
+           if (how == 'p') _exit(6);\n\
+         }\n";
+    let library = |harness: &Harness, name: &str, source: &str, flags: &[&str]| {
+        let path = harness.map(&format!("{name}.c"));
+        std::fs::write(&path, source).unwrap();
+        run_checked(
+            Command::new("clang")
+                .args(["-O1", "-shared", "-fPIC", "-D_GNU_SOURCE"])
+                .args(flags)
+                .arg("-o")
+                .arg(harness.map(&format!("{name}.so")))
+                .arg(&path),
+        );
+    };
+    for sanitizer in [&[][..], &["-fsanitize=address"]] {
+        for bound in [
+            &["-Wl,-z,relro,-z,now"][..],
+            &["-Wl,-z,lazy", "-Wl,-z,norelro"],
+            &["-fno-plt", "-Wl,-z,relro"],
+        ] {
+            let what = format!("{sanitizer:?} {bound:?}");
+            // The harness is linked against the helper, which has to be there.
+            let helper = tempfile::tempdir().unwrap();
+            let source = helper.path().join("helper.c");
+            std::fs::write(&source, HELPER).unwrap();
+            let object = helper.path().join("libhelper.so");
+            run_checked(
+                Command::new("clang")
+                    .args(["-O1", "-shared", "-fPIC", "-D_GNU_SOURCE"])
+                    .args(bound)
+                    .arg("-o")
+                    .arg(&object)
+                    .arg(&source),
+            );
+            let object = object.display().to_string();
+            let mut flags = vec![COUNTERS];
+            flags.extend_from_slice(sanitizer);
+            let harness = Harness::clang(
+                &flags,
+                &[
+                    WRAP_ENDS,
+                    "-rdynamic",
+                    &object,
+                    &format!("-Wl,-rpath,{}", helper.path().display()),
+                    "-ldl",
+                ],
+                TARGET,
+            );
+            let mut plugin_flags = vec![COUNTERS];
+            plugin_flags.extend_from_slice(bound);
+            library(&harness, "plugin", PLUGIN, &plugin_flags);
+
+            let run = |input: &[u8]| {
+                let status = harness.run_file(input).status;
+                let loops = harness
+                    .read("cnt")
+                    .iter()
+                    .filter(|&&count| count >= 8)
+                    .count();
+                (status.code(), harness.take_edges(), loops)
+            };
+            let (code, clean, own) = run(b"-\x09");
+            assert_eq!(code, Some(0), "{what}");
+            assert!(own >= 1, "{what}: the target's nine iterations: {clean:?}");
+            for (how, code) in [(b'_', 4), (b'E', 5)] {
+                let (status, edges, loops) = run(&[how, 9]);
+                assert_eq!(status, Some(code), "{what}");
+                assert_eq!(loops, own, "{what}, {}: {edges:?}", char::from(how));
+            }
+            for (how, code) in [(b'p', 6), (b'u', 0)] {
+                let (status, edges, loops) = run(&[how, 9]);
+                assert_eq!(status, Some(code), "{what}");
+                assert!(
+                    loops > own,
+                    "{what}, {}: the plug-in's nine iterations: {edges:?}",
+                    char::from(how)
+                );
+            }
+        }
+    }
+}
+
 /// A program with more instrumented libraries than the driver once had room
 /// for: the edges of every one of them are recorded.
 #[cfg(target_os = "linux")]

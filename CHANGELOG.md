@@ -75,6 +75,7 @@
 - `bhf auto` no longer reports a target that ends its process on every input as built but not entered, because its last pass had time for no input.
 - The edges of a shared library that a target loads while it runs have the same numbers in each process of a run. They were numbered in the order in which a process loaded its libraries, so after a crash those of one library could pass for those of another.
 - What a queue entry's re-run or a finding's confirmation leaves in the runtime event log is no longer taken for the next input's doing. The second build of `--differential-harness` writes no log, and comparisons no longer fill the log of a target that crashes a lot.
+- An input keeps what it reached when a shared library calls `_exit()` for the target, and what it reached in a plug-in when a library calls `dlclose()` for it, on Linux on x86 and Arm.
 - A Perl loop is reported as one hang, in the function that loops. The report no longer comes before the target runs when the harness starts just before the clock's next second.
 - The report of a JavaScript error keeps its stack when the message is longer than 64 KiB.
 - A target that makes names of files or variables out of its input no longer fills the reports: a target lists at most 100 names of a kind and a run at most 1,000, the program's own names first, and what is over is counted in `left_out`. For one such target, `run.json` went from 10 MB to 0.09 MB.

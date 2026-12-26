@@ -1514,9 +1514,11 @@ static int bhf_unloads_told(void);
  * memory: they are added to the edge and hit-count maps, and cleared, after
  * each input, and once more when the process ends in the middle of one
  * (bhf_at_end). */
+static void bhf_libraries_wrap(const void *only);
 BHF_NOCOV BHF_EXPORT void __sanitizer_cov_8bit_counters_init(unsigned char *start, unsigned char *stop) {
     struct bhf_module *module;
     if (start == stop) return;
+    bhf_libraries_wrap(start);
     module = bhf_module_of(start, (size_t)(stop - start), 1);
     if (!module || module->counters == start) return;
     if (module->library && !BHF_UNLOADS_KNOWN()) return;
@@ -1865,11 +1867,12 @@ BHF_NOCOV static void bhf_on_abort(int sig) {
 extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__((weak));
 /* See the ends a run of the target can come to that return nothing: a
  * sanitizer's report, abort(), exit() (the destructor above) and _exit()
- * (__wrap__exit below). */
+ * (__wrap__exit below), in the program and in its libraries. */
 BHF_NOCOV static void bhf_ends_install(void) {
     static const int signals[] = {SIGABRT, SIGILL, SIGTRAP};
     struct sigaction action, previous;
     unsigned i;
+    bhf_libraries_wrap(NULL);
     if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(bhf_on_death);
     if (!bhf_counter_modules && bhf_dumps_core) return;
     memset(&action, 0, sizeof action);
@@ -2291,6 +2294,136 @@ BHF_NOCOV int __wrap_dlclose(void *handle) {
     bhf_c8_flush();
     return __real_dlclose ? __real_dlclose(handle) : -1;
 }
+#endif
+
+/* The linker's `--wrap` is for the calls in what it links. A shared library has the
+ * addresses of the functions it calls from the loader, in a table of its own: put
+ * the wrappers above there in place of what they call. */
+#if defined(__linux__) && defined(__ELF__) && defined(__GNUC__) && \
+    ((defined(__LP64__) && (defined(__x86_64__) || defined(__aarch64__))) \
+     || defined(__i386__) || defined(__arm__))
+#if defined(__x86_64__)
+#define BHF_IS_ADDRESS_OF(type) ((type) == R_X86_64_JUMP_SLOT || (type) == R_X86_64_GLOB_DAT)
+#elif defined(__aarch64__)
+#define BHF_IS_ADDRESS_OF(type) ((type) == R_AARCH64_JUMP_SLOT || (type) == R_AARCH64_GLOB_DAT)
+#elif defined(__i386__)
+#define BHF_IS_ADDRESS_OF(type) ((type) == R_386_JMP_SLOT || (type) == R_386_GLOB_DAT)
+#else
+#define BHF_IS_ADDRESS_OF(type) ((type) == R_ARM_JUMP_SLOT || (type) == R_ARM_GLOB_DAT)
+#endif
+#if defined(__LP64__)
+typedef Elf64_Rela bhf_relocation;
+#define BHF_RELOCATIONS DT_RELA
+#define BHF_RELOCATIONS_SIZE DT_RELASZ
+#define BHF_R_TYPE(info) ELF64_R_TYPE(info)
+#define BHF_R_SYM(info) ELF64_R_SYM(info)
+#else
+typedef Elf32_Rel bhf_relocation;
+#define BHF_RELOCATIONS DT_REL
+#define BHF_RELOCATIONS_SIZE DT_RELSZ
+#define BHF_R_TYPE(info) ELF32_R_TYPE(info)
+#define BHF_R_SYM(info) ELF32_R_SYM(info)
+#endif
+/* Whether the libraries the program started with have been seen to. */
+static int bhf_libraries_wrapped = 0;
+/* What the loader has of a library. */
+struct bhf_loaded {
+    uintptr_t base;
+    const ElfW(Sym) *symbols;
+    const char *names;
+    /* The addresses that the loader makes read-only once they are there. */
+    uintptr_t sealed, sealed_end;
+};
+BHF_UNCHECKED static int bhf_same_name(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+BHF_UNCHECKED static void bhf_library_calls(const struct bhf_loaded *library,
+                                            const bhf_relocation *at, size_t size) {
+    const uintptr_t in_page = (uintptr_t)sysconf(_SC_PAGESIZE) - 1u;
+    const bhf_relocation *end = at + size / sizeof *at;
+    for (; at < end; at++) {
+        const ElfW(Sym) *symbol;
+        const char *name;
+        uintptr_t wrapper, slot, page;
+        if (!BHF_IS_ADDRESS_OF(BHF_R_TYPE(at->r_info))) continue;
+        symbol = &library->symbols[BHF_R_SYM(at->r_info)];
+        /* A function of its own by that name is the library's business. */
+        if (symbol->st_shndx != SHN_UNDEF) continue;
+        name = library->names + symbol->st_name;
+        if (bhf_same_name(name, "_exit")) wrapper = (uintptr_t)__wrap__exit;
+        else if (bhf_same_name(name, "_Exit")) wrapper = (uintptr_t)__wrap__Exit;
+        else if (bhf_same_name(name, "dlclose") && __real_dlclose) wrapper = (uintptr_t)__wrap_dlclose;
+        else continue;
+        slot = library->base + (uintptr_t)at->r_offset;
+        if (*(volatile uintptr_t *)slot == wrapper) continue;
+        page = slot & ~in_page;
+        /* As the loader rounds it: a page that is not all to be sealed is not. */
+        if (page >= (library->sealed & ~in_page) && page < (library->sealed_end & ~in_page)) {
+            if (syscall(SYS_mprotect, page, sizeof slot, PROT_READ | PROT_WRITE)) continue;
+            *(volatile uintptr_t *)slot = wrapper;
+            syscall(SYS_mprotect, page, sizeof slot, PROT_READ);
+        } else {
+            *(volatile uintptr_t *)slot = wrapper;
+        }
+    }
+}
+/* `only`: an address in the one library that is meant, or null for all but the
+ * object that this file is linked into, whose own calls the linker sends here: what
+ * the wrappers call is in its table. */
+BHF_UNCHECKED static int bhf_library_of(struct dl_phdr_info *info, size_t size, void *only) {
+    struct bhf_loaded library = {0, 0, 0, 0, 0};
+    const ElfW(Dyn) *entry = 0;
+    const bhf_relocation *calls = 0, *others = 0;
+    size_t calls_size = 0, others_size = 0;
+    int i, meant = !only, own = 0;
+    (void)size;
+    library.base = (uintptr_t)info->dlpi_addr;
+    for (i = 0; i < (int)info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        const uintptr_t from = library.base + (uintptr_t)ph->p_vaddr;
+        if (ph->p_type == PT_LOAD) {
+            if ((uintptr_t)only - from < ph->p_memsz) meant = 1;
+            if ((uintptr_t)&bhf_libraries_wrapped - from < ph->p_memsz) own = 1;
+        }
+        if (ph->p_type == PT_DYNAMIC) entry = (const ElfW(Dyn) *)from;
+        if (ph->p_type == PT_GNU_RELRO) {
+            library.sealed = from;
+            library.sealed_end = from + (uintptr_t)ph->p_memsz;
+        }
+    }
+    if (!meant) return 0;
+    if (own || !entry) return only != 0;
+    for (; entry->d_tag != DT_NULL; entry++) {
+        uintptr_t at = (uintptr_t)entry->d_un.d_ptr;
+        /* musl leaves what the file has, an offset; glibc has added the base. */
+        if (at < library.base) at += library.base;
+        switch (entry->d_tag) {
+        case DT_SYMTAB: library.symbols = (const ElfW(Sym) *)at; break;
+        case DT_STRTAB: library.names = (const char *)at; break;
+        case DT_JMPREL: calls = (const bhf_relocation *)at; break;
+        case BHF_RELOCATIONS: others = (const bhf_relocation *)at; break;
+        case DT_PLTRELSZ: calls_size = (size_t)entry->d_un.d_val; break;
+        case BHF_RELOCATIONS_SIZE: others_size = (size_t)entry->d_un.d_val; break;
+        default: break;
+        }
+    }
+    if (library.symbols && library.names) {
+        if (calls) bhf_library_calls(&library, calls, calls_size);
+        if (others) bhf_library_calls(&library, others, others_size);
+    }
+    return only != 0;
+}
+/* Those the program started with, and then each that comes with counters, as it is
+ * loaded. Only in a harness linked with `--wrap`, whose wrappers know what they
+ * wrap. */
+BHF_NOCOV static void bhf_libraries_wrap(const void *only) {
+    if (!__real__exit || !__real__Exit || (only && !bhf_libraries_wrapped)) return;
+    bhf_libraries_wrapped = 1;
+    dl_iterate_phdr(bhf_library_of, (void *)(uintptr_t)only);
+}
+#else
+BHF_NOCOV static void bhf_libraries_wrap(const void *only) { (void)only; }
 #endif
 
 /* Fatal-signal report for a build without a sanitizer runtime (a cross build
