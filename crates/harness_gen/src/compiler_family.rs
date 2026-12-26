@@ -389,14 +389,14 @@ pub(crate) fn assert_clang_coverage_of_links(link: impl Fn(&str, &str, &[(&str, 
     let wraps: Vec<String> = COUNTER_WRAP_LDFLAGS
         .trim_start_matches("-Wl,")
         .split(',')
-        .map(|wrap| format!("-Wl,{wrap}"))
+        .chain(["--dynamic-list=bhf_exports.list"])
+        .map(|option| format!("-Wl,{option}"))
         .collect();
     let coverage_and_wraps = |vars: &[(&str, &str)], binary: &str| {
         let line = link("main", binary, vars);
-        (
-            words(&line, "-fsanitize-coverage="),
-            words(&line, "-Wl,--wrap"),
-        )
+        let mut options = words(&line, "-Wl,--wrap");
+        options.extend(words(&line, "-Wl,--dynamic-list"));
+        (words(&line, "-fsanitize-coverage="), options)
     };
     let counters = (vec![CLANG_COUNTER_COVERAGE.to_owned()], wraps);
     let windows = (vec![CLANG_WINDOWS_COVERAGE.to_owned()], Vec::new());

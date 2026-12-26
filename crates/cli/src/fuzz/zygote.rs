@@ -145,9 +145,9 @@ impl Forks {
             if !self.standing.has_the_mode() {
                 return Forked::NotRun;
             }
-            let started = start_again_when_it_ends(|| {
+            let started = start_again_when_it_ends(&self.env, |env| {
                 let place = Place::of_its_own(&self.work_dir)?;
-                let (env, timeout) = (&self.env, self.handshake_timeout);
+                let timeout = self.handshake_timeout;
                 Ok::<_, String>(Zygote::start(&self.runner, place, env, timeout, run.cancel))
             });
             match started.unwrap_or(Start::TurnedDown) {
@@ -262,9 +262,10 @@ impl Persistent {
         if !standing.has_the_mode() {
             return Ok(None);
         }
-        let started = start_again_when_it_ends(|| {
+        let started = start_again_when_it_ends(env, |env| {
             let place = Place::of_the_loop(work_dir)?;
-            Ok(Zygote::start(runner, place, env, handshake_timeout, None))
+            let started = Zygote::start(runner, place, env, handshake_timeout, None);
+            Ok::<_, String>(started)
         })?;
         match started {
             Start::Ready(zygote) => Ok(Some(Self {
@@ -432,18 +433,29 @@ enum Start {
 pub(super) const STARTS: usize = 3;
 pub(super) const STARTS_WITHIN: Duration = Duration::from_secs(2);
 
-/// What `start` makes, made again when it is a process that [`Start::Ended`].
+/// The environment for the start number `again` of a harness that ended before it was
+/// ready: the second is one for a target whose start-up closes every descriptor that
+/// it does not know. The driver has moved bhf's pipes by then, and is to do so after it
+/// (`bhf_take_pipes_first` in `c_runtime/bhf_driver.c`).
+pub(super) fn env_of_start(env: &[(String, String)], again: usize) -> Vec<(String, String)> {
+    let late = (again == 1).then(|| ("BHF_PIPES_LATE".to_owned(), "1".to_owned()));
+    env.iter().cloned().chain(late).collect()
+}
+
+/// What `start` makes with `env`, made again when it is a process that
+/// [`Start::Ended`].
 fn start_again_when_it_ends<Error>(
-    mut start: impl FnMut() -> Result<Start, Error>,
+    env: &[(String, String)],
+    mut start: impl FnMut(&[(String, String)]) -> Result<Start, Error>,
 ) -> Result<Start, Error> {
     let began = Instant::now();
-    for _ in 1..STARTS {
-        match start()? {
+    for again in 0..STARTS - 1 {
+        match start(&env_of_start(env, again))? {
             Start::Ended if began.elapsed() < STARTS_WITHIN => {}
             started => return Ok(started),
         }
     }
-    start()
+    start(env)
 }
 
 /// What the process said of a run.
@@ -501,7 +513,7 @@ use linux::Zygote;
 mod linux {
     use super::super::{
         ahead, apply_runaway_rlimits, fork_server::RAN_AND_KEPT, kill_process_group,
-        max_captured_stderr_bytes, BoundedText, SCRATCH_TEMP_VARS,
+        max_captured_stderr_bytes, BoundedText, FRAMED_INPUT_CAP, SCRATCH_TEMP_VARS,
     };
     use super::{Answer, Fed, ForkedRun, Frame, PersistentLimits, Place, Start};
     use std::io::{Read, Write};
@@ -663,8 +675,7 @@ mod linux {
             }
             let deadline = Instant::now() + run.timeout + ANSWER_GRACE;
             let mut printed = BoundedText::new(max_captured_stderr_bytes());
-            let mut answer = [0u8; 8];
-            loop {
+            let answer = loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let wait = match run.cancel {
                     Some(_) => left.min(CANCEL_CHECK_INTERVAL),
@@ -675,10 +686,10 @@ mod linux {
                     self.read_diagnostics(&mut printed);
                 }
                 if there.answer {
-                    if self.answers.read_exact(&mut answer).is_err() {
-                        return Answer::Gone;
+                    match self.read_words(deadline) {
+                        Some(answer) => break answer,
+                        None => return Answer::Gone,
                     }
-                    break;
                 }
                 if run
                     .cancel
@@ -689,11 +700,11 @@ mod linux {
                 if left.is_zero() {
                     return Answer::Gone;
                 }
-            }
+            };
             self.running = false;
             // All a run prints is in the pipe before its answer.
             self.read_diagnostics(&mut printed);
-            let (how, value) = words(answer);
+            let (how, value) = answer;
             let mut stderr = printed.into_bytes();
             let status = match how {
                 ENDED => ExitStatus::from_raw(value as i32),
@@ -779,10 +790,11 @@ mod linux {
             self.running = true;
             let (size, input) = match frame {
                 Frame::Ahead => (ahead::FRAME, &[][..]),
-                Frame::Input(input) => match u32::try_from(input.len()) {
-                    Ok(size) if size < ahead::FRAME => (size, input),
-                    _ => return Fed::Gone,
-                },
+                // The driver takes no more of one.
+                Frame::Input(input) => {
+                    let input = &input[..input.len().min(FRAMED_INPUT_CAP)];
+                    (input.len() as u32, input)
+                }
             };
             self.request.clear();
             if let Some(limits) = new {
@@ -836,14 +848,15 @@ mod linux {
             };
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
-                let there = self.wait(left);
+                let there = self.wait(left.min(CANCEL_CHECK_INTERVAL));
                 if there.diagnostics {
                     read(self);
                 }
                 if there.answer {
                     break;
                 }
-                if left.is_zero() {
+                // The input may hang, and bhf that is to stop does not wait for it.
+                if left.is_zero() || replay_min::interrupt::requested() {
                     return Ended::Unknown;
                 }
             }
@@ -856,19 +869,45 @@ mod linux {
                     kept_memory: first == [RAN_AND_KEPT],
                 };
             }
-            let mut answer = [0u8; 8];
-            if self.answers.read_exact(&mut answer).is_err() {
+            let Some((how, value)) = self.read_words(deadline) else {
                 return Ended::Unknown;
-            }
+            };
             self.running = false;
             // All of it is in the pipe before the answer.
             read(self);
-            let (how, value) = words(answer);
             Ended::As(
                 how,
                 value,
                 printed.map(BoundedText::into_bytes).unwrap_or_default(),
             )
+        }
+
+        /// The two words of an answer. They are written at once, so that they are there
+        /// when any of it is. If ever they are not, the two sides are out of step, and
+        /// the wait ends at `deadline`.
+        fn read_words(&mut self, deadline: Instant) -> Option<(u32, u32)> {
+            let mut answer = [0u8; 8];
+            let mut have = 0;
+            while have < answer.len() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let mut answers = [libc::pollfd {
+                    fd: self.answers.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                if replay_min::process::poll(&mut answers, whole_millis(left)) <= 0 {
+                    if left.is_zero() {
+                        return None;
+                    }
+                    continue;
+                }
+                match self.answers.read(&mut answer[have..]) {
+                    Ok(read @ 1..) => have += read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => return None,
+                }
+            }
+            Some(words(answer))
         }
 
         /// Wait up to `timeout` for an answer, or for something printed.
@@ -882,10 +921,7 @@ mod linux {
                 of(self.answers.as_raw_fd()),
                 of(self.diagnostics.as_raw_fd()),
             ];
-            // Rounded up, so that a wait shorter than a millisecond is one.
-            let millis = timeout.as_micros().div_ceil(1000);
-            let millis = i32::try_from(millis).unwrap_or(i32::MAX);
-            let polled = replay_min::process::poll(&mut fds, millis);
+            let polled = replay_min::process::poll(&mut fds, whole_millis(timeout));
             Ready {
                 answer: polled > 0 && fds[0].revents != 0,
                 diagnostics: polled > 0 && fds[1].revents & libc::POLLIN != 0,
@@ -918,6 +954,11 @@ mod linux {
             u32::from_ne_bytes([answer[at], answer[at + 1], answer[at + 2], answer[at + 3]])
         };
         (word(0), word(4))
+    }
+
+    /// Rounded up, so that a wait shorter than a millisecond is one.
+    fn whole_millis(wait: Duration) -> i32 {
+        i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
     }
 
     fn millis(limit: Duration) -> u32 {

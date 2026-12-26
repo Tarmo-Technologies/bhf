@@ -214,9 +214,17 @@ BHF_NOCOV void __asan_on_error(void) {
 #define BHF_UNCHECKED BHF_NOCOV
 #endif
 
+/* The engine's pipes: those of a process that it sends inputs to (BHF_FRAMED), and of
+ * the zygote (BHF_ZYGOTE=1), which gets no input file. They are taken before the
+ * target's own code runs, its constructors and its start-up: what these print would
+ * be an answer. A start-up that closes every descriptor it does not know closes them,
+ * and the process ends. The engine then starts one with BHF_PIPES_LATE, which takes
+ * them after the start-up. */
+static int bhf_requests = -1, bhf_answers = -1;
+
 /* Whether to make a shared file that is not there. As a rule: a harness run by
  * hand has nobody else to, and a sweep names files it has not made. But not when
- * the engine, which has the other end of stdin, was killed while a sandbox was
+ * the engine, which has the other end of the pipe, was killed while a sandbox was
  * still starting this process: a later run may have cleaned up behind it, and
  * what is made here would be left lying around. */
 BHF_NOCOV static int bhf_makes_files(void) {
@@ -225,7 +233,7 @@ BHF_NOCOV static int bhf_makes_files(void) {
     return PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), NULL, 0, NULL, NULL, NULL)
         || GetLastError() != ERROR_BROKEN_PIPE;
 #else
-    struct pollfd in = {0, POLLIN, 0};
+    struct pollfd in = {bhf_requests < 0 ? 0 : bhf_requests, POLLIN, 0};
     if (!getenv("BHF_FRAMED") && !getenv("BHF_ZYGOTE")) return 1;
     return poll(&in, 1, 0) <= 0 || (in.revents & (POLLIN | POLLHUP)) != POLLHUP;
 #endif
@@ -1591,6 +1599,7 @@ struct bhf_watch {
     volatile uint32_t done;    /* the inputs it ran */
     volatile uint32_t exited;  /* the target called exit() or _exit() */
     volatile uint32_t renewed; /* it ended itself, for another one to go on */
+    volatile uint32_t held;    /* it was seen to hold more than this, in MiB; or 0 */
 };
 static struct bhf_watch *bhf_watched = 0;
 static pid_t bhf_watched_pid = 0;
@@ -2054,21 +2063,32 @@ BHF_WRAP_SEARCH(void, memmem, __sanitizer_weak_hook_memmem(BHF_RA, text, room, n
 /* A build with inline counters is linked with `-Wl,--wrap=` for these: _exit()
  * runs no destructor, and a target that parses in a forked child ends the child
  * with it; dlclose() takes a library's counters away with the library. Each
- * reaches whichever definition the program would have called. */
+ * reaches whichever definition the program would have called. In a static link
+ * that is none: nothing else asks libc.a for them, and a weak reference does not. */
+__attribute__((noreturn)) BHF_NOCOV static void bhf_end_process(int status) {
+#if defined(__linux__)
+    syscall(SYS_exit_group, status);
+#else
+    (void)status;
+#endif
+    __builtin_trap();
+}
 extern void __real__exit(int) __attribute__((weak, noreturn));
 extern void __real__Exit(int) __attribute__((weak, noreturn));
 extern int __real_dlclose(void *) __attribute__((weak));
 __attribute__((noreturn)) BHF_NOCOV void __wrap__exit(int status) {
     BHF_AT_END();
-    __real__exit(status);
+    if (__real__exit) __real__exit(status);
+    bhf_end_process(status);
 }
 __attribute__((noreturn)) BHF_NOCOV void __wrap__Exit(int status) {
     BHF_AT_END();
-    __real__Exit(status);
+    if (__real__Exit) __real__Exit(status);
+    bhf_end_process(status);
 }
 BHF_NOCOV int __wrap_dlclose(void *handle) {
     bhf_c8_flush();
-    return __real_dlclose(handle);
+    return __real_dlclose ? __real_dlclose(handle) : -1;
 }
 #endif
 
@@ -2622,6 +2642,29 @@ BHF_NOCOV static int bhf_take_pipes(int *requests, int *answers) {
     bhf_close_own(null_fd);
     return 1;
 }
+BHF_NOCOV static int bhf_is_zygote(void) {
+#if defined(__linux__) && !defined(_WIN32)
+    const char *zygote = getenv("BHF_ZYGOTE");
+    return zygote && zygote[0] == '1' && !zygote[1];
+#else
+    return 0;
+#endif
+}
+#if defined(__linux__) && defined(__GNUC__)
+__attribute__((constructor(101))) BHF_NOCOV static void bhf_take_pipes_first(void) {
+    struct stat in, out;
+    if (getenv("BHF_PIPES_LATE") || (!getenv("BHF_FRAMED") && !bhf_is_zygote())) return;
+    /* Whether there is an input file is not known here. A run by hand with one, in a
+     * shell that has BHF_ZYGOTE set, keeps what it prints. */
+    if (fstat(0, &in) != 0 || fstat(1, &out) != 0) return;
+    if (!S_ISFIFO(in.st_mode) || !S_ISFIFO(out.st_mode)) return;
+    if (!bhf_take_pipes(&bhf_requests, &bhf_answers)) _exit(1);
+}
+#endif
+/* Take them, if that is still to do. Whether there are such descriptors. */
+BHF_NOCOV static int bhf_have_pipes(void) {
+    return bhf_answers >= 0 || bhf_take_pipes(&bhf_requests, &bhf_answers);
+}
 /* bhf_read() that a signal the target handles, such as its own timer's, does not
  * end. */
 BHF_NOCOV static int bhf_read_some(int fd, void *buf, size_t n) {
@@ -2830,10 +2873,11 @@ BHF_NOCOV static void bhf_calls_put(int back) { (void)back; }
  * buffer that views the input is reported here too. An empty input gets one
  * byte (ASan's malloc(0) is one as well). NULL when there is no more, and when
  * `size` is BHF_AHEAD. The engine sends an input once the one before it was
- * answered, so what is there to read is one frame, and most often all of it. */
+ * answered, so what is there to read is one frame, and most often all of it. Of a
+ * longer one than an input can be the rest is read too, or it were the next frame. */
 BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
     static unsigned char chunk[4 + 16 * 1024];
-    size_t got = 0, first;
+    size_t got = 0, first, rest;
     uint8_t *input;
     while (got < 4) {
         int r = bhf_read_some(fd, chunk + got, sizeof chunk - got);
@@ -2842,7 +2886,8 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
     }
     memcpy(size, chunk, 4);
     if (*size == BHF_NO_MORE || *size == BHF_AHEAD) return NULL;
-    if (*size > BHF_FRAME_MAX) *size = BHF_FRAME_MAX;
+    rest = *size > BHF_FRAME_MAX ? *size - BHF_FRAME_MAX : 0;
+    *size -= (uint32_t)rest;
     input = (uint8_t *)malloc(*size ? *size : 1);
     if (!input) return NULL;
     first = got - 4 < *size ? got - 4 : *size;
@@ -2850,6 +2895,11 @@ BHF_NOCOV static uint8_t *bhf_next_input(int fd, uint32_t *size) {
     if (first < *size && !bhf_read_n(fd, input + first, *size - first)) {
         free(input);
         return NULL;
+    }
+    while (rest) {
+        int r = bhf_read_some(fd, chunk, rest < sizeof chunk ? rest : sizeof chunk);
+        if (r <= 0) break;
+        rest -= (size_t)r;
     }
     return input;
 }
@@ -3051,12 +3101,15 @@ BHF_NOCOV static int64_t bhf_time_left(const uint32_t *request, uint32_t begun, 
 
 /* Wait for the process `pid` of `request` to end, or end it at its limits, and
  * with it whatever it started and left in its process group. Whether the engine
- * is still there to be answered. */
+ * is still there to be answered. The limit of a persistent process's memory is one of
+ * the input under way. Once it has taken three quarters of what there was for it, the
+ * process is told, to be renewed before an input has to answer for those before it. */
 BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
                                      const uint32_t *request, uint32_t *answer) {
     const int persistent = (request[3] & BHF_ZYGOTE_PERSISTENT) != 0;
     const uint32_t begun = bhf_now_ms(), rss_mb = request[2];
     int status = 0, engine = 1, statm = rss_mb ? bhf_open_statm(pid) : -1;
+    uint32_t much = 0;
     answer[0] = BHF_ZYGOTE_ENDED;
     for (;;) {
         /* No event asked for: that the other end is closed is always told. */
@@ -3076,7 +3129,9 @@ BHF_NOCOV static int bhf_zygote_wait(const struct bhf_zygote *zygote, pid_t pid,
         }
         if (statm >= 0) {
             uint32_t resident = bhf_resident_mb(statm);
-            if (resident > rss_mb) {
+            if (!much) much = 1 + resident + (rss_mb > resident ? (rss_mb - resident) / 4 * 3 : 0);
+            if (persistent && resident > much) bhf_watched->held = much;
+            if (resident > rss_mb && (!persistent || bhf_watched->started)) {
                 answer[0] = BHF_ZYGOTE_TOO_BIG;
                 answer[1] = resident;
                 break;
@@ -3144,6 +3199,19 @@ BHF_NOCOV static int bhf_has_grown(void) {
 }
 /* How often it is asked, in inputs. */
 #define BHF_GROWN_EVERY 64
+/* Whether this process still holds what it was seen to (bhf_watch.held), and not only
+ * an input that is done with it. */
+BHF_NOCOV static int bhf_holds_much(void) {
+    const uint32_t much = bhf_watched->held;
+    uint32_t resident;
+    int statm;
+    bhf_watched->held = 0;
+    statm = bhf_open_statm(bhf_watched_pid);
+    if (statm < 0) return 0;
+    resident = bhf_resident_mb(statm);
+    bhf_close_own(statm);
+    return resident > much;
+}
 
 /* A persistent process: runs the framed inputs, and does not return. */
 __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct bhf_zygote *zygote,
@@ -3175,12 +3243,14 @@ __attribute__((noreturn)) BHF_NOCOV static void bhf_zygote_framed(const struct b
         else if (size == BHF_AHEAD) ran = bhf_run_ahead();
         else _exit(size == BHF_NO_MORE ? BHF_ZYGOTE_DISMISSED : 0);
         if (write(zygote->answers, &ran, 1) != 1) _exit(0);
-        if ((flags & BHF_ZYGOTE_KEPT) || bhf_watched->done - looked < BHF_GROWN_EVERY) continue;
-        looked = bhf_watched->done;
-        if (bhf_has_grown()) {
-            bhf_watched->renewed = 1;
-            _exit(0);
+        if (flags & BHF_ZYGOTE_KEPT) continue;
+        if (!bhf_watched->held || !bhf_holds_much()) {
+            if (bhf_watched->done - looked < BHF_GROWN_EVERY) continue;
+            looked = bhf_watched->done;
+            if (!bhf_has_grown()) continue;
         }
+        bhf_watched->renewed = 1;
+        _exit(0);
     }
 }
 
@@ -3197,12 +3267,13 @@ BHF_NOCOV static int bhf_zygote_persist(const struct bhf_zygote *zygote, const u
         if (pid < 0) break;
         if (!bhf_zygote_wait(zygote, pid, request, answer)) return 0;
     } while (bhf_watched->renewed);
-    if (answer[0] == BHF_ZYGOTE_ENDED) {
+    if (answer[0] != BHF_ZYGOTE_NOT_RUN) {
+        const int exited = answer[0] == BHF_ZYGOTE_ENDED && WIFEXITED((int)answer[1]);
+        /* No input was under way, whatever ended it. */
         if (!bhf_watched->started)
-            answer[0] = WIFEXITED((int)answer[1])
-                    && WEXITSTATUS((int)answer[1]) == BHF_ZYGOTE_DISMISSED
+            answer[0] = exited && WEXITSTATUS((int)answer[1]) == BHF_ZYGOTE_DISMISSED
                 ? BHF_ZYGOTE_DISMISSED : BHF_ZYGOTE_IDLE_END;
-        else if (bhf_watched->exited && WIFEXITED((int)answer[1])) answer[0] = BHF_ZYGOTE_EXITED;
+        else if (bhf_watched->exited && exited) answer[0] = BHF_ZYGOTE_EXITED;
     }
     memcpy(end + 1, answer, sizeof answer);
     if (write(zygote->answers, end, sizeof end) != (ssize_t)sizeof end) return 0;
@@ -3221,7 +3292,9 @@ BHF_NOCOV static int bhf_zygote_main(void) {
     size_t room = 0;
     char ready = BHF_ZYGOTE_READY;
     int counts_heap;
-    if (!bhf_take_pipes(&zygote.requests, &zygote.answers)) return 1;
+    if (!bhf_have_pipes()) return 1;
+    zygote.requests = bhf_requests;
+    zygote.answers = bhf_answers;
     zygote.pid = bhf_pid();
     zygote.start = bhf_open_own(".", O_RDONLY | O_DIRECTORY);
     bhf_watched = (struct bhf_watch *)bhf_map_own(4096, MAP_SHARED);
@@ -3309,6 +3382,9 @@ BHF_NOCOV int main(int argc, char **argv) {
     bhf_dumps_core = !dumps || dumps[0] != '0' || dumps[1];
 #endif
     BHF_FATAL_SIGNAL_INSTALL();
+    if (!getenv("BHF_PIPES_LATE") && (getenv("BHF_FRAMED") || (argc < 2 && bhf_is_zygote()))
+        && !bhf_have_pipes())
+        return 1;
     BHF_FUZZER_INITIALIZE(&argc, &argv);
 #ifdef _WIN32
     /* Install the crash handler that makes a fault a detectable exit under wine. */
@@ -3332,11 +3408,10 @@ BHF_NOCOV int main(int argc, char **argv) {
      * per input (#427), BHF_RAN or BHF_RAN_AND_KEPT. */
     if (getenv("BHF_FRAMED")) {
         const unsigned char ready = BHF_RAN;
-        int requests, answers;
 #ifndef _WIN32
         bhf_loop_pid = bhf_pid();
 #endif
-        if (!bhf_take_pipes(&requests, &answers)) return 1;
+        if (!bhf_have_pipes()) return 1;
         /* What start-up reached is no input's. */
         bhf_framed = 1;
         bhf_c8_flush();
@@ -3344,22 +3419,21 @@ BHF_NOCOV int main(int argc, char **argv) {
         bhf_heap_count();
         bhf_calls_find();
         BHF_EVENTS_FIND();
-        if (bhf_write(answers, &ready, 1) != 1) return 1;
+        if (bhf_write(bhf_answers, &ready, 1) != 1) return 1;
         for (;;) {
             uint32_t len = 0;
             unsigned char ran;
-            uint8_t *input = bhf_next_input(requests, &len);
+            uint8_t *input = bhf_next_input(bhf_requests, &len);
             if (input) ran = bhf_run_answered(input, len, 0);
             else if (len == BHF_AHEAD) ran = bhf_run_ahead();
             else break;
-            if (bhf_write(answers, &ran, 1) != 1) break;
+            if (bhf_write(bhf_answers, &ran, 1) != 1) break;
         }
         return 0;
     }
     if (argc < 2) {
 #if defined(__linux__) && !defined(_WIN32)
-        const char *zygote = getenv("BHF_ZYGOTE");
-        if (zygote && zygote[0] == '1' && !zygote[1]) return bhf_zygote_main();
+        if (bhf_is_zygote()) return bhf_zygote_main();
 #endif
         return 0;
     }

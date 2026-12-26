@@ -1430,6 +1430,123 @@ fn a_persistent_process_is_held_to_the_limits_of_each_input() {
     assert!(zygote.feed(b"x").is_none());
 }
 
+/// The memory limit is one of the input under way. A process that outgrows it between
+/// two inputs, as a thread of the target's can have it do, answers for neither, and
+/// makes way for another one.
+#[test]
+fn a_process_that_outgrows_its_limit_between_two_inputs_answers_for_neither() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &[],
+        &format!(
+            "#include <pthread.h>\n{NOTE}\
+             static void *fill(void *none) {{\n\
+               usleep(100000);\n\
+               char *volatile much = malloc(300u << 20);\n\
+               memset(much, 1, 300u << 20);\n\
+               note(\"filled\\n\");\n\
+               pause();\n\
+               return none;\n\
+             }}\n\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+               pthread_t thread;\n\
+               if (size && data[0] == 't') pthread_create(&thread, NULL, fill, NULL);\n\
+               if (size && data[0] == 'p') note(\"%d\\n\", (int)getpid());\n\
+               return 0;\n\
+             }}\n"
+        ),
+    );
+    let mut zygote = harness.start();
+    let limits = Limits {
+        rss_mb: 128,
+        ..Limits::default()
+    };
+    zygote.persist(WAIT, limits);
+    assert!(zygote.feed(b"p").is_none());
+    let before = harness.notes();
+    assert!(zygote.feed(b"t").is_none());
+    let until = Instant::now() + WAIT;
+    while harness.notes().is_empty() {
+        assert!(Instant::now() < until, "it does not fill the memory");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // The process holds too much during this one, and may be seen to.
+    if let Some(ended) = zygote.feed(b"x") {
+        assert_eq!(ended.how, TOO_BIG, "{}", ended.stderr);
+        zygote.persist(WAIT, limits);
+    }
+    assert!(zygote.feed(b"p").is_none());
+    let after = harness.notes();
+    assert_eq!((before.len(), after.len()), (1, 1), "{before:?} {after:?}");
+    assert_ne!(before, after);
+    zygote.run_out();
+}
+
+/// Of a longer input than it takes, the harness reads the rest as well: the size of
+/// the next one comes after it.
+#[test]
+fn an_input_that_is_too_long_is_read_to_its_end() {
+    if !clang_runs() {
+        return;
+    }
+    let harness = Harness::build(
+        &[],
+        &format!(
+            "{NOTE}\
+             int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+               note(\"%c %zu\\n\", size ? data[0] : '-', size);\n\
+               return 0;\n\
+             }}\n"
+        ),
+    );
+    let mut zygote = harness.start();
+    zygote.persist(WAIT, Limits::default());
+    for input in [vec![b'a'; (3 << 20) + 5], vec![b'b'], vec![b'c'; 1 << 20]] {
+        assert!(zygote.feed(&input).is_none());
+    }
+    assert_eq!(harness.notes(), ["a 1048576", "b 1", "c 1048576"]);
+    zygote.run_out();
+}
+
+/// What the target's constructors and its start-up print goes nowhere, and a start-up
+/// that closes the descriptors it does not know is waited for with BHF_PIPES_LATE.
+#[test]
+fn the_pipes_are_out_of_the_way_of_the_targets_start_up() {
+    if !clang_runs() {
+        return;
+    }
+    let print = "if (write(1, \"Zero\\n\", 5) != 5) _exit(9);";
+    let build = |constructor: &str, initialize: &str| {
+        Harness::build(
+            &[],
+            &format!(
+                "__attribute__((constructor)) static void first(void) {{ {constructor} }}\n\
+                 int LLVMFuzzerInitialize(int *argc, char ***argv) {{\n\
+                   (void)argc; (void)argv; {initialize} return 0;\n\
+                 }}\n\
+                 int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+                   (void)size; if (data[0] == 'x') exit(7); return 0;\n\
+                 }}\n"
+            ),
+        )
+    };
+    let speaks = |zygote: Result<Zygote, String>| {
+        let mut zygote = zygote.unwrap_or_else(|log| panic!("turned down: {log}"));
+        assert_eq!(zygote.run(b"a").code(), 0);
+        assert_eq!(zygote.run(b"x").code(), 7);
+        zygote.persist(WAIT, Limits::default());
+        assert!(zygote.feed(b"a").is_none());
+        assert_eq!(zygote.feed(b"x").expect("it ended").how, EXITED);
+    };
+    speaks(build(print, print).try_start());
+    let closes = build("", "for (int fd = 3; fd < 1024; fd++) close(fd);");
+    assert!(closes.try_start().is_err());
+    speaks(closes.try_start_with(&[("BHF_PIPES_LATE", "1")]));
+}
+
 /// The persistent process and the zygote end when the engine hangs up, in the
 /// middle of an input or between two, and with the zygote when that is killed.
 #[test]

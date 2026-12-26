@@ -15411,11 +15411,12 @@ fn start_fork_server(
     };
     let began = Instant::now();
     let mut started = ForkServer::start(&plan, handshake_timeout);
-    for _ in 1..if speaks_framed { zygote::STARTS } else { 1 } {
+    for again in 1..if speaks_framed { zygote::STARTS } else { 1 } {
         if started.is_ok() || began.elapsed() >= zygote::STARTS_WITHIN {
             break;
         }
-        started = ForkServer::start(&plan, handshake_timeout);
+        let env = zygote::env_of_start(plan.env, again);
+        started = ForkServer::start(&ServerPlan { env: &env, ..plan }, handshake_timeout);
     }
     match started {
         Ok(server) => Some(server.followed(followed)),

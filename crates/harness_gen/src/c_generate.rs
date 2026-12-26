@@ -7805,6 +7805,53 @@ mod tests {
         Some((_out_guard, out))
     }
 
+    /// A plugin that the project builds with bhf's flags loads into the harness,
+    /// whatever the sanitizers: it takes the word for the deepest stack from there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plugin_finds_the_word_for_the_deepest_stack_in_the_harness() {
+        let params = [("data", "const uint8_t *"), ("size", "size_t")];
+        let host = "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n\
+                    int opens_plugin(const uint8_t *data, size_t size) {\n\
+                        void *plugin = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+                        puts(plugin ? \"loaded\" : dlerror());\n\
+                        if (!plugin) return 1;\n\
+                        int (*parse)(const uint8_t *, size_t);\n\
+                        *(void **)&parse = dlsym(plugin, \"parse\");\n\
+                        return parse(data, size);\n\
+                    }\n";
+        let Some((_guard, out)) = build_c_harness("opens_plugin", &params, host) else {
+            return;
+        };
+        let plugin = "#include <stddef.h>\n#include <stdint.h>\n\
+                      __attribute__((noinline)) int odd(int byte) { return byte & 1; }\n\
+                      int parse(const uint8_t *data, size_t size) {\n\
+                          return size && odd(data[0]) ? 1 + odd(data[size - 1]) : 0;\n\
+                      }\n";
+        fs::write(out.join("plugin.c"), plugin).unwrap();
+        fs::write(out.join("input"), "input").unwrap();
+        for sanitizer in ["none", "undefined", "thread", "address"] {
+            let coverage = crate::compiler_family::CLANG_COUNTER_COVERAGE;
+            let flags = match sanitizer {
+                "none" => format!("-O1 {coverage}"),
+                named => format!("-O1 -fsanitize={named} {coverage}"),
+            };
+            let mut library = Command::new("clang");
+            library.args(flags.split(' '));
+            library.args(["-shared", "-fPIC", "-o", "plugin.so", "plugin.c"]);
+            let mut make = Command::new("make");
+            make.args(["main", &format!("BHF_CFLAGS={flags}")]);
+            for build in [&mut library, &mut make] {
+                let built = build.current_dir(&out).output().unwrap();
+                assert!(built.status.success(), "{sanitizer}: {built:?}");
+            }
+            let mut harness = crate::harness_command(out.join("main"));
+            let ran = harness.arg("input").current_dir(&out).output().unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(said.contains("loaded"), "{sanitizer}: {ran:?}");
+        }
+    }
+
     /// The traced harness source must not add a warning a project's
     /// `-Werror` build would turn into a failure.
     fn assert_compiles_warning_free(out: &Path) {

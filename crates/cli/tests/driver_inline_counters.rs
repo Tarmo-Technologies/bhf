@@ -64,6 +64,57 @@ struct Harness {
     binary: PathBuf,
 }
 
+/// A static link has no `_exit()` but the wrapper's: nothing else asks for libc's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_static_harness_ends_as_the_target_ends() {
+    if !have("clang") {
+        return;
+    }
+    let source = "#include <stdlib.h>\n#include <unistd.h>\n\
+                  int bhf_run_one(const uint8_t *data, size_t size) {\n\
+                      if (size && data[0] == 'e') exit(1);\n\
+                      if (size && data[0] == '_') _exit(5);\n\
+                      if (size && data[0] == 'E') _Exit(6);\n\
+                      return 0;\n\
+                  }\n";
+    // Compiled with the counters, and linked without a sanitizer's runtime, whose
+    // interceptors need a dynamic libc.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("target.c"),
+        format!("#include <stddef.h>\n#include <stdint.h>\n{source}"),
+    )
+    .unwrap();
+    let clang = |args: &[&str]| {
+        let mut command = Command::new("clang");
+        command.current_dir(dir.path()).args(args);
+        command.output().unwrap()
+    };
+    let driver = driver();
+    let object = ["-O1", "-c", "-o", "driver.o", driver.to_str().unwrap()];
+    assert!(clang(&object).status.success());
+    assert!(clang(&["-O1", COUNTERS_AND_STACK, "-c", "target.c"])
+        .status
+        .success());
+    let mut linked = 0;
+    for how in ["-static", "-static-pie", "-pie"] {
+        let link = clang(&[how, "-o", "main", "target.o", "driver.o", WRAP_ENDS]);
+        if !link.status.success() {
+            eprintln!("no {how} link here");
+            continue;
+        }
+        linked += 1;
+        for (input, code) in [("x", 0), ("e", 1), ("_", 5), ("E", 6)] {
+            std::fs::write(dir.path().join("input"), input).unwrap();
+            let mut run = Command::new(dir.path().join("main"));
+            let status = run.arg(dir.path().join("input")).status().unwrap();
+            assert_eq!(status.code(), Some(code), "{how} {input}: {status}");
+        }
+    }
+    assert_ne!(linked, 0);
+}
+
 impl Harness {
     fn build(compiler: &str, flags: &[&str], link: &[&str], source: &str) -> Self {
         Self::with_driver(&[], compiler, flags, link, source)

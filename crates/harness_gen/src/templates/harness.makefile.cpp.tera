@@ -79,9 +79,14 @@ endif
 endif
 # What a run reached is in the process's memory until the driver reads the
 # counters. An ELF program with them is linked so that the driver sees the ends
-# that run no destructor, and a library being unloaded.
-BHF_COUNTER_WRAPS = -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=dlclose
+# that run no destructor, and a library being unloaded. A plugin built with them
+# needs the word that the driver has for the deepest stack, which a program exports
+# by itself only with the runtime of AddressSanitizer or LeakSanitizer. (Not with
+# `-rdynamic`, under which `--gc-sections` drops nothing, nor with
+# `--export-dynamic-symbol`, which GNU ld has had since 2.35.)
+BHF_COUNTER_WRAPS = -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=dlclose -Wl,--dynamic-list=bhf_exports.list
 BHF_COUNTER_LDFLAGS = $(if $(filter Linux:clang,$(BHF_HOST_OS):$(BHF_CXX_FAMILY)),$(if $(findstring inline-8bit-counters,$(1)),$(BHF_COUNTER_WRAPS)))
+BHF_COUNTER_EXPORTS = $(if $(call BHF_COUNTER_LDFLAGS,$(BHF_CXXFLAGS)),bhf_exports.list)
 # AddressSanitizer walks the stack of an allocation by frame pointer: without one
 # in every function, and a frame for every call, a report loses the middle
 # callers, and different leaks through one wrapper look the same.
@@ -448,7 +453,10 @@ bhf_driver_symcc.o:{% if bhf_driver_prereq %} $(BHF_DRIVER_SOURCE){% endif %} bh
 bhf_driver_winafl.o:{% if bhf_driver_prereq %} $(BHF_DRIVER_SOURCE){% endif %} bhf_driver.stamp
 	$(CXX) -x c $(BHF_DRIVER_CFLAGS) $(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_DRIVER_TOOLCHAIN_CFLAGS) $(BHF_TOOLCHAIN_CPPFLAGS) $(FEATURE_TEST_FLAGS) -DBHF_WINAFL -c -o $@ $(BHF_DRIVER_SOURCE)
 
-main$(EXEEXT): main.cpp bhf_driver.o bhf_toolchain.stamp $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS)
+bhf_exports.list:
+	@$(file >$@,{ __sancov_lowest_stack; };)
+
+main$(EXEEXT): main.cpp bhf_driver.o bhf_toolchain.stamp $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS) | $(BHF_COUNTER_EXPORTS)
 	$(CXX) $(BHF_CXXFLAGS) $(CXXFLAGS) $(SECTION_FLAGS) $(CXX_COMPAT_FLAGS) $(FEATURE_TEST_FLAGS) $(BHF_FUZZING_BUILD_MODE_FLAGS) $(COMPILE_DB_FLAGS) $(BHF_TOOLCHAIN_TARGET_FLAGS) $(BHF_TOOLCHAIN_CXXFLAGS) $(INCLUDES) $(AUTO_EXTRA_INCLUDES) $(BHF_TOOLCHAIN_CPPFLAGS) $(BHF_TOOLCHAIN_CXX_CPPFLAGS) $(call BHF_SANITIZED_NO_FORTIFY,$(BHF_CXXFLAGS) $(CXXFLAGS)) -DBHF_EXTERNAL_DRIVER -o $@ main.cpp{% for src in target_sources %} {{ src }}{% endfor %} $(CONTEXT_MAIN_OBJECTS) $(REPAIR_CONTEXT_MAIN_OBJECTS) $(AUTO_EXTRA_SOURCES) bhf_driver.o $(BUILD_CONTEXT_LDFLAGS) $(call BHF_SECTION_LDFLAGS,$(CXX)) $(call BHF_COUNTER_LDFLAGS,$(BHF_CXXFLAGS)) $(AUTO_EXTRA_LDFLAGS) $(BHF_TOOLCHAIN_LDFLAGS) $(BHF_TOOLCHAIN_LIBS)
 
 # Semantic check only: the same translation units under the same flags as

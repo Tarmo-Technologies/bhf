@@ -501,6 +501,83 @@ fn a_harness_that_ends_at_its_first_start_is_started_again() {
     }
 }
 
+/// What a target prints as it starts is no answer to an input, and one that closes all
+/// the descriptors it did not open closes no pipe that the inputs need: its harness
+/// takes one start more for that.
+#[test]
+fn a_start_up_that_prints_or_closes_descriptors_leaves_the_pipes_to_the_inputs() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let prints = "if (write(1, \"Hello\\n\", 6) != 6) _exit(9);";
+    let closes = "for (int fd = 3; fd < 1024; fd++) close(fd);";
+    let args = ["--iterations", "200"];
+    let run = "if (data[0] == 'A') return past_the_end(data, size);";
+    for (name, start_up, starts) in [("prints", prints, 1), ("closes", closes, 2)] {
+        for (with, started_as) in [(With::Forks, "forks"), (With::Starts, "loop")] {
+            let pass = pass(name, start_up, run, &SEEDS, &args, with);
+            let told = format!("{name}: {:?}\n{}", pass.starts, pass.stderr);
+            assert_eq!(pass.found, only("BHF-201", "past_the_end"), "{told}");
+            assert!(pass.starts(started_as) >= starts, "{told}");
+            // One for each that crashed, not one for each input.
+            let alone = pass.starts("alone");
+            assert!(alone <= pass.starts(started_as) + 8, "{told}");
+            assert_eq!(pass.starts("loop") != 0, with == With::Starts, "{told}");
+            assert_eq!(pass.summary["execution"]["forkserver"], true, "{told}");
+            assert!(pass.summary["hangs"].is_null(), "{told}");
+        }
+    }
+}
+
+/// The harness takes no more than so much of an input (1 MiB), and none of what is
+/// left for the size of the next one.
+#[test]
+fn an_input_longer_than_the_harness_takes_does_not_upset_the_next() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let long = "A".repeat((3 << 20) + 5);
+    let args = ["--iterations", "60", "--max-len", "4000000"];
+    let run = "if (size > 1 << 20) return past_the_end(data, size);\n\
+               if (data[0] == 'B') exit(3);\n\
+               return on_a(size);";
+    for with in [With::Forks, With::Starts] {
+        let pass = pass("long", "", run, &[&long, "B2", "C3"], &args, with);
+        let told = format!("{:?}\n{}", pass.starts, pass.stderr);
+        assert_eq!(pass.found, BTreeSet::new(), "{told}");
+        assert!(pass.summary["hangs"].is_null(), "{told}");
+        let ends = &pass.summary["execution"]["process_ends"];
+        assert_eq!(ends["crashed"], 0, "{ends}: {told}");
+        if with == With::Forks {
+            assert_eq!(ends["died"], 0, "{ends}: {told}");
+            assert_eq!(pass.starts("loop"), 0, "{told}");
+        }
+    }
+}
+
+/// The limit is one input's. A target that keeps some of each gets another process
+/// before what the others left is held against one.
+#[test]
+fn what_the_inputs_before_left_is_not_held_against_one() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let run = "static char *kept;\n\
+               char *block = malloc((size_t)8 << 20);\n\
+               memset(block, 1, (size_t)8 << 20);\n\
+               memcpy(block, &kept, sizeof kept);\n\
+               kept = block;";
+    let args = ["--iterations", "400", "--rss-limit-mb", "250"];
+    let pass = pass("keeps", "", run, &SEEDS, &args, With::Forks);
+    assert_eq!(pass.found, BTreeSet::new(), "{}", pass.stderr);
+    let ends = &pass.summary["execution"]["process_ends"];
+    assert_eq!(ends["died"], 0, "{ends}: {}", pass.stderr);
+    assert_eq!(pass.starts("loop"), 0, "{:?}", pass.starts);
+}
+
 /// Nor does an input that takes too much memory take it twice, once some have.
 #[test]
 fn a_target_that_takes_much_memory_often_does_not_take_it_twice_each_time() {
