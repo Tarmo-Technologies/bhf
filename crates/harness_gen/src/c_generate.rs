@@ -7211,6 +7211,16 @@ mod tests {
             clean.contains("main$(EXEEXT)") && clean.contains("main_cov$(EXEEXT)"),
             "{clean}"
         );
+        let binaries = makefile
+            .lines()
+            .find_map(|line| line.strip_prefix("BHF_BINARIES = "))
+            .expect("what the Makefile can build");
+        let removed: Vec<&str> = clean.split_whitespace().collect();
+        for binary in binaries.split_whitespace() {
+            assert!(removed.contains(&binary), "{binary}: {clean}");
+            let exe = format!("{binary}$(EXEEXT)");
+            assert!(removed.contains(&exe.as_str()), "{exe}: {clean}");
+        }
         let cleaned = |shell: &str| {
             let output = std::process::Command::new("make")
                 .args(["-n", "clean", "OS=Windows_NT"])

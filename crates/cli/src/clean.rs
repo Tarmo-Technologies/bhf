@@ -147,6 +147,8 @@ fn clean_targets(args: &CleanArgs) -> Vec<&'static str> {
             "cxx_dialect.txt",
             "cxx_dialects",
             "discovery-cache.json",
+            results::migrate::LEGACY_CORPUS_DIR,
+            "probe",
         ];
     }
 
@@ -249,6 +251,8 @@ mod tests {
             "fuzz_inputs",
             "fuzz_shm",
             "object-cache",
+            "corpus-legacy",
+            "probe",
         ] {
             assert!(
                 targets.contains(&expected),
