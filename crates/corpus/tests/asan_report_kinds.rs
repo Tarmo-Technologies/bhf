@@ -6,7 +6,10 @@
 //! format the Windows runtime prints, which names the exception instead of a
 //! signal.
 
-use corpus::sanitizer::{legacy_kind, legacy_rule_id, parse_sanitizer_report, rule_matches};
+use corpus::finding::{sanitizer_dedupe_key_scoped, sanitizer_signature};
+use corpus::sanitizer::{
+    legacy_kind, legacy_rule_id, parse_sanitizer_report, rule_matches, Sanitizer, SanitizerReport,
+};
 use corpus::FindingEmitter;
 
 /// A Linux report: `error` (the text after `AddressSanitizer: `), the frame
@@ -50,8 +53,16 @@ const OUT_OF_MEMORY: &str = "out of memory: allocator is trying to allocate 0x80
 const BUS: &str =
     "BUS on unknown address (pc 0x5f49148f3be0 bp 0x7ffce2784dd0 sp 0x7ffce2784d00 T0)";
 const ILL: &str = "ILL on unknown address 0x59cc5b476b04 (pc 0x59cc5b476b04 bp 0x7ffc9ec74580 sp 0x7ffc9ec744a0 T0)";
-const ABRT: &str = "ABRT on unknown address 0x03e80008584b (pc 0x7ef107c9ebec bp 0x7ffd77bf13d0 sp 0x7ffd77bf1390 T0)";
 const TRAP: &str = "TRAP on unknown address 0x000000000000 (pc 0x5fffbf064b23 bp 0x7ffeee189bd0 sp 0x7ffeee189b00 T0)";
+
+/// The finding that bhf writes for `report`.
+fn record_of(report: &SanitizerReport) -> serde_json::Value {
+    let work = tempfile::tempdir().unwrap();
+    let emitter = FindingEmitter::new(work.path().to_path_buf());
+    let id = emitter.emit_sanitizer_crash(b"seed", report).unwrap();
+    let finding = work.path().join("results/findings").join(&id.0);
+    serde_json::from_slice(&std::fs::read(finding.join("finding.json")).unwrap()).unwrap()
+}
 
 /// `(report, kind, rule)` for every report kind that has a rule of its own.
 fn reports() -> Vec<(String, &'static str, &'static str)> {
@@ -127,15 +138,6 @@ fn reports() -> Vec<(String, &'static str, &'static str)> {
         ),
         (
             linux(
-                ABRT,
-                "__pthread_kill_implementation",
-                "ABRT nptl/pthread_kill.c:44:76 in __pthread_kill_implementation",
-            ),
-            "ABRT",
-            "BHF-210",
-        ),
-        (
-            linux(
                 TRAP,
                 "copy_at",
                 "TRAP /src/widget/records.c:9:60 in copy_at",
@@ -183,6 +185,52 @@ fn asan_kind_maps_to_its_rule() {
         let rule = finding_rules::by_id(report.rule_id).expect("a catalog rule");
         assert_ne!(rule.cwe, "CWE-787", "{kind}");
     }
+}
+
+/// In a build without ASan it is another runtime that reports a fatal signal. The
+/// finding is the one that ASan would have made of it.
+#[test]
+fn a_signal_that_another_runtime_reports_is_a_crash() {
+    let segv = "SEGV on unknown address 0x000000000002 (pc 0x58aa bp 0x4b sp 0x7ffe T0)\n\
+                ==546742==The signal is caused by a WRITE memory access.\n\
+                ==546742==Hint: address points to the zero page.";
+    for (error, kind, rule) in [
+        (segv, "SEGV", "BHF-206"),
+        (FPE, "FPE", "BHF-222"),
+        (STACK_OVERFLOW, "stack-overflow", "BHF-207"),
+        (TRAP, "TRAP", "BHF-210"),
+    ] {
+        let summary = format!("{kind} /src/widget/records.c:9:60 in copy_at");
+        let by_asan = linux(error, "copy_at", &summary);
+        let expected = parse_sanitizer_report(&by_asan).unwrap();
+        for (runtime, sanitizer) in [
+            (
+                "UndefinedBehaviorSanitizer",
+                Sanitizer::UndefinedBehaviorSanitizer,
+            ),
+            ("MemorySanitizer", Sanitizer::MemorySanitizer),
+            ("LeakSanitizer", Sanitizer::LeakSanitizer),
+        ] {
+            let stderr = by_asan.replace("AddressSanitizer", runtime);
+            let report = parse_sanitizer_report(&stderr).expect(&stderr);
+            assert_eq!((report.kind.as_str(), report.rule_id), (kind, rule));
+            assert_eq!(report.sanitizer, Some(sanitizer));
+            assert_eq!(report.stack, expected.stack);
+            assert_eq!(report.access, expected.access);
+            assert_eq!(sanitizer_signature(&report), sanitizer_signature(&expected));
+            assert_eq!(
+                sanitizer_dedupe_key_scoped(&report, "H-1"),
+                sanitizer_dedupe_key_scoped(&expected, "H-1")
+            );
+            assert!(!rule_matches("BHF-205", &report));
+            assert!(!report.is_leak() && !report.is_ubsan_check());
+            let actionability = |report| record_of(report)["actionability"].clone();
+            assert_eq!(actionability(&report), actionability(&expected));
+        }
+    }
+    let leak = "==7==ERROR: LeakSanitizer: detected memory leaks\n";
+    let leak = parse_sanitizer_report(leak).unwrap();
+    assert!(leak.is_leak() && leak.rule_id == "BHF-208");
 }
 
 /// The stack of an unbounded recursion is the recursing function, and the

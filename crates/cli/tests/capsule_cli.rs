@@ -781,8 +781,8 @@ const HELPER_C: &str = "int record_cap(void) { return 4; }\n";
 /// that ignored them could not rebuild the crash.
 #[test]
 fn capsule_applies_the_recorded_build_recipe() {
-    if !clang_available() {
-        eprintln!("skipping: clang not installed");
+    if !clang_available() || !support::have_posix_shell() {
+        eprintln!("skipping: clang or sh not installed");
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -1076,8 +1076,8 @@ int parse_record(const char *data, unsigned int len) {
 /// and the capsule keeps the tree's layout.
 #[test]
 fn a_header_reached_through_a_parent_dir_ships_without_compiler_dependency_output() {
-    if !clang_available() {
-        eprintln!("skipping: clang not installed");
+    if !clang_available() || !support::have_posix_shell() {
+        eprintln!("skipping: clang or sh not installed");
         return;
     }
     let root = tempfile::tempdir().unwrap();

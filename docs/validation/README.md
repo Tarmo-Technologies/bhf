@@ -18,6 +18,7 @@ Each page here records a validation campaign or re-run: what was run, on which c
 | [Zero-fuzz remediation, 2026-07-23](2026-07-23-zero-fuzz-remediation.md) | The checklist of fixes for a legacy Ada/C/C++ sweep that fuzzed no target, with each item's status and proof |
 | [Memory scaling, 2026-07-20](2026-07-20-memory-scaling-benchmarks.md) | Indexing, static analysis and fuzzing memory on trees up to Linux's 26.5M lines |
 | [Builtin engine throughput, 2026-12-22](2026-12-22-builtin-engine-throughput.md) | The builtin engine's executions a second and memory on cJSON and zlib harnesses, before and after a review of its per-execution work |
+| [Engine speed, memory and coverage, 2026-12-25](2026-12-25-engine-speed-and-coverage.md) | The builtin engine beside AFL++ and libFuzzer on six libraries: edges, executions and memory, and what it did not find before |
 | [Fuzzer research and dogfood, 2026-07-01](2026-07-01-fuzzer-research-dogfood.md) | A review of the fuzzing ecosystem and a broad run of bhf on real projects |
 
 ## Static rules

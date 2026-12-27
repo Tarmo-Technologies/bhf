@@ -4,20 +4,34 @@ import path from "node:path";
 
 import type { BhfFinding } from "./findings";
 
-/** Where `bhf auto` writes findings in its work directory. */
-export const DEFAULT_FINDINGS_DIR = "results/findings";
-
 export interface CommandConfig {
   cliPath: string;
+  /** Absolute path of the directory that the findings are in. */
   findingsDir: string;
   harnessPath: string;
   minimizeStrategy: "bytes" | "typed";
-  workspaceRoot: string;
 }
 
 export interface ProcessCommand {
   executable: string;
   args: string[];
+}
+
+/**
+ * The value as an argument that reaches the program unchanged. The editor
+ * replaces variables in the arguments of a task, and `${command:...}` runs a
+ * command, so a name from the project with one in it is refused.
+ */
+export function literal(value: string): string {
+  if (/\$\{.*\}/s.test(value)) {
+    throw new Error(`VS Code would replace the variable in "${value}"`);
+  }
+  return value;
+}
+
+/** The name of a file as an argument that bhf does not take for an option. */
+export function fileOperand(file: string): string {
+  return file.startsWith("-") ? `./${file}` : file;
 }
 
 export function buildReplayProcess(
@@ -62,17 +76,14 @@ export function resolveReproducerPath(
   if (path.isAbsolute(artifact)) {
     return path.normalize(artifact);
   }
-
-  const findingsRoot = path.isAbsolute(config.findingsDir)
-    ? config.findingsDir
-    : path.resolve(config.workspaceRoot, config.findingsDir);
-  return path.normalize(path.resolve(findingsRoot, artifact));
+  return path.resolve(config.findingsDir, artifact);
 }
 
-function findingPath(finding: BhfFinding, config: CommandConfig): string {
-  const findingsRoot = path.isAbsolute(config.findingsDir)
-    ? config.findingsDir
-    : path.resolve(config.workspaceRoot, config.findingsDir);
+/** The directory of a finding, whose ID comes from a file and has to be a mere name. */
+export function findingPath(
+  finding: BhfFinding,
+  config: Pick<CommandConfig, "findingsDir">,
+): string {
   if (
     !finding.id ||
     finding.id === "." ||
@@ -83,5 +94,5 @@ function findingPath(finding: BhfFinding, config: CommandConfig): string {
   ) {
     throw new Error("BHF finding has an invalid ID");
   }
-  return path.normalize(path.resolve(findingsRoot, finding.id));
+  return literal(path.resolve(config.findingsDir, finding.id));
 }

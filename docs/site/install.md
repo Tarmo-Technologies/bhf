@@ -124,11 +124,11 @@ The all-in-one archive is self-contained, and its bundled `install.sh` installs 
 | Task | Required assets | Optional additions |
 |---|---|---|
 | Complete Linux install with one installer | Full bundle, `.sha256`, and detached `.sig`; verify before extraction, then run `./install.sh --trust-policy /trusted/operator-policy.json` | Independently supplied verifier, publisher key, and trust policy; the CLI, daemon, both shims, runtimes, and signed content are included |
-| Windows CLI | `bhf-installer.ps1`, or `bhf-x86_64-pc-windows-msvc.zip` and its sidecar | `bhf-daemon-installer.ps1` or the daemon ZIP only for IDE/JSON-RPC/MCP use |
+| Windows CLI | `bhf-installer.ps1`, or `bhf-x86_64-pc-windows-msvc.zip` and its sidecar | `bhf-daemon-installer.ps1` or the daemon ZIP only for GNAT Studio/JSON-RPC/MCP use |
 | Basic Linux CLI, scan, build, and fuzz | `bhf-installer.sh`, or `bhf-x86_64-unknown-linux-gnu.tar.xz` (`bhf-aarch64-unknown-linux-gnu.tar.xz` on 64-bit ARM) and its sidecar | Add the two Linux shims below for full runtime behavior and complex C/C++ build recovery |
 | Full Linux `bhf auto` | The Linux CLI plus `bhf_runtrace_shim-installer.sh` (or its archive and sidecar) | Add `bhf_cc_intercept` when testing C/C++ projects with real build systems |
 | Complex C/C++ `--probe-build` / `--build-command` recovery | Linux CLI plus `bhf_cc_intercept-installer.sh` (or its archive and sidecar) | Add the runtrace shim for runtime audit/fake-resource coverage too |
-| Linux IDE/JSON-RPC/MCP service | The required Linux CLI/shims for the intended workload, plus `bhf-daemon-installer.sh` or its archive | None |
+| Linux GNAT Studio/JSON-RPC/MCP service | The required Linux CLI/shims for the intended workload, plus `bhf-daemon-installer.sh` or its archive | None |
 | Source audit or rebuild | `source.tar.gz` and `source.tar.gz.sha256` | The prebuilt runtime assets, only if you also run them |
 | Automated component-release processing | `dist-manifest.json`; use `sha256.sum` to verify all archives or the matching `*.sha256` file for one archive | The GitHub Release asset list also includes the separately assembled all-in-one bundle |
 
@@ -136,10 +136,10 @@ What each optional component changes:
 
 - `bhf_runtrace_shim` is Linux-only. It enables runtime environment auditing, the behavioural and taint oracles, and fake files, sockets and environment resources. Without it, bhf scans, builds and fuzzes, and warns that those runtime features are off.
 - `bhf_cc_intercept` is Linux-only. It lets C/C++ build recovery observe compilers launched by absolute path or through `posix_spawn`. Most direct harness builds do not need it; complex `--probe-build` and `--build-command` workflows often do.
-- `bhf-daemon` provides JSON-RPC and read-only MCP. The CLI does not use or require the daemon for ordinary terminal runs.
+- `bhf-daemon` provides JSON-RPC and read-only MCP. The CLI does not use or require the daemon for ordinary terminal runs. The GNAT Studio plugin needs it; the [VS Code extension](../vscode-thin-client.md) uses it when it is installed.
 - `source.tar.gz`, `dist-manifest.json` and the checksum files are data; keep them out of `PATH`.
 
-The recommended full Linux install is the all-in-one bundle. Its manual equivalent is the CLI plus both shims, with the daemon when you need it. On Windows, install the CLI, and the daemon for IDE or MCP use; the two shims are Linux-only.
+The recommended full Linux install is the all-in-one bundle. Its manual equivalent is the CLI plus both shims, with the daemon when you need it. On Windows, install the CLI, and the daemon for GNAT Studio or MCP use; the two shims are Linux-only.
 
 ### Complete Linux installation with the bundled `install.sh`
 
@@ -237,7 +237,7 @@ cargo build --release --target x86_64-pc-windows-msvc -p bhf
 # -> target/x86_64-pc-windows-msvc/release/bhf.exe
 ```
 
-`bhf.exe` runs the pipeline on Windows: discovery, clang harness builds (edge coverage, CmpLog, ASan and UBSan), coverage-guided fuzzing and crash detection, including Visual Studio solutions (`.sln`, `.vcxproj`) through `--probe-build`. See [windows.md](./windows.md) for the full guide and the native sanitizer matrix.
+`bhf.exe` runs the pipeline on Windows: discovery, clang harness builds (edge coverage, CmpLog, ASan and UBSan), coverage-guided fuzzing and crash detection, including Visual Studio solutions (`.sln`, `.vcxproj`) and VS Code projects (`.vscode`), whose compile settings it reads by default. See [windows.md](./windows.md) for the full guide and the native sanitizer matrix.
 
 ## macOS (Apple Silicon) from source
 

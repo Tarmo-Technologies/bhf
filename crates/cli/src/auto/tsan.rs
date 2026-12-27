@@ -13,17 +13,18 @@
 //! input; a single-threaded target simply reports none, so this is best-effort and,
 //! like the MSan replay, FP-gated: only a report whose FAULTING frame lands in a
 //! target source (not the bhf driver, the C runtime, or a system library) is
-//! emitted. Missing `make`/corpus, a failed TSan build, or a C++ harness all skip
-//! cleanly.
+//! emitted. A harness that has no corpus, that is C++ or whose TSan build fails is
+//! skipped, and the run names the last.
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::auto::sanitizer_replay::{ReplayBounds, RunOutcome};
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't stall
 /// the run; the coverage-diverse queue front is what matters for race detection.
@@ -68,12 +69,12 @@ const TSAN_CLEAN_RECHECKS: usize = 1;
 /// "0 races found" that actually means "0 races observed, 200 inputs never ran"
 /// is the same false-clean this codebase rejects elsewhere (`stub_only`,
 /// `built_not_entered`, budget cut-offs in the blocker histogram).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TsanReplay {
     /// BHF-556 findings written.
     pub findings: usize,
-    /// Corpus inputs whose TSan execution never completed (timeout or spawn
-    /// failure), after retries.
+    /// Corpus inputs whose TSan execution never completed (a limit on its time or
+    /// memory, or a spawn failure), after retries.
     pub unmeasured: usize,
     /// Inputs where ThreadSanitizer DID report a data race that could not be
     /// attributed to any source location at all, because no frame in the report
@@ -99,93 +100,53 @@ pub struct TsanReplay {
     /// Harnesses whose replay stopped at their per-target budget, with corpus
     /// inputs left unreplayed.
     pub budget_stopped: usize,
+    /// Harnesses whose TSan build failed: their corpus was not replayed.
+    pub unbuilt: Vec<String>,
 }
 
-/// Replay every C harness's corpus through its TSan build, writing a BHF-556 finding
-/// per distinct data-race site, within `bounds`.
-pub fn run_tsan_replay(work_dir: &Path, bounds: &ReplayBounds) -> TsanReplay {
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return TsanReplay::default();
-    };
-    let mut total = TsanReplay::default();
-    let mut index = 0usize;
-    for entry in harnesses.flatten() {
-        let hdir = entry.path();
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        let one = replay_one(work_dir, &hdir, &harness_id, &mut index, bounds);
-        total.findings += one.findings;
-        total.unmeasured += one.unmeasured;
-        total.unattributed += one.unattributed;
-        total.rechecked += one.rechecked;
-        total.found_on_recheck += one.found_on_recheck;
-        total.budget_stopped += one.budget_stopped;
-    }
-    total
+/// What the replay of one target's corpus showed.
+#[derive(Default)]
+pub(crate) struct Races {
+    /// For each file and line of a race, the first queue entry that showed it.
+    sites: BTreeMap<(String, u64), PathBuf>,
+    /// The sites that only the re-run of a clean input showed.
+    shown_on_recheck: BTreeSet<(String, u64)>,
+    unmeasured: usize,
+    unattributed: usize,
+    rechecked: usize,
+    budget_stopped: bool,
 }
 
-fn replay_one(
-    work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
-    index: &mut usize,
-    bounds: &ReplayBounds,
-) -> TsanReplay {
-    if !hdir.join("Makefile").is_file() {
-        return TsanReplay::default();
-    }
-    // Build the TSan variant. C++ harnesses have no `tsan` target -> make fails ->
-    // skip. A genuine TSan build error also skips.
-    let built = crate::command_output::output_with_timeout(
-        Command::new("make").arg("tsan").current_dir(hdir),
-        Duration::from_secs(600),
-    )
-    .map(|o| o.status.success())
-    .unwrap_or(false);
-    let bin = crate::auto::layout::harness_exe(hdir, "main_tsan");
-    if !built || !bin.is_file() {
-        return TsanReplay::default();
-    }
-
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let Ok(inputs) = std::fs::read_dir(&queue) else {
-        return TsanReplay::default();
+/// Replay a C target's corpus through its TSan build, within `bounds`, for the
+/// sites of data races.
+pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay<Races> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
+    let (inputs, bin) = match sanitizer_replay::build(target, crate::auto::lanes::TSAN, &[]) {
+        Ok(ready) => ready,
+        Err(replay) => return replay,
     };
-    // Each site, with the first queue entry that showed it.
-    let mut sites: BTreeMap<(String, u64), PathBuf> = BTreeMap::new();
-    let mut replayed = 0usize;
+
+    let mut races = Races::default();
     let mut consecutive_mapping_failures = 0usize;
-    let mut unmeasured = 0usize;
-    let mut unattributed = 0usize;
     let mut harness_timeouts = 0usize;
-    let mut rechecked = 0usize;
-    let mut budget_stopped = 0usize;
     let started = Instant::now();
-    // Sites first shown by a re-run of a clean input.
-    let mut shown_on_recheck: BTreeSet<(String, u64)> = BTreeSet::new();
-    'inputs: for input in inputs.flatten() {
-        if replayed >= MAX_INPUTS || harness_timeouts >= TSAN_TIMEOUT_LIMIT {
+    'inputs: for path in inputs.into_iter().take(MAX_INPUTS) {
+        if harness_timeouts >= TSAN_TIMEOUT_LIMIT {
             break;
         }
         if started.elapsed() >= bounds.per_harness {
-            budget_stopped = 1;
+            races.budget_stopped = true;
             break;
-        }
-        let path = input.path();
-        if !path.is_file() {
-            continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        replayed += 1;
         // It hung under another sanitizer: not examined here either.
-        if bounds.is_known_hang(&bytes) {
+        if bounds.is_known_hang(harness_id, &bytes) {
             bounds.log_run(
                 "tsan",
                 harness_id,
@@ -193,7 +154,7 @@ fn replay_one(
                 Duration::ZERO,
                 RunOutcome::SkippedKnownHang,
             );
-            unmeasured += 1;
+            races.unmeasured += 1;
             continue;
         }
         // The bhf C driver replays a single input passed as argv[1]. A clean
@@ -206,8 +167,8 @@ fn replay_one(
         let mut never_completed = false;
         loop {
             let run_started = Instant::now();
-            let run = crate::command_output::output_with_timeout_flagged(
-                crate::auto::sanitizer_replay::replay_command(&bin)
+            let run = crate::command_output::replay_output(
+                sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("TSAN_OPTIONS", "halt_on_error=1:exitcode=86"),
                 bounds.run_timeout,
@@ -220,21 +181,23 @@ fn replay_one(
             // dropped — leaving the harness reported race-free on evidence that
             // does not exist.
             let out = match run {
-                Ok((out, false)) => {
+                Ok((out, None)) => {
                     bounds.log_run("tsan", harness_id, &path, elapsed, RunOutcome::Completed);
                     out
                 }
-                // Past the run timeout: the input hangs under TSan. Running it
-                // again costs another timeout for the same answer.
-                Ok((_, true)) => {
-                    bounds.log_run("tsan", harness_id, &path, elapsed, RunOutcome::TimedOut);
+                // Past the run timeout, or the memory a target may take: running
+                // the input again under TSan costs as much for the same answer.
+                Ok((_, Some(cut_off))) => {
+                    bounds.log_run("tsan", harness_id, &path, elapsed, cut_off.into());
                     harness_timeouts += 1;
                     // A re-run of a clean input that does not complete leaves
                     // the clean run it was checking: the input was measured.
                     if clean_rechecks > 0 {
                         break;
                     }
-                    bounds.note_hang(&bytes);
+                    if cut_off == CutOff::Time {
+                        bounds.note_hang(harness_id, &bytes);
+                    }
                     never_completed = true;
                     break;
                 }
@@ -259,10 +222,10 @@ fn replay_one(
                 match classify_race(&stderr, hdir) {
                     RaceAttribution::Target(file, line_no) => {
                         let site = (file, line_no);
-                        if clean_rechecks > 0 && !sites.contains_key(&site) {
-                            shown_on_recheck.insert(site.clone());
+                        if clean_rechecks > 0 && !races.sites.contains_key(&site) {
+                            races.shown_on_recheck.insert(site.clone());
                         }
-                        sites.entry(site).or_insert_with(|| path.clone());
+                        races.sites.entry(site).or_insert_with(|| path.clone());
                         break;
                     }
                     // Retry first: a report can come back unsymbolized once and
@@ -280,7 +243,7 @@ fn replay_one(
                     // is not the same as "no race". Count it so the run cannot
                     // report a clean result on evidence that says otherwise.
                     RaceAttribution::Unresolved => {
-                        unattributed += 1;
+                        races.unattributed += 1;
                         break;
                     }
                 }
@@ -292,7 +255,7 @@ fn replay_one(
                 consecutive_mapping_failures = 0;
                 if clean_rechecks < TSAN_CLEAN_RECHECKS {
                     if clean_rechecks == 0 {
-                        rechecked += 1;
+                        races.rechecked += 1;
                     }
                     clean_rechecks += 1;
                     continue;
@@ -313,7 +276,7 @@ fn replay_one(
             run_retries += 1;
         }
         if never_completed {
-            unmeasured += 1;
+            races.unmeasured += 1;
             // The timeout budget is harness-wide. Once consumed, no remaining
             // input can produce a measured replay without exceeding that bound;
             // spending another full timeout on each queue entry turns a 16-run
@@ -324,29 +287,40 @@ fn replay_one(
         }
     }
 
-    let mut written = 0usize;
-    let mut found_on_recheck = 0usize;
-    if !sites.is_empty() {
+    LaneReplay::Ran(races)
+}
+
+/// Write a BHF-556 finding per target and data-race site, and add up what the
+/// replays could not measure.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> TsanReplay {
+    let mut numbers = replayed.numbers(work_dir, "F-TSAN-");
+    let mut total = TsanReplay::default();
+    for (target, seen) in replayed.targets() {
+        if seen.tsan.is_unbuilt() {
+            total.unbuilt.push(target.harness_id.clone());
+        }
+        let Some(races) = seen.tsan.ran() else {
+            continue;
+        };
+        total.unmeasured += races.unmeasured;
+        total.unattributed += races.unattributed;
+        total.rechecked += races.rechecked;
+        total.budget_stopped += usize::from(races.budget_stopped);
+        if races.sites.is_empty() {
+            continue;
+        }
+        let harness_id = &target.harness_id;
         let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
-        for ((file, line), input) in sites {
-            let id = format!("F-TSAN-{:04}", *index);
-            *index += 1;
-            let shown_by = queue.entry(&input);
-            let from_recheck = shown_on_recheck.contains(&(file.clone(), line));
-            if write_tsan_finding(work_dir, &id, harness_id, &file, line, &shown_by) {
-                written += 1;
-                found_on_recheck += usize::from(from_recheck);
+        for (site, input) in &races.sites {
+            let (file, line) = site;
+            let id = numbers.next_id();
+            if write_tsan_finding(work_dir, &id, harness_id, file, *line, &queue.entry(input)) {
+                total.findings += 1;
+                total.found_on_recheck += usize::from(races.shown_on_recheck.contains(site));
             }
         }
     }
-    TsanReplay {
-        findings: written,
-        unmeasured,
-        unattributed,
-        rechecked,
-        found_on_recheck,
-        budget_stopped,
-    }
+    total
 }
 
 fn is_tsan_mapping_failure(stderr: &str) -> bool {
@@ -507,6 +481,16 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn run_tsan_replay(work: &Path, bounds: &ReplayBounds) -> TsanReplay {
+        use crate::auto::replays::{replay_all, Lanes};
+        let lanes = Lanes {
+            tsan: true,
+            ..Lanes::default()
+        };
+        write_findings(work, &replay_all(work, lanes, bounds))
+    }
+
     #[test]
     #[cfg(unix)]
     fn recovers_after_more_than_legacy_mapping_retry_streak() {
@@ -517,6 +501,7 @@ mod tests {
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::write(queue.join("seed"), b"input").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         std::fs::write(
             hdir.join("main_tsan"),
@@ -572,6 +557,7 @@ mod tests {
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::write(queue.join("seed"), b"input").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         // A real TSan race report whose frames carry only `module+0xoffset` — the
         // shape produced when no usable llvm-symbolizer is present.
@@ -624,6 +610,7 @@ EOF\nexit 86\n",
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::write(queue.join("seed"), b"input").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         // Sleeps past the 30s per-run timeout; every attempt is recorded so the
         // retry bound is observable.
@@ -671,6 +658,7 @@ EOF\nexit 86\n",
             )
             .unwrap();
         }
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         // Every run here is killed for exceeding the timeout, so the attempt
         // must be recorded before the kill lands. The original script forked
@@ -727,6 +715,7 @@ EOF\nexit 86\n",
         std::fs::write(queue.join("a-spin"), b"SPIN").unwrap();
         std::fs::write(queue.join("b-known"), b"KNOWN").unwrap();
         std::fs::write(queue.join("c-clean"), b"ok").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         std::fs::write(
             hdir.join("main_tsan"),
@@ -738,12 +727,11 @@ EOF\nexit 86\n",
             Duration::from_secs(600),
             Some(&work),
         );
-        bounds.note_hang(b"KNOWN");
+        bounds.note_hang("H-C0001", b"KNOWN");
         let result = run_tsan_replay(&work, &bounds);
         assert_eq!(result.unmeasured, 2, "{result:?}");
-        assert!(bounds.is_known_hang(b"SPIN"));
-        let log =
-            std::fs::read_to_string(work.join(crate::auto::sanitizer_replay::REPLAY_LOG)).unwrap();
+        assert!(bounds.is_known_hang("H-C0001", b"SPIN"));
+        let log = std::fs::read_to_string(work.join(crate::auto::replay_log::REPLAY_LOG)).unwrap();
         let runs: Vec<serde_json::Value> = log
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -874,6 +862,7 @@ WARNING: ThreadSanitizer: data race (pid=1)\n\
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::write(queue.join("seed"), b"input").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         let attempts = hdir.join("attempts");
         let bin = hdir.join("main_tsan");
@@ -964,6 +953,7 @@ WARNING: ThreadSanitizer: data race (pid=1)\n\
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::write(queue.join("racy.bin"), b"RACY").unwrap();
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "tsan:\n\tchmod +x main_tsan\n").unwrap();
         let bin = hdir.join("main_tsan");
         std::fs::write(

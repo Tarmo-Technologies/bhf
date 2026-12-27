@@ -913,12 +913,24 @@ fn command_words(compiler: &str) -> Vec<String> {
 }
 
 fn probe_family(compiler: &str, cxx: bool) -> Option<CompilerFamily> {
+    let macros = predefined_macros(compiler, cxx, [])?;
+    compiler_family::family_from_predefined_macros(&macros)
+}
+
+/// The `#define` lines of the macros `compiler`, run with `options`, defines by
+/// itself in C, or in C++ (`cxx`); `None` when it cannot say.
+pub(crate) fn predefined_macros<'o>(
+    compiler: &str,
+    cxx: bool,
+    options: impl IntoIterator<Item = &'o str>,
+) -> Option<String> {
     use std::process::{Command, Stdio};
     let words = command_words(compiler);
     let (program, args) = words.split_first()?;
     let mut command = Command::new(program);
     command
         .args(args)
+        .args(options)
         .args(["-dM", "-E", "-x", if cxx { "c++" } else { "c" }, "-"])
         .stdin(Stdio::null());
     let output = crate::command_output::output_with_timeout(
@@ -926,10 +938,8 @@ fn probe_family(compiler: &str, cxx: bool) -> Option<CompilerFamily> {
         std::time::Duration::from_secs(60),
     )
     .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    compiler_family::family_from_predefined_macros(&String::from_utf8_lossy(&output.stdout))
+    let macros = String::from_utf8_lossy(&output.stdout).into_owned();
+    output.status.success().then_some(macros)
 }
 
 /// Set by [`publish`] once the toolchain (`[toolchain]` cc/cxx/target or
@@ -1390,13 +1400,15 @@ fn dump_machine(compiler: &str) -> Option<String> {
 }
 
 /// Whether `triple` can run on this host without an emulator: its
-/// architecture is the host's and it targets the host OS family.
+/// architecture is the host's and it targets the host OS family. A 64-bit
+/// Windows runs 32-bit programs, too.
 pub(crate) fn triple_runs_natively(triple: &str) -> bool {
     let arch = triple.split('-').next().unwrap_or_default();
     let host = std::env::consts::ARCH;
+    let x86 = matches!(arch, "i386" | "i486" | "i586" | "i686" | "x86");
     let same_arch = match host {
-        "x86_64" => matches!(arch, "x86_64" | "amd64"),
-        "x86" => matches!(arch, "i386" | "i486" | "i586" | "i686" | "x86"),
+        "x86_64" => matches!(arch, "x86_64" | "amd64") || (cfg!(windows) && x86),
+        "x86" => x86,
         "aarch64" => matches!(arch, "aarch64" | "arm64"),
         "arm" => arch.starts_with("arm"),
         other => arch == other,
@@ -2103,6 +2115,13 @@ mod tests {
         };
         assert!(!triple_runs_natively(foreign));
         assert!(!triple_runs_natively("x86_64-w64-mingw32") || cfg!(windows));
+        assert_eq!(
+            triple_runs_natively("i686-pc-windows-msvc"),
+            cfg!(all(
+                windows,
+                any(target_arch = "x86", target_arch = "x86_64")
+            ))
+        );
     }
 
     #[test]

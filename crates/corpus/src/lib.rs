@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod abort;
 pub mod assertion;
 pub mod bridge;
 pub mod classify;
@@ -20,7 +21,9 @@ pub use classify::{
 };
 pub use finding::{ExtensionFinding, FindingEmitter, FindingId};
 pub use line_remap::{ResolvedLocation, SourceLineMaps};
-pub use manager::{CorpusError, CorpusManager, SignatureClass, SignatureRecord};
+pub use manager::{
+    is_whole, write_whole, CorpusError, CorpusManager, SignatureClass, SignatureRecord,
+};
 pub use sanitizer::{parse_sanitizer_report, Sanitizer, SanitizerReport};
 pub use signature::{compute_signature, Signature};
 

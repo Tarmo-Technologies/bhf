@@ -256,11 +256,11 @@ impl ArgLayout {
     /// parameters before the first buffer that takes the bytes the cursor
     /// left: the K zero bytes to put in front of a seed of that buffer's
     /// format so the buffer starts with the seed. A sized slice before it
-    /// (another buffer of the call) counts its 4-byte length: zero leaves
-    /// that buffer empty. `None` when there is no such buffer, nothing comes
-    /// before it, or a parameter before it takes a number of bytes the input
-    /// decides (a string) or the layout cannot follow (a lifecycle loop, a
-    /// whole-input parameter).
+    /// (another buffer of the call) counts its 4-byte length, and so does a
+    /// string its own: zero leaves both empty. `None` when there is no such
+    /// buffer, nothing comes before it, or a parameter before it takes a number
+    /// of bytes the input decides in another way or the layout cannot follow (a
+    /// lifecycle loop, a whole-input parameter).
     pub fn seed_prefix_len(&self) -> Option<usize> {
         if !self.static_decode || self.harness != "direct" {
             return None;
@@ -297,7 +297,11 @@ impl ArgLayout {
                 LayoutStep::Param(param) => match param.input.as_str() {
                     "cursor" => {
                         let fixed = match param.decoder.as_str() {
-                            "scalar" | "bounded_int" | "enum_member" => param.width.map(u64::from),
+                            "scalar" | "bounded_int" | "enum_member" => {
+                                param.width.map(u64::from).or(param.cursor_bytes)
+                            }
+                            // Of no length.
+                            "length_prefixed_string" => param.length_prefix_bytes.map(u64::from),
                             _ => param.cursor_bytes,
                         };
                         prefix += fixed?;
@@ -1364,9 +1368,15 @@ mod tests {
         );
         // Nothing before the buffer: a seed already lines up.
         assert_eq!(prefix(vec![rest(), buffer()]), None);
-        // A string's length is the input's to decide.
+        // A string before it is left empty: its length, zero.
         let mut string = param("cursor", "length_prefixed_string");
         string.length_prefix_bytes = Some(2);
+        assert_eq!(
+            prefix(vec![scalar(4), LayoutStep::Param(string), rest(), buffer()]),
+            Some(6)
+        );
+        // Not where the layout does not say how long that length is.
+        let string = param("cursor", "length_prefixed_string");
         assert_eq!(
             prefix(vec![scalar(4), LayoutStep::Param(string), rest(), buffer()]),
             None

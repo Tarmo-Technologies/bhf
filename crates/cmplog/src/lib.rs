@@ -6,6 +6,11 @@
 //! tokens the builtin engine derives from them. There is no feature to turn
 //! on: the recording lives in the drivers and the shim, not in this crate.
 
+pub mod ring;
+mod splices;
+
+pub use splices::Splices;
+
 /// Set in a [`CmpEntry::site_id`] whose record named no site (a log line
 /// without `"s"`): the low bits are then only the record's position.
 pub const UNKNOWN_SITE: u64 = 1 << 63;
@@ -274,10 +279,8 @@ impl CmpLog {
 
     /// The candidates of [`Self::splice_site_refs`] that one operand gives:
     /// entry `entry`'s `operand_a`, or its `operand_b` when `swapped`. None
-    /// for an integer constant's entry or an empty operand. A caller that
-    /// knows how many candidates each operand has finds any one of them by
-    /// searching for that operand alone.
-    pub fn operand_site_refs<'a>(
+    /// for an integer constant's entry or an empty operand.
+    fn operand_site_refs<'a>(
         &'a self,
         input: &'a [u8],
         entry: usize,

@@ -12,6 +12,7 @@
 //! installing, re-run `bhf auto` to build against the real dependencies.
 
 use crate::auto::dep_manifest::{DepEntry, DepKind, DependencyManifest};
+use crate::terminal_text::terminal_safe;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -57,13 +58,13 @@ impl InstallReport {
             self.unmapped.len(),
         ));
         for d in &self.installed {
-            out.push_str(&format!("  installed: {d}\n"));
+            out.push_str(&format!("  installed: {}\n", terminal_safe(d)));
         }
         for (d, why) in &self.failed {
-            out.push_str(&format!("  FAILED:    {d}  ({why})\n"));
+            out.push_str(&format!("  FAILED:    {}  ({why})\n", terminal_safe(d)));
         }
         for (d, hint) in &self.unmapped {
-            out.push_str(&format!("  manual:    {d}  — {hint}\n"));
+            out.push_str(&format!("  manual:    {}  — {hint}\n", terminal_safe(d)));
         }
         if !self.installed.is_empty() {
             out.push_str("re-run `bhf auto` to build against the installed dependencies.\n");
@@ -258,6 +259,24 @@ mod tests {
             "stubbed dep must not be planned"
         );
         assert_eq!(plans.len(), 2);
+    }
+
+    /// A name that a target made out of its input can hold any byte. The list
+    /// of what bhf cannot fetch is printed, one dependency a line.
+    #[test]
+    fn control_characters_in_a_name_are_escaped_in_the_report() {
+        let report = InstallReport {
+            unmapped: vec![(
+                "A\n\u{1b}[2J".to_owned(),
+                "no automated installer".to_owned(),
+            )],
+            ..InstallReport::default()
+        };
+        let text = report.render();
+        assert!(
+            text.contains("  manual:    A\\n\\x1b[2J  — no automated installer\n"),
+            "{text:?}"
+        );
     }
 
     /// Every package manager bhf knows, from a match with no wildcard arm: a

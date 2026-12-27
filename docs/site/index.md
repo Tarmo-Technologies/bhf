@@ -11,7 +11,7 @@ The guides are Markdown files in `docs/site/`, in the source repository and in t
 - [Install](install.md): building from source, the release files, the supported operating systems, and the toolchain each language needs.
 - [Installing a release](../../INSTALL.md): verifying and installing the full Linux bundle, the component archives and the Windows CLI.
 - [Docker](docker.md): the container images, Compose, language selection and offline use.
-- [Windows](windows.md): the native Windows release, Visual Studio solutions, MSVC-only code, WinAFL, and how each lane runs on Windows.
+- [Windows](windows.md): the native Windows release, Visual Studio solutions, VS Code projects, MSVC-only code, WinAFL, and how each lane runs on Windows.
 - [Offline / Air-Gapped Deployment](offline-deployment.md): installing and updating bhf on a disconnected host, staging toolchains, and content packs.
 - [Verified distribution handoff](../verified-distribution-handoff.md): how `verify-offline-dist.py` checks a bundle's signature and hands over the verified bytes.
 
@@ -52,7 +52,7 @@ The guides are Markdown files in `docs/site/`, in the source repository and in t
 - [CI](ci.md): fuzzing the code a pull request changes, SARIF annotations, the PR gate, GitLab CI, and what a passing check covers.
 - [Daemon](daemon.md): `bhf-daemon`, the IDE JSON-RPC server, and its three read-only MCP tools (five with the `llm` feature).
 - [Daemon JSON-RPC](../daemon-json-rpc.md): the wire format and methods.
-- [VS Code thin client](../vscode-thin-client.md), [GNAT Studio plugin](../gnatstudio-plugin.md) and [IDE parity](../ide-parity.md): the editor integrations.
+- [VS Code thin client](../vscode-thin-client.md), [GNAT Studio plugin](../gnatstudio-plugin.md) and [IDE parity](../ide-parity.md): the editor integrations. The one for VS Code starts fuzz runs too.
 - [Extension Protocol](extension-protocol.md): `bhf.extension.v1`, for an out-of-process semantic oracle you trust.
 - [LLM Assistance](llm.md): the optional `llm` build feature, its providers and workflows, and what data it sends.
 

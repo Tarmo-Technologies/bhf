@@ -37,6 +37,10 @@ bhf::binary_adapter_tools::*  skip binary_adapter_tools: set BHF_BINARY_ANALYZER
 bhf::ossfuzz_import::build_sh_*  skip build_sh_*: bubblewrap does not work here (set BHF_OSSFUZZ_SANDBOX=1 to require it)
 bhf::ossfuzz_import::build_sh_*  skip build_sh_*: firejail does not work here (set BHF_OSSFUZZ_SANDBOX=1 to require it)
 
+# The campaigns in a sandbox need the same two; the same job runs them.
+bhf::sandbox::*  skipping: bubblewrap does not work here
+bhf::sandbox::*  skipping: firejail does not work here
+
 # The Renode transport's CLI test needs Renode, which the hash shards do not
 # install; hil-emu.yml installs it (scripts/ci/install-renode.sh) and runs it
 # with BHF_RENODE_CLI=1.

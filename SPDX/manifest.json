@@ -1103,6 +1103,18 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/event_count.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/event_key.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/execution_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/fakes/data.rs",
       "license": "Apache-2.0"
     },
@@ -1116,6 +1128,14 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/src/fakes/fuzz_input.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fakes/input_file.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fakes/input_pages.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1136,6 +1156,14 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/src/fakes/reporting.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fd_set.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/fork.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1223,11 +1251,31 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/hooks/sysv_shm.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/jsonl.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/bhf_runtrace_shim/src/lib.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/log_size.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/msan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/msan.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/own_lock.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1247,7 +1295,27 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/src/search.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/seen.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/shape.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/src/symbolizer.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/tsan.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/src/tsan.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1259,6 +1327,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/descriptor_reuse.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/desocket.rs",
       "license": "Apache-2.0"
     },
@@ -1267,7 +1339,27 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/event_count.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/fork_at_first_use.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/input_in_use.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/ioctl_control_plane.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/long_run_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/memory_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1287,7 +1379,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/per_input_state.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/portable_syscalls.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/published_input.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/recorded_environment.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1304,6 +1408,18 @@
     },
     {
       "path": "crates/bhf_runtrace_shim/tests/shm_virtualization.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/support/mod.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/taint_search_cost.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/bhf_runtrace_shim/tests/thread_sanitizer.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1411,6 +1527,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/bounded_lines.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/bug_report.rs",
       "license": "Apache-2.0"
     },
@@ -1511,6 +1631,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/event_list.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/external_tools.rs",
       "license": "Apache-2.0"
     },
@@ -1548,6 +1672,10 @@
     },
     {
       "path": "crates/cli/src/auto/js_build.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/jsonc.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1607,6 +1735,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/permits.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/php.rs",
       "license": "Apache-2.0"
     },
@@ -1616,6 +1748,10 @@
     },
     {
       "path": "crates/cli/src/auto/preflight.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/private_dir.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1640,6 +1776,18 @@
     },
     {
       "path": "crates/cli/src/auto/repair.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replay_log.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replay_record.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/replays.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1695,11 +1843,31 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/auto/settings_fallback.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/auto/shim_path.rs",
       "license": "Apache-2.0"
     },
     {
       "path": "crates/cli/src/auto/sink_oracle.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/sink_subjects.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/source_macros.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/source_names.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/static_scans.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1716,6 +1884,66 @@
     },
     {
       "path": "crates/cli/src/auto/vcs_recovery.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/arguments.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/builds.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/cmake.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/database.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/flags.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/headers.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/libraries.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/mod.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/presets.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/properties.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/shell.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/tasks.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/tree.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/variables.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/auto/vscode/workspace.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1875,7 +2103,23 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/ahead.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/calibration.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/children.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/collector_replay.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/comparisons.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1883,7 +2127,27 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/failed_assertion.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/fork_server.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/heap_watch.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/honggfuzz.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/input_files.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/input_length.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1895,11 +2159,51 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/lost_report.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/outgrown.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/peer_sync.rs",
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/pool.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/recursion.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/resident.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/sandbox_keeper.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/sandboxed.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/saved_queue.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz/shared_map.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/state_watch.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/fuzz/stateful_crash.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1915,6 +2219,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/fuzz/zygote.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/fuzz_lineage.rs",
       "license": "Apache-2.0"
     },
@@ -1924,6 +2232,18 @@
     },
     {
       "path": "crates/cli/src/generate_harness.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/compile_db.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/editor_flags.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/generate_harness/source_tree.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1948,6 +2268,10 @@
     },
     {
       "path": "crates/cli/src/launch_spec.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/leak_check.rs",
       "license": "Apache-2.0"
     },
     {
@@ -1988,6 +2312,22 @@
     },
     {
       "path": "crates/cli/src/msvc_cc.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/command.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/launcher.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/src/object_cache/store.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2211,6 +2551,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/abort_findings.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/actionability_cli.rs",
       "license": "Apache-2.0"
     },
@@ -2392,6 +2736,10 @@
     },
     {
       "path": "crates/cli/tests/auto_closure_failure_memo.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_cmake_configuration.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2703,6 +3051,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_js_comparisons.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_js_unconstructible_receiver.rs",
       "license": "Apache-2.0"
     },
@@ -2771,6 +3123,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_object_reuse.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_peripheral_sequence.rs",
       "license": "Apache-2.0"
     },
@@ -2796,6 +3152,10 @@
     },
     {
       "path": "crates/cli/tests/auto_replay_mode.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_replay_stage.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2887,6 +3247,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_static_only_targets.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_static_scan.rs",
       "license": "Apache-2.0"
     },
@@ -2924,6 +3288,10 @@
     },
     {
       "path": "crates/cli/tests/auto_unsafe_search_build_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_vscode_import.rs",
       "license": "Apache-2.0"
     },
     {
@@ -2988,6 +3356,10 @@
     },
     {
       "path": "crates/cli/tests/build_recovery.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/c_input_files.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3092,6 +3464,10 @@
     },
     {
       "path": "crates/cli/tests/driver_inline_counters.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/driver_zygote.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3219,6 +3595,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/fuzz_leaks.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/fuzz_libafl_engine.rs",
       "license": "Apache-2.0"
     },
@@ -3239,7 +3619,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/fuzz_saved_queue.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/fuzz_schedule.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/fuzz_stability.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/fuzz_stop.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3251,7 +3643,15 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/guardless_coverage_runtimes.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/hang_findings_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/interpreted_drivers.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3387,6 +3787,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/object_cache.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/offline_dist_scripts.rs",
       "license": "Apache-2.0"
     },
@@ -3412,6 +3816,10 @@
     },
     {
       "path": "crates/cli/tests/pack_import_osv.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/persistent_process_cli.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3471,6 +3879,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/run_ahead.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/sandbox.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/sanitizer_set_validation.rs",
       "license": "Apache-2.0"
     },
@@ -3524,6 +3940,14 @@
     },
     {
       "path": "crates/cli/tests/stack_depth_novelty.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/state_between_inputs.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/stateful_crash.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3623,6 +4047,14 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cmplog/src/ring.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cmplog/src/splices.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/compiler_adapter/Cargo.toml",
       "license": "Apache-2.0"
     },
@@ -3703,6 +4135,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/corpus/src/abort.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/corpus/src/assertion.rs",
       "license": "Apache-2.0"
     },
@@ -3760,6 +4196,10 @@
     },
     {
       "path": "crates/corpus/src/signature.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/corpus/tests/abort_reports.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3984,6 +4424,10 @@
     },
     {
       "path": "crates/fuzz_engine/builtin/src/grammar.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/fuzz_engine/builtin/src/havoc.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4791,7 +5235,23 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/capture.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/differential.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/fixed_addresses.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/interrupt.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/job.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4815,7 +5275,23 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/replay_min/src/remembered.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/replay_min/src/replay.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/run_path.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/sandbox.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/src/sanitizer_runtime.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4828,6 +5304,10 @@
     },
     {
       "path": "crates/replay_min/tests/replay.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/replay_min/tests/sandbox.rs",
       "license": "Apache-2.0"
     },
     {
@@ -5955,6 +6435,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "docs/validation/2026-12-25-engine-speed-and-coverage.md",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "docs/validation/README.md",
       "license": "Apache-2.0"
     },
@@ -6740,6 +7224,14 @@
     },
     {
       "path": "tests/fixtures/static_scan/weak.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/fixtures/vscode_workspace/src/checksum.c",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/fixtures/vscode_workspace/src/frame.c",
       "license": "Apache-2.0"
     },
     {

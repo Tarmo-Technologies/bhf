@@ -2031,6 +2031,9 @@ mod tests {
             "AddressSanitizer:3",
             "AddressSanitizer:heap-buffer-overflow"
         ));
+        // An abort() was named by the report ASan makes of it.
+        assert!(signature_matches("BHF-210:ABRT", "BHF-210:fatal-signal"));
+        assert!(!signature_matches("BHF-210:ABRT", "BHF-210:BUS"));
     }
 
     /// A failed rebuild is reported by the compiler's diagnostic, not by its

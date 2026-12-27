@@ -46,7 +46,9 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
+use crate::fakes::input_file::follow;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use crate::sdk::FakeResource;
@@ -97,9 +99,10 @@ pub fn env_enabled() -> bool {
 /// xorshift64*, seeded from `BHF_RUNTRACE_SEED` when set. Never returns a
 /// zero state, which would make the stream degenerate to all zeroes.
 fn next_random() -> u64 {
+    follow();
     let mut state = RNG_STATE.load(Ordering::Relaxed);
     if state == 0 {
-        state = seed_from_env();
+        state = campaign_seed();
         if state == 0 {
             state = 0x9E37_79B9_7F4A_7C15;
         }
@@ -109,6 +112,12 @@ fn next_random() -> u64 {
     state ^= state >> 27;
     RNG_STATE.store(state, Ordering::Relaxed);
     state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// `BHF_RUNTRACE_SEED`, read once; 0 without one.
+fn campaign_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(seed_from_env)
 }
 
 fn seed_from_env() -> u64 {
@@ -140,7 +149,7 @@ pub(crate) fn reset_for_input(input: &[u8]) {
     if !env_enabled() {
         return;
     }
-    RNG_STATE.store(input_seed(input, seed_from_env()), Ordering::Relaxed);
+    RNG_STATE.store(input_seed(input, campaign_seed()), Ordering::Relaxed);
 }
 
 fn input_seed(input: &[u8], campaign_seed: u64) -> u64 {
@@ -223,6 +232,7 @@ pub unsafe extern "C" fn srand(seed: libc::c_uint) {
     }
     // Honour the target's own seeding so a program that seeds deterministically
     // keeps its intended stream; a zero seed would stall xorshift.
+    follow();
     RNG_STATE.store(
         if seed == 0 { 1 } else { u64::from(seed) },
         Ordering::Relaxed,
@@ -358,6 +368,7 @@ fn clock_base(clock: libc::clockid_t) -> Option<u64> {
 /// not serve.
 fn virtual_time(clock: libc::clockid_t) -> Option<u64> {
     let base = clock_base(clock)?;
+    follow();
     let read = CLOCK_READS.fetch_add(1, Ordering::Relaxed);
     Some(base + read.wrapping_mul(CLOCK_TICK_NS))
 }
@@ -365,6 +376,7 @@ fn virtual_time(clock: libc::clockid_t) -> Option<u64> {
 /// The virtual reading for `clock` now, without advancing it.
 fn virtual_now(clock: libc::clockid_t) -> Option<u64> {
     let base = clock_base(clock)?;
+    follow();
     Some(
         base + CLOCK_READS
             .load(Ordering::Relaxed)
@@ -397,7 +409,10 @@ static REAL_SEM_CLOCKWAIT: AtomicPtr<libc::c_void> = AtomicPtr::new(core::ptr::n
 static RESOLVE_CLOCK_AT_LOAD: extern "C" fn() = resolve_clock_at_load;
 
 extern "C" fn resolve_clock_at_load() {
+    // A read of the clock may begin an input, which asks for all of these.
     clock_enabled();
+    env_enabled();
+    campaign_seed();
     let slots: [(&AtomicPtr<libc::c_void>, &core::ffi::CStr, *const ()); 5] = [
         (
             &REAL_CLOCK_GETTIME,
@@ -645,6 +660,7 @@ pub unsafe extern "C" fn timespec_get(ts: *mut libc::timespec, base: libc::c_int
             return 0;
         }
         *ts = timespec_of(virtual_time(libc::CLOCK_REALTIME).unwrap_or_default());
+        crate::msan::is_set(&*ts);
         return base;
     }
     let real = REAL_TIMESPEC_GET.load(Ordering::Relaxed);

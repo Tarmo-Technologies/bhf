@@ -154,10 +154,9 @@ pub fn sanitizer_signature(report: &crate::sanitizer::SanitizerReport) -> String
         hasher.update(b"|check=");
         hasher.update(check.as_bytes());
     }
-    let ubsan = report.sanitizer == Some(crate::sanitizer::Sanitizer::UndefinedBehaviorSanitizer);
     if let Some(site) = report
         .fault_site()
-        .filter(|_| ubsan || report.stack.is_empty())
+        .filter(|_| report.is_ubsan_check() || report.stack.is_empty())
     {
         hasher.update(b"|site=");
         hasher.update(site.as_bytes());
@@ -1056,7 +1055,8 @@ pub fn fixture_path_candidates(
     if fixture.is_empty() {
         return Vec::new();
     }
-    let path = PathBuf::from(fixture);
+    // A finding names its harness with `/` on every host.
+    let path: PathBuf = std::path::Path::new(fixture).components().collect();
     let Some(work) = crate::layout::work_dir_for_finding(finding_dir) else {
         return vec![path];
     };
@@ -2017,10 +2017,14 @@ mod tests {
     #[test]
     fn a_relative_fixture_resolves_in_the_containing_work_dir_only() {
         let finding = std::path::Path::new("/copy/results/findings/F-0001-aa");
-        assert_eq!(
-            super::fixture_path_candidates(finding, "harnesses/H-1/main"),
-            vec![PathBuf::from("/copy/harnesses/H-1/main")]
-        );
+        let harness = super::fixture_path_candidates(finding, "harnesses/H-1/main");
+        assert_eq!(harness, [PathBuf::from("/copy/harnesses/H-1/main")]);
+        // As the host writes a path: two paths of other separators are equal.
+        let parts: Vec<_> = ["harnesses", "H-1", "main"].into();
+        assert!(harness[0]
+            .to_str()
+            .unwrap()
+            .ends_with(&parts.join(std::path::MAIN_SEPARATOR_STR)));
         assert_eq!(
             super::fixture_path_fallback(finding, "harnesses/H-1/main"),
             None

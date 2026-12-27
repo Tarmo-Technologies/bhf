@@ -3,15 +3,18 @@
 //! Memory-aware defaults for retention and capture buffers.
 //!
 //! These are application safeguards, not OS-enforced quotas. Every public
-//! default has an environment override, and Linux derives the default from the
-//! smaller of host-available RAM and remaining cgroup memory. This lets an 8 GiB
-//! workstation stay conservative without imposing the same limits on a 64 GiB
-//! analysis host.
+//! default has an environment override, and is derived from the memory that is
+//! available: on Linux the smaller of the host's and what remains of the cgroup's,
+//! on Windows the host's. This lets an 8 GiB workstation stay conservative without
+//! imposing the same limits on a 64 GiB analysis host.
+
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 pub(crate) const MIB: usize = 1024 * 1024;
 
 #[cfg(target_os = "linux")]
-fn read_u64(path: impl AsRef<std::path::Path>) -> Option<u64> {
+fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -28,10 +31,37 @@ fn mem_available_bytes() -> Option<u64> {
     })
 }
 
+#[cfg(windows)]
+fn mem_available_bytes() -> Option<u64> {
+    /// `MEMORYSTATUSEX`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        available: u64,
+        others: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: std::mem::size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writes no more than the status, whose size it is given.
+    let told = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (told != 0).then_some(status.available)
+}
+
+/// What is left of the memory limit of the cgroups mounted at `mount`, version 2
+/// or 1. `None` without a limit.
 #[cfg(target_os = "linux")]
-fn cgroup_available_bytes() -> Option<u64> {
-    fn remaining(limit_path: &str, used_path: &str) -> Option<u64> {
-        let limit_text = std::fs::read_to_string(limit_path).ok()?;
+fn cgroup_available_bytes(mount: &Path) -> Option<u64> {
+    fn remaining(cgroup: &Path, limit: &str, used: &str, unused_files: &str) -> Option<u64> {
+        let limit_text = std::fs::read_to_string(cgroup.join(limit)).ok()?;
         let limit_text = limit_text.trim();
         if limit_text == "max" {
             return None;
@@ -41,30 +71,45 @@ fn cgroup_available_bytes() -> Option<u64> {
         if limit >= (1_u64 << 60) {
             return None;
         }
-        let used = read_u64(used_path).unwrap_or(0);
-        Some(limit.saturating_sub(used))
+        let used = read_u64(cgroup.join(used)).unwrap_or(0);
+        // The contents of files that were read or written count as used, up to
+        // the limit, although the kernel drops them when memory is asked for.
+        let droppable = std::fs::read_to_string(cgroup.join("memory.stat"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| line.strip_prefix(unused_files)?.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        Some(limit.saturating_sub(used.saturating_sub(droppable)))
     }
 
-    remaining("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current").or_else(|| {
+    remaining(mount, "memory.max", "memory.current", "inactive_file").or_else(|| {
         remaining(
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            &mount.join("memory"),
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "total_inactive_file",
         )
     })
 }
 
 /// Memory currently available to this process. On Linux this respects both the
-/// host and the process's cgroup. Other platforms return `None`, causing callers
-/// to use their documented conservative fallback unless explicitly configured.
+/// host and the process's cgroup. Platforms other than that and Windows return
+/// `None`, causing callers to use their documented conservative fallback unless
+/// explicitly configured.
 pub(crate) fn available_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        match (mem_available_bytes(), cgroup_available_bytes()) {
+        let cgroup = cgroup_available_bytes(Path::new("/sys/fs/cgroup"));
+        match (mem_available_bytes(), cgroup) {
             (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
             (host, cgroup) => host.or(cgroup),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        mem_available_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -113,5 +158,39 @@ mod tests {
             32 * MIB,
         );
         assert!((4 * MIB..=32 * MIB).contains(&value));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn the_memory_that_is_available_is_known() {
+        let available = available_memory_bytes().unwrap();
+        assert!((1 << 24..1 << 50).contains(&available), "{available}");
+    }
+
+    /// A container that wrote many files is not out of memory.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_the_kernel_keeps_of_files_is_available() {
+        let mount = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(mount.path().join(name), text).unwrap();
+        let available = || cgroup_available_bytes(mount.path());
+        assert_eq!(available(), None);
+
+        std::fs::create_dir(mount.path().join("memory")).unwrap();
+        write("memory/memory.limit_in_bytes", "1000\n");
+        write("memory/memory.usage_in_bytes", "900\n");
+        assert_eq!(available(), Some(100));
+        write(
+            "memory/memory.stat",
+            "inactive_file 1\ntotal_inactive_file 700\n",
+        );
+        assert_eq!(available(), Some(800));
+
+        write("memory.max", "max\n");
+        assert_eq!(available(), Some(800));
+        write("memory.max", "2000\n");
+        write("memory.current", "1900\n");
+        write("memory.stat", "anon 400\nfile 1500\ninactive_file 1200\n");
+        assert_eq!(available(), Some(1300));
     }
 }

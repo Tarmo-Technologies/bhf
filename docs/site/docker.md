@@ -90,7 +90,7 @@ A fuzzer needs two grants beyond a hardened default container:
 | Flag | Why | Symptom if missing |
 |---|---|---|
 | `--cap-add=SYS_PTRACE` | LeakSanitizer and ASan stop the world at process exit | `LeakSanitizer has encountered a fatal error`, or degraded ASan reports |
-| `--shm-size=2g` | Coverage bitmaps and cmplog shared-memory maps | repeated restarts, cmplog disabled, or `/dev/shm` running out of space |
+| `--shm-size=2g` | Coverage bitmaps, cmplog shared-memory maps and the input files of harnesses that take a path | repeated restarts, cmplog disabled, or `/dev/shm` running out of space |
 
 Everything else stays locked down. The image runs as UID 10001 (`fuzzer`) and keeps the default seccomp profile. Under `docker/compose.yaml` it also runs with `cap_drop: ALL` (re-adding only `SYS_PTRACE`) and `no-new-privileges`. bhf exports `AFL_SKIP_CPUFREQ=1` and `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1`, so the AFL++ engine does not depend on the host's `kernel.core_pattern` (which is not namespaced) or CPU governor.
 

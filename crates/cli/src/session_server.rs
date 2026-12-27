@@ -44,8 +44,10 @@ const STDERR_CAP: u64 = 256 * 1024;
 /// The size of the service's edge map: one byte per edge, as bhf_driver.c's.
 const COVERAGE_MAP_BYTES: usize = 1 << 16;
 /// The sanitizer options a service runs with unless the environment sets its
-/// own: report and exit on the first error, with no leak check at exit.
-const DEFAULT_ASAN_OPTIONS: &str = "halt_on_error=1:abort_on_error=0:detect_leaks=0:symbolize=1";
+/// own: report and exit on the first error, an `abort()` too, with no leak check
+/// at exit.
+const DEFAULT_ASAN_OPTIONS: &str =
+    "halt_on_error=1:abort_on_error=0:handle_abort=1:detect_leaks=0:symbolize=1";
 
 /// A service that exited while bhf ran it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +120,12 @@ impl SessionServer {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let log = dir.join("service-runtrace.jsonl");
         let input = dir.join("service-input.bin");
-        std::fs::write(&input, b"").map_err(|e| format!("create {}: {e}", input.display()))?;
+        // An empty log: an earlier campaign may have left a long one, to which
+        // the shim would add only what that campaign did not see.
+        for file in [&log, &input] {
+            std::fs::write(file, b"").map_err(|e| format!("create {}: {e}", file.display()))?;
+        }
+        crate::auto::runtrace::remove_seen_table(&log);
         let mut env = oracles.env_pairs(&log);
         env.push((
             "BHF_SHIM_INPUT_FILE".to_owned(),
@@ -298,22 +305,16 @@ impl SessionServer {
 
     /// Whether the service has exited, waiting up to `grace` for it to.
     pub(crate) fn exited_within(&mut self, grace: Duration) -> Option<ServerExit> {
-        let deadline = Instant::now() + grace;
-        loop {
-            let running = self.child.as_mut()?;
-            if let Ok(Some(status)) = running.child.try_wait() {
-                let stderr = read_capped(&running.log);
-                self.child = None;
-                return Some(ServerExit {
-                    status: describe_status(status),
-                    stderr,
-                });
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let running = self.child.as_mut()?;
+        let status = replay_min::process::wait_exit_within(&mut running.child, grace)
+            .ok()
+            .flatten()?;
+        let stderr = read_capped(&running.log);
+        self.child = None;
+        Some(ServerExit {
+            status: describe_status(status),
+            stderr,
+        })
     }
 
     /// Stop the service (and everything it started) if it runs.
@@ -342,6 +343,9 @@ impl SessionServer {
 impl Drop for SessionServer {
     fn drop(&mut self) {
         self.stop();
+        if let Some(runtrace) = &self.runtrace {
+            crate::auto::runtrace::remove_seen_table(&runtrace.log);
+        }
     }
 }
 

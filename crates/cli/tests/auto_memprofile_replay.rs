@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// End-to-end memory-consumption replay: `run_mem_profile` replays a harness's corpus
-// in fresh processes, measures each input's peak resident set (wait4 ru_maxrss), and
-// writes a BHF-558 finding for an input whose memory is far above baseline AND
+// End-to-end memory-consumption replay: the replays of a run run a harness's corpus
+// in fresh processes, measure each input's peak resident set (wait4 ru_maxrss), and
+// write a BHF-558 finding for an input whose memory is far above baseline AND
 // amplified vs its size. The fixture allocates+touches N MB where N is the first
 // input byte, so a 4-byte "large" input balloons memory while a "small" one does not.
 // Skips cleanly without clang. Peak resident memory is read from Linux's
@@ -10,8 +10,12 @@
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
+use std::time::Duration;
 
-use cli::auto::memprofile::run_mem_profile;
+use cli::auto::memprofile;
+use cli::auto::replays::{Lanes, Replays};
+use cli::auto::run_status::RunStatus;
+use cli::auto::sanitizer_replay::ReplayBounds;
 
 mod support;
 
@@ -81,7 +85,19 @@ fn mem_profile_flags_amplified_allocation_input() {
     std::fs::write(queue.join("small"), [1u8, 0, 0, 0]).unwrap();
     std::fs::write(queue.join("large"), [200u8, 0, 0, 0]).unwrap();
 
-    let written = run_mem_profile(&work);
+    let replays = Replays {
+        work_dir: &work,
+        source_root: None,
+        lanes: Lanes {
+            memory: true,
+            ..Lanes::default()
+        },
+        bounds: &ReplayBounds::new(None, Duration::MAX, None),
+        status: &RunStatus::new(1, 1),
+        start_until: None,
+        target_memory: 0,
+    };
+    let written = memprofile::write_findings(&work, &replays.run(&[]));
     assert_eq!(
         written, 1,
         "expected exactly one BHF-558 uncontrolled-consumption finding, got {written}"

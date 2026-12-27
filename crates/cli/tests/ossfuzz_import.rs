@@ -400,7 +400,7 @@ fn the_imported_fuzzers_are_registered_and_bhf_fuzz_finds_the_planted_bug() {
     )
     .unwrap();
     assert_eq!(summary["execution"]["harness_protocol"], "bhf_framed");
-    assert_eq!(summary["coverage"]["source"], "sancov-trace-pc-guard");
+    assert_eq!(summary["coverage"]["source"], "sancov-inline-8bit-counters");
     assert!(
         summary["coverage"]["edges"].as_u64().unwrap() > 0,
         "{summary}"
@@ -983,7 +983,7 @@ fn build_sh_runs_with_the_oss_fuzz_build_variables() {
     assert!(env["CXX"].ends_with("/clang++"), "{}", env["CXX"]);
     for flags in [&env["CFLAGS"], &env["CXXFLAGS"]] {
         assert!(flags.contains("-fsanitize=address"), "{flags}");
-        assert!(flags.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"));
+        assert!(flags.contains(harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag()));
     }
     assert_eq!(env["SANITIZER"], "address");
     assert_eq!(env["FUZZING_ENGINE"], "libfuzzer");

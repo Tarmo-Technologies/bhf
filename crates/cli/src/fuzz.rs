@@ -11,28 +11,65 @@ use corpus::{
 use event_log::{group_into_testcases, Event, EventReader, Testcase};
 use fuzz_engine_builtin::binframe::FrameCodec;
 use fuzz_engine_builtin::{
-    generate_symbolic_seeds, Dictionary, Grammar, MutationInput, MutationRng, MutatorConfig,
-    MutatorSuite, OperationSequenceLayout, OperationStepSpan, SymbolicSeedSource,
+    generate_symbolic_seeds, Dictionary, Grammar, MutationRng, MutatorConfig,
+    OperationSequenceLayout, OperationStepSpan, SymbolicSeedSource,
 };
+use replay_min::interrupt;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::fresh_rerun::{FreshReruns, Placement, RerunContext};
+use crate::fresh_rerun::{FreshReruns, Placement, RerunContext, FORKED, PASS_BOUNDS};
 
+mod ahead;
+mod calibration;
+mod children;
 mod collector_replay;
+mod comparisons;
 mod extension_stage;
+mod failed_assertion;
+mod fork_server;
+mod heap_watch;
 mod honggfuzz;
+#[cfg(target_os = "linux")]
+mod input_files;
+mod input_length;
 mod libafl;
 mod libfuzzer;
+mod lost_report;
+mod outgrown;
 mod peer_sync;
+mod pool;
+mod recursion;
+mod resident;
+#[cfg(unix)]
+pub(crate) mod sandbox_keeper;
+#[cfg(unix)]
+pub(crate) mod sandboxed;
+mod saved_queue;
 pub(crate) mod shared_map;
+mod state_watch;
+mod stateful_crash;
 pub(crate) mod typed_spans;
 mod winafl;
+mod zygote;
+use ahead::{Ahead, Made};
+use calibration::{Calibration, StabilitySummary, StuckProcesses};
+use children::{Makings, Materials};
+use comparisons::{CmpShmReader, Suggested, SuggestionBudget, BHF_CMP_BYTES};
+use fork_server::{ForkOutcome, ForkServer, ServerPlan};
+use heap_watch::HeapWatch;
+use input_length::InputLength;
+use pool::{Pool, PoolEntry};
+pub(crate) use resident::process_rss_mb;
+use resident::{Growth, ResidentSize};
+use saved_queue::{EarlierInputs, SavedCorpusSummary, SavedQueue};
+use state_watch::StateWatch;
 pub use winafl::{WinaflInstrumentation, WinaflSettings};
 
 /// Belt-and-suspenders kernel rails on every fuzz harness spawn.
@@ -42,6 +79,11 @@ pub use winafl::{WinaflInstrumentation, WinaflSettings};
 ///    workers behind.
 /// 2. `RLIMIT_CPU = 600s` — each harness gets at most 10 minutes of
 ///    CPU time before the kernel reaps it.
+///
+/// And `BHF_CORE_DUMPS=0`, with which bhf's driver has a crash dump no core:
+/// bhf reads the report, never the dump, and handing one to the kernel's crash
+/// collector takes a hundred times as long as the run. An operator who wants
+/// them sets it.
 ///
 /// RLIMIT_AS and RLIMIT_NPROC were applied here historically but
 /// were removed: AddressSanitizer reserves ~128 TiB of shadow
@@ -62,6 +104,7 @@ fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
     // and helpers; a timeout must reap those descendants too, especially when
     // one inherited a captured stdout/stderr pipe that a drain thread joins.
     cmd.process_group(0);
+    replay_min::process::dump_no_core(cmd);
     unsafe {
         cmd.pre_exec(|| {
             #[cfg(target_os = "linux")]
@@ -77,14 +120,16 @@ fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(unix))]
-fn apply_runaway_rlimits(_cmd: &mut std::process::Command) {}
+fn apply_runaway_rlimits(cmd: &mut std::process::Command) {
+    replay_min::process::isolate_process_group(cmd);
+}
 
 /// SIGKILL a child's entire process group, then the child, for a hard timeout
 /// kill. The child must have been spawned with `process_group(0)` so its PID is
 /// the group id; `kill(-pid, ...)` then reaps the forked grandchildren (e.g. the
 /// persistent harness afl-fuzz forks) that a plain `child.kill()` would orphan.
 /// Shared with replay and minimization.
-use replay_min::process::kill_process_group;
+use replay_min::process::{kill_process_group, tree_of};
 
 /// SIGKILL any process still executing `exe`. AFL++'s persistent forkserver
 /// `setsid()`s its worker into a fresh session, so a group kill of afl-fuzz can
@@ -242,10 +287,13 @@ fn sink_subject_is_bhf_housekeeping(
 /// Where bhf materialises its own per-input temp files. Kept in step with
 /// `runtrace::is_bhf_owned_resource`, which has known about these since the
 /// resource-leak oracle — it was simply never consulted on the sink path.
-const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf"];
+const BHF_TEMP_PREFIXES: &[&str] = &["/tmp/bhf", "/dev/shm/bhf"];
+
+/// The directory of a work dir that its harnesses start in.
+pub(crate) const SCRATCH_DIR: &str = "fuzz_scratch";
 
 fn ensure_harness_scratch(work_dir: &Path) -> Result<PathBuf, String> {
-    let scratch = work_dir.join("fuzz_scratch");
+    let scratch = work_dir.join(SCRATCH_DIR);
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("create fuzz scratch dir {}: {error}", scratch.display()))?;
     Ok(scratch)
@@ -339,8 +387,9 @@ pub struct FuzzArgs {
     #[arg(long, value_parser = parse_worker_count)]
     pub workers: Option<FuzzWorkerCount>,
 
-    /// Most harness executions. Default 256 when `--time` is not given; with
-    /// `--time` and no `--iterations`, only the time budget ends the run.
+    /// Most harness executions, those of saved inputs included. Default 256
+    /// when `--time` is not given; with `--time` and no `--iterations`, only
+    /// the time budget ends the run.
     #[arg(long)]
     pub iterations: Option<usize>,
 
@@ -353,9 +402,10 @@ pub struct FuzzArgs {
     /// Maximum generated input length in bytes (libFuzzer's `-max_len`). The
     /// built-in mutator never produces an input longer than this. With adaptive
     /// length control on (the default) this is the *ceiling*; the effective
-    /// length starts small and grows as coverage plateaus.
-    #[arg(long = "max-len", default_value_t = DEFAULT_MAX_LEN)]
-    pub max_len: usize,
+    /// length starts small and grows as coverage plateaus. Default 4096, or as
+    /// much as the longest seed or saved input has, up to 1 MiB.
+    #[arg(long = "max-len")]
+    pub max_len: Option<usize>,
 
     /// Adaptive length control (libFuzzer's `-len_control`). The effective
     /// mutation length starts small and doubles toward `--max-len` after this
@@ -399,13 +449,14 @@ pub struct FuzzArgs {
     #[arg(long, short = 'q')]
     pub quiet: bool,
 
-    /// Resident-memory ceiling in MB for a single C/C++ harness execution
-    /// (libFuzzer's `-rss_limit_mb`). An execution whose RSS exceeds this is
-    /// killed and reported as an out-of-memory finding. `0` (default) disables
-    /// it. bhf polls RSS in place of setting `RLIMIT_AS`, which would break
-    /// ASan's large virtual-address reservation.
-    #[arg(long = "rss-limit-mb", default_value_t = 0)]
-    pub rss_limit_mb: usize,
+    /// Resident-memory ceiling in MB for a harness process (libFuzzer's
+    /// `-rss_limit_mb`). An execution whose RSS exceeds this is killed and
+    /// reported as an out-of-memory finding. The default is a quarter of the
+    /// memory available, from 512 to 8192, as in `bhf auto`, and none with
+    /// `--engine winafl`; `0` disables it. bhf polls RSS in place of setting
+    /// `RLIMIT_AS`, which would break ASan's large virtual-address reservation.
+    #[arg(long = "rss-limit-mb")]
+    pub rss_limit_mb: Option<usize>,
 
     /// Use the persistent fork server, the builtin engine's default; this
     /// overrides `--no-fork-server` or `BHF_FORK_SERVER=0`. One harness process
@@ -463,6 +514,12 @@ pub struct FuzzArgs {
     #[arg(long = "campaign-seed-file", hide = true)]
     pub campaign_seed_files: Vec<PathBuf>,
 
+    /// Start from the seeds alone. Without this, the builtin engine also runs
+    /// what earlier runs saved in `corpus/<harness>/queue/` and goes on from
+    /// there. The queue stays, and gets what this run finds.
+    #[arg(long = "no-saved-corpus")]
+    pub no_saved_corpus: bool,
+
     /// qemu-user executable to run a cross-built harness under. Default: the
     /// emulator recorded beside the harness (`bhf_runner.json`, written by a
     /// cross build); a harness built for another architecture with neither is
@@ -514,12 +571,14 @@ pub struct FuzzArgs {
     #[arg(long = "symbolic-seed-source")]
     pub symbolic_seed_sources: Vec<PathBuf>,
 
-    /// Seed of the builtin engine's mutation RNG, so a run repeats exactly.
-    #[arg(long, default_value_t = 0x4756_4655_5a5a)]
-    pub rng_seed: u64,
+    /// Seed of the mutation RNG, so that a run can be repeated. Without it the
+    /// first run in a work dir always has the same one, and each later run
+    /// another: the summary's `rng_seed`.
+    #[arg(long)]
+    pub rng_seed: Option<u64>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one when neither works on this host.
+    /// runs without one, which it says, when neither works on this host.
     #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
     pub sandbox: SandboxModeArg,
 
@@ -528,12 +587,13 @@ pub struct FuzzArgs {
     #[arg(long, default_value_t = actionability::RunMode::Reporting)]
     pub mode: actionability::RunMode,
 
-    /// The firejail or bubblewrap executable to use.
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     pub sandbox_tool: Option<PathBuf>,
 
-    /// Fail when the requested sandbox is unavailable, in place of running
-    /// without it.
+    /// Fail when `auto` finds no sandbox that works, in place of running without
+    /// one. A sandbox that is named always has to work.
     #[arg(long)]
     pub sandbox_strict: bool,
 
@@ -734,14 +794,65 @@ impl FuzzArgs {
     pub(crate) fn effective_iterations(&self) -> usize {
         resolve_iterations(self.iterations, self.time.is_some())
     }
+
+    /// The bytes an input may have as long as no seed is known:
+    /// [`default_max_len`] goes on from there.
+    pub(crate) fn max_len(&self) -> usize {
+        self.max_len.unwrap_or(DEFAULT_MAX_LEN).max(1)
+    }
+
+    /// The bytes to read of a seed before it is known what an input may have.
+    fn seed_cap(&self) -> usize {
+        self.max_len.unwrap_or(LONGEST_DEFAULT_MAX_LEN).max(1)
+    }
+
+    /// The memory limit of a harness process, `0` for none: `--rss-limit-mb`, or
+    /// what `bhf auto` gives one. WinAFL limits what its target reserves instead,
+    /// of which there is no telling how much DynamoRIO adds to it.
+    fn rss_limit_mb(&self) -> usize {
+        self.rss_limit_mb.unwrap_or_else(|| match self.engine {
+            FuzzEngine::Winafl => 0,
+            _ => crate::auto::cli::default_auto_rss_limit_mb(),
+        })
+    }
 }
 
 const DEFAULT_ITERATIONS: usize = 256;
+
+/// The `--rng-seed` of the first run in a work dir that is given none.
+pub(crate) const FIRST_RNG_SEED: u64 = 0x4756_4655_5a5a;
+
+/// The `--rng-seed` of a run that is given none, after the one whose summary is
+/// `last_summary`: another one than that had, which follows from it, so that a
+/// run that starts from the same corpus as the last does not make the same
+/// inputs. It fits in 48 bits, which every reader of JSON holds exactly.
+fn next_rng_seed(last_summary: &Path) -> u64 {
+    let Ok(last) = fs::read(last_summary) else {
+        return FIRST_RNG_SEED;
+    };
+    let last_seed = serde_json::from_slice::<serde_json::Value>(&last)
+        .ok()
+        .and_then(|summary| summary["rng_seed"].as_u64())
+        // A run of an engine that takes none, or of an older bhf.
+        .unwrap_or_else(|| crash_input_key(&last));
+    MutationRng::new(last_seed).next_u64() >> 16
+}
+
+/// The seed of a campaign, from which each of its workers has its own.
+fn campaign_rng_seed(args: &FuzzArgs) -> u64 {
+    args.rng_seed.unwrap_or_else(|| {
+        let last = format!("fuzz_campaigns/{}-latest.json", args.harness);
+        next_rng_seed(&args.work_dir.join(last))
+    })
+}
+
 const PORTFOLIO_FEEDBACK_FILE: &str = "portfolio-feedback.json";
 
 /// Default maximum generated input length, matching the built-in mutator's
 /// historical fixed cap (and libFuzzer's default).
 pub(crate) const DEFAULT_MAX_LEN: usize = 4096;
+/// What it goes up to for the seeds there are: see [`default_max_len`].
+const LONGEST_DEFAULT_MAX_LEN: usize = 1024 * 1024;
 
 /// Memory/disk retention bounds for one active target's coverage corpus. The byte
 /// budget is derived from available host/cgroup memory; the entry count follows
@@ -779,7 +890,9 @@ pub(crate) fn corpus_limits(max_len: usize) -> CorpusLimits {
             2 * 1024 * crate::resource_limits::MIB,
         )
     };
-    let estimated_entry_bytes = max_len.clamp(1024, 64 * 1024);
+    // Most inputs are far shorter than the longest there may be, and `bytes`
+    // holds for those that are not.
+    let estimated_entry_bytes = max_len.clamp(1024, 4096);
     let derived_entries = (bytes / estimated_entry_bytes).clamp(4096, 262_144);
     let entries =
         crate::resource_limits::env_usize("BHF_MAX_CORPUS_ENTRIES").unwrap_or(derived_entries);
@@ -836,6 +949,8 @@ fn max_dictionary_bytes() -> usize {
         .unwrap_or(16 * crate::resource_limits::MIB)
 }
 const BHF_VP_BYTES: usize = 1 << 16;
+/// The longest token the driver writes there.
+const BHF_VP_OPMAX: usize = 32;
 
 /// Read at most `cap` bytes from a seed without first allocating the whole file.
 /// Returns `(prefix, original_len)` so callers can report truncation honestly.
@@ -847,6 +962,62 @@ pub(crate) fn read_seed_file_prefix(path: &Path, cap: usize) -> std::io::Result<
     Ok((bytes, len))
 }
 
+/// Those of `files` that the run has room for in memory, `budget` bytes with
+/// `cap` of each at most: all of them, or else the shortest.
+fn seed_files_within(files: Vec<PathBuf>, cap: usize, budget: usize) -> Vec<PathBuf> {
+    let mut sizes: Vec<(usize, usize)> = files
+        .iter()
+        .enumerate()
+        .map(|(at, file)| {
+            let len = fs::metadata(file).map_or(0, |file| file.len());
+            (usize::try_from(len).unwrap_or(cap).min(cap), at)
+        })
+        .collect();
+    if sizes.iter().map(|(size, _)| size).sum::<usize>() <= budget {
+        return files;
+    }
+    sizes.sort_unstable();
+    let mut room = budget;
+    let mut kept: Vec<usize> = sizes
+        .into_iter()
+        .enumerate()
+        // One seed, however long, is better than none.
+        .take_while(|(n, (size, _))| {
+            let fits = *n == 0 || *size <= room;
+            room = room.saturating_sub(*size);
+            fits
+        })
+        .map(|(_, (_, at))| at)
+        .collect();
+    kept.sort_unstable();
+    bhfeprintln!(
+        "bhf: {} of the {} seed files are left out, the longest ones: the rest fills the {} MiB \
+         that seeds may take in memory (BHF_MAX_CORPUS_BYTES)",
+        files.len() - kept.len(),
+        files.len(),
+        budget / crate::resource_limits::MIB,
+    );
+    kept.into_iter().map(|at| files[at].clone()).collect()
+}
+
+/// What the files of a run's seeds may take in memory, for inputs of up to
+/// `max_len` bytes: see [`leave_room_for_finds`].
+fn seed_budget(max_len: usize) -> usize {
+    let bytes = corpus_limits(max_len).bytes;
+    bytes - bytes / 4
+}
+
+/// The bytes an input of a run may have when `--max-len` does not say:
+/// [`DEFAULT_MAX_LEN`], or as many as its longest seed or saved input, as in
+/// libFuzzer. A sample of the target's format that is cut short is none any
+/// more: an image or an archive is over well past 4096 bytes.
+fn default_max_len(lengths: impl Iterator<Item = usize>) -> usize {
+    lengths
+        .max()
+        .unwrap_or(0)
+        .clamp(DEFAULT_MAX_LEN, LONGEST_DEFAULT_MAX_LEN)
+}
+
 /// A `--seed-file`'s bytes, up to `max_len` (at least 1), saying when the
 /// file was longer.
 fn read_seed_file_within(seed_file: &Path, max_len: usize) -> Result<Vec<u8>, String> {
@@ -855,7 +1026,7 @@ fn read_seed_file_within(seed_file: &Path, max_len: usize) -> Result<Vec<u8>, St
     if original_len > bytes.len() as u64 {
         bhfeprintln!(
             "bhf: seed '{}' is {original_len} bytes; using its first {} bytes \
-             to honor --max-len",
+             (see --max-len)",
             seed_file.display(),
             bytes.len()
         );
@@ -867,7 +1038,16 @@ fn read_seed_file_within(seed_file: &Path, max_len: usize) -> Result<Vec<u8>, St
 /// the engine boundary as well as during CLI loading, so programmatic `auto` and
 /// symbolic-seed callers cannot bypass it.
 fn bound_seed_corpus(seeds: &mut Vec<Vec<u8>>, max_len: usize) {
-    let limits = corpus_limits(max_len);
+    leave_room_for_finds(seeds, max_len, corpus_limits(max_len));
+}
+
+/// Bound the seeds to three quarters of the corpus budget `limits`. The rest
+/// is for what the run finds: a pool that its seeds fill keeps none of it.
+fn leave_room_for_finds(seeds: &mut Vec<Vec<u8>>, max_len: usize, limits: CorpusLimits) {
+    let limits = CorpusLimits {
+        entries: (limits.entries - limits.entries / 4).max(1),
+        bytes: limits.bytes - limits.bytes / 4,
+    };
     let before = seeds.len();
     let mut kept = Vec::with_capacity(before.min(limits.entries));
     let mut bytes = 0usize;
@@ -904,8 +1084,46 @@ fn bound_seed_corpus(seeds: &mut Vec<Vec<u8>>, max_len: usize) {
 /// mutation length doubles. Mirrors libFuzzer's default of 100.
 pub(crate) const DEFAULT_LEN_CONTROL: usize = 100;
 
-/// Effective mutation length the run starts at when length control is active.
+/// The least effective mutation length the run starts at when length control
+/// is active.
 pub(crate) const INITIAL_LEN_CONTROL_LEN: usize = 64;
+
+/// The effective mutation length to start at with these seeds: the longest
+/// one's, as in libFuzzer, since the target reads inputs of that length.
+fn initial_length(seeds: impl Iterator<Item = usize>, max_len: usize) -> usize {
+    seeds
+        .max()
+        .unwrap_or(0)
+        .max(INITIAL_LEN_CONTROL_LEN)
+        .min(max_len)
+}
+
+/// How many executions apart the engine looks for operands the harness has
+/// logged, beside the executions that recorded their comparisons.
+const LEARN_EVERY: usize = 2048;
+
+/// When to look next after `executions`: more often at first.
+fn learn_after(executions: usize) -> usize {
+    let regular = (executions / LEARN_EVERY + 1) * LEARN_EVERY;
+    regular.min((executions + 1).next_power_of_two())
+}
+
+/// The most operands of an earlier run's comparison log the dictionary takes
+/// that nothing in the log shows to be the target's constants.
+const UNPROVEN_LOGGED_TOKENS: usize = 256;
+
+/// The dictionary tokens in an earlier run's comparison log: the operands it
+/// shows to be constants of the target, then some of the others. Those are
+/// mostly pieces of that run's inputs, thousands of them in a long log.
+fn logged_tokens(log: &cmplog::CmpLog, curated: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut tokens = log.constant_operands(curated);
+    tokens.extend(
+        log.dictionary_tokens()
+            .into_iter()
+            .take(UNPROVEN_LOGGED_TOKENS),
+    );
+    tokens
+}
 
 /// Resolve the fuzz-loop execution cap. An explicit `--iterations` always wins;
 /// otherwise a `--time` budget runs unbounded (`usize::MAX`) so the loop is
@@ -1131,6 +1349,15 @@ pub(crate) struct FuzzRunSummary {
     /// neutral coverage measurement / `corpus minimize` instead of lost on exit.
     #[serde(default)]
     pub(crate) corpus_persisted: usize,
+    /// What the run started from of what earlier ones saved in that queue; not
+    /// counted in `corpus_new`. Omitted when there was nothing, for the other
+    /// engines, and for a campaign, each of whose workers says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_corpus: Option<SavedCorpusSummary>,
+    /// The run's `--rng-seed`, given or not. Omitted for an engine that takes
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rng_seed: Option<u64>,
     pub(crate) execution: ExecutionRunSummary,
     pub(crate) cmplog: CmpLogRunSummary,
     pub(crate) sanitizers: SanitizerRunSummary,
@@ -1222,8 +1449,16 @@ pub(crate) struct FreshRerunSummary {
     pub(crate) submitted: usize,
     /// Re-runs that completed.
     pub(crate) checked: usize,
+    /// Re-runs forked from one harness process that had run nothing, rather
+    /// than each in a process started for it.
+    #[serde(default)]
+    pub(crate) forked: usize,
     /// Re-runs that produced a crash report the fork-server run did not.
     pub(crate) reports: usize,
+    /// Of the inputs queued, those that reached nothing new, and were to be
+    /// looked into for the memory they kept ([`heap_watch`]).
+    #[serde(default)]
+    pub(crate) kept_memory: usize,
     /// Inputs still unchecked when the pass ended. They stay in the corpus and
     /// are saved in `unchecked_dir`; the next pass on this work dir re-runs
     /// them first.
@@ -1423,7 +1658,7 @@ pub(crate) fn executions_per_sec(executions: usize, elapsed_secs: f64) -> f64 {
 /// generated `-fsanitize=fuzzer` wrappers) or when BHF_COV_SHM was unset.
 /// `source` names the instrumentation that fed the map, read from the harness
 /// binary ([`crate::coverage_kind`]): `sancov-trace-pc-guard` (clang),
-/// `sancov-trace-pc` (GCC), `go-cover`, `edge-bitmap` when the binary does not
+/// `sancov-trace-pc` (GCC), `go-counters`, `go-cover`, `edge-bitmap` when the binary does not
 /// say, or `none` without a map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CoverageRunSummary {
@@ -1478,7 +1713,7 @@ impl VpTokenLog {
         let mut i = 4 + self.read_to;
         while i < end {
             let len = bytes[i] as usize;
-            if len == 0 || len > 8 || i + 1 + len > end {
+            if len == 0 || len > BHF_VP_OPMAX || i + 1 + len > end {
                 break;
             }
             out.push(bytes[i + 1..i + 1 + len].to_vec());
@@ -1496,7 +1731,7 @@ fn coverage_from_env(extra_env: &[(String, String)], harness: &Path) -> Coverage
             source: "none".to_owned(),
         };
     };
-    let edges = read_seed_file_prefix(Path::new(path), BHF_COV_BITS)
+    let edges = read_seed_file_prefix(Path::new(path), edge_map_bytes(extra_env))
         .map(|(bytes, _)| bytes)
         .map(|bytes| bytes.iter().filter(|&&b| b != 0).count())
         .unwrap_or(0);
@@ -1557,6 +1792,29 @@ pub(crate) struct ExecutionRunSummary {
     pub(crate) forkserver: bool,
     pub(crate) persistent: bool,
     pub(crate) persistent_iterations: Option<u32>,
+    /// What the builtin loop's persistent process ran.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) persistent_runs: Option<PersistentRuns>,
+    /// How many inputs ended it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) process_ends: Option<fork_server::ProcessEnds>,
+    /// The crashes of it that their input alone did not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stateful_crashes: Option<stateful_crash::StatefulCrashes>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PersistentRuns {
+    /// How many of the run's `executions` were in a round with others
+    /// ([`ahead`]).
+    run_ahead: usize,
+    /// The runs beside those, each of an input that had run before: to record its
+    /// comparisons, to see that it does the same each time, whether it keeps
+    /// memory each time, or whether the process is stuck.
+    run_again: usize,
+    /// How many times another process took over from one that had not ended: one
+    /// that was stuck ([`state_watch`]), had grown, or had had its time.
+    renewed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1584,6 +1842,8 @@ pub(crate) struct EnvVarSummary {
 }
 
 struct PreparedFuzzRun {
+    /// What ended the persistent processes of the builtin loop so far.
+    process_ends: Arc<fork_server::Ends>,
     work_dir: PathBuf,
     harness_id: String,
     harness_path: PathBuf,
@@ -1595,6 +1855,10 @@ struct PreparedFuzzRun {
     /// sha256 (and path, for a file) of each seed this `bhf fuzz` was given
     /// (`--seed-input`, `--seed-file`), which its lineage names as user seeds.
     operator_seeds: Vec<(corpus::lineage::Digest, Option<String>)>,
+    /// What earlier runs saved, for the builtin engine to start from.
+    earlier_inputs: EarlierInputs,
+    /// The campaign's queue, when this is one of its workers.
+    shared_queue: Option<PathBuf>,
     iterations: usize,
     time: Option<Duration>,
     /// Stop the in-process loop once this many distinct findings are emitted
@@ -1631,6 +1895,10 @@ struct PreparedFuzzRun {
     _local_count_map: Option<shared_map::SharedMapFile>,
     /// Keeps the driver's edge-count word ([`COV_EXTENT_ENV`]) alive for the run.
     _local_extent_map: Option<shared_map::SharedMapFile>,
+    /// Keeps what the run has seen ([`COV_SEEN_ENV`]) for the driver to read.
+    _local_seen_map: Option<shared_map::SharedMapFile>,
+    /// The runtrace log of a run whose caller armed none.
+    _own_runtrace_log: Option<crate::auto::runtrace::RunLog>,
     cmplog_log: Option<PathBuf>,
     grammar_file: Option<PathBuf>,
     frame_file: Option<PathBuf>,
@@ -1642,6 +1910,9 @@ struct PreparedFuzzRun {
     max_len: usize,
     len_control: usize,
     per_input_timeout: Duration,
+    /// What the first input of a persistent process gets, where that is more:
+    /// see [`FIRST_INPUT_FLOOR`].
+    first_input_timeout: Duration,
     /// Real-time response deadline (the timing oracle). `None` (default) leaves
     /// hang handling unchanged; `Some(d)` records any host-side execution longer
     /// than `d` as a BHF-555 finding instead of discarding it as a slow unit.
@@ -1666,7 +1937,16 @@ struct PreparedFuzzRun {
     differential: Option<DifferentialPlan>,
 }
 
-#[derive(Clone)]
+impl PreparedFuzzRun {
+    /// What a process that is started to repeat what an input did has for it: the time
+    /// of an input, and besides what the start may take. With the first alone, one that
+    /// did not get as far as the fault says that it does not repeat.
+    fn time_to_repeat(&self) -> Duration {
+        self.per_input_timeout.saturating_add(FORK_STARTUP_FLOOR)
+    }
+}
+
+#[derive(Clone, Default)]
 struct HarnessRun {
     events: Vec<Event>,
     testcases: Vec<Testcase>,
@@ -1674,7 +1954,8 @@ struct HarnessRun {
     /// recognized in its stderr. The C/C++ fuzz path uses this to emit
     /// findings without an Ada event log.
     sanitizer: Option<corpus::SanitizerReport>,
-    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`.
+    /// Raw stderr of the run that produced `sanitizer`, for `sanitizer.log`, or
+    /// of one that ended with a failed assertion ([`failed_assertion`]).
     stderr: Option<String>,
     /// #15: the target REJECTED this input (diagnosed assertion/panic or a non-zero error
     /// return on malformed bytes) — a clean no-finding run that the pass skips and
@@ -1685,6 +1966,34 @@ struct HarnessRun {
     /// The per-input timeout the run was killed at, when it did not finish
     /// within it (#207): a hang to confirm, not yet a finding.
     hung: Option<Duration>,
+    /// It ran in the persistent process, and left more blocks on the heap than
+    /// it found there ([`heap_watch`]).
+    kept_memory: bool,
+    /// It ended as a sanitizer's runtime ends a process, without a report
+    /// ([`lost_report`]).
+    report_lost: bool,
+}
+
+impl HarnessRun {
+    /// That of a process which ended in no crash, and yet not well, and wrote
+    /// `stderr`: the target rejects the input, unless all that failed was the leak
+    /// check after it.
+    fn without_a_crash(stderr: &str) -> Self {
+        if crate::leak_check::was_refused(stderr) {
+            crate::leak_check::say_refused();
+            return Self::default();
+        }
+        Self::rejection(stderr)
+    }
+
+    /// That of an input the target rejects, which wrote `stderr`.
+    fn rejection(stderr: &str) -> Self {
+        Self {
+            rejected: true,
+            stderr: corpus::abort::is_rejection(stderr).then(|| stderr.to_owned()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Classify a non-success harness exit (called only when `!status.success()` and
@@ -1710,13 +2019,8 @@ struct HarnessRun {
 ///
 /// EXCEPTION — the Windows (mingw + wine) path: a guest hardware fault is NOT
 /// delivered as a POSIX signal; the driver's vectored exception handler reports it
-/// by exiting with [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. That specific exit code is a genuine
-/// crash, not a rejection — any OTHER nonzero exit stays a rejection as before.
-///
-/// The exit code the Windows (mingw) driver's vectored exception handler uses to
-/// report a fatal hardware fault when fuzzing under wine. MUST match
-/// `BHF_WIN_CRASH_EXIT` in `c_runtime/bhf_driver.c` and the
-/// `direct_harness.{c,cpp}.tera` templates.
+/// with a line on stderr and [`crate::fatal_signal::BHF_WIN_CRASH_EXIT`]. The two
+/// together are a crash. Either alone is the target's own output or exit code.
 fn is_input_rejection(status: &std::process::ExitStatus, stderr: &str) -> bool {
     crate::fatal_signal::classify(status, stderr).is_none()
 }
@@ -1776,16 +2080,19 @@ pub(crate) fn fatal_signal_report(
 ) -> corpus::SanitizerReport {
     let crash = crate::fatal_signal::classify(status, stderr)
         .expect("fatal_signal_report requires a classified fatal signal");
+    let why = corpus::abort::runtime_words(stderr)
+        .filter(|_| crash.name == corpus::abort::SIGNAL)
+        .map_or_else(
+            || " and no sanitizer report — a reachable crash".to_owned(),
+            |words| format!(": {words}"),
+        );
     // Funnel through the shared crash-report builder so the host-signal lane and
     // the HDF-2 transport-fault lane produce one finding shape with a catalog
     // `rule_id` (see `crate::transport_fault`).
     let mut report = crate::transport_fault::crash_report(
         crate::fatal_signal::RULE_ID,
-        "fatal-signal".to_owned(),
-        format!(
-            "harness crashed with {} and no sanitizer report — a reachable crash",
-            crash.name
-        ),
+        corpus::sanitizer::FATAL_SIGNAL_KIND.to_owned(),
+        format!("harness crashed with {}{why}", crash.name),
     );
     report.pc_offset = fatal_signal_pc_offset(stderr, &crash.name);
     // The signal is the check that failed: it is part of the signature and of
@@ -1795,6 +2102,18 @@ pub(crate) fn fatal_signal_report(
         report.check = Some(crash.name.clone());
     }
     report
+}
+
+/// The crash that a process ended in, which left `status` and wrote `stderr`: the
+/// one it reported, or a fatal signal. `None` when it ended without one, as it does
+/// when the target rejects its input.
+pub(crate) fn crash_of(
+    status: &std::process::ExitStatus,
+    stderr: &str,
+) -> Option<corpus::SanitizerReport> {
+    corpus::parse_sanitizer_report(stderr).or_else(|| {
+        (!is_input_rejection(status, stderr)).then(|| fatal_signal_report(status, stderr))
+    })
 }
 
 /// The faulting instruction's offset in the executable from the line bhf's
@@ -1835,6 +2154,10 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         return 2;
     }
     if let Some(error) = differential_conflict(&args) {
+        bhfeprintln!("{error}");
+        return 2;
+    }
+    if let Some(error) = saved_corpus_conflict(&args).or_else(|| sandbox_conflict(&args)) {
         bhfeprintln!("{error}");
         return 2;
     }
@@ -1934,6 +2257,14 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         prepared.per_input_timeout,
     );
 
+    if !quiet && prepared.earlier_inputs.len() > 0 {
+        bhfeprintln!(
+            "bhf fuzz: starting from the {} input(s) that earlier runs saved in \
+             corpus/{}/queue (--no-saved-corpus leaves them out)",
+            prepared.earlier_inputs.len(),
+            prepared.harness_id
+        );
+    }
     let progress_lines = (!quiet).then(ProgressLines::new);
     let print_progress = |tick: &FuzzTick| {
         if let Some(line) = progress_lines.as_ref().and_then(|lines| lines.line(tick)) {
@@ -1941,7 +2272,10 @@ pub fn run(mut args: FuzzArgs) -> i32 {
         }
     };
     let result = match prepared.engine {
-        FuzzEngine::Builtin => run_builtin_with_progress(prepared, Some(&print_progress)),
+        FuzzEngine::Builtin => {
+            let _finishes_first = interrupt::finish_first(STOP_GRACE);
+            run_builtin_with_progress(prepared, Some(&print_progress))
+        }
         FuzzEngine::AflPlusPlus => run_afl_plus_plus(prepared),
         FuzzEngine::Winafl => winafl::run(prepared),
         FuzzEngine::Libfuzzer => libfuzzer::run(prepared),
@@ -2450,19 +2784,20 @@ pub(crate) fn run_one_target_programmatic_with_runner(
         time: time_budget,
         timeout: resolve_env_timeout(),
         deadline: resolve_env_deadline(),
-        max_len: resolve_env_max_len(largest_seed),
+        max_len: Some(resolve_env_max_len(largest_seed)),
         len_control: DEFAULT_LEN_CONTROL,
         print_final_stats: false,
         quiet: true,
         // Per-harness memory cap so a fuzzer-controlled huge allocation is caught
         // as an OOM finding (BHF-209) instead of OOM-killing the host (#386).
-        rss_limit_mb,
+        rss_limit_mb: Some(rss_limit_mb),
         fork_server: false,
         no_fork_server: false,
         differential_harness: None,
         seed_inputs: Vec::new(),
         seed_files: Vec::new(),
         campaign_seed_files: Vec::new(),
+        no_saved_corpus: false,
         qemu_user: None,
         qemu_args: Vec::new(),
         seed_bytes: seeds,
@@ -2472,7 +2807,7 @@ pub(crate) fn run_one_target_programmatic_with_runner(
             .map(|s| sanitizer_name(*s).to_owned())
             .collect(),
         symbolic_seed_sources: Vec::new(),
-        rng_seed: 0x4756_4655_5a5a,
+        rng_seed: None,
         sandbox: crate::runner::SandboxModeArg::Auto,
         mode,
         sandbox_tool: None,
@@ -2552,7 +2887,8 @@ pub(crate) struct CampaignWorkerRun {
     pub(crate) elapsed_secs: f64,
     /// Findings the worker recorded (merged into the parent's).
     pub(crate) findings: usize,
-    /// Entries of the worker's own queue when it finished.
+    /// Entries of the worker's own queue when it finished: what it saved for
+    /// the target's.
     pub(crate) queue_entries: usize,
     /// Entries of the other workers it ran as they found them (#277).
     pub(crate) peer_imports: usize,
@@ -2622,10 +2958,12 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         bhf_bin,
         per_worker_env: Vec::new(),
         extra_worker_args: worker_args(&args),
+        rng_seed: campaign_rng_seed(&args),
+        queue_as_seeds: args.engine != FuzzEngine::Builtin,
         kill_grace: Some(campaign_kill_grace(args.timeout)),
         harness_dirs,
         harness_executable,
-        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len.max(1)).entries),
+        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len()).entries),
     };
     let campaign = multicore_fuzz::run_multicore(&config).map_err(|error| error.to_string())?;
     report_failed_workers(&campaign);
@@ -2639,6 +2977,8 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         .collect();
     carry_back_worker_maps(&work_dir, &args.extra_env, &worker_dirs);
     carry_back_symcc_imports(&work_dir, &worker_dirs);
+    let stateful_crashes =
+        stateful_crash::of_workers(&work_dir, &args.harness, worker_dirs.iter().copied());
     let worker_summaries: Vec<Option<serde_json::Value>> = campaign
         .per_worker
         .iter()
@@ -2648,11 +2988,6 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         })
         .collect();
-    let queue_of = |dir: &Path| {
-        fs::read_dir(dir.join("corpus").join(&args.harness).join("queue"))
-            .map(|entries| entries.flatten().count())
-            .unwrap_or(0)
-    };
     let per_worker: Vec<CampaignWorkerRun> = campaign
         .per_worker
         .iter()
@@ -2667,7 +3002,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.0),
             findings: worker.new_findings,
-            queue_entries: queue_of(&worker.work_dir),
+            queue_entries: worker.queue_entries,
             peer_imports: fs::read_to_string(worker.work_dir.join(peer_sync::IMPORT_LOG))
                 .map(|log| log.lines().count())
                 .unwrap_or(0),
@@ -2707,7 +3042,9 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
         .as_ref()
         .map(|merge| merge.merged.clone())
         .unwrap_or_default();
-    let queue_entries = queue_of(&work_dir);
+    let queue_entries = fs::read_dir(&campaign.sync.shared_queue)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
     // The workers' trees hold nothing the merge did not bring back once it
     // merged every finding; the next pass makes them again.
     if merge.as_ref().is_some_and(|merge| merge.failed == 0) {
@@ -2751,11 +3088,16 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             .map(|summary| summary_usize(summary.as_ref(), "/corpus_duplicates"))
             .sum(),
         corpus_persisted: queue_entries,
+        saved_corpus: None,
+        rng_seed: Some(campaign.rng_seed),
         execution: ExecutionRunSummary {
             harness_protocol: text("/execution/harness_protocol", "unknown"),
             forkserver: flag("/execution/forkserver"),
             persistent: flag("/execution/persistent"),
             persistent_iterations: None,
+            persistent_runs: None,
+            process_ends: None,
+            stateful_crashes,
         },
         cmplog: CmpLogRunSummary {
             enabled: flag("/cmplog/enabled"),
@@ -2804,7 +3146,7 @@ fn run_programmatic_campaign(mut args: FuzzArgs, workers: u32) -> Result<FuzzRun
             per_worker,
         }),
     };
-    if let Some(hint) = summary.stability.as_ref().and_then(StabilitySummary::hint) {
+    for hint in summary.stability.iter().flat_map(StabilitySummary::hints) {
         bhfeprintln!("{hint}");
     }
     write_run_summary(&work_dir, &summary)?;
@@ -2881,21 +3223,27 @@ fn campaign_fresh_reruns<'a>(
     Some(FreshRerunSummary {
         submitted: reruns.iter().map(|reruns| reruns.submitted).sum(),
         checked: reruns.iter().map(|reruns| reruns.checked).sum(),
+        forked: reruns.iter().map(|reruns| reruns.forked).sum(),
         reports: reruns.iter().map(|reruns| reruns.reports).sum(),
+        kept_memory: reruns.iter().map(|reruns| reruns.kept_memory).sum(),
         unchecked,
         unchecked_dir: (unchecked > 0).then(|| unchecked_dir.to_path_buf()),
     })
 }
 
 /// A campaign pass's stability: the calibration of its least stable
-/// worker, whose hint a pass on that worker alone would print. `None` when
-/// no worker calibrated an entry.
+/// worker, whose hint a pass on that worker alone would print, and the stuck
+/// processes of all of them. `None` when no worker calibrated an entry.
 fn campaign_stability<'a>(
     summaries: impl Iterator<Item = &'a serde_json::Value>,
 ) -> Option<StabilitySummary> {
-    worker_blocks::<StabilitySummary>(summaries, "stability")
+    let workers = worker_blocks::<StabilitySummary>(summaries, "stability");
+    let stuck = StuckProcesses::of_all(workers.iter().filter_map(|worker| worker.stuck.as_ref()));
+    let mut least = workers
         .into_iter()
-        .min_by(|a, b| a.stability_pct.total_cmp(&b.stability_pct))
+        .min_by(|a, b| a.stability_pct.total_cmp(&b.stability_pct))?;
+    least.stuck = stuck;
+    Some(least)
 }
 
 /// A count in a worker's run summary, 0 when it has none.
@@ -3169,17 +3517,18 @@ fn afl_programmatic_args(
         time: time_budget,
         timeout: None,
         deadline: None,
-        max_len,
+        max_len: Some(max_len),
         len_control: DEFAULT_LEN_CONTROL,
         print_final_stats: false,
         quiet: true,
-        rss_limit_mb,
+        rss_limit_mb: Some(rss_limit_mb),
         fork_server: false,
         no_fork_server: false,
         differential_harness: None,
         seed_inputs: Vec::new(),
         seed_files: Vec::new(),
         campaign_seed_files: Vec::new(),
+        no_saved_corpus: false,
         qemu_user: None,
         qemu_args: Vec::new(),
         seed_bytes: seeds,
@@ -3189,7 +3538,7 @@ fn afl_programmatic_args(
             .map(|s| sanitizer_name(*s).to_owned())
             .collect(),
         symbolic_seed_sources: Vec::new(),
-        rng_seed: 0x4756_4655_5a5a,
+        rng_seed: None,
         sandbox: crate::runner::SandboxModeArg::Auto,
         mode,
         sandbox_tool: None,
@@ -3234,7 +3583,7 @@ pub(crate) fn given_flags(args: &FuzzArgs) -> Vec<&'static str> {
         ("--dict", args.dict_file.is_some()),
         ("--cmplog-log", args.cmplog_log.is_some()),
         ("--len-control", args.len_control != DEFAULT_LEN_CONTROL),
-        ("--rss-limit-mb", args.rss_limit_mb != 0),
+        ("--rss-limit-mb", args.rss_limit_mb.is_some()),
         ("--fork-server", args.fork_server),
         ("--no-fork-server", args.no_fork_server),
         (
@@ -3268,7 +3617,8 @@ pub(crate) fn given_flags(args: &FuzzArgs) -> Vec<&'static str> {
         ),
         ("--seed-input", !args.seed_inputs.is_empty()),
         ("--seed-file", !args.seed_files.is_empty()),
-        ("--max-len", args.max_len != DEFAULT_MAX_LEN),
+        ("--no-saved-corpus", args.no_saved_corpus),
+        ("--max-len", args.max_len.is_some()),
         ("--timeout", args.timeout.is_some()),
         ("--deadline", args.deadline.is_some()),
         ("--target-transport", args.target_transport.is_some()),
@@ -3367,6 +3717,40 @@ fn differential_conflict(args: &FuzzArgs) -> Option<String> {
     ))
 }
 
+/// Why `--no-saved-corpus` cannot apply to this run: the other engines do not
+/// start from the harness's saved queue.
+fn saved_corpus_conflict(args: &FuzzArgs) -> Option<String> {
+    let engine = engine_arg_name(args.engine);
+    (args.no_saved_corpus && args.engine != FuzzEngine::Builtin).then(|| {
+        format!(
+            "bhf fuzz --no-saved-corpus: only the builtin engine starts from what earlier runs \
+             saved in the harness's queue, and --engine {engine} goes on from a corpus of its \
+             own; remove --no-saved-corpus or --engine {engine}"
+        )
+    })
+}
+
+/// Why a sandbox that has to be there cannot apply to this run: the other
+/// engines start the harness themselves, without one.
+fn sandbox_conflict(args: &FuzzArgs) -> Option<String> {
+    let named = matches!(
+        args.sandbox,
+        SandboxModeArg::Firejail | SandboxModeArg::Bubblewrap
+    );
+    let engine = engine_arg_name(args.engine);
+    let flag = if named {
+        format!("--sandbox {}", sandbox_arg_name(args.sandbox))
+    } else {
+        "--sandbox-strict".to_owned()
+    };
+    ((named || args.sandbox_strict) && args.engine != FuzzEngine::Builtin).then(|| {
+        format!(
+            "bhf fuzz {flag}: only the builtin engine runs the harness in a sandbox, and \
+             --engine {engine} starts it without one; remove {flag} or --engine {engine}"
+        )
+    })
+}
+
 /// Why `--engine` cannot run with `--target-transport` or
 /// `--protocol-profile`, which drive the builtin engine's transport and
 /// session lanes.
@@ -3413,6 +3797,7 @@ const MULTICORE_FLAGS: &[&str] = &[
     "--structured-inputs",
     "--seed-input",
     "--seed-file",
+    "--no-saved-corpus",
     "--max-len",
     "--timeout",
     "--deadline",
@@ -3471,6 +3856,20 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
     for note in multicore_harness_notes(&args, &harness_path) {
         bhfeprintln!("note: {note}");
     }
+    // So is whether its sandbox works.
+    if args.engine == FuzzEngine::Builtin {
+        if let Err(error) = harness_runner_for(
+            harness_path.clone(),
+            args.qemu_user.clone(),
+            args.qemu_args.clone(),
+            args.sandbox,
+            args.sandbox_tool.clone(),
+            args.sandbox_strict,
+        ) {
+            bhfeprintln!("{error}");
+            return 3;
+        }
+    }
     // Every worker loads the runtime oracles it is given; one it cannot load
     // fails here, once, as a single-worker run does, before any worker starts.
     let mode_label = args.mode.to_string().to_ascii_lowercase();
@@ -3521,14 +3920,17 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
         bhf_bin,
         per_worker_env: multicore_fuzz::sanitizer_envs(sanitizers.runtime_set()),
         extra_worker_args: worker_args(&args),
+        rng_seed: campaign_rng_seed(&args),
+        queue_as_seeds: args.engine != FuzzEngine::Builtin,
         kill_grace: Some(campaign_kill_grace(args.timeout)),
         harness_dirs,
         harness_executable,
         // The cap each worker's pass trims its lineage to, so the merge
         // keeps no more.
-        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len.max(1)).entries),
+        lineage_record_cap: corpus::lineage::record_cap(corpus_limits(args.max_len()).entries),
     };
 
+    let _finishes_first = interrupt::finish_first(CAMPAIGN_STOP_GRACE);
     match multicore_fuzz::run_multicore(&config) {
         Ok(summary) => {
             report_failed_workers(&summary);
@@ -3543,6 +3945,14 @@ fn run_multicore_campaign(mut args: FuzzArgs) -> i32 {
                 merged_findings: merge.map(|merge| merge.merged).unwrap_or_default(),
                 duplicates_of_existing,
                 duplicate_crashes_of_existing,
+                stateful_crashes: stateful_crash::of_workers(
+                    &config.work_dir,
+                    &summary.harness_id,
+                    summary
+                        .per_worker
+                        .iter()
+                        .map(|worker| worker.work_dir.as_path()),
+                ),
             };
             match serde_json::to_string_pretty(&printed) {
                 Ok(json) => println!("{json}"),
@@ -3643,6 +4053,10 @@ struct MulticoreRunSummary<'a> {
     duplicates_of_existing: Vec<String>,
     /// How many crashes matched one of `duplicates_of_existing`.
     duplicate_crashes_of_existing: usize,
+    /// The crashes of the workers' persistent processes that their input alone
+    /// did not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stateful_crashes: Option<stateful_crash::StatefulCrashes>,
 }
 
 /// The parent findings recorded before this campaign that its crashes matched,
@@ -4028,11 +4442,12 @@ fn worker_seed_files(args: &mut FuzzArgs, harness: &Path) -> Result<(), String> 
                 .iter()
                 .map(|seed| seed.as_bytes().to_vec())
                 .collect();
-            for seed_file in &args.seed_files {
-                let (bytes, _) =
-                    read_seed_file_prefix(seed_file, args.max_len.max(1)).map_err(|error| {
-                        format!("read seed file '{}': {error}", seed_file.display())
-                    })?;
+            let cap = args.seed_cap();
+            let files = seed_files_within(args.seed_files.clone(), cap, seed_budget(cap));
+            for seed_file in &files {
+                let (bytes, _) = read_seed_file_prefix(seed_file, cap).map_err(|error| {
+                    format!("read seed file '{}': {error}", seed_file.display())
+                })?;
                 given.push(bytes);
             }
             let variants = layout_prefixed_seeds(&given, prefix);
@@ -4087,6 +4502,9 @@ fn worker_passthrough_args(args: &FuzzArgs) -> Vec<String> {
     if args.seeds_layout_prefixed {
         out.push("--seeds-layout-prefixed".to_owned());
     }
+    if args.no_saved_corpus {
+        out.push("--no-saved-corpus".to_owned());
+    }
     for source in &args.symbolic_seed_sources {
         out.push("--symbolic-seed-source".to_owned());
         out.push(source.display().to_string());
@@ -4097,18 +4515,19 @@ fn worker_passthrough_args(args: &FuzzArgs) -> Vec<String> {
     }
     out.push("--structured-inputs".to_owned());
     out.push(structured_input_mode_arg_name(args.structured_inputs).to_owned());
-    out.push("--max-len".to_owned());
-    out.push(args.max_len.to_string());
+    if let Some(max_len) = args.max_len {
+        out.push("--max-len".to_owned());
+        out.push(max_len.to_string());
+    }
     out.push("--len-control".to_owned());
     out.push(args.len_control.to_string());
     if let Some(timeout) = args.timeout {
         out.push("--timeout".to_owned());
         out.push(duration_arg(timeout.max(Duration::from_millis(1))));
     }
-    if args.rss_limit_mb > 0 {
-        out.push("--rss-limit-mb".to_owned());
-        out.push(args.rss_limit_mb.to_string());
-    }
+    // Worked out here, the default is the same for all of them.
+    out.push("--rss-limit-mb".to_owned());
+    out.push(args.rss_limit_mb().to_string());
     if let Some(qemu) = &args.qemu_user {
         out.push("--qemu-user".to_owned());
         out.push(qemu.display().to_string());
@@ -4284,6 +4703,8 @@ fn prepare_with_runner(
     runner: Option<replay_min::HarnessRunner>,
 ) -> Result<PreparedFuzzRun, String> {
     let iterations = args.effective_iterations();
+    let rss_limit_mb = args.rss_limit_mb();
+    let seed_cap = args.seed_cap();
     let sanitizers = parse_sanitizer_args(&args.sanitizers)?
         .runtime_set()
         .to_vec();
@@ -4295,9 +4716,15 @@ fn prepare_with_runner(
     }
 
     let harness_path = find_harness_executable(&work_dir, &args.harness, args.engine)?;
+    // The other engines start the harness themselves, without a sandbox: the
+    // run's record says so.
+    let sandbox_mode = match args.engine {
+        FuzzEngine::Builtin => args.sandbox,
+        _ => SandboxModeArg::None,
+    };
     // #331: the SymCC stage's runs take the harness's sandbox.
     let sandbox = crate::symcc::Sandbox {
-        mode: args.sandbox,
+        mode: sandbox_mode,
         tool: args.sandbox_tool.clone(),
         strict: args.sandbox_strict,
     };
@@ -4316,7 +4743,7 @@ fn prepare_with_runner(
                 peer,
                 args.qemu_user.clone(),
                 args.qemu_args.clone(),
-                args.sandbox,
+                sandbox_mode,
                 args.sandbox_tool.clone(),
                 args.sandbox_strict,
             )?)
@@ -4329,7 +4756,7 @@ fn prepare_with_runner(
             harness_path.clone(),
             args.qemu_user,
             args.qemu_args,
-            args.sandbox,
+            sandbox_mode,
             args.sandbox_tool,
             args.sandbox_strict,
         )?,
@@ -4344,8 +4771,8 @@ fn prepare_with_runner(
         .into_iter()
         .map(String::into_bytes)
         .collect::<Vec<_>>();
-    for seed_file in args.seed_files {
-        let bytes = read_seed_file_within(&seed_file, args.max_len)?;
+    for seed_file in seed_files_within(args.seed_files, seed_cap, seed_budget(seed_cap)) {
+        let bytes = read_seed_file_within(&seed_file, seed_cap)?;
         let named = std::path::absolute(&seed_file).unwrap_or_else(|_| seed_file.clone());
         operator_seeds.push((
             corpus::lineage::digest(&bytes),
@@ -4367,8 +4794,9 @@ fn prepare_with_runner(
     seeds.extend(args.seed_bytes);
     // The campaign's own copies: not seeds given to this `bhf fuzz`, so not
     // `operator_seeds`, and not prefixed again.
-    for seed_file in campaign_seed_files(&args.campaign_seed_files)? {
-        seeds.push(read_seed_file_within(&seed_file, args.max_len)?);
+    let campaign_seeds = campaign_seed_files(&args.campaign_seed_files)?;
+    for seed_file in seed_files_within(campaign_seeds, seed_cap, seed_budget(seed_cap)) {
+        seeds.push(read_seed_file_within(&seed_file, seed_cap)?);
     }
     let mut symbolic_sources = Vec::new();
     let mut symbolic_source_bytes = 0usize;
@@ -4414,7 +4842,22 @@ fn prepare_with_runner(
     seeds.extend(crate::auto::provided::load_seeds(
         &crate::auto::layout::harness_dir(&work_dir, &args.harness),
     ));
-    bound_seed_corpus(&mut seeds, args.max_len.max(1));
+    let shared_queue = std::env::var_os(multicore_fuzz::SHARED_QUEUE_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let saved_queue = shared_queue
+        .clone()
+        .unwrap_or_else(|| work_dir.join("corpus").join(&args.harness).join("queue"));
+    let from_saved = args.engine == FuzzEngine::Builtin && !args.no_saved_corpus;
+    let earlier_inputs = EarlierInputs::in_queue(from_saved.then_some(saved_queue));
+    let max_len = args.max_len.map_or_else(
+        || {
+            let seeds = seeds.iter().map(Vec::len);
+            default_max_len(seeds.chain([earlier_inputs.longest()]))
+        },
+        |max_len| max_len.max(1),
+    );
+    bound_seed_corpus(&mut seeds, max_len);
     let mut extra_env = expand_work_dir_token(args.extra_env, &work_dir);
     extra_env.extend(sanitizer_env.clone());
     apply_fuzz_child_env_overrides(&mut extra_env);
@@ -4433,6 +4876,7 @@ fn prepare_with_runner(
     // Without them, `--collector auto` on Linux is the runtrace adapter, which
     // reads the same log: arm the shim for it alone, and keep the runtime
     // oracles' findings off, as `--runtime-oracles off` asks.
+    let mut own_runtrace_log = None;
     let mut runtrace_oracles = extra_env.iter().any(|(k, _)| k == "BHF_RUNTRACE_LOG");
     if !runtrace_oracles {
         let mode_label = args.mode.to_string().to_ascii_lowercase();
@@ -4455,8 +4899,8 @@ fn prepare_with_runner(
         };
         if let Some(shim) = shim {
             let oracle_log = work_dir.join("runtrace.jsonl");
-            let _ = std::fs::write(&oracle_log, b"");
             extra_env.extend(shim.env_pairs(&oracle_log));
+            own_runtrace_log = Some(crate::auto::runtrace::RunLog::begin(oracle_log));
         }
     }
     // The shim records comparisons (`BHF_CMPLOG`) only in the harness's image,
@@ -4471,11 +4915,21 @@ fn prepare_with_runner(
     let builtin_framed = args.engine == FuzzEngine::Builtin
         && resolve_harness_protocol(&runner, &work_dir) == HarnessProtocol::BhfFramed;
 
+    // A harness with more edges than the maps' usual size gets larger maps, so
+    // that none of its edges is hidden behind another's byte.
+    if builtin_framed && !extra_env.iter().any(|(key, _)| key == COV_MAP_BYTES_ENV) {
+        let bytes = edge_map_bytes_for(&harness_path);
+        if bytes != BHF_COV_BITS {
+            extra_env.push((COV_MAP_BYTES_ENV.to_owned(), bytes.to_string()));
+        }
+    }
+    let map_bytes = edge_map_bytes(&extra_env);
+
     // Edge-coverage bitmap (#385). Armed unless a caller (e.g. `bhf auto`)
     // already provided one.
     let local_coverage_map =
         if builtin_framed && !extra_env.iter().any(|(key, _)| key == "BHF_COV_SHM") {
-            let (path, value) = arm_shared_map(&work_dir, BHF_COV_BITS)?;
+            let (path, value) = arm_shared_map(&work_dir, map_bytes)?;
             extra_env.push(("BHF_COV_SHM".to_owned(), value));
             Some(path)
         } else {
@@ -4486,7 +4940,7 @@ fn prepare_with_runner(
     // times on known edges is new coverage here as in `bhf auto` (#420).
     let local_count_map =
         if builtin_framed && !extra_env.iter().any(|(key, _)| key == "BHF_COV_CNT_SHM") {
-            let (path, value) = arm_shared_map(&work_dir, BHF_COV_BITS)?;
+            let (path, value) = arm_shared_map(&work_dir, map_bytes)?;
             extra_env.push(("BHF_COV_CNT_SHM".to_owned(), value));
             Some(path)
         } else {
@@ -4494,7 +4948,7 @@ fn prepare_with_runner(
         };
 
     // The driver says how many edges it has numbered, so the loop reads and
-    // clears only the part of the 64 KiB maps a harness with a few thousand
+    // clears only the part of the maps a harness with a few thousand
     // edges can write ([`CoverageTracker::rescan_bound`]). Not for a launcher
     // of an interpreted target: its interpreter's coverage is hashed over
     // the whole map.
@@ -4504,13 +4958,16 @@ fn prepare_with_runner(
     // directory), as `coverage_extent.shm`, a name the runtime oracles know
     // for bhf's own. It starts at zero, so a count an earlier pass's harness
     // left is not taken for this one's.
-    let caller_coverage_map = extra_env
-        .iter()
-        .find(|(key, _)| key == "BHF_COV_SHM")
-        .map(|(_, path)| PathBuf::from(path));
-    let wants_extent = builtin_framed
-        && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV)
-        && !is_interpreter_launcher(&harness_path);
+    let numbers_edges = builtin_framed && !is_interpreter_launcher(&harness_path);
+    let beside_callers_map = if local_coverage_map.is_some() {
+        None
+    } else {
+        extra_env
+            .iter()
+            .find(|(key, _)| key == "BHF_COV_SHM")
+            .and_then(|(_, path)| Path::new(path).parent().map(Path::to_path_buf))
+    };
+    let wants_extent = numbers_edges && !extra_env.iter().any(|(key, _)| key == COV_EXTENT_ENV);
     let local_extent_map = if !wants_extent {
         None
     } else if local_coverage_map.is_some() {
@@ -4518,17 +4975,35 @@ fn prepare_with_runner(
         extra_env.push((COV_EXTENT_ENV.to_owned(), value));
         Some(path)
     } else {
-        let beside = caller_coverage_map
-            .as_deref()
-            .and_then(Path::parent)
-            .map(|dir| dir.join(COV_EXTENT_FILE));
-        if let Some(path) = beside {
+        if let Some(path) = beside_callers_map
+            .as_ref()
+            .map(|dir| dir.join(COV_EXTENT_FILE))
+        {
             // Without the word the maps are read whole, as before.
             if fs::write(&path, [0u8; COV_EXTENT_BYTES]).is_ok() {
                 extra_env.push((COV_EXTENT_ENV.to_owned(), path.display().to_string()));
             }
         }
         None
+    };
+
+    // What the run has seen, for a driver that then tells an input that shows
+    // nothing new. It is where the word above is, and of this run alone: it
+    // begins with nothing and goes when the run does.
+    let wants_seen = numbers_edges && !extra_env.iter().any(|(key, _)| key == COV_SEEN_ENV);
+    let local_seen_map = if !wants_seen {
+        None
+    } else {
+        let bytes = COV_SEEN_CLASSES + map_bytes + ahead::BYTES;
+        let made = match beside_callers_map {
+            None => Some(arm_shared_map(&work_dir, bytes)?),
+            // Without it the maps are read after every input, as before.
+            Some(dir) => shared_map::SharedMapFile::create_at(dir.join(COV_SEEN_FILE), bytes).ok(),
+        };
+        made.map(|(file, path)| {
+            extra_env.push((COV_SEEN_ENV.to_owned(), path));
+            file
+        })
     };
 
     // #220 stack depth: the driver records each exec's deepest stack, and a
@@ -4600,18 +5075,22 @@ fn prepare_with_runner(
         None => None,
     };
 
+    let rng_seed = args
+        .rng_seed
+        .unwrap_or_else(|| next_rng_seed(&run_summary_path(&work_dir, &args.harness)));
     let afl_workers = afl_worker_count(args.engine, args.workers);
     let symcc = if args.engine == FuzzEngine::Builtin {
         crate::symcc::SymccConfig::for_run(
             &harness_path,
             runner.qemu_prefix().is_some(),
             &sandbox,
-            args.rss_limit_mb,
+            rss_limit_mb,
         )
     } else {
         None
     };
     Ok(PreparedFuzzRun {
+        process_ends: Arc::default(),
         work_dir,
         harness_id: args.harness,
         harness_path,
@@ -4619,10 +5098,12 @@ fn prepare_with_runner(
         runtrace_oracles,
         seeds,
         operator_seeds,
+        earlier_inputs,
+        shared_queue,
         iterations,
         time: args.time,
         stop_after_findings: args.stop_after_findings,
-        rng_seed: args.rng_seed,
+        rng_seed,
         engine: args.engine,
         afl_mode: args.afl_mode,
         afl_path: args.afl_path,
@@ -4648,6 +5129,8 @@ fn prepare_with_runner(
         _local_stack_map: local_stack_map,
         _local_count_map: local_count_map,
         _local_extent_map: local_extent_map,
+        _local_seen_map: local_seen_map,
+        _own_runtrace_log: own_runtrace_log,
         cmplog_log: args.cmplog_log,
         grammar_file: args.grammar_file,
         frame_file: args.frame_file,
@@ -4656,12 +5139,13 @@ fn prepare_with_runner(
         sanitizers,
         sanitizer_env,
         fork_server: resolve_fork_server(args.fork_server, args.no_fork_server),
-        max_len: args.max_len.max(1),
+        max_len,
         len_control: args.len_control,
         per_input_timeout: args.timeout.unwrap_or(PER_INPUT_TIMEOUT),
+        first_input_timeout: args.timeout.unwrap_or(PER_INPUT_TIMEOUT),
         deadline: args.deadline,
         print_final_stats: args.print_final_stats,
-        rss_limit_mb: args.rss_limit_mb,
+        rss_limit_mb,
         afl_max_len: None,
         afl_workers,
         extension_manifest: args.extension,
@@ -4675,8 +5159,46 @@ fn prepare_with_runner(
 /// Size (bytes) of the driver's shared edge-coverage bitmap. MUST match
 /// `BHF_COV_BITS` in the passthrough harness template
 /// (`crates/harness_gen/src/templates/direct_harness.c.tera`) — the driver and
-/// this reader map the same file.
+/// this reader map the same file. A harness with more edges gets a larger one
+/// ([`edge_map_bytes_for`]).
 const BHF_COV_BITS: usize = 1 << 16;
+
+/// The largest edge map `c_runtime/bhf_driver.c` takes.
+const BHF_COV_MAX_BYTES: usize = 1 << 24;
+
+/// The variable that gives the driver the size of its edge and hit-count
+/// maps, a power of two, when it is not [`BHF_COV_BITS`].
+const COV_MAP_BYTES_ENV: &str = "BHF_COV_MAP_BYTES";
+
+/// The size of the edge and hit-count maps for a run of `harness`: a byte for
+/// each edge its instrumentation numbers. Past the end of the maps an edge
+/// shares the byte of an earlier one, and is not seen as new once that one
+/// was: in 64 KiB, SQLite's 84,000 edges lose a fifth of them that way.
+///
+/// [`BHF_COV_BITS`] for a harness that fits, or whose driver is too old to be
+/// told, or whose edges are hashed return addresses, which have no number.
+fn edge_map_bytes_for(harness: &Path) -> usize {
+    // Edge numbers start at one.
+    let needed = crate::coverage_kind::edge_count(harness)
+        .and_then(|edges| usize::try_from(edges).ok())
+        .map_or(0, |edges| edges.saturating_add(1));
+    if needed <= BHF_COV_BITS || !crate::protocol_detect::takes_edge_map_bytes(harness) {
+        return BHF_COV_BITS;
+    }
+    needed.min(BHF_COV_MAX_BYTES).next_power_of_two()
+}
+
+/// The size of the edge and hit-count maps of a harness run with `extra_env`.
+fn edge_map_bytes(extra_env: &[(String, String)]) -> usize {
+    extra_env
+        .iter()
+        .find(|(key, _)| key == COV_MAP_BYTES_ENV)
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .filter(|bytes| {
+            bytes.is_power_of_two() && (BHF_COV_BITS..=BHF_COV_MAX_BYTES).contains(bytes)
+        })
+        .unwrap_or(BHF_COV_BITS)
+}
 
 /// Size (bytes) of the driver's comparison-progress map (#421 laf-intel). One
 /// byte per hashed compare site, holding this exec's MAX leading-byte-match count
@@ -4765,12 +5287,17 @@ fn count_nonzero_bytes(words: &[u64]) -> usize {
 /// Fold one execution's map (`words`, a byte per edge or comparison site)
 /// into `seen`, the classes each of its bytes has ever had, where `class_bit`
 /// gives the class of a byte that is not zero as one bit. Returns how many
-/// bytes showed a class new to them.
+/// bytes showed a class new to them, and adds each to `news` with that class.
 ///
 /// The map is read a word at a time, and [`MAP_BLOCK_WORDS`] words at once
 /// where none has a byte set.
 #[cfg(any(unix, windows))]
-fn fold_new_classes(words: &[u64], seen: &mut [u8], class_bit: impl Fn(u8) -> u8) -> usize {
+fn fold_new_classes(
+    words: &[u64],
+    seen: &mut [u8],
+    class_bit: impl Fn(u8) -> u8,
+    news: &mut Vec<(u32, u8)>,
+) -> usize {
     let mut novel = 0usize;
     for (block_index, block) in words.chunks(MAP_BLOCK_WORDS).enumerate() {
         if block.iter().fold(0, |any, word| any | word) == 0 {
@@ -4800,11 +5327,48 @@ fn fold_new_classes(words: &[u64], seen: &mut [u8], class_bit: impl Fn(u8) -> u8
             }
             // A byte has one class, so each byte of `new` that is not zero
             // is one byte with a class new to it.
-            novel += nonzero_byte_flags(new).count_ones() as usize;
+            for (byte, class) in new.to_ne_bytes().into_iter().enumerate() {
+                if class != 0 {
+                    news.push(((first_byte + byte) as u32, class));
+                    novel += 1;
+                }
+            }
             seen.copy_from_slice(&(seen_before | classes).to_ne_bytes());
         }
     }
     novel
+}
+
+/// The places of the bytes that are set in `map` and not in `seen`, which has
+/// 0xff for each that was seen and 0 for the others.
+///
+/// Every execution asks for them and nearly every one has none: a block of
+/// words is tested at once, as in [`fold_new_classes`].
+#[cfg(any(unix, windows))]
+fn unseen_bytes(map: &[u64], seen: &[u8]) -> Vec<u32> {
+    fn unseen((word, seen): (&u64, &[u8; 8])) -> u64 {
+        word & !u64::from_ne_bytes(*seen)
+    }
+    const BLOCK: usize = MAP_BLOCK_WORDS * 8;
+    let mut places = Vec::new();
+    for (index, (block, seen)) in map
+        .chunks(MAP_BLOCK_WORDS)
+        .zip(seen.chunks(BLOCK))
+        .enumerate()
+    {
+        let words = || block.iter().zip(seen.as_chunks().0).map(unseen);
+        if words().fold(0, |any, word| any | word) == 0 {
+            continue;
+        }
+        for (word, bytes) in words().enumerate() {
+            for (byte, value) in bytes.to_ne_bytes().into_iter().enumerate() {
+                if value != 0 {
+                    places.push((index * BLOCK + word * 8 + byte) as u32);
+                }
+            }
+        }
+    }
+    places
 }
 
 /// Reads the bhf driver's cumulative SanitizerCoverage edge bitmap so the
@@ -4880,7 +5444,8 @@ mod win_shm {
 
 /// Open (creating + sizing) the file at `path` and map `len` bytes of it as a
 /// shared read+write region the driver also maps, returning the base pointer or
-/// `None`. The mapping outlives the file handle on both platforms (a Unix
+/// `None`. A file that is longer keeps its length: whoever made it so has the
+/// rest of it mapped. The mapping outlives the file handle on both platforms (a Unix
 /// kernel, Linux or macOS, keeps the mmap; Windows keeps the section). This is
 /// the one place the coverage/cmplog readers touch platform shared-memory APIs.
 #[cfg(any(unix, windows))]
@@ -4892,12 +5457,14 @@ fn map_shared_file(path: &str, len: usize) -> Option<*mut u8> {
         .truncate(false)
         .open(path)
         .ok()?;
-    file.set_len(len as u64).ok()?;
+    if file.metadata().ok()?.len() < len as u64 {
+        file.set_len(len as u64).ok()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        // SAFETY: mapping `len` bytes of a file sized to `len`; the kernel keeps
-        // the mapping valid past `file`'s drop.
+        // SAFETY: mapping `len` bytes of a file at least that long; the kernel
+        // keeps the mapping valid past `file`'s drop.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -4949,6 +5516,26 @@ const COV_EXTENT_NO_COUNTS: u32 = 1;
 /// The word's file beside an edge map the caller of `bhf fuzz` named.
 const COV_EXTENT_FILE: &str = "coverage_extent.shm";
 
+/// The variable naming the file in which the driver finds what the engine has
+/// seen (`bhf_seen_open` in `c_runtime/bhf_driver.c`, which has the layout): the
+/// driver leaves the maps as they are for an input that shows nothing new, and
+/// says so in the first word ([`CoverageTracker::nothing_written`]). A harness
+/// that does not know the variable leaves the word zero. The numbers that the edges
+/// of a target's libraries have are in it too, for its next process.
+const COV_SEEN_ENV: &str = "BHF_COV_SEEN_SHM";
+/// The file beside an edge map the caller of `bhf fuzz` named.
+const COV_SEEN_FILE: &str = "coverage_seen.shm";
+/// Where in it the classes of hit counts begin, a byte for each edge.
+const COV_SEEN_CLASSES: usize = 4096;
+
+/// The byte an edge has in the map a campaign leaves when only runs reached it
+/// whose inputs are not in the corpus: they crashed or hung. Harnesses write 1.
+const COV_ONLY_DISCARDED: u8 = 0x80;
+#[cfg(all(test, unix))]
+const COV_SEEN_WRITTEN: u32 = 1;
+#[cfg(any(unix, windows))]
+const COV_SEEN_NOTHING_NEW: u32 = 2;
+
 /// How many executions pass between two looks at the part of the maps the
 /// loop does not read ([`CoverageTracker::rescan_bound`]).
 #[cfg(any(unix, windows))]
@@ -4958,22 +5545,60 @@ const COV_TAIL_CHECK_EVERY: u32 = 64;
 /// Ruby, Lua, PHP), by the marker in it: such a harness's process is the
 /// interpreter's.
 fn is_interpreter_launcher(harness: &Path) -> bool {
-    read_bounded_marker_text(harness, true)
-        .map(|s| {
-            s.contains("BHF_PY_LAUNCHER")
-                || s.contains("BHF_PL_LAUNCHER")
-                || s.contains("BHF_RB_LAUNCHER")
-                || s.contains("BHF_LUA_LAUNCHER")
-                || s.contains("BHF_PHP_LAUNCHER")
-        })
-        .unwrap_or(false)
+    has_launcher_marker(harness, &["PY", "PL", "RB", "LUA", "PHP"])
+}
+
+/// Whether `harness` is the launcher of a driver that itself records what the
+/// target compares, for the engine to put into the inputs.
+fn is_recording_launcher(harness: &Path) -> bool {
+    has_launcher_marker(harness, &["PY", "JS", "JVM"])
+}
+
+/// Give a campaign that has only the empty input another of bhf's own start
+/// inputs. The empty one runs in a process of its own, where no comparison is
+/// recorded (#400), and a target in the languages of [`is_recording_launcher`]
+/// compares a slice of its input without a look at the length first: until the
+/// comparison holds, no other input has an edge which the empty one has not.
+fn start_beside_the_empty_input(harness: &Path, seeds: &mut Vec<Vec<u8>>) {
+    if is_recording_launcher(harness) && seeds.iter().all(Vec::is_empty) {
+        seeds.push(b"A".to_vec());
+    }
+}
+
+fn has_launcher_marker(harness: &Path, languages: &[&str]) -> bool {
+    read_bounded_marker_text(harness, true).is_some_and(|text| {
+        languages
+            .iter()
+            .any(|language| text.contains(&format!("BHF_{language}_LAUNCHER")))
+    })
 }
 
 #[cfg(any(unix, windows))]
 struct CoverageTracker {
     map: *mut u8,
     len: usize,
-    last_count: usize,
+    /// By edge, 0xff once it counts as reached: by an input that was credited
+    /// with it, by an earlier pass, or by a run of an input known already
+    /// ([`Self::note_run`]). The edge map does not tell: a run whose edges are
+    /// not to count leaves some in it, and the drivers of the interpreted
+    /// lanes write their own process's map over it, which is empty again once
+    /// the harness was started anew.
+    credited: Vec<u8>,
+    /// How many those are.
+    edges: usize,
+    /// The edges runs that were not to count reached ([`Self::discard_run`]).
+    discarded: std::collections::BTreeSet<u32>,
+    /// What the last credited run showed that none before it did.
+    news: CoverageNews,
+    /// One of its re-runs so far reached an edge that no run had.
+    reruns_reached_more: bool,
+    /// The harness counts the hits of every edge in `news`, which tells one
+    /// run's edges from those of the runs before it. The edge map gains edges
+    /// and loses none.
+    counted: bool,
+    /// The edge map was emptied for the re-run under way, to hold that run's
+    /// edges ([`Self::begin_rerun`]).
+    emptied: bool,
     /// The driver's edge-count word ([`COV_EXTENT_ENV`]); null without one.
     extent_map: *mut u8,
     /// How many bytes of the edge and hit-count maps each execution's scans
@@ -4981,9 +5606,8 @@ struct CoverageTracker {
     /// driver said how many edges it numbers, the blocks those edges index.
     /// See [`Self::rescan_bound`].
     bound: usize,
-    /// The edges set in the edge map at and past `bound`, which `count`
-    /// adds without reading them again (an earlier pass's, of another build
-    /// of the harness).
+    /// The edges set in the edge map at and past `bound` when it was last
+    /// looked at (an earlier pass's, of another build of the harness).
     edges_past_bound: usize,
     /// Executions since the part past `bound` was last looked at.
     since_tail_check: u32,
@@ -5006,6 +5630,9 @@ struct CoverageTracker {
     cnt_map: *mut u8,
     cnt_len: usize,
     virgin_buckets: Vec<u8>,
+    /// Where they are instead for a harness that reads them too
+    /// ([`COV_SEEN_ENV`]); null for one that does not.
+    seen_map: *mut u8,
     /// #421 laf-intel comparison-progress: a THIRD parallel channel. `cmpp_map` is
     /// the driver's per-exec map of MAX leading-byte-match per hashed compare site
     /// (`BHF_CMP_PROGRESS_SHM`); null when that env is unset (flag off, or the
@@ -5024,6 +5651,30 @@ struct CoverageTracker {
     /// deeper than every prior one is novel on the same edges.
     stack_map: *mut u8,
     deepest: u32,
+}
+
+/// What one execution showed that no execution before it did, by the map it was
+/// seen in, to tell whether the same input shows it again.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Default)]
+struct CoverageNews {
+    edges: Vec<u32>,
+    /// Edges, each with its new hit-count class ([`BUCKET_BITS`]).
+    buckets: Vec<(u32, u8)>,
+    /// Comparison sites, each with the new level of its match as a bit.
+    progress: Vec<(u32, u8)>,
+    /// It reached a deeper stack ([`CoverageTracker::deepest`]).
+    deeper_stack: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl CoverageNews {
+    fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+            && self.buckets.is_empty()
+            && self.progress.is_empty()
+            && !self.deeper_stack
+    }
 }
 
 /// The bytes of the driver's stack-depth word (#220).
@@ -5049,29 +5700,30 @@ fn stack_depth_bucket(depth: u64) -> u32 {
 impl CoverageTracker {
     fn new(extra_env: &[(String, String)]) -> Option<Self> {
         let (_, path) = extra_env.iter().find(|(k, _)| k == "BHF_COV_SHM")?;
-        // The edge bitmap, shared with the driver. Mapped read+write so
-        // colorization (#400) can snapshot/zero/restore it around probe execs
-        // without polluting the cumulative #398 feedback.
-        let map = map_shared_file(path, BHF_COV_BITS)?;
+        let bytes = edge_map_bytes(extra_env);
+        // The edge bitmap, shared with the driver. Mapped read+write: the
+        // edges of an execution that is not to count are taken out of it.
+        let map = map_shared_file(path, bytes)?;
         // #420: optionally map the driver's per-exec hit-count map (a parallel
         // channel to the presence bitmap). Absent (null) when BHF_COV_CNT_SHM
         // is unset — the Ada trace-pc path and any harness without the #420
-        // runtime — leaving the bucket channel inert. Same BHF_COV_BITS size,
+        // runtime — leaving the bucket channel inert. The edge bitmap's size,
         // one saturating byte per edge; mapped read+write so the engine can zero
         // it before each exec (the harness only ever increments it).
         let mut cnt_map: *mut u8 = std::ptr::null_mut();
         let mut cnt_len = 0usize;
         if let Some((_, cnt_path)) = extra_env.iter().find(|(k, _)| k == "BHF_COV_CNT_SHM") {
-            if let Some(m) = map_shared_file(cnt_path, BHF_COV_BITS) {
+            if let Some(m) = map_shared_file(cnt_path, bytes) {
                 cnt_map = m;
-                cnt_len = BHF_COV_BITS;
+                cnt_len = bytes;
             }
         }
-        let virgin_buckets = if cnt_map.is_null() {
-            Vec::new()
-        } else {
-            vec![0u8; BHF_COV_BITS]
-        };
+        let seen_map = extra_env
+            .iter()
+            .find(|(k, _)| k == COV_SEEN_ENV && cnt_len > 0)
+            .and_then(|(_, path)| map_shared_file(path, COV_SEEN_CLASSES + cnt_len + ahead::BYTES))
+            .unwrap_or(std::ptr::null_mut());
+        let virgin_buckets = vec![0u8; if seen_map.is_null() { cnt_len } else { 0 }];
         // #421: optionally map the driver's per-exec comparison-progress map (a
         // third parallel channel). Absent (null) when BHF_CMP_PROGRESS_SHM is
         // unset — the flag is off, or a harness without the #421 runtime — leaving
@@ -5105,10 +5757,16 @@ impl CoverageTracker {
             .unwrap_or(std::ptr::null_mut());
         let mut tracker = Self {
             map,
-            len: BHF_COV_BITS,
-            last_count: 0,
+            len: bytes,
+            credited: vec![0u8; bytes],
+            edges: 0,
+            discarded: std::collections::BTreeSet::new(),
+            news: CoverageNews::default(),
+            reruns_reached_more: false,
+            counted: false,
+            emptied: false,
             extent_map,
-            bound: BHF_COV_BITS,
+            bound: bytes,
             edges_past_bound: 0,
             since_tail_check: 0,
             bound_given_up: false,
@@ -5117,6 +5775,7 @@ impl CoverageTracker {
             cnt_map,
             cnt_len,
             virgin_buckets,
+            seen_map,
             cmpp_map,
             cmpp_len,
             virgin_progress,
@@ -5125,15 +5784,303 @@ impl CoverageTracker {
         };
         // Start from whatever coverage already exists (so a later pass only counts
         // edges beyond the earlier passes' accumulated bitmap as "new").
-        tracker.last_count = tracker.count();
+        tracker.take_marked_out();
+        tracker.input_increased_coverage();
+        tracker.say_how_deep_is_new();
         Some(tracker)
     }
 
-    /// Number of distinct edges hit so far (set bytes in the bitmap), which
-    /// every execution asks for: those below [`Self::bound`] counted now,
-    /// and those past it as last counted.
-    fn count(&self) -> usize {
-        self.edges_in(0, self.bound) + self.edges_past_bound
+    /// Clear what a run records of itself alone (its hit counts, its
+    /// comparisons' progress, its stack depth), before one.
+    fn begin_run(&self) {
+        self.begin_run_for(false);
+    }
+
+    /// The same, before a run whose hit counts are wanted, or not, when they show
+    /// nothing new.
+    fn begin_run_for(&self, counts: bool) {
+        if !self.nothing_written() {
+            self.zero_counts();
+        }
+        if !self.seen_map.is_null() {
+            let counts = counts || self.bound_given_up;
+            // SAFETY: `self.seen_map` is our writable mapping of more than a page.
+            unsafe {
+                let words = self.seen_map as *mut u32;
+                std::ptr::write_volatile(words, 0);
+                std::ptr::write_volatile(words.add(1), u32::from(counts));
+            }
+        }
+        self.zero_progress();
+        self.zero_stack();
+    }
+
+    /// Whether the driver saw that the run since [`Self::begin_run`] showed no
+    /// edge and no class of hit counts that is not known
+    /// ([`Self::virgin_buckets`]), and left the maps as they were. Not known once
+    /// something else writes them too.
+    fn nothing_written(&self) -> bool {
+        if self.seen_map.is_null() || self.bound_given_up {
+            return false;
+        }
+        // SAFETY: `self.seen_map` is a valid mapping of more than a page.
+        let word = unsafe { std::ptr::read_volatile(self.seen_map as *const u32) };
+        word == COV_SEEN_NOTHING_NEW
+    }
+
+    /// Whether the driver stops at an input that left something in the runtrace
+    /// log when it runs one after another ([`Self::area_for_inputs`]), or runs on a
+    /// system that has no shim to leave anything there.
+    fn rounds_end_at_events(&self) -> bool {
+        // SAFETY: a valid mapping of more than a page, or null.
+        !self.seen_map.is_null()
+            && unsafe { std::ptr::read_volatile((self.seen_map as *const u32).add(7)) } == 1
+    }
+
+    /// Where to leave inputs for the harness to run one after another, when its
+    /// driver can tell the first that shows something ([`ahead`]).
+    fn area_for_inputs(&self) -> Option<ahead::Area<'_>> {
+        if self.seen_map.is_null() || self.bound_given_up {
+            return None;
+        }
+        // SAFETY: `self.seen_map` is our mapping of the classes and, after them,
+        // the inputs, and goes when `self` does.
+        Some(unsafe { ahead::Area::in_file(self.seen_map, COV_SEEN_CLASSES + self.cnt_len) })
+    }
+
+    /// Tell the driver from which depth on a stack is deeper than any before.
+    fn say_how_deep_is_new(&self) {
+        if self.seen_map.is_null() {
+            return;
+        }
+        // The least depth of a later bucket. They only grow with the depth.
+        let (mut within, mut beyond) = (0u64, 1u64 << 40);
+        while beyond - within > 1 {
+            let depth = within + (beyond - within) / 2;
+            if stack_depth_bucket(depth) > self.deepest {
+                beyond = depth;
+            } else {
+                within = depth;
+            }
+        }
+        // SAFETY: as in `begin_run_for`; the mapping is page-aligned.
+        unsafe { std::ptr::write_volatile((self.seen_map as *mut u64).add(1), beyond) };
+    }
+
+    /// What the run since [`Self::begin_run`] showed that none before it did,
+    /// on every channel. It counts as seen from now on: this is called once
+    /// for a run, and not for one that crashed or hung
+    /// ([`Self::discard_run`]).
+    fn credit_run(&mut self) -> CoverageNovelty {
+        self.rescan_bound();
+        self.news = CoverageNews::default();
+        let (mut new_edges, mut new_buckets) = (0, 0);
+        if !self.nothing_written() {
+            new_edges = self.input_increased_coverage();
+            new_buckets = self.input_grew_buckets();
+        }
+        CoverageNovelty {
+            new_edges,
+            new_buckets,
+            comparison_advances: self.input_advanced_comparisons(),
+            deeper_stack: self.input_deepened_stack(),
+        }
+    }
+
+    /// Count what the run since [`Self::begin_run`] showed as seen, without an
+    /// input to credit it to: the run was of an input that ran before, so what
+    /// was new in it is a matter of what ran in between.
+    fn note_run(&mut self) -> CoverageNovelty {
+        let news = std::mem::take(&mut self.news);
+        let noted = self.credit_run();
+        self.news = news;
+        noted
+    }
+
+    /// Take the edges of a run out of the edge map: it crashed or hung, or it
+    /// was another process's, to check a finding. Its input is not kept, so
+    /// the next one that reaches such an edge is to be kept for it, as it
+    /// would not be if the edge were known.
+    fn discard_run(&mut self) {
+        self.rescan_bound();
+        if self.nothing_written() {
+            return;
+        }
+        for edge in self.edges_not_credited() {
+            // SAFETY: the edge was read from the mapping, which is writable,
+            // and no run is under way.
+            unsafe { std::ptr::write_volatile(self.map.add(edge as usize), 0) };
+            self.discarded.insert(edge);
+        }
+    }
+
+    /// The edges in the part of the edge map the driver writes that do not
+    /// count as reached yet.
+    fn edges_not_credited(&self) -> Vec<u32> {
+        // SAFETY: `self.map` is a valid, page-aligned mapping of `self.len`
+        // bytes for the tracker's lifetime; `self.bound` is a multiple of 8
+        // and at most that, and `credited` is as long as the mapping.
+        let map = unsafe { std::slice::from_raw_parts(self.map as *const u64, self.bound / 8) };
+        unseen_bytes(map, &self.credited)
+    }
+
+    /// How many edges runs have reached, those that were not to count
+    /// included: what is reported of the campaign.
+    fn reached(&self) -> usize {
+        self.edges + self.only_discarded().count()
+    }
+
+    fn only_discarded(&self) -> impl Iterator<Item = u32> + '_ {
+        self.discarded
+            .iter()
+            .copied()
+            .filter(|edge| self.credited[*edge as usize] == 0)
+    }
+
+    /// Set every edge that counts as reached in the edge map, where a harness
+    /// that was started anew, or [`Self::begin_rerun`], cleared it.
+    fn fill_in_edges(&mut self) {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        // SAFETY: as in `edges_not_credited`; the mapping is writable and no
+        // run is under way.
+        let map = unsafe { std::slice::from_raw_parts_mut(self.map as *mut u64, self.len / 8) };
+        for (word, credited) in map.iter_mut().zip(self.credited.as_chunks().0) {
+            let credited = u64::from_ne_bytes(*credited);
+            *word |= credited & ONES & !nonzero_byte_flags(*word);
+        }
+    }
+
+    /// Leave every edge the runs reached in the edge map ([`Self::reached`]),
+    /// for whoever reads it once the campaign has ended. One that no input which
+    /// was kept reaches is marked as such, for the next campaign on the map.
+    fn publish(&mut self) {
+        self.fill_in_edges();
+        for edge in self.only_discarded() {
+            // SAFETY: the edge was read from the mapping, which is writable.
+            unsafe { std::ptr::write_volatile(self.map.add(edge as usize), COV_ONLY_DISCARDED) };
+        }
+    }
+
+    /// Take what [`Self::publish`] marked out of the map again: an input that
+    /// reaches it and can be kept is news.
+    fn take_marked_out(&mut self) {
+        for edge in self.edges_not_credited() {
+            // SAFETY: the edge was read from the mapping, which is writable, and
+            // no run is under way.
+            unsafe {
+                let byte = self.map.add(edge as usize);
+                if std::ptr::read_volatile(byte) == COV_ONLY_DISCARDED {
+                    std::ptr::write_volatile(byte, 0);
+                    self.discarded.insert(edge);
+                }
+            }
+        }
+    }
+
+    /// The edges the run that was just credited hit, a byte for each that is
+    /// not zero for one it did, by its hit counts. `None` when the harness
+    /// does not count every edge's.
+    fn edges_of_run(&mut self) -> Option<Vec<u8>> {
+        let counts = self.counts_of_run();
+        self.counted = counts.as_ref().is_some_and(|counts| {
+            let hit = |edge: &u32| counts.get(*edge as usize).is_some_and(|hits| *hits != 0);
+            self.news.edges.iter().all(hit)
+        });
+        counts.filter(|_| self.counted)
+    }
+
+    fn counts_of_run(&self) -> Option<Vec<u8>> {
+        if self.cnt_map.is_null() || self.counts_off {
+            return None;
+        }
+        Some(Self::copy_map(self.cnt_map, self.bound.min(self.cnt_len)))
+    }
+
+    /// The path of the last run, by its hit counts: a number for the set of
+    /// edges it hit, however often each. `None` when the harness does not count
+    /// them.
+    fn path_of_run(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.cnt_map.is_null() || self.counts_off {
+            return None;
+        }
+        // SAFETY: as in `input_grew_buckets`.
+        let counts = unsafe {
+            std::slice::from_raw_parts(self.cnt_map as *const u64, self.bound.min(self.cnt_len) / 8)
+        };
+        let mut path = std::hash::DefaultHasher::new();
+        for (index, block) in counts.chunks(MAP_BLOCK_WORDS).enumerate() {
+            if block.iter().fold(0, |any, word| any | word) == 0 {
+                continue;
+            }
+            for (word, hits) in block.iter().enumerate().filter(|(_, hits)| **hits != 0) {
+                (index * MAP_BLOCK_WORDS + word, nonzero_byte_flags(*hits)).hash(&mut path);
+            }
+        }
+        Some(path.finish())
+    }
+
+    fn copy_map(map: *const u8, len: usize) -> Vec<u8> {
+        // SAFETY: the callers pass one of the tracker's mappings and at most
+        // its length.
+        unsafe { std::slice::from_raw_parts(map, len) }.to_vec()
+    }
+
+    /// Prepare the maps for running the input that was just credited again,
+    /// after [`Self::edges_of_run`]: its re-runs tell what of the news it
+    /// shows every time.
+    fn begin_rerun(&mut self) {
+        self.begin_run_for(true);
+        self.emptied = !self.counted;
+        if self.emptied {
+            // SAFETY: `self.map` is our writable mapping, `self.bound` within it.
+            unsafe { std::ptr::write_bytes(self.map, 0, self.bound) }
+        }
+    }
+
+    /// The edges the re-run hit, as [`Self::edges_of_run`] gives them. What of
+    /// the news it did not show is dropped from the news.
+    ///
+    /// `None` when the harness does not tell: one that writes an edge to the
+    /// map once in its process's life leaves the emptied map empty.
+    fn end_rerun(&mut self) -> Option<Vec<u8>> {
+        self.rescan_bound();
+        let edges = if self.emptied {
+            Some(Self::copy_map(self.map, self.bound))
+                .filter(|edges| edges.iter().any(|hit| *hit != 0))
+        } else {
+            self.counts_of_run()
+        }?;
+        let hits = |edge: u32| edges.get(edge as usize).copied().unwrap_or(0);
+        self.news.edges.retain(|edge| hits(*edge) != 0);
+        if !self.emptied {
+            self.news
+                .buckets
+                .retain(|(edge, bucket)| BUCKET_BITS[usize::from(hits(*edge))] == *bucket);
+        }
+        if !self.news.progress.is_empty() {
+            let progress = Self::copy_map(self.cmpp_map, self.cmpp_len);
+            self.news.progress.retain(|(site, level)| {
+                let shown = progress.get(*site as usize).copied().unwrap_or(0);
+                shown != 0 && 1u8 << shown.min(7) >= *level
+            });
+        }
+        self.news.deeper_stack &= self.stack_reached() >= self.deepest;
+        // Only an edge says something here. How often a loop runs can grow for ever
+        // with what the target keeps.
+        self.reruns_reached_more |= self.note_run().new_edges > 0;
+        Some(edges)
+    }
+
+    /// End a series of re-runs.
+    fn end_recheck(&mut self) -> RerunsShowed {
+        if std::mem::take(&mut self.emptied) {
+            self.fill_in_edges();
+        }
+        RerunsShowed {
+            the_same: !std::mem::take(&mut self.news).is_empty(),
+            more: std::mem::take(&mut self.reruns_reached_more),
+        }
     }
 
     /// The set bytes of the edge map from byte `from` up to byte `to`, both
@@ -5228,50 +6175,16 @@ impl CoverageTracker {
         }
     }
 
-    /// Number of edges the just-executed input added. Stateful: updates the
-    /// running maximum, so call exactly once per exec.
+    /// Number of edges the just-executed input added. Stateful: they count as
+    /// reached from then on, so call exactly once per exec.
     fn input_increased_coverage(&mut self) -> usize {
-        self.rescan_bound();
-        let now = self.count();
-        let added = now.saturating_sub(self.last_count);
-        if added > 0 {
-            self.last_count = now;
+        let new = self.edges_not_credited();
+        for edge in &new {
+            self.credited[*edge as usize] = 0xff;
         }
-        added
-    }
-
-    /// Take the cumulative edge count as the baseline without crediting an
-    /// input: calibration re-runs hit edges that are no new input's.
-    fn absorb_coverage(&mut self) {
-        self.last_count = self.count();
-    }
-
-    /// Copy the raw edge bitmap (#400 colorization). Used to save the cumulative
-    /// state before colorization probes and to compare per-exec footprints.
-    fn snapshot(&self) -> Vec<u8> {
-        // SAFETY: `self.map` is a valid `self.len`-byte mapping.
-        unsafe { std::slice::from_raw_parts(self.map as *const u8, self.len) }.to_vec()
-    }
-
-    /// Whether the edge bitmap is `snapshot`, compared where it is: a
-    /// colorization probe asks after every execution.
-    fn matches(&self, snapshot: &[u8]) -> bool {
-        // SAFETY: `self.map` is a valid `self.len`-byte mapping.
-        unsafe { std::slice::from_raw_parts(self.map as *const u8, self.len) == snapshot }
-    }
-
-    /// Zero the edge bitmap so the next exec records its footprint in isolation.
-    fn zero(&self) {
-        // SAFETY: `self.map`/`self.len` are our writable mapping.
-        unsafe { std::ptr::write_bytes(self.map, 0, self.len) }
-    }
-
-    /// Restore the edge bitmap from a [`snapshot`](Self::snapshot). Called after
-    /// colorization so its probe execs never alter the cumulative #398 feedback.
-    fn restore(&self, snapshot: &[u8]) {
-        let n = snapshot.len().min(self.len);
-        // SAFETY: copying `n <= self.len` bytes into our writable mapping.
-        unsafe { std::ptr::copy_nonoverlapping(snapshot.as_ptr(), self.map, n) }
+        self.edges += new.len();
+        self.news.edges = new;
+        self.news.edges.len()
     }
 
     /// Zero the per-exec hit-count map (#420) so the NEXT exec records its edge
@@ -5307,10 +6220,22 @@ impl CoverageTracker {
         let counts = unsafe {
             std::slice::from_raw_parts(self.cnt_map as *const u64, self.bound.min(self.cnt_len) / 8)
         };
+        let seen = if self.seen_map.is_null() {
+            &mut self.virgin_buckets
+        } else {
+            // SAFETY: the mapping has `cnt_len` bytes from there on, the driver
+            // reads them while it runs an input, and none is running.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.seen_map.add(COV_SEEN_CLASSES), self.cnt_len)
+            }
+        };
         // count 0 == edge not hit this exec; only bucket edges actually run.
-        fold_new_classes(counts, &mut self.virgin_buckets, |count| {
-            BUCKET_BITS[usize::from(count)]
-        })
+        fold_new_classes(
+            counts,
+            seen,
+            |count| BUCKET_BITS[usize::from(count)],
+            &mut self.news.buckets,
+        )
     }
 
     /// Zero the stack-depth word (#220) so the next exec records its own
@@ -5328,19 +6253,24 @@ impl CoverageTracker {
     /// progress toward stack exhaustion. Stateful; call once per main exec,
     /// after it and before [`Self::zero_stack`] for the next. 0 without the word.
     fn input_deepened_stack(&mut self) -> usize {
+        let reached = self.stack_reached();
+        self.news.deeper_stack = reached > self.deepest;
+        if self.news.deeper_stack {
+            self.deepest = reached;
+            self.say_how_deep_is_new();
+        }
+        usize::from(self.news.deeper_stack)
+    }
+
+    /// The [`stack_depth_bucket`] the last execution reached, 0 without the
+    /// word.
+    fn stack_reached(&self) -> u32 {
         if self.stack_map.is_null() {
             return 0;
         }
         // SAFETY: when non-null, `self.stack_map` is a valid 8-byte mapping the
         // driver writes with one aligned store between execs.
-        let depth = unsafe { std::ptr::read_volatile(self.stack_map as *const u64) };
-        let bucket = stack_depth_bucket(depth);
-        if bucket > self.deepest {
-            self.deepest = bucket;
-            1
-        } else {
-            0
-        }
+        stack_depth_bucket(unsafe { std::ptr::read_volatile(self.stack_map as *const u64) })
     }
 
     /// Zero the per-exec comparison-progress map (#421) so the NEXT exec records
@@ -5376,9 +6306,12 @@ impl CoverageTracker {
         // positive leading-match is a gradient signal.
         // Cap at 7 so `1 << level` fits a u8 (a full 8-byte match passes the
         // gate and lights a real edge — the progress channel need not encode it).
-        fold_new_classes(progress, &mut self.virgin_progress, |level| {
-            1u8 << level.min(7)
-        })
+        fold_new_classes(
+            progress,
+            &mut self.virgin_progress,
+            |level| 1u8 << level.min(7),
+            &mut self.news.progress,
+        )
     }
 }
 
@@ -5388,6 +6321,10 @@ impl Drop for CoverageTracker {
         unmap_shared(self.map, self.len);
         unmap_shared(self.extent_map, COV_EXTENT_BYTES);
         unmap_shared(self.cnt_map, self.cnt_len);
+        unmap_shared(
+            self.seen_map,
+            COV_SEEN_CLASSES + self.cnt_len + ahead::BYTES,
+        );
         unmap_shared(self.cmpp_map, self.cmpp_len);
         unmap_shared(self.stack_map, BHF_STACK_DEPTH_BYTES);
     }
@@ -5401,75 +6338,44 @@ impl CoverageTracker {
     fn new(_extra_env: &[(String, String)]) -> Option<Self> {
         None
     }
-    fn count(&self) -> usize {
+    fn begin_run(&self) {}
+    fn credit_run(&mut self) -> CoverageNovelty {
+        CoverageNovelty::default()
+    }
+    fn note_run(&mut self) -> CoverageNovelty {
+        CoverageNovelty::default()
+    }
+    fn discard_run(&mut self) {}
+    fn reached(&self) -> usize {
         0
     }
-    fn input_increased_coverage(&mut self) -> usize {
-        0
+    fn publish(&mut self) {}
+    fn edges_of_run(&mut self) -> Option<Vec<u8>> {
+        None
     }
-    fn absorb_coverage(&mut self) {}
-    fn snapshot(&self) -> Vec<u8> {
-        Vec::new()
+    fn path_of_run(&self) -> Option<u64> {
+        None
     }
-    fn matches(&self, _snapshot: &[u8]) -> bool {
-        true
+    fn begin_rerun(&mut self) {}
+    fn end_rerun(&mut self) -> Option<Vec<u8>> {
+        None
     }
-    fn zero(&self) {}
-    fn restore(&self, _snapshot: &[u8]) {}
-    fn zero_counts(&self) {}
-    fn input_grew_buckets(&mut self) -> usize {
-        0
-    }
-    fn zero_progress(&self) {}
-    fn input_advanced_comparisons(&mut self) -> usize {
-        0
-    }
-    fn zero_stack(&self) {}
-    fn input_deepened_stack(&mut self) -> usize {
-        0
+    fn end_recheck(&mut self) -> RerunsShowed {
+        RerunsShowed {
+            the_same: true,
+            more: false,
+        }
     }
 }
 
-/// One corpus entry in the builtin engine's mutation pool. Replaces the prior
-/// three length-synced `Vec`s (#382 energy/selections) so each entry can also
-/// cache its per-input RedQueen cmplog (#400): the comparison operand pairs
-/// captured by running this entry once with `BHF_CMP_SHM` capture armed.
-/// Cached so the capture exec is paid once per base, then reused across all the
-/// children mutated from it.
-struct PoolEntry {
-    bytes: Vec<u8>,
-    /// #382 entropic energy: coverage novelty this entry contributed.
-    energy: u32,
-    /// #382: how many times this entry has seeded a mutation.
-    selections: u64,
-    /// #400: operand pairs observed while running this entry (driver path only),
-    /// `None` until it is first selected for mutation (and on non-driver paths).
-    cmplog: Option<cmplog::CmpLog>,
-    /// How many times each of `cmplog`'s operands is in the mutation base,
-    /// kept from one mutation of this entry to the next
-    /// ([`PoolEntry::keep_splice_sites`]).
-    splice_sites: Option<KeptSpliceSites>,
-    /// #400 colorization: a coverage-equivalent variant of `bytes` whose
-    /// don't-care positions hold near-unique values, so `cmplog` operands splice
-    /// at the offset they were compared instead of every occurrence of a common
-    /// byte. `None` until captured, and where colorization changed no byte;
-    /// mutation draws from it when present. Colorization changes none but
-    /// the first [`MAX_COLORIZE_PROBES`] bytes, so only those are kept: the
-    /// variant is this head and then the rest of `bytes`
-    /// ([`PoolEntry::mutation_base`]). A whole second copy of every base
-    /// doubled the pool's memory, outside its byte budget.
-    colored_head: Option<Box<[u8]>>,
-    /// The spans of the mutation base's decoded scalar arguments (#299),
-    /// from the harness's `arg-layout.json`; `None` until first selected.
-    typed_spans: Option<Vec<fuzz_engine_builtin::TypedSpan>>,
-    /// A fresh-process re-run showed this input crashes (#416): it is a
-    /// finding, so it is neither mutated from nor saved in the queue. Kept in
-    /// place so every other entry keeps its pool index.
-    retired: bool,
-    /// The `--grammar` derivation tree whose sentence `bytes` is (#329), for
-    /// an input a grammar derivation or tree mutation made: its children are
-    /// mostly tree mutations, which keep them sentences of the grammar.
-    tree: Option<fuzz_engine_builtin::grammar::Derivation>,
+/// What the re-runs of an input that showed something new came to
+/// ([`CoverageTracker::end_recheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RerunsShowed {
+    /// Something of that was there in all of them.
+    the_same: bool,
+    /// One of them reached an edge that no run had.
+    more: bool,
 }
 
 /// Quantitative marginal feedback from one execution. Keeping the channel
@@ -5527,348 +6433,12 @@ fn write_live_corpus_entry(dir: &Path, input: &[u8]) {
     }
 }
 
-/// How many times the persistent engine re-runs a new corpus entry to see
-/// whether it hits the same edges each time (#232).
-const CALIBRATION_RERUNS: usize = 4;
-
-/// Below this stability the run says the harness carries state between
-/// executions (AFL++ colours its stability figure at the same mark).
-const STABILITY_HINT_PCT: f64 = 90.0;
-
-/// Stability calibration of the persistent engine's new corpus entries
-/// (#232), as AFL++ calibrates its queue: one process runs input after input,
-/// so a target that keeps state from one execution to the next hits edges
-/// that depend on what ran before rather than on the input.
-#[derive(Debug, Default)]
-struct Calibration {
-    /// Edges any calibration run hit.
-    observed: HashSet<u32>,
-    /// Edges one run of an input hit and another run of it did not.
-    variable: HashSet<u32>,
-    /// Edges every run of some calibrated input hit.
-    stable: HashSet<u32>,
-    entries: usize,
-    dropped: usize,
-}
-
-impl Calibration {
-    /// Fold the edge sets of one input's runs. Whether it keeps its place in
-    /// the corpus: it hit the same edges every time, or it hit, every time,
-    /// an edge no calibrated input hit every time before. Otherwise its new
-    /// coverage was edges that vary from run to run.
-    fn calibrate(&mut self, runs: &[Vec<u32>]) -> bool {
-        let Some((first, rest)) = runs.split_first() else {
-            return true;
-        };
-        let mut every: HashSet<u32> = first.iter().copied().collect();
-        let mut any = every.clone();
-        for run in rest {
-            let edges: HashSet<u32> = run.iter().copied().collect();
-            every.retain(|edge| edges.contains(edge));
-            any.extend(edges);
-        }
-        self.entries += 1;
-        self.variable.extend(any.difference(&every).copied());
-        let stable_input = any.len() == every.len();
-        let adds_a_stable_edge = every
-            .iter()
-            .any(|edge| !self.stable.contains(edge) && !self.variable.contains(edge));
-        self.observed.extend(any);
-        self.stable.extend(every);
-        let keep = stable_input || adds_a_stable_edge;
-        if !keep {
-            self.dropped += 1;
-        }
-        keep
-    }
-
-    /// The share of observed edges no run varied on, in percent; `None`
-    /// before any entry was calibrated.
-    fn stability_pct(&self) -> Option<f64> {
-        if self.entries == 0 {
-            return None;
-        }
-        if self.observed.is_empty() {
-            return Some(100.0);
-        }
-        let steady = self.observed.len() - self.variable.len();
-        Some((steady as f64 * 1000.0 / self.observed.len() as f64).round() / 10.0)
-    }
-
-    fn summary(&self) -> Option<StabilitySummary> {
-        Some(StabilitySummary {
-            stability_pct: self.stability_pct()?,
-            calibrated_entries: self.entries,
-            reruns_per_entry: CALIBRATION_RERUNS,
-            observed_edges: self.observed.len(),
-            variable_edges: self.variable.len(),
-            unstable_entries_dropped: self.dropped,
-        })
-    }
-}
-
-/// The run's stability calibration (#232).
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub(crate) struct StabilitySummary {
-    /// The share of the edges calibration runs hit that every run of the
-    /// same input hit, in percent: 100 for a target whose coverage depends
-    /// on its input alone.
-    pub(crate) stability_pct: f64,
-    /// New corpus entries that were re-run.
-    pub(crate) calibrated_entries: usize,
-    /// The re-runs of each.
-    pub(crate) reruns_per_entry: usize,
-    pub(crate) observed_edges: usize,
-    /// Edges one run of an input hit and another run of it did not.
-    pub(crate) variable_edges: usize,
-    /// Entries left out of the corpus because their new coverage was only
-    /// edges that vary from run to run.
-    pub(crate) unstable_entries_dropped: usize,
-}
-
-impl StabilitySummary {
-    /// What a stability below [`STABILITY_HINT_PCT`] means, and what to do.
-    fn hint(&self) -> Option<String> {
-        (self.stability_pct < STABILITY_HINT_PCT).then(|| {
-            format!(
-                "bhf fuzz: stability {:.1}%: {} of the {} edges calibration saw differ between \
-                 runs of the same input, so the harness keeps state from one execution to the \
-                 next and coverage follows what ran before. {} new corpus entr{} whose only new \
-                 coverage was such edges {} left out. Run with --no-fork-server to give each \
-                 input a fresh process, or reset the target's state at the start of each call.",
-                self.stability_pct,
-                self.variable_edges,
-                self.observed_edges,
-                self.unstable_entries_dropped,
-                if self.unstable_entries_dropped == 1 {
-                    "y"
-                } else {
-                    "ies"
-                },
-                if self.unstable_entries_dropped == 1 {
-                    "was"
-                } else {
-                    "were"
-                },
-            )
-        })
-    }
-}
-
-/// The splice sites of a pool entry's CmpLog in its mutation base, cut to the
-/// length the mutator was last given: the sites depend on that length, which
-/// length control can change.
-struct KeptSpliceSites {
-    base_len: usize,
-    /// How many sites each operand of the log has: two bytes an entry of
-    /// the log. `None` where they could not be counted; the mutator then
-    /// finds the sites each time.
-    counts: Option<fuzz_engine_builtin::SpliceSiteCounts>,
-}
-
-impl PoolEntry {
-    fn seed(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            energy: 1,
-            selections: 0,
-            cmplog: None,
-            splice_sites: None,
-            colored_head: None,
-            typed_spans: None,
-            retired: false,
-            tree: None,
-        }
-    }
-
-    /// The bytes to mutate from: the colorized variant once captured, put
-    /// together in `scratch`, else the raw corpus bytes.
-    fn mutation_base<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        match self.colored_head.as_deref() {
-            None => &self.bytes,
-            Some(head) => {
-                scratch.clear();
-                scratch.extend_from_slice(head);
-                scratch.extend_from_slice(&self.bytes[head.len().min(self.bytes.len())..]);
-                scratch
-            }
-        }
-    }
-
-    /// Keep the colorized variant of this entry's bytes, when colorization
-    /// changed any: the head of it that can differ from them.
-    fn keep_colored(&mut self, colored: Option<Vec<u8>>) {
-        self.colored_head = colored
-            .filter(|colored| colored.len() == self.bytes.len())
-            .map(|colored| {
-                let head = colored.len().min(MAX_COLORIZE_PROBES);
-                debug_assert_eq!(colored[head..], self.bytes[head..]);
-                colored[..head].into()
-            });
-    }
-
-    /// Count where this entry's CmpLog operands are in its mutation base,
-    /// cut to `max_len`, unless the counts are kept for that length already.
-    /// A base is mutated many times, and the search (every operand, through
-    /// the whole base) was most of what a mutation of a captured base cost.
-    fn keep_splice_sites(&mut self, max_len: usize) {
-        let Some(log) = self.cmplog.as_ref() else {
-            return;
-        };
-        let mut scratch = Vec::new();
-        let base = self.mutation_base(&mut scratch);
-        let base = &base[..base.len().min(max_len)];
-        if self
-            .splice_sites
-            .as_ref()
-            .is_some_and(|kept| kept.base_len == base.len())
-        {
-            return;
-        }
-        let kept = KeptSpliceSites {
-            base_len: base.len(),
-            counts: fuzz_engine_builtin::SpliceSiteCounts::of(log, base),
-        };
-        self.splice_sites = Some(kept);
-    }
-
-    /// The counts [`Self::keep_splice_sites`] kept for a base of `base_len`
-    /// bytes, if it kept them.
-    fn kept_splice_sites(&self, base_len: usize) -> Option<&fuzz_engine_builtin::SpliceSiteCounts> {
-        self.splice_sites
-            .as_ref()
-            .filter(|kept| kept.base_len == base_len)
-            .and_then(|kept| kept.counts.as_ref())
-    }
-}
-
-/// Shared-memory layout of the driver's per-exec cmplog ring. MUST match the
-/// `BHF_CMP_*` macros in the harness template
-/// (`crates/harness_gen/src/templates/direct_harness.c.tera`): header
-/// `[u32 armed][u32 count]` then `BHF_CMP_CAP` records of
-/// `[u8 len_a][u8 len_b][u8 a[OPMAX]][u8 b[OPMAX]]`.
-// Used by the mmap/file-mapping CmpShmReader on Unix + Windows (and its tests);
-// the reader is a no-op stub on other platforms, so gate these to match.
-#[cfg(any(unix, windows))]
-const BHF_CMP_CAP: usize = 2048;
-#[cfg(any(unix, windows))]
-const BHF_CMP_OPMAX: usize = 32;
-#[cfg(any(unix, windows))]
-const BHF_CMP_REC: usize = 2 + 2 * BHF_CMP_OPMAX;
-#[cfg(any(unix, windows))]
-const BHF_CMP_BYTES: usize = 8 + BHF_CMP_CAP * BHF_CMP_REC;
-
-/// Reads (and arms) the driver's per-exec cmplog operand ring (#400). RedQueen
-/// input-to-state: the engine arms capture for the one corpus entry it is about
-/// to mutate, runs it once (the driver records the comparison operand pairs that
-/// run produced), then builds a `CmpLog` whose `splice_candidates` find those
-/// operands at the offsets they were compared in *that* input. Mapped
-/// `MAP_SHARED` read+write so the engine can set `armed` and zero `count`.
-#[cfg(any(unix, windows))]
-struct CmpShmReader {
-    map: *mut u8,
-    len: usize,
-}
-
-#[cfg(any(unix, windows))]
-impl CmpShmReader {
-    fn new(extra_env: &[(String, String)]) -> Option<Self> {
-        let (_, path) = extra_env.iter().find(|(k, _)| k == "BHF_CMP_SHM")?;
-        let map = map_shared_file(path, BHF_CMP_BYTES)?;
-        Some(Self {
-            map,
-            len: BHF_CMP_BYTES,
-        })
-    }
-
-    /// Zero `count` and set `armed` so the next exec records into the ring. The
-    /// driver does not reset the ring itself; pipe ordering (this store -> frame
-    /// write -> child read) makes the store visible before the child appends.
-    fn arm(&self) {
-        // SAFETY: `self.map` is a valid `BHF_CMP_BYTES` rw mapping; header is
-        // the first 8 bytes.
-        unsafe {
-            std::ptr::write_volatile(self.map, 1u8);
-            for i in 1..8 {
-                std::ptr::write_volatile(self.map.add(i), 0u8);
-            }
-        }
-    }
-
-    /// Clear `armed` so subsequent (child) execs do not record.
-    fn disarm(&self) {
-        // SAFETY: as above.
-        unsafe {
-            for i in 0..4 {
-                std::ptr::write_volatile(self.map.add(i), 0u8);
-            }
-        }
-    }
-
-    /// Build a `CmpLog` from the operand pairs recorded since the last `arm`.
-    /// Deduped; `count` and operand lengths are clamped to the shared capacity so
-    /// a corrupt header (untrusted child) can never drive an out-of-bounds read.
-    fn read_log(&self) -> cmplog::CmpLog {
-        let mut log = cmplog::CmpLog::new();
-        // SAFETY: the 8-byte header is within the mapping.
-        let count = unsafe {
-            (std::ptr::read_volatile(self.map.add(4)) as usize)
-                | ((std::ptr::read_volatile(self.map.add(5)) as usize) << 8)
-                | ((std::ptr::read_volatile(self.map.add(6)) as usize) << 16)
-                | ((std::ptr::read_volatile(self.map.add(7)) as usize) << 24)
-        }
-        .min(BHF_CMP_CAP);
-        let mut seen = HashSet::<(Vec<u8>, Vec<u8>)>::new();
-        for i in 0..count {
-            let off = 8 + i * BHF_CMP_REC;
-            // SAFETY: `off + BHF_CMP_REC <= len` for every `i < BHF_CMP_CAP`,
-            // and the operand lengths are clamped to `BHF_CMP_OPMAX`.
-            let (la, lb) = unsafe {
-                (
-                    (*self.map.add(off) as usize).min(BHF_CMP_OPMAX),
-                    (*self.map.add(off + 1) as usize).min(BHF_CMP_OPMAX),
-                )
-            };
-            let a = unsafe { std::slice::from_raw_parts(self.map.add(off + 2), la) }.to_vec();
-            let b =
-                unsafe { std::slice::from_raw_parts(self.map.add(off + 2 + BHF_CMP_OPMAX), lb) }
-                    .to_vec();
-            if a.is_empty() && b.is_empty() {
-                continue;
-            }
-            if seen.insert((a.clone(), b.clone())) {
-                log.record(cmplog::CmpEntry {
-                    site_id: i as u64,
-                    operand_a: a,
-                    operand_b: b,
-                    kind: cmplog::CmpKind::IntegerCompare,
-                });
-            }
-        }
-        log
-    }
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for CmpShmReader {
-    fn drop(&mut self) {
-        unmap_shared(self.map, self.len);
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-struct CmpShmReader;
-
-#[cfg(not(any(unix, windows)))]
-impl CmpShmReader {
-    fn new(_extra_env: &[(String, String)]) -> Option<Self> {
-        None
-    }
-    fn arm(&self) {}
-    fn disarm(&self) {}
-    fn read_log(&self) -> cmplog::CmpLog {
-        cmplog::CmpLog::new()
-    }
+/// Whether an input with this report is one the target does not get through.
+/// One that only leaks is a finding too, but the run ends as any other does: it
+/// is worth mutating from, and what it reaches counts. A target that leaks on
+/// every input would otherwise be left with nothing to mutate.
+fn stops_the_harness(report: &corpus::SanitizerReport) -> bool {
+    !report.is_leak()
 }
 
 /// The report an input that ran past `--rss-limit-mb` is recorded with
@@ -5903,73 +6473,6 @@ fn record_rss_limit(work_dir: &Path, id: &str, rss_limit_mb: usize) {
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&raw) {
         let _ = std::fs::write(&path, bytes);
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_rss_mb(pid: u32) -> Option<usize> {
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    statm_resident_mb(statm.as_bytes())
-}
-
-/// The resident size, in MiB, a `/proc/<pid>/statm` line gives: its second
-/// field, in pages.
-#[cfg(target_os = "linux")]
-fn statm_resident_mb(statm: &[u8]) -> Option<usize> {
-    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let page_size = *PAGE_SIZE.get_or_init(|| {
-        // SAFETY: `sysconf` reads a system constant.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size > 0 {
-            page_size as usize
-        } else {
-            4096
-        }
-    });
-    let resident_pages: usize = std::str::from_utf8(statm)
-        .ok()?
-        .split_ascii_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
-    Some(resident_pages.saturating_mul(page_size) / (1024 * 1024))
-}
-
-/// A process's `/proc/<pid>/statm`, held open: the persistent harness's
-/// resident size is asked for after every input it runs, and each ask is
-/// then one read at the start of the file, with nothing opened or allocated.
-/// procfs writes the file anew for every such read.
-#[cfg(target_os = "linux")]
-struct ResidentSize(fs::File);
-
-#[cfg(target_os = "linux")]
-impl ResidentSize {
-    fn of(pid: u32) -> Option<Self> {
-        fs::File::open(format!("/proc/{pid}/statm")).ok().map(Self)
-    }
-
-    /// The size now, in MiB; `None` once the process is gone, as
-    /// [`process_rss_mb`] gives for it.
-    fn mb(&self) -> Option<usize> {
-        use std::os::unix::fs::FileExt;
-        // Seven numbers of at most twenty digits each.
-        let mut statm = [0u8; 160];
-        let read = self.0.read_at(&mut statm, 0).ok()?;
-        statm_resident_mb(&statm[..read])
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct ResidentSize;
-
-#[cfg(not(target_os = "linux"))]
-impl ResidentSize {
-    fn of(_pid: u32) -> Option<Self> {
-        None
-    }
-
-    fn mb(&self) -> Option<usize> {
-        None
     }
 }
 
@@ -6092,11 +6595,6 @@ impl TailedLog {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn process_rss_mb(_pid: u32) -> Option<usize> {
-    None
-}
-
 /// One-line end-of-run summary for `--print-final-stats` (libFuzzer parity).
 fn format_final_stats(
     executions: usize,
@@ -6129,6 +6627,9 @@ fn run_builtin_with_progress(
     if let Some(pass_budget) = prepared.time {
         prepared.per_input_timeout = prepared.per_input_timeout.min(pass_budget);
     }
+    prepared.first_input_timeout = requested_timeout
+        .min(FIRST_INPUT_FLOOR)
+        .max(prepared.per_input_timeout);
     reset_target_entry(&prepared.extra_env);
     // `--frame`: every input the loop runs is a frame of the profile's message,
     // its seeds included.
@@ -6137,6 +6638,9 @@ fn run_builtin_with_progress(
         frame_seeds(codec, &mut prepared.seeds);
     }
     bound_seed_corpus(&mut prepared.seeds, prepared.max_len);
+    // The shortest first: of two seeds that reach the same, the one that is
+    // quicker to run and to mutate gets the credit.
+    prepared.seeds.sort_by_key(Vec::len);
     let corpus_limits = corpus_limits(prepared.max_len);
     let finding_dedup_limit = max_finding_dedup_keys();
     let start = Instant::now();
@@ -6144,6 +6648,10 @@ fn run_builtin_with_progress(
     let mut last_tick = Instant::now();
     let mut corpus = CorpusManager::new(prepared.work_dir.clone())
         .with_retention_limits(corpus_limits.entries, corpus_limits.bytes);
+    if let Some(queue) = prepared.shared_queue.take() {
+        corpus = corpus.with_shared_queue(queue);
+    }
+    let mut saved_queue = SavedQueue::new(corpus, &prepared.harness_id);
     // Interpreted lanes (Python/Perl) run the target under an interpreter whose OWN
     // file activity the shim traces; there the resource-leak oracle is taint-gated
     // to avoid flagging the interpreter's fixed env/stdlib opens as target leaks.
@@ -6192,20 +6700,26 @@ fn run_builtin_with_progress(
     }
     let mut rng = MutationRng::new(prepared.rng_seed);
     // The mutation pool. Each entry carries its #382 entropic energy + selection
-    // count (selection favors high-novelty, under-explored seeds) and its #400
-    // per-input RedQueen cmplog (captured lazily on first selection).
+    // count (selection favors high-novelty, under-explored seeds) and what its
+    // comparisons suggest (#400).
     let (cmplog_log, cmplog_summary) =
         load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds);
+    start_beside_the_empty_input(&prepared.harness_path, &mut prepared.seeds);
     // Move (rather than clone) seeds into the pool. Large structured seeds used
     // to remain duplicated in `prepared.seeds` for the full campaign.
     let initial_seed_count = prepared.seeds.len();
-    let mut pool: Vec<PoolEntry> = std::mem::take(&mut prepared.seeds)
-        .into_iter()
-        .map(PoolEntry::seed)
-        .collect();
-    let mut pool_bytes: usize = pool.iter().map(|entry| entry.bytes.len()).sum();
-    let mut pool_weights = PoolWeights::of(&pool);
-    let mut mutation_scratch = MutationScratch::default();
+    let mut pool = Pool::of_seeds(
+        std::mem::take(&mut prepared.seeds),
+        corpus_limits,
+        match prepared.time {
+            Some(_) => pool::Budget::Time,
+            None => pool::Budget::Executions,
+        },
+    );
+    let mut suggestions = SuggestionBudget::default();
+    let mut makings = Makings::default();
+    // Whether the pool was said to be full.
+    let mut pool_was_full = false;
     // What each pool entry descends from, kept beside the queue.
     let mut lineage = crate::fuzz_lineage::QueueLineage::start(
         &prepared.work_dir,
@@ -6227,29 +6741,28 @@ fn run_builtin_with_progress(
             .map(PathBuf::from)
     });
     let grammar = load_grammar_for_run(grammar_path.as_deref())?;
-    let mut dictionary_tokens = run_dictionary_tokens(
+    let curated_tokens = run_dictionary_tokens(
         &prepared.work_dir,
         &prepared.harness_id,
         prepared.dict_file.as_deref(),
     )?;
-    if let Some(log) = &cmplog_log {
-        for token in log.dictionary_tokens() {
-            if !dictionary_tokens.contains(&token) {
-                dictionary_tokens.push(token);
-            }
-        }
-    }
+    let mut dictionary = Dictionary::from_tokens(&curated_tokens);
+    let mut logged = cmplog_log
+        .as_ref()
+        .map(|log| logged_tokens(log, &curated_tokens))
+        .unwrap_or_default();
+    // Every token the dictionary has, so that none is taken in twice.
+    let mut known_tokens: HashSet<Vec<u8>> = curated_tokens.into_iter().collect();
+    logged.retain(|token| known_tokens.insert(token.clone()));
+    dictionary.learn(logged);
     // Value-profile (#398): the driver mines comparison operands into a shared log
-    // during the run; fold newly seen tokens into the dictionary on a cadence so a
-    // later input can splice the magic byte and reach gated code. Track membership
-    // so re-merges stay cheap; `None` path for harnesses without the driver runtime.
+    // during the run; fold newly seen tokens into the dictionary as they come so a
+    // later input can splice the magic byte and reach gated code.
     let mut vp_log = prepared
         .extra_env
         .iter()
         .find(|(k, _)| k == "BHF_VP_SHM")
         .map(|(_, v)| VpTokenLog::new(PathBuf::from(v)));
-    let mut dictionary_token_set: HashSet<Vec<u8>> = dictionary_tokens.iter().cloned().collect();
-    let mut dictionary = Dictionary::from_tokens(dictionary_tokens.clone());
     // Op-program geometry for a sequence harness, if this is one. Present only
     // when the generator wrote the sidecar, so a direct harness is unaffected.
     let sequence_geometry = prepared
@@ -6276,27 +6789,29 @@ fn run_builtin_with_progress(
     let mut corpus_new = 0_usize;
     let mut corpus_duplicates = 0_usize;
     let mut non_reproducible = 0_usize;
+    let mut stateful_crashes = stateful_crash::Crashes::default();
     let mut calibration = Calibration::default();
+    // Whether a run recorded its comparisons since the dictionary took in what
+    // the harness logs of them.
+    let mut learn_tokens = false;
+    let mut learn_at = 1;
     // #256: `BHF_LIVE_CORPUS_DIR` gets each input as the pool keeps it, so a
     // harness that watches the corpus over a campaign (the engine trade
-    // study's coverage-over-time snapshots) sees it grow. The queue is
-    // written when the pass ends, after its re-run checks.
+    // study's coverage-over-time snapshots) sees it grow, also by those that
+    // the check before the queue lets go.
     let live_corpus_dir = std::env::var_os("BHF_LIVE_CORPUS_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
     if let Some(dir) = live_corpus_dir.as_deref() {
         let _ = fs::create_dir_all(dir);
     }
-    // #277: a worker of a `--workers` campaign shares the entries its pool
-    // keeps with the other workers as it runs, and runs theirs.
+    // #277: a worker of a `--workers` campaign shares the inputs it saves
+    // with the other workers as it runs, and runs theirs.
     let mut peer_sync = peer_sync::PeerSync::from_env(
         &prepared.work_dir,
         pool.iter().map(|entry| entry.bytes.as_slice()),
         prepared.max_len,
     );
-    if let Some(sync) = peer_sync.as_mut() {
-        sync.skip_seeds(pool.len());
-    }
     // #331: on a plateau, the pool's newest entries run through SymCC and the
     // inputs it solves run next.
     let mut symcc_stage = prepared.symcc.take().map(|config| {
@@ -6312,6 +6827,8 @@ fn run_builtin_with_progress(
         timeout_ms: u64::try_from(prepared.per_input_timeout.as_millis()).unwrap_or(u64::MAX),
         ..HangRunSummary::default()
     };
+    // What the re-runs of those took that were slow, and did not hang.
+    let mut slow_reruns = Duration::ZERO;
     // Sanitizer crashes dropped as libFuzzer/sanitizer driver glue (#388).
     let mut driver_glue_drops = 0_usize;
     // LSan leaks suppressed as bhf decode/harness scaffolding (#49): the
@@ -6393,28 +6910,11 @@ fn run_builtin_with_progress(
     // harness couldn't actually fuzz (a magic/format gate with no valid seed, or a
     // broken harness), reported as built-not-fuzzed rather than silent success.
     let mut rejected_count = 0_usize;
-    // Adaptive length control (libFuzzer `-len_control`): start short and double
-    // the effective mutation length toward `--max-len` after a plateau of
-    // executions with no new corpus signature. `len_control == 0` disables it.
-    let mut effective_max_len = if prepared.len_control == 0 {
-        prepared.max_len
-    } else {
-        INITIAL_LEN_CONTROL_LEN.min(prepared.max_len)
-    };
-    // Adaptive ceiling: the effective length grows toward `current_ceiling`, which
-    // itself only rises past the default (4096) when the target is length-sensitive.
-    // Below AUTO_SOFT_CEILING the raise is free (covers most large-object formats);
-    // above it, the ceiling rises only while a prior rise produced new coverage, so a
-    // small-format target is never grown into huge inputs pointlessly. When
-    // `prepared.max_len == DEFAULT_MAX_LEN` (the `fuzz` default and every existing
-    // test) this never triggers — behavior is identical to before.
-    let mut current_ceiling = if prepared.len_control == 0 {
-        prepared.max_len
-    } else {
-        DEFAULT_MAX_LEN.min(prepared.max_len)
-    };
-    let mut productive_since_ceiling_raise = false;
-    let mut execs_since_new_signature = 0_usize;
+    let mut input_length = InputLength::from_seeds(
+        pool.iter().map(|entry| entry.bytes.len()),
+        prepared.len_control,
+        prepared.max_len,
+    );
     let mut runtrace_cursor = if prepared.runtrace_oracles {
         RuntraceLogCursor::from_extra_env(&prepared.extra_env)
     } else {
@@ -6442,9 +6942,10 @@ fn run_builtin_with_progress(
     let followed = prepared.differential.is_some();
     let fork_wanted = prepared.fork_server && !c_libfuzzer_harness;
     let starting = Instant::now();
+    #[cfg(target_os = "linux")]
+    let _files = input_files::ClearedUp;
     let mut fork_server = if fork_wanted {
-        start_fork_server(&prepared, handshake_timeout, speaks_framed)
-            .map(|server| server.followed(followed))
+        start_fork_server(&prepared, handshake_timeout, speaks_framed, followed)
     } else {
         None
     };
@@ -6453,11 +6954,20 @@ fn run_builtin_with_progress(
     // came up, or when the harness speaks the framed protocol and so was
     // given the whole handshake. A pass shorter than the start-up (a short
     // `bhf auto` pass on a loaded host) still fuzzes for its budget once the
-    // harness is ready, or once bhf gave up on it. A campaign's orchestrator
-    // allows each worker this wait ([`campaign_kill_grace`]).
+    // harness is ready, or once bhf gave up on it. Neither is the start of the
+    // process that runs the empty input, where the fork-server cannot fork it.
+    // A campaign's orchestrator allows each worker these waits
+    // ([`campaign_kill_grace`]).
+    let start_up = starting.elapsed();
+    let empty_input_start_up = match &fork_server {
+        Some(server) if !server.forks() && pool.iter().any(|entry| entry.bytes.is_empty()) => {
+            start_up
+        }
+        _ => Duration::ZERO,
+    };
     let pass_deadline = match pass_deadline {
         Some(deadline) if fork_wanted && (forkserver_started || speaks_framed) => {
-            Some(deadline + starting.elapsed())
+            Some(deadline + start_up + empty_input_start_up)
         }
         deadline => deadline,
     };
@@ -6473,7 +6983,7 @@ fn run_builtin_with_progress(
         .map(|plan| DifferentialPeer::start(plan, &prepared, &existing_findings));
 
     // Coverage-guided corpus (#398, #412): a SanitizerCoverage edge bitmap is
-    // shared via BHF_COV_SHM by the C/C++ bhf driver (trace-pc-guard) AND,
+    // shared via BHF_COV_SHM by the C/C++ bhf driver (SanitizerCoverage) AND,
     // since #412, by an instrumented Ada harness (trace-pc + the AdaFuzz callback).
     // Tracking it lets the engine retain only inputs that grow coverage instead of
     // pushing every exec into the pool, and makes the fuzz_driven pass coverage-
@@ -6486,22 +6996,26 @@ fn run_builtin_with_progress(
         None
     };
 
-    // RedQueen per-input cmplog capture (#400): on the driver path the harness
-    // writes comparison operand pairs to BHF_CMP_SHM. This reader arms
-    // capture for the base it is about to mutate and reads the operands back.
-    // `None` when the feature is disabled (BHF_DISABLE_REDQUEEN=1, so the env
-    // var is absent) or for non-driver harnesses.
+    // RedQueen (#400): on the driver path the harness records the comparisons
+    // of an input to BHF_CMP_SHM when it is armed for it: once for each entry
+    // of the pool. `None` when the feature is disabled
+    // (BHF_DISABLE_REDQUEEN=1, so the env var is absent) or for non-driver
+    // harnesses.
     let cmp_reader = if driver_harness {
         CmpShmReader::new(&prepared.extra_env)
     } else {
         None
     };
 
+    // Whether an input ran in another process since the last execution of the
+    // loop's own, to check a finding. Those write to the loop's maps too.
+    let mut ran_aside = false;
     // The sanitizer half of the finding path: dedup, replay-verify and emit.
     // Shared by an input's own run and by its fresh-process re-run, which may
     // finish later, in the background (see `crate::fresh_rerun`).
     macro_rules! emit_sanitizer_report {
         ($input:expr, $report:expr, $stderr:expr, $lineage:expr) => {{
+            ran_aside = true;
             let input: &[u8] = $input;
             let report: &corpus::SanitizerReport = $report;
             let stderr: Option<&str> = $stderr;
@@ -6520,7 +7034,7 @@ fn run_builtin_with_progress(
                                 &prepared.work_dir,
                                 input,
                                 &prepared.extra_env,
-                                prepared.per_input_timeout,
+                                prepared.time_to_repeat(),
                                 prepared.rss_limit_mb,
                                 protocol,
                                 prepared.deadline,
@@ -6592,7 +7106,7 @@ fn run_builtin_with_progress(
                                     input,
                                     report,
                                     &prepared.extra_env,
-                                    prepared.per_input_timeout,
+                                    prepared.time_to_repeat(),
                                     prepared.rss_limit_mb,
                                     prepared.deadline,
                                 )
@@ -6614,7 +7128,7 @@ fn run_builtin_with_progress(
                             &prepared.work_dir,
                             report,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
+                            prepared.time_to_repeat(),
                             pass_deadline,
                             |env, timeout| {
                                 // No response deadline: the re-run asks only what
@@ -6662,7 +7176,7 @@ fn run_builtin_with_progress(
                             input,
                             report,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
+                            prepared.time_to_repeat(),
                             prepared.rss_limit_mb,
                         );
                         let (report, stderr) = match &symbolized {
@@ -6692,12 +7206,15 @@ fn run_builtin_with_progress(
                         record_finding_arguments(
                             &prepared.work_dir,
                             &id.0,
-                            prepared.runner.harness_path(),
+                            &prepared.runner,
                             input,
                             TraceInput::ArgvFile,
                             &prepared.extra_env,
-                            prepared.per_input_timeout,
-                            prepared.runner.qemu_prefix(),
+                            TraceLimits::of(
+                                report,
+                                prepared.per_input_timeout,
+                                prepared.rss_limit_mb,
+                            ),
                         );
                         finding_ids.push(id.0);
                     } else {
@@ -6721,24 +7238,59 @@ fn run_builtin_with_progress(
     // `corpus/<harness>/unchecked/` instead. Inputs a previous pass left there
     // go first: a clean one joins the queue, a crashing one is reported.
     let mut fresh_reruns: Option<FreshReruns<FreshRerunResult>> = None;
+    let mut fresh_rerun_job: Option<Arc<FreshRerunJob>> = None;
+    macro_rules! fresh_reruns {
+        () => {
+            fresh_reruns.get_or_insert_with(|| {
+                let (reruns, job) = start_fresh_reruns(&prepared, pass_deadline, handshake_timeout);
+                fresh_rerun_job = Some(job);
+                reruns
+            })
+        };
+    }
+    // Save an input nothing speaks against, and share it with the campaign's
+    // other workers. A crasher (known by a finding, or by a fresh re-run) is
+    // left out (#416 AC2).
+    let mut corpus_format_recorded = false;
+    macro_rules! save {
+        ($input:expr) => {{
+            let input: &[u8] = $input;
+            if !crashing_inputs.contains(&crash_input_key(input)) {
+                // The corpus is about to hold inputs of this harness's format.
+                if !std::mem::replace(&mut corpus_format_recorded, true) {
+                    emitter.record_corpus_format();
+                }
+                saved_queue.save([input]);
+                if let Some(sync) = peer_sync.as_mut() {
+                    sync.share(input);
+                }
+            }
+        }};
+    }
     let mut fresh_rerun_summary = FreshRerunSummary::default();
     let unchecked_dir = corpus::manager::unchecked_dir(&prepared.work_dir, &prepared.harness_id);
-    let carried_over = if driver_harness && fork_server.is_some() {
+    let mut carried_over = if driver_harness && fork_server.is_some() {
         read_unchecked_inputs(&unchecked_dir)
     } else {
-        Vec::new()
+        VecDeque::new()
     };
+    let mut earlier =
+        std::mem::replace(&mut prepared.earlier_inputs, EarlierInputs::in_queue(None));
     // The files of the carried-over inputs not settled yet, by input.
     let mut carried_over_files: HashMap<u64, PathBuf> = carried_over
         .iter()
         .map(|(path, input)| (crash_input_key(input), path.clone()))
         .collect();
+    for (_, input) in &carried_over {
+        saved_queue.await_check_of(input);
+    }
     // Re-run results waiting to be taken in at the end of an iteration.
     let mut arrived: Vec<crate::fresh_rerun::Checked<FreshRerunResult>> = Vec::new();
     // The inputs this pass has sent for a re-run, by key. An input whose
     // coverage varies from run to run can make progress twice: its second
     // re-run would only repeat the first, and the pass would count it twice.
     let mut sent_for_rerun: HashSet<u64> = HashSet::new();
+    let mut heap_watch = HeapWatch::for_runs_with(&prepared.extra_env);
     // Inputs this pass leaves unchecked: still running when it ended, cut
     // short by its end, or held back once the finding cap was reached.
     let mut unchecked_inputs: Vec<Vec<u8>> = Vec::new();
@@ -6790,10 +7342,19 @@ fn run_builtin_with_progress(
                 let key = crash_input_key(&input);
                 match &fresh.sanitizer {
                     None => {
+                        // One of an earlier pass has its turn in the loop, and
+                        // is saved if it still shows something there.
+                        let left_over = carried_over_files.contains_key(&key);
+                        let runs_yet = left_over && earlier.cleared(&input);
+                        // The last pass was stopped at it, and it hangs: not one to
+                        // save, nor one that was looked into.
+                        if left_over && !runs_yet && fresh.hung.is_some() {
+                            unchecked_inputs.push(input);
+                            continue;
+                        }
                         fresh_rerun_summary.checked += 1;
-                        if carried_over_files.contains_key(&key) {
-                            let _ = corpus
-                                .persist_coverage_corpus(&prepared.harness_id, [input.as_slice()]);
+                        if saved_queue.checked(&input) && !runs_yet {
+                            save!(&input);
                         }
                     }
                     // Held back once the run has its findings: never queued,
@@ -6805,17 +7366,25 @@ fn run_builtin_with_progress(
                     Some(report) => {
                         fresh_rerun_summary.checked += 1;
                         fresh_rerun_summary.reports += 1;
+                        let known = finding_ids.len();
                         emit_sanitizer_report!(
                             &input,
                             report,
                             fresh.stderr.as_deref(),
                             lineage.of_bytes(&input)
                         );
-                        if crashing_inputs.len() < finding_dedup_limit {
-                            crashing_inputs.insert(key);
+                        if finding_ids.len() > known {
+                            heap_watch.found_something_on(key);
                         }
-                        retire_from_pool(&mut pool, &mut pool_weights, &input);
-                        forget_queued_input(&prepared.work_dir, &prepared.harness_id, &input);
+                        if stops_the_harness(report) {
+                            if crashing_inputs.len() < finding_dedup_limit {
+                                crashing_inputs.insert(key);
+                            }
+                            pool.retire(&input, &mut suggestions);
+                            saved_queue.forget(&input);
+                        } else if saved_queue.checked(&input) {
+                            save!(&input);
+                        }
                     }
                 }
                 if let Some(path) = carried_over_files.remove(&key) {
@@ -6824,19 +7393,25 @@ fn run_builtin_with_progress(
             }
         };
     }
-    if !carried_over.is_empty() {
-        let reruns =
-            fresh_reruns.get_or_insert_with(|| start_fresh_reruns(&prepared, pass_deadline));
-        for (_, input) in carried_over {
-            if sent_for_rerun.insert(crash_input_key(&input)) {
-                arrived.extend(reruns.submit(input));
+    // Send the carried-over inputs that `$fits` in the queue.
+    macro_rules! send_carried_over {
+        ($fits:expr) => {
+            while let Some((_, input)) = carried_over.front() {
+                let reruns = fresh_reruns!();
+                if !$fits(&*reruns, input.len()) {
+                    break;
+                }
+                if let Some((_, input)) = carried_over.pop_front() {
+                    if sent_for_rerun.insert(crash_input_key(&input)) {
+                        arrived.extend(reruns.submit(input));
+                    }
+                }
             }
-        }
-        adopt_fresh_reruns!(std::mem::take(&mut arrived));
+        };
     }
     // In this last part of the pass, the loop stops early enough for the
     // outstanding re-runs to finish inside `--time`.
-    let drain_window = prepared.time.map(fresh_rerun_drain_window);
+    let drain_window = (prepared.time).map(|budget| fresh_rerun_drain_window(budget, FORKED));
     // The empty input always runs in a fresh process (an empty frame ends the
     // framed loop in some drivers). Run it once per pass and reuse the result.
     let mut empty_input_run: Option<HarnessRun> = None;
@@ -6859,187 +7434,332 @@ fn run_builtin_with_progress(
         }
         None => None,
     };
-    for iteration in 0..prepared.iterations {
-        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    earlier.begin(
+        pool.iter().map(|entry| entry.bytes.as_slice()),
+        prepared.iterations,
+        prepared.time,
+        prepared.max_len,
+    );
+    // The inputs made ahead of the answers to those before them, where there is
+    // nothing to look at after each but what the driver sees itself.
+    let mut ahead = Ahead::for_run();
+    let mut persistent_runs = PersistentRuns::default();
+    // What another build's process follows is not replaced on its own (#345).
+    let mut state_watch = (!followed).then(StateWatch::new);
+    let looks_at_each =
+        differential.is_some() || extension_stage.is_some() || prepared.deadline.is_some();
+    let mut next_iteration = 0;
+    while next_iteration < prepared.iterations {
+        let iteration = next_iteration;
+        next_iteration += 1;
+        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || interrupt::requested()
+        {
             break;
         }
-        // Near the end, stop issuing inputs once the re-runs still out need
-        // the time that is left.
+        // Near the end, issue no more inputs while the re-runs still out look
+        // like needing the time that is left. What they do not take of it is the
+        // loop's again.
         if let (Some(deadline), Some(window), Some(reruns)) =
-            (pass_deadline, drain_window, fresh_reruns.as_ref())
+            (pass_deadline, drain_window, fresh_reruns.as_mut())
         {
             let left = deadline.saturating_duration_since(Instant::now());
             if left <= window && left <= reruns.drain_estimate(prepared.per_input_timeout) {
-                break;
+                arrived.extend(reruns.wait_for_one(left.min(DRAIN_LOOK)));
+                adopt_fresh_reruns!(std::mem::take(&mut arrived));
+                if finding_cap_reached!() {
+                    break;
+                }
+                next_iteration = iteration;
+                continue;
             }
         }
 
+        // Before the pass's own finds, as far as the queue takes them.
+        send_carried_over!(FreshReruns::has_room_for);
+
+        if std::mem::take(&mut ran_aside) {
+            if let Some(cov) = cov_tracker.as_mut() {
+                cov.discard_run();
+            }
+        }
+        // An input may have left the target where it does nothing more with
+        // others: another process takes over, as it does after a while anyway.
+        if let (Some(watch), Some(cov)) = (state_watch.as_mut(), cov_tracker.as_mut()) {
+            let ran = watch.look_after(
+                cov,
+                &mut fork_server,
+                executions,
+                prepared.time.map(|_| start),
+                |server| {
+                    restart_fork_server(
+                        &prepared,
+                        server,
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
+                    )
+                },
+            );
+            if ran {
+                // What inputs that are known raise again is of none to come.
+                drop(runtrace_cursor.read_new_events());
+            }
+        }
         let mut parents = crate::fuzz_lineage::InputParents::Queued(iteration);
+        // One of the start inputs, which is in the pool already.
+        let mut is_seed = false;
+        // How a child of a pool entry was made.
+        let mut making = None;
         // The derivation tree of a grammar-made child (#329).
         let mut input_tree = None;
-        // `--frame`: whether the codec made this input, as a frame.
-        let mut codec_made = false;
+        // `--frame`: whether this input is a frame already.
+        let mut is_a_frame = false;
+        // It ran with others that were made ahead, and this is what became of it.
+        let mut has_run: Option<ForkOutcome> = None;
+        // How long the round took that it ran in.
+        let mut took = None;
+        // Once the seeds have run, an input that an earlier run saved.
+        let mut saved_input = (iteration >= initial_seed_count)
+            .then(|| earlier.next_due(iteration))
+            .flatten();
         // A peer's entry runs as it is, once the seeds have run.
         let imported = match peer_sync.as_mut() {
-            Some(sync) if iteration >= initial_seed_count => {
-                sync.tick(
-                    pool.iter()
-                        .map(|entry| (entry.bytes.as_slice(), entry.retired)),
-                );
+            Some(sync) if iteration >= initial_seed_count && saved_input.is_none() => {
+                sync.tick();
                 sync.next_import()
             }
             _ => None,
         };
         // Then an input SymCC solved, once the seeds have run.
         let imported = imported.or_else(|| match symcc_stage.as_mut() {
-            Some(stage) if iteration >= initial_seed_count => {
+            Some(stage) if iteration >= initial_seed_count && saved_input.is_none() => {
                 stage.tick(
                     Instant::now(),
                     pool.len(),
-                    |index| (pool[index].bytes.as_slice(), pool[index].retired),
+                    |index| (pool[index].bytes.as_slice(), pool[index].retired()),
                     pass_deadline,
                 );
                 stage.next_import()
             }
             _ => None,
         });
-        let input = if let Some(imported) = imported {
+        let input = if let Some(saved) = saved_input.as_mut() {
+            parents = crate::fuzz_lineage::InputParents::Saved;
+            // Every other worker has it too, but for one that no run has checked yet:
+            // those are shared out.
+            if let Some(sync) = peer_sync.as_mut().filter(|_| !saved.cleared) {
+                sync.knows(&saved.bytes);
+            }
+            std::mem::take(&mut saved.bytes)
+        } else if let Some(imported) = imported {
             parents = crate::fuzz_lineage::InputParents::Generated;
             imported
         } else if iteration < initial_seed_count {
+            is_seed = true;
             pool[iteration].bytes.clone()
         } else {
-            // #382: pick a base weighted by coverage energy / under-exploration.
-            let base_index = pool_weights.choose(&mut rng);
-            if let Some(entry) = pool.get_mut(base_index) {
-                entry.selections = entry.selections.saturating_add(1);
-                pool_weights.refresh(base_index, entry);
-            }
-            // #400 RedQueen: the first time a base is mutated, colorize it (so its
-            // operands splice at the right offset), run it once with cmplog capture
-            // armed, and cache the operand pairs + colorized base. The mutator then
-            // biases this base's children toward CmpLogSplice, injecting the
-            // captured value at the offset it was compared. Paid once per base.
-            if let (Some(reader), Some(fork)) = (cmp_reader.as_ref(), fork_server.as_mut()) {
-                if pool
-                    .get(base_index)
-                    .is_some_and(|e| e.cmplog.is_none() && !e.bytes.is_empty())
-                {
-                    let base_bytes = pool[base_index].bytes.as_slice();
-                    // `None` where colorization left the base as it was (or
-                    // there is none to do): the base's own bytes are then
-                    // the ones to mutate, without a second copy of them.
-                    let colored = cov_tracker
-                        .as_mut()
-                        .map(|cov| colorize_base(cov, fork, base_bytes, &mut rng, pass_deadline))
-                        .filter(|colored| colored != base_bytes);
-                    let captured_for = colored.as_deref().unwrap_or(base_bytes);
-                    let log = if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        cmplog::CmpLog::default()
+            // The children made ahead, and once those have run, the next ones.
+            // One round has the loop run at most one base, to record its
+            // comparisons.
+            let one_by_one = looks_at_each
+                || !fork_server.as_ref().is_some_and(ForkServer::runs_ahead)
+                || (runtrace_cursor.reads_a_log()
+                    && !cov_tracker
+                        .as_ref()
+                        .is_some_and(CoverageTracker::rounds_end_at_events));
+            let wanted = if !ahead.is_empty() {
+                0
+            } else if one_by_one {
+                1
+            } else {
+                ahead.wanted().min(prepared.iterations - iteration)
+            };
+            let mut ran_a_base = false;
+            while ahead.len() < wanted && !ahead.is_full() && !ran_a_base {
+                // #382: pick a base by what it found, how often it was picked and
+                // how long it takes.
+                let base_index = pool.pick(&mut rng);
+                let entry = &mut pool[base_index];
+                // #400 RedQueen: an entry whose comparisons were not recorded when
+                // it was kept (a seed, or one that ran in a process of its own) is
+                // run once more to record them, the first time it is picked.
+                let mut stopped = false;
+                if let (Some(ring), Some(fork), true) = (
+                    cmp_reader.as_ref(),
+                    fork_server.as_mut(),
+                    matches!(entry.suggested, Suggested::Unknown) && !entry.bytes.is_empty(),
+                ) {
+                    ran_a_base = true;
+                    persistent_runs.run_again += 1;
+                    if let Some(cov) = cov_tracker.as_ref() {
+                        cov.begin_run();
+                    }
+                    ring.arm();
+                    stopped = !matches!(fork.run_one(&entry.bytes), ForkOutcome::Ran(_));
+                    ring.disarm();
+                    entry.suggested = if stopped {
+                        Suggested::Tried
                     } else {
-                        let mut log = capture_cmplog(reader, fork, captured_for);
-                        log.retain_spliceable(captured_for);
-                        log
+                        suggestions.admit(ring.splices(&entry.bytes, rng.next_u64()))
                     };
-                    if let Some(entry) = pool.get_mut(base_index) {
-                        entry.cmplog = Some(log);
-                        entry.keep_colored(colored);
+                    learn_tokens = true;
+                    sink_taint.observe(&runtrace_cursor.read_new_events(), &entry.bytes);
+                    if let Some(cov) = cov_tracker.as_mut() {
+                        if stopped {
+                            cov.discard_run();
+                        } else {
+                            cov.note_run();
+                        }
                     }
                 }
-            }
-            if let Some(entry) = pool.get_mut(base_index) {
-                entry.keep_splice_sites(effective_max_len);
-            }
-            if let (Some(layout), Some(entry)) = (arg_layout.as_ref(), pool.get_mut(base_index)) {
-                if entry.typed_spans.is_none() {
-                    let spans = typed_spans::arg_layout_typed_spans(
-                        layout,
-                        entry.mutation_base(&mut mutation_scratch.base),
-                    );
+                if let (Some(layout), None) = (arg_layout.as_ref(), &entry.typed_spans) {
+                    let spans = typed_spans::arg_layout_typed_spans(layout, &entry.bytes);
                     entry.typed_spans = Some(spans);
                 }
-            }
-            // One child in four is an extension stage's, when the extension
-            // has one (#314, #373).
-            let from_extension = extension_stage.as_mut().and_then(|stage| {
-                let base = pool
-                    .get(base_index)?
-                    .mutation_base(&mut mutation_scratch.base);
-                stage.child(base, &mut rng)
-            });
-            if let Some(bytes) = from_extension {
-                parents = crate::fuzz_lineage::InputParents::Mutated {
+                // One child in four is an extension stage's, when the extension
+                // has one (#314, #373).
+                let from_extension = match extension_stage.as_mut() {
+                    Some(stage) if !stopped => stage.child(&entry.bytes, &mut rng),
+                    _ => None,
+                };
+                let of_the_base = crate::fuzz_lineage::InputParents::Mutated {
                     base: base_index,
                     donor: None,
                 };
-                bytes
-            } else if let Some(codec) = frame.as_ref() {
-                let base = pool
-                    .get(base_index)
-                    .map(|entry| entry.bytes.clone())
-                    .unwrap_or_default();
-                let mut made_from = None;
-                let (bytes, field_edit) =
-                    frame_child(codec, &base, effective_max_len, &mut rng, |rng| {
-                        let (bytes, parents, tree) = mutate_from_pool(
-                            &pool,
+                let made = if stopped {
+                    // The entry ended the process it ran in before without harm:
+                    // it runs again, as an input of its own, and is reported if
+                    // it does so in a new process.
+                    fork_server = restart_fork_server(
+                        &prepared,
+                        fork_server.take(),
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
+                    );
+                    Made {
+                        bytes: pool[base_index].bytes.clone(),
+                        parents: crate::fuzz_lineage::InputParents::Queued(base_index),
+                        tree: None,
+                        making: None,
+                    }
+                } else if let Some(bytes) = from_extension {
+                    Made {
+                        // An extension knows nothing of `--frame`.
+                        bytes: frame
+                            .as_ref()
+                            .map_or_else(|| bytes.clone(), |codec| codec.repair(&bytes)),
+                        parents: of_the_base,
+                        tree: None,
+                        making: None,
+                    }
+                } else {
+                    let materials = Materials {
+                        dictionary: &dictionary,
+                        // A harness that records its own comparisons does not need
+                        // an earlier run's.
+                        cmplog: cmplog_log.as_ref().filter(|_| cmp_reader.is_none()),
+                        grammar: grammar.as_ref(),
+                        sequence: sequence_geometry,
+                        structured: prepared.structured_inputs,
+                        grow_to: input_length.now(),
+                        max_len: prepared.max_len,
+                    };
+                    let framed_base = frame
+                        .as_ref()
+                        .map(|codec| (codec, pool[base_index].bytes.clone()));
+                    let mut from_pool = None;
+                    let mut make = |rng: &mut MutationRng| {
+                        let child = children::make_child(
+                            &mut pool,
                             base_index,
-                            &dictionary,
-                            cmplog_log.as_ref(),
-                            grammar.as_ref(),
-                            mutator_config(prepared.structured_inputs, effective_max_len),
-                            sequence_geometry,
-                            &mut mutation_scratch,
+                            &materials,
+                            &makings,
+                            &mut suggestions,
                             rng,
                         );
-                        made_from = Some((parents, tree));
-                        bytes
-                    });
-                parents = match made_from {
-                    Some((made_from, tree)) if !field_edit => {
-                        input_tree = tree;
-                        made_from
+                        from_pool = Some((child.parents, child.tree, child.making));
+                        child.bytes
+                    };
+                    let bytes = match framed_base {
+                        None => make(&mut rng),
+                        Some((codec, base)) => {
+                            let limit = input_length.now().max(base.len());
+                            let (bytes, field_edit) =
+                                frame_child(codec, &base, limit, &mut rng, make);
+                            if field_edit {
+                                from_pool = None;
+                            }
+                            bytes
+                        }
+                    };
+                    let (parents, tree, making) = match from_pool {
+                        Some((parents, tree, making)) => (parents, tree, making),
+                        None => (of_the_base, None, children::Making::Edit),
+                    };
+                    Made {
+                        bytes,
+                        parents,
+                        tree,
+                        making: Some(making),
                     }
-                    _ => crate::fuzz_lineage::InputParents::Mutated {
-                        base: base_index,
-                        donor: None,
-                    },
                 };
-                codec_made = true;
-                bytes
-            } else {
-                let (bytes, made_from, tree) = mutate_from_pool(
-                    &pool,
-                    base_index,
-                    &dictionary,
-                    cmplog_log.as_ref(),
-                    grammar.as_ref(),
-                    mutator_config(prepared.structured_inputs, effective_max_len),
-                    sequence_geometry,
-                    &mut mutation_scratch,
-                    &mut rng,
-                );
-                parents = made_from;
-                input_tree = tree;
-                bytes
+                ahead.push(made);
             }
+            // Making them can take an execution or a harness start. Do not start
+            // another one after that has consumed the pass budget.
+            let round_began = Instant::now();
+            let over = pass_deadline.is_some_and(|deadline| round_began >= deadline);
+            let round = match (cov_tracker.as_ref(), fork_server.as_mut()) {
+                (Some(cov), Some(server)) if !over && !one_by_one => {
+                    let left = state_watch
+                        .as_ref()
+                        .map_or(usize::MAX, |watch| watch.left(executions));
+                    ahead.run(cov, server, left.min(prepared.iterations - iteration))
+                }
+                _ => None,
+            };
+            if let Some((quiet, outcome)) = round {
+                // A round ends with the first one that takes this long.
+                took = Some(round_began.elapsed());
+                executions += quiet.len();
+                next_iteration += quiet.len();
+                persistent_runs.run_ahead += quiet.len() + 1;
+                ahead::showed_nothing(&quiet, &mut input_length, &mut makings);
+                if let (Some(geometry), Some(lanes)) =
+                    (sequence_geometry, portfolio_feedback.as_mut())
+                {
+                    for lane in quiet
+                        .iter()
+                        .filter_map(|made| geometry.portfolio_lane(&made.bytes))
+                    {
+                        lanes[lane].ran(CoverageNovelty::default(), 1);
+                    }
+                }
+                has_run = Some(outcome);
+            }
+            let Some(made) = ahead.next() else {
+                break;
+            };
+            is_a_frame = frame.is_some();
+            (parents, input_tree, making) = (made.parents, made.tree, made.making);
+            made.bytes
         };
-        // `--frame`: an input from another worker or an extension stage is
-        // repaired too. A frame comes back unchanged, so the child the codec
-        // has just made is not decoded, encoded and summed a second time.
+        // `--frame`: an input from another worker is repaired too. A frame comes
+        // back unchanged, so the child the codec has just made is not decoded,
+        // encoded and summed a second time.
         let input = match frame.as_ref() {
-            Some(codec) if !codec_made => codec.repair(&input),
+            Some(codec) if !is_a_frame => codec.repair(&input),
             Some(codec) => {
-                debug_assert_eq!(codec.repair(&input), input, "the codec's child is a frame");
+                debug_assert_eq!(codec.repair(&input), input, "a child is a frame");
                 input
             }
             None => input,
         };
-        // RedQueen colorization can execute up to 65 probes before the main
-        // input. Slow interpreted targets used to multiply a one-second pass
-        // into more than a minute inside that setup work. Do not start another
-        // execution after setup has consumed the pass budget.
-        if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if has_run.is_none() && pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
         let portfolio_lane = sequence_geometry.and_then(|geometry| geometry.portfolio_lane(&input));
@@ -7052,36 +7772,20 @@ fn run_builtin_with_progress(
         if let Some(stage) = extension_stage.as_mut() {
             stage.before_case()?;
         }
-        // #420: zero the per-exec hit-count map so THIS exec's edge hit counts
-        // are recorded in isolation, then read back via `input_grew_buckets()`
-        // after the exec. Placed AFTER #400 colorization / cmplog capture (which
-        // run their own probe execs and dirty the count map) and before BOTH the
-        // fork-server and per-spawn main-exec paths below. No-op when there is no
-        // count map (Ada/legacy targets). The harness only ever increments it, so
-        // the post-exec read sees exactly this input's per-edge loop counts.
-        if let Some(cov) = cov_tracker.as_ref() {
-            cov.zero_counts();
-            // #421: likewise zero the comparison-progress map so THIS exec's
-            // per-site leading-byte-match is recorded in isolation (the harness
-            // only ever `max`-raises it). No-op when the progress map is absent.
-            cov.zero_progress();
-            // #220: and the stack-depth word.
-            cov.zero_stack();
-        }
         if let Some(peer) = differential.as_mut() {
             peer.clear_primary();
             // #345: the second build's process first runs what the fuzzed
-            // build's ran since the last input (colorization and CmpLog
-            // probes, calibration re-runs), so that both have run the same
+            // build's ran since the last input (to record its comparisons,
+            // calibration re-runs), so that both have run the same
             // inputs when they are compared; when the second build's process
             // died, the fuzzed build's starts over too.
             // Its fork-server, started on its first input, never waits past
             // the end of the pass.
             let peer_handshake = handshake_within(pass_deadline, handshake_timeout);
             if peer.follow(fork_server.as_mut(), None, &prepared, peer_handshake) {
-                drop(fork_server.take());
                 fork_server = restart_fork_server(
                     &prepared,
+                    fork_server.take(),
                     pass_deadline,
                     handshake_timeout,
                     speaks_framed,
@@ -7092,76 +7796,209 @@ fn run_builtin_with_progress(
                 peer.follow(fork_server.as_mut(), None, &prepared, peer_handshake);
             }
         }
+        // The hit counts (#420), the comparisons' progress (#421) and the stack
+        // depth (#220) are read after each execution as that execution's own:
+        // the harness only ever raises them, so they are cleared here, after
+        // whatever ran since the last input.
+        if let Some(cov) = cov_tracker.as_ref().filter(|_| has_run.is_none()) {
+            cov.begin_run();
+        }
         // The empty input's one run is reused: it ran nothing now.
         let reused_empty_run = input.is_empty() && empty_input_run.is_some();
         // Whether this run came from the persistent fork-server (vs a fresh
         // per-spawn process). Fork-server findings are replay-validated below so
         // an artifact of accumulated global state never escapes as a finding.
         let mut from_fork_server = false;
+        // The fork-server ended on this input: it is started again once what
+        // the input reached was read, since a harness that starts writes to
+        // the same maps.
+        let mut server_ended = false;
+        // What it left, where that is worth a run of the input on its own.
+        let mut crash_of_server = None;
+        let mut server_died = false;
         if fork_wanted && speaks_framed {
             fresh_process_inputs.observe(fork_server.is_some(), Instant::now());
         }
-        let mut run = if !input.is_empty() && fork_server.is_some() {
-            match fork_server
-                .as_mut()
-                .expect("fork_server checked is_some")
-                .run_one(&input)
-            {
+        // How long the target took over it. Not known for an input that ran in
+        // a process started for it where the others do not: most of that is the
+        // start of the process. Nor for one that ran with others: its re-runs
+        // tell.
+        let mut time = None;
+        let ran_with_others = has_run.is_some();
+        // bhf is to stop, and the input was still running: nothing is known of it.
+        macro_rules! give_up {
+            () => {{
+                if let Some(cov) = cov_tracker.as_mut() {
+                    cov.discard_run();
+                }
+                // Whether it hangs is for the next run to see.
+                if !input.is_empty() {
+                    unchecked_inputs.push(input);
+                }
+                break;
+            }};
+        }
+        // Run the input in a process that is started for it.
+        macro_rules! run_in_a_new_process {
+            ($timeout:expr, $cancel:expr) => {
+                match run_harness_unless(
+                    $cancel,
+                    &prepared.runner,
+                    &prepared.work_dir,
+                    &input,
+                    &prepared.loop_env,
+                    $timeout,
+                    prepared.rss_limit_mb,
+                    protocol,
+                    prepared.deadline,
+                ) {
+                    Err(_) if interrupt::requested() => give_up!(),
+                    run => run?,
+                }
+            };
+        }
+        let began = Instant::now();
+        let mut run = if let (false, Some(server)) = (input.is_empty(), fork_server.as_mut()) {
+            match has_run.unwrap_or_else(|| server.run_one(&input)) {
                 ForkOutcome::Ran(run) => {
+                    let took = took.unwrap_or_else(|| began.elapsed());
+                    time = (!ran_with_others).then_some(took);
+                    if let crate::fuzz_lineage::InputParents::Mutated { base, .. } = parents {
+                        pool.child_took(base, took);
+                    }
                     from_fork_server = true;
                     *run
                 }
-                ForkOutcome::Died => {
-                    // Drop (kill/reap) the dead server, isolate the crash via the
-                    // proven per-spawn path, then respawn for subsequent inputs.
-                    drop(fork_server.take());
-                    let run = run_harness_with_protocol(
-                        &prepared.runner,
-                        &prepared.work_dir,
-                        &input,
-                        &prepared.loop_env,
-                        prepared.per_input_timeout,
-                        prepared.rss_limit_mb,
-                        protocol,
-                        prepared.deadline,
-                    )?;
-                    fork_server = restart_fork_server(
-                        &prepared,
-                        pass_deadline,
-                        handshake_timeout,
-                        speaks_framed,
-                        followed,
-                    );
-                    forkserver_started |= fork_server.is_some();
-                    run
+                ended if !matches!(ended, ForkOutcome::Crashed(_)) && interrupt::requested() => {
+                    give_up!()
+                }
+                ended => {
+                    // A crash is looked into all the same.
+                    let has_crashed = matches!(ended, ForkOutcome::Crashed(_));
+                    let cancel = (!has_crashed).then_some(interrupt::flag());
+                    server_ended = true;
+                    // What the process recorded before it ended is not what the
+                    // input does on its own.
+                    if let Some(cov) = cov_tracker.as_mut() {
+                        cov.discard_run();
+                        cov.begin_run();
+                    }
+                    let counted = match &ended {
+                        // A seed is left out of the saved queue once it crashed,
+                        // and a saved input taken out, so whether it does on
+                        // its own is always asked.
+                        ForkOutcome::Crashed(output) if !is_seed && saved_input.is_none() => {
+                            in_loop_symbolization.counted(output, &sanitizer_dedup)
+                        }
+                        _ => None,
+                    };
+                    if let (None, ForkOutcome::Crashed(output)) = (&counted, &ended) {
+                        crash_of_server = Some(output.clone());
+                    }
+                    server_died = matches!(ended, ForkOutcome::Died);
+                    match (counted, ended) {
+                        (Some(run), _) => run,
+                        // Whether it hangs on its own is asked below, with twice
+                        // the time. A `--deadline` report comes from a run that
+                        // was timed.
+                        (None, ForkOutcome::TimedOut) if prepared.deadline.is_none() => {
+                            HarnessRun {
+                                hung: Some(prepared.per_input_timeout),
+                                ..HarnessRun::default()
+                            }
+                        }
+                        // In a process of its own: one more fork, or one started
+                        // for it, with the persistent one gone before it.
+                        _ => match server.run_alone(
+                            &input,
+                            prepared.per_input_timeout,
+                            prepared.rss_limit_mb,
+                            cancel,
+                        ) {
+                            Some((output, elapsed)) => {
+                                time = Some(elapsed);
+                                single_input_outcome(
+                                    &prepared.runner,
+                                    &output,
+                                    elapsed,
+                                    prepared.per_input_timeout,
+                                    prepared.deadline,
+                                )?
+                            }
+                            None => {
+                                drop(fork_server.take());
+                                run_in_a_new_process!(prepared.per_input_timeout, cancel)
+                            }
+                        },
+                    }
                 }
             }
         } else if let (true, Some(cached)) = (input.is_empty(), &empty_input_run) {
             cached.clone()
         } else {
-            let run = run_harness_with_protocol(
-                &prepared.runner,
-                &prepared.work_dir,
-                &input,
-                &prepared.loop_env,
-                prepared.per_input_timeout,
-                prepared.rss_limit_mb,
-                protocol,
-                prepared.deadline,
-            )?;
-            if input.is_empty() {
-                empty_input_run = Some(run.clone());
-            } else if fork_wanted && speaks_framed {
+            // The empty input, where there is a fork-server: in one more fork,
+            // or in a process started for it, which has that time as well.
+            let (timeout, rss_limit_mb) = (prepared.per_input_timeout, prepared.rss_limit_mb);
+            let cancel = Some(interrupt::flag());
+            let forked = fork_server
+                .as_mut()
+                .and_then(|server| server.run_alone(&input, timeout, rss_limit_mb, cancel));
+            let run = match forked {
+                Some((output, elapsed)) => single_input_outcome(
+                    &prepared.runner,
+                    &output,
+                    elapsed,
+                    prepared.per_input_timeout,
+                    prepared.deadline,
+                )?,
+                None => run_in_a_new_process!(timeout + empty_input_start_up, cancel),
+            };
+            if !input.is_empty() && fork_wanted && speaks_framed {
                 fresh_process_inputs.record();
+            }
+            if !forkserver_started {
+                time = Some(began.elapsed());
             }
             run
         };
+        if run.hung.is_some() && run.sanitizer.is_none() && interrupt::requested() {
+            give_up!()
+        }
         executions += 1;
+        if !reused_empty_run {
+            run = lost_report::settled(run, &prepared.loop_env, |env| {
+                run_harness_with_protocol(
+                    &prepared.runner,
+                    &prepared.work_dir,
+                    &input,
+                    env,
+                    prepared.per_input_timeout,
+                    prepared.rss_limit_mb,
+                    protocol,
+                    prepared.deadline,
+                )
+            })?;
+            if input.is_empty() {
+                empty_input_run = Some(run.clone());
+            }
+        }
+        // The target rejects it whichever process runs it.
+        crash_of_server.take_if(|crash| prepared.process_ends.assertions.heard(crash, &run));
+        if server_died {
+            prepared.process_ends.outgrown.ran(&run);
+        }
+        // What it left in the runtrace log, before anything else runs: those that
+        // ran ahead of it in its round left nothing there.
+        let runtrace_events = runtrace_cursor.read_new_events();
+        // #422: record this execution's sink taint for end-of-run correlation
+        // (before the finding loop drains anything) across all sink classes.
+        sink_taint.observe(&runtrace_events, &input);
         // An execution killed at the per-input timeout is a hang finding once
         // a fresh process with twice the timeout hangs on it too (#207).
         if run.hung.is_some() && run.sanitizer.is_none() {
             hangs.observed += 1;
-            let confirmation = if hangs.confirmed + hangs.cleared >= MAX_HANG_CONFIRMATIONS {
+            let asked = Instant::now();
+            let confirmation = if !hangs.is_worth_a_rerun(slow_reruns, start.elapsed()) {
                 HangConfirmation::NotRerun
             } else {
                 confirm_hang(
@@ -7172,6 +8009,11 @@ fn run_builtin_with_progress(
                     prepared.per_input_timeout,
                     prepared.rss_limit_mb,
                     pass_deadline,
+                    if forkserver_started {
+                        start_up
+                    } else {
+                        Duration::ZERO
+                    },
                 )?
             };
             match confirmation {
@@ -7187,6 +8029,7 @@ fn run_builtin_with_progress(
                 }
                 HangConfirmation::Finished => {
                     hangs.cleared += 1;
+                    slow_reruns += asked.elapsed();
                     bhfeprintln!(
                         "bhf fuzz: note: an input ran past the {} per-input timeout but \
                          finished when re-run with {}: a slow execution, not a hang",
@@ -7194,12 +8037,85 @@ fn run_builtin_with_progress(
                         duration_arg(prepared.per_input_timeout.saturating_mul(2))
                     );
                 }
-                HangConfirmation::NotRerun => hangs.not_rerun += 1,
+                HangConfirmation::NotRerun => {
+                    hangs.not_rerun += 1;
+                    // Whether it hangs is for the next run to see.
+                    if interrupt::requested() && !input.is_empty() {
+                        unchecked_inputs.push(input.clone());
+                    }
+                }
+            }
+            // Two builds in step are to have had the same time for an input, and
+            // `--deadline` is about those that take long.
+            if hangs.are_known() && !followed && prepared.deadline.is_none() {
+                if let (Some(server), Some(longest)) = (fork_server.as_mut(), pool.longest_time()) {
+                    let (first, each) = (prepared.first_input_timeout, prepared.per_input_timeout);
+                    server.expect_hangs(first, each, longest);
+                }
             }
         }
         target_entry_observed |= run.testcases.iter().any(|testcase| testcase.target_entered);
         if run.rejected {
             rejected_count += 1;
+        }
+        // A run that crashed or hung is a finding, and what it reached on the
+        // way there is for a later input to be kept for.
+        let stopped = run.hung.is_some() || run.sanitizer.as_ref().is_some_and(stops_the_harness);
+        // Did this input grow edge coverage (#398 presence) OR push an edge into a
+        // new AFL hit-count bucket (#420 loop/recursion depth) OR match more leading
+        // bytes of some compare than any prior input (#421 laf-intel gradient) OR
+        // reach a deeper stack (#220)? Any of them retains the input in the
+        // corpus and feeds the scheduler (`input_energy`).
+        let own_novelty = match cov_tracker.as_mut() {
+            Some(cov) if stopped => {
+                cov.discard_run();
+                CoverageNovelty::default()
+            }
+            Some(cov) => cov.credit_run(),
+            None => CoverageNovelty::default(),
+        };
+        ahead.ran(
+            !stopped
+                && runtrace_events.is_empty()
+                && cov_tracker
+                    .as_ref()
+                    .is_some_and(CoverageTracker::nothing_written),
+        );
+        // The edges it hit, to hold its re-runs to.
+        let mut edges_hit = cov_tracker
+            .as_mut()
+            .filter(|_| own_novelty.made_progress())
+            .and_then(CoverageTracker::edges_of_run);
+        // A crash that its input alone does not repeat: which of those before it
+        // does it take?
+        if let (Some(crash), Some(server), true, None) = (
+            &crash_of_server,
+            fork_server.as_mut(),
+            run.sanitizer.is_none() && run.hung.is_none(),
+            &differential,
+        ) {
+            if let Some(cov) = cov_tracker.as_ref() {
+                cov.begin_run();
+            }
+            let kept = pool.iter().map(|entry| &entry.bytes[..]);
+            if let Some(crash) = stateful_crashes.look_into(server, crash, kept, pass_deadline) {
+                stateful_crashes.save(&prepared, crash);
+            }
+            if let Some(cov) = cov_tracker.as_mut() {
+                cov.discard_run();
+            }
+            drop(runtrace_cursor.read_new_events());
+        }
+        if server_ended {
+            fork_server = restart_fork_server(
+                &prepared,
+                fork_server.take(),
+                pass_deadline,
+                handshake_timeout,
+                speaks_framed,
+                followed,
+            );
+            forkserver_started |= fork_server.is_some();
         }
         // #345: the second build runs the input too. Its coverage joins this
         // input's novelty, and a disagreement is checked in fresh processes
@@ -7208,70 +8124,47 @@ fn run_builtin_with_progress(
         let mut diverged = None;
         if let Some(peer) = differential.as_mut().filter(|_| !reused_empty_run) {
             if let Some(primary) = peer.primary(&run) {
-                let (observed, novelty) = peer.run(
+                let ran = peer.run(
                     &input,
                     fork_server.as_mut(),
                     from_fork_server,
                     &prepared,
                     handshake_within(pass_deadline, handshake_timeout),
-                )?;
+                );
+                let (observed, novelty) = match ran {
+                    Err(_) if interrupt::requested() => give_up!(),
+                    ran => ran?,
+                };
                 peer_novelty = novelty;
-                diverged = peer.worth_confirming(&primary, &observed);
+                // A run that was ended for bhf to stop says nothing of the build.
+                if !interrupt::requested() {
+                    diverged = peer.worth_confirming(&primary, &observed);
+                }
             }
         }
-        // Did this input grow edge coverage (#398 presence) OR push an edge into a
-        // new AFL hit-count bucket (#420 loop/recursion depth) OR match more leading
-        // bytes of some compare than any prior input (#421 laf-intel gradient)?
-        // (driver path only.) All THREE are read exactly once per main exec since
-        // the tracker is stateful; call all unconditionally (no `||` short-circuit)
-        // so every virgin map is folded even when an earlier channel didn't grow.
-        // The three channels are OR'd into the same progress signal, so a
-        // comparison-progress advance retains the input in the corpus and feeds the
-        // scheduler (`input_energy`) exactly like edge novelty does.
-        let input_novelty = cov_tracker
-            .as_mut()
-            .map(|t| {
-                let new_edges = t.input_increased_coverage();
-                let new_buckets = t.input_grew_buckets();
-                let comparison_advances = t.input_advanced_comparisons();
-                let deeper_stack = t.input_deepened_stack();
-                CoverageNovelty {
-                    new_edges,
-                    new_buckets,
-                    comparison_advances,
-                    deeper_stack,
-                }
-            })
-            .unwrap_or_default()
-            .merged(peer_novelty);
+        let input_novelty = own_novelty.merged(peer_novelty);
         let input_new_coverage = input_novelty.made_progress();
-        // Fold newly-mined value-profile operands into the dictionary every 2048
-        // execs so the mutator can splice magic bytes it just observed (#398).
-        if let Some(vp) = vp_log.as_mut() {
-            if executions.is_multiple_of(2048) {
-                let mut added = false;
-                for token in vp.new_tokens() {
-                    if !dictionary_token_set.contains(&token) {
-                        dictionary_token_set.insert(token.clone());
-                        dictionary_tokens.push(token);
-                        added = true;
-                    }
-                }
-                if added {
-                    dictionary = Dictionary::from_tokens(dictionary_tokens.clone());
-                }
+        // Fold the operands the harness has logged since into the dictionary, so
+        // that the mutator can use them (#398): after a run that recorded its
+        // comparisons, and as the run goes on for a harness that logs them in
+        // every run.
+        if let Some(log) = vp_log.as_mut() {
+            let due = executions >= learn_at;
+            if due {
+                learn_at = learn_after(executions);
+            }
+            if due || std::mem::take(&mut learn_tokens) {
+                let mut tokens = log.new_tokens();
+                tokens.retain(|token| known_tokens.insert(token.clone()));
+                dictionary.learn(tokens);
             }
         }
-        let runtrace_events = runtrace_cursor.read_new_events();
-        // #422: record this execution's sink taint for end-of-run correlation
-        // (before the finding loop drains anything) across all sink classes.
-        sink_taint.observe(&runtrace_events, &input);
         if let Some(tick) = progress {
             if last_tick.elapsed() >= Duration::from_millis(500) {
                 tick(&FuzzTick {
                     executions,
                     findings: finding_ids.len(),
-                    edges: cov_tracker.as_ref().map_or(0, |cov| cov.count()),
+                    edges: cov_tracker.as_ref().map_or(0, CoverageTracker::reached),
                     corpus: pool.len(),
                     elapsed: start.elapsed(),
                     stability_pct: calibration.stability_pct(),
@@ -7280,14 +8173,14 @@ fn run_builtin_with_progress(
             }
         }
 
-        let records = corpus
-            .record(&prepared.harness_id, &input, &run.events)
+        let records = saved_queue
+            .record(&input, &run.events)
             .map_err(|error| format!("record corpus entry: {error}"))?;
         let mut new_signatures = HashSet::<Signature>::new();
         for record in records {
             match record.class {
                 SignatureClass::New => {
-                    corpus_new += 1;
+                    corpus_new += usize::from(saved_input.is_none());
                     new_signatures.insert(record.signature);
                 }
                 SignatureClass::Duplicate => corpus_duplicates += 1,
@@ -7297,45 +8190,12 @@ fn run_builtin_with_progress(
         // as a new corpus entry. The C/C++ driver path produces no event
         // signatures, but an instrumented Ada harness produces both, so only count
         // coverage growth when it wasn't already counted as a new signature — one
-        // retained pool entry, one increment.
-        if input_new_coverage && new_signatures.is_empty() {
+        // retained pool entry, one increment. What a saved input shows was new
+        // to an earlier run.
+        if input_new_coverage && new_signatures.is_empty() && saved_input.is_none() {
             corpus_new += 1;
         }
         let made_progress = !new_signatures.is_empty() || input_new_coverage;
-        // #416: a persistent fork-server `Ran` cannot observe a fault that the warm
-        // process masks but a fresh process aborts on — a crash gated on per-process
-        // state (lazy-init globals, allocator / container-annotation state: the
-        // jsoncpp container-overflow class). The server's stderr is discarded, so
-        // such an input returns `Ran` with no sanitizer report and would otherwise be
-        // coverage-credited and corpus-enqueued with no finding at all (the engine
-        // silently misses a real memory-safety bug). Every input we are about to
-        // ENQUEUE — it grew coverage, so it is the rare, worth-saving input — is
-        // re-run once in a fresh per-spawn process here, so a crashing input is never
-        // enqueued-without-a-finding (#416 AC2). Bounded by edge count (coverage is
-        // monotonic), so this adds ~corpus-many extra spawns over a whole run, like
-        // AFL++ calibrating each new corpus entry; the captured report flows into the
-        // dedup / replay-verify emission path below exactly like a per-spawn crash.
-        // The re-run goes to a background worker (`crate::fresh_rerun`): a fresh
-        // process costs seconds on a loaded host, and waiting for it here used
-        // to stall the loop on every new corpus entry. Its report, when it
-        // arrives, takes the same finding path and retires the input from the
-        // pool. Until a clean result arrives the input is only a mutation base:
-        // the queue saved at the end of the pass leaves it out, and one still
-        // unchecked then is kept in `corpus/<harness>/unchecked/` for the next
-        // pass. Where it runs, and at what priority: `fresh_rerun_placement`.
-        if from_fork_server
-            && made_progress
-            && driver_harness
-            && run.sanitizer.is_none()
-            && !input.is_empty()
-            && sent_for_rerun.insert(crash_input_key(&input))
-        {
-            let reruns =
-                fresh_reruns.get_or_insert_with(|| start_fresh_reruns(&prepared, pass_deadline));
-            arrived.extend(reruns.submit(input.clone()));
-        } else if let Some(reruns) = fresh_reruns.as_mut() {
-            arrived.extend(reruns.take_checked());
-        }
         // #382: this input's coverage novelty — new corpus signatures plus (on the
         // driver path) new edge coverage — is its scheduling energy, captured here
         // before the finding loop drains the set. Rare-coverage seeds get more
@@ -7349,49 +8209,15 @@ fn run_builtin_with_progress(
                 .as_mut()
                 .and_then(|stats| stats.get_mut(lane))
         }) {
-            lane.executions = lane.executions.saturating_add(1);
-            lane.new_edges = lane.new_edges.saturating_add(input_novelty.new_edges);
-            lane.new_buckets = lane.new_buckets.saturating_add(input_novelty.new_buckets);
-            lane.comparison_advances = lane
-                .comparison_advances
-                .saturating_add(input_novelty.comparison_advances);
-            lane.scheduling_energy_awarded = lane
-                .scheduling_energy_awarded
-                .saturating_add(u64::from(input_energy));
+            lane.ran(input_novelty, input_energy);
         }
 
-        // New coverage found while fuzzing in the EXTENDED zone (past the default cap)
-        // proves this target is length-sensitive, so the last ceiling raise paid off.
-        if made_progress && effective_max_len > DEFAULT_MAX_LEN {
-            productive_since_ceiling_raise = true;
-        }
-        // Length control: progress (a new signature or new edge coverage) resets the
-        // plateau; otherwise, after `len_control` flat executions, double the effective
-        // length toward the current ceiling.
-        (effective_max_len, execs_since_new_signature) = len_control_step(
-            effective_max_len,
-            current_ceiling,
-            prepared.len_control,
-            execs_since_new_signature,
-            made_progress,
-        );
-        // Adaptive ceiling: stuck at the current ceiling with room below the hard cap.
-        // Raise it when still in the free zone (below AUTO_SOFT_CEILING) or when the
-        // last raise produced new coverage; otherwise stay capped — the target does not
-        // benefit from longer inputs.
-        if prepared.len_control != 0
-            && effective_max_len >= current_ceiling
-            && current_ceiling < prepared.max_len
-            && execs_since_new_signature >= prepared.len_control
-            && (current_ceiling < AUTO_SOFT_CEILING.min(prepared.max_len)
-                || productive_since_ceiling_raise)
-        {
-            current_ceiling = current_ceiling.saturating_mul(2).min(prepared.max_len);
-            effective_max_len = current_ceiling;
-            productive_since_ceiling_raise = false;
-            execs_since_new_signature = 0; // fresh plateau window at the larger length
+        // What a saved input shows says nothing about the inputs this run makes.
+        if saved_input.is_none() {
+            input_length.ran(made_progress);
         }
 
+        let findings_before = finding_ids.len();
         for testcase in &run.testcases {
             // Emit a finding for every classified event with a fresh signature.
             // This includes UNHANDLED_HANDLER_INDEX — an exception that escaped
@@ -7433,6 +8259,7 @@ fn run_builtin_with_progress(
                     // and so not reproduce from this testcase alone (the canonical
                     // replay). Re-run the input in a fresh process and only emit
                     // findings that reproduce, keeping every finding actionable.
+                    ran_aside |= from_fork_server;
                     if from_fork_server
                         && !finding_reproduces_per_spawn(&prepared, &input, &signature)?
                     {
@@ -7461,6 +8288,9 @@ fn run_builtin_with_progress(
                 run.stderr.as_deref(),
                 lineage.of(&input, parents)
             );
+            if let Some(crash) = &crash_of_server {
+                in_loop_symbolization.crashed_as(crash, &run, &sanitizer_dedup);
+            }
         }
 
         for hit in crate::auto::runtrace::oracle_hits_for_harness(
@@ -7484,7 +8314,13 @@ fn run_builtin_with_progress(
             finding_ids.push(id.0);
         }
         if let (Some(peer), Some(kind)) = (differential.as_mut(), diverged.as_deref()) {
-            match peer.confirm_and_record(&input, kind, &prepared, protocol, &emitter)? {
+            ran_aside = true;
+            let record = match peer.confirm_and_record(&input, kind, &prepared, protocol, &emitter)
+            {
+                Err(_) if interrupt::requested() => give_up!(),
+                record => record?,
+            };
+            match record {
                 DivergenceRecord::Finding(id) => {
                     let descent = lineage.of(&input, parents);
                     crate::fuzz_lineage::record(&prepared.work_dir, &id, &descent);
@@ -7515,54 +8351,176 @@ fn run_builtin_with_progress(
         // (seeds bypass this `keep` gate). This is the retention half of "a
         // crashing input is never enqueued-without-a-finding": it is emitted as a
         // finding above and excluded from the corpus here.
-        if run.sanitizer.is_some() && crashing_inputs.len() < finding_dedup_limit {
+        if run.sanitizer.as_ref().is_some_and(stops_the_harness)
+            && crashing_inputs.len() < finding_dedup_limit
+        {
             crashing_inputs.insert(crash_input_key(&input));
         }
-        let mut keep = made_progress
-            && run.sanitizer.is_none()
-            && pool.len() < corpus_limits.entries
-            && pool_bytes.saturating_add(input.len()) <= corpus_limits.bytes;
-        // #232: re-run an input the persistent process would enqueue, each
-        // run from a zeroed edge bitmap, and leave it out when its new
-        // coverage was only edges that vary from run to run (state the target
-        // kept from earlier inputs). The bitmap is put back with the re-runs'
-        // edges added, without crediting any input, so a state-dependent edge
-        // they reach is not new coverage later.
-        if let (true, true, Some(cov), Some(fork)) = (
-            keep && !input.is_empty(),
-            input_new_coverage && from_fork_server,
+        if let Some(file) = saved_input.as_ref().and_then(|saved| saved.file.as_ref()) {
+            // The target is another now than when it was saved.
+            if run.sanitizer.as_ref().is_some_and(stops_the_harness) {
+                let _ = fs::remove_file(file);
+            }
+        }
+        if stopped {
+            if let crate::fuzz_lineage::InputParents::Mutated { base, .. } = parents {
+                pool.child_stopped(base);
+            } else {
+                // A pool entry itself, run as it is.
+                pool.retire(&input, &mut suggestions);
+            }
+        }
+        // Without feedback nothing tells one saved input from another, and this
+        // run mutates them all.
+        let no_feedback = cov_tracker.as_ref().is_none_or(|cov| cov.reached() == 0);
+        let mut keep = (made_progress || (saved_input.is_some() && no_feedback)) && !stopped;
+        let mut suggested = Suggested::Unknown;
+        // #232: run an input the persistent process would enqueue again, and leave
+        // it out when what it showed that was new does not come back: that was
+        // the state the target kept from earlier inputs. The re-runs record its
+        // comparisons too.
+        if let (true, Some(cov), Some(fork)) = (
+            keep && !input.is_empty() && from_fork_server && own_novelty.made_progress(),
             cov_tracker.as_mut(),
             fork_server.as_mut(),
         ) {
-            let mut seen = cov.snapshot();
-            let mut runs = Vec::with_capacity(CALIBRATION_RERUNS);
-            for _ in 0..CALIBRATION_RERUNS {
-                cov.zero();
-                cov.zero_counts();
-                cov.zero_progress();
-                cov.zero_stack();
-                let _ = fork.run_one(&input);
-                let hit = cov.snapshot();
-                runs.push(
-                    hit.iter()
-                        .enumerate()
-                        .filter(|(_, byte)| **byte != 0)
-                        .map(|(edge, _)| edge as u32)
-                        .collect::<Vec<u32>>(),
+            if std::mem::take(&mut ran_aside) {
+                cov.discard_run();
+            }
+            let rechecked = calibration::recheck(
+                cov,
+                fork,
+                &input,
+                edges_hit.take(),
+                cmp_reader.as_ref(),
+                rng.next_u64(),
+                &mut calibration,
+            );
+            // The first run may have been the one that waited for the CPU.
+            time = time.into_iter().chain(rechecked.time).min();
+            edges_hit = rechecked.edges;
+            if let (true, Some(watch), Some(edges)) = (
+                // One that the target rejects may end the process at each look.
+                rechecked.settled && rechecked.holds && !rechecked.moved_on && !run.rejected,
+                state_watch.as_mut(),
+                &edges_hit,
+            ) {
+                // Of a run that can be repeated, the clock is to decide nothing.
+                let time = prepared.time.and(time);
+                watch.kept(&input, edges, time, pool.typical_time());
+            }
+            // It was new to the second build, or to the events it raised.
+            let other_progress = !new_signatures.is_empty() || peer_novelty.made_progress();
+            if !rechecked.holds && other_progress {
+                calibration.kept_all_the_same();
+            } else if !rechecked.holds {
+                keep = false;
+                corpus_new = corpus_new.saturating_sub(usize::from(saved_input.is_none()));
+            }
+            if let Some(splices) = rechecked.suggested.filter(|_| keep) {
+                suggested = suggestions.admit(splices);
+            }
+            learn_tokens = true;
+            if rechecked.stopped {
+                fork_server = restart_fork_server(
+                    &prepared,
+                    fork_server.take(),
+                    pass_deadline,
+                    handshake_timeout,
+                    speaks_framed,
+                    followed,
                 );
-                for (into, byte) in seen.iter_mut().zip(&hit) {
-                    *into |= *byte;
+            }
+        }
+        if let Some(making) = making {
+            makings.ran(making, keep || finding_ids.len() > findings_before);
+        }
+        // An input that reached nothing new, and left more on the heap than it
+        // found there, may be the first to have lost a block: `heap_watch`.
+        if let (true, Some(cov), Some(fork)) = (
+            run.kept_memory && !made_progress && !stopped && !ran_aside,
+            cov_tracker.as_mut(),
+            fork_server.as_mut(),
+        ) {
+            if heap_watch.worth_another_run(executions, || cov.path_of_run()) {
+                cov.begin_run();
+                persistent_runs.run_again += 1;
+                let again = fork.run_one(&input);
+                // What it reached now and not before is no news of an input.
+                cov.discard_run();
+                // If it ended the process, what it does on its own is worth
+                // knowing too.
+                let keeps = !matches!(&again, ForkOutcome::Ran(again) if !again.kept_memory);
+                if !matches!(again, ForkOutcome::Ran(_)) {
+                    fork_server = restart_fork_server(
+                        &prepared,
+                        fork_server.take(),
+                        pass_deadline,
+                        handshake_timeout,
+                        speaks_framed,
+                        followed,
+                    );
+                }
+                let key = crash_input_key(&input);
+                let reruns = fresh_reruns!();
+                if keeps && reruns.has_room_for(input.len()) && sent_for_rerun.insert(key) {
+                    heap_watch.looks_into(key);
+                    arrived.extend(reruns.submit(input.clone()));
                 }
             }
-            cov.restore(&seen);
-            cov.absorb_coverage();
-            let steady = calibration.calibrate(&runs);
-            let other_progress = !new_signatures.is_empty()
-                || input_novelty.comparison_advances > 0
-                || input_novelty.deeper_stack > 0;
-            if !steady && !other_progress {
-                keep = false;
-                corpus_new = corpus_new.saturating_sub(1);
+        }
+        // What it raised when it ran again is of the same input, not of the next.
+        if ran_aside
+            || made_progress
+            || run.kept_memory
+            || server_ended
+            || run.hung.is_some()
+            || run.sanitizer.is_some()
+        {
+            sink_taint.observe(&runtrace_cursor.read_new_events(), &input);
+        }
+        // #416: a persistent fork-server `Ran` cannot observe a fault that the warm
+        // process masks but a fresh process aborts on — a crash gated on per-process
+        // state (lazy-init globals, allocator / container-annotation state: the
+        // jsoncpp container-overflow class). The server's stderr is discarded, so
+        // such an input returns `Ran` with no sanitizer report and would otherwise be
+        // coverage-credited and corpus-enqueued with no finding at all (the engine
+        // silently misses a real memory-safety bug). Every input we are about to
+        // ENQUEUE — it grew coverage, so it is the rare, worth-saving input — is
+        // re-run once in a fresh per-spawn process here, so a crashing input is never
+        // enqueued-without-a-finding (#416 AC2). Bounded by edge count (coverage is
+        // monotonic), so this adds ~corpus-many extra spawns over a whole run; the
+        // captured report flows into the dedup / replay-verify emission path exactly
+        // like a per-spawn crash.
+        // The re-run goes to a background worker (`crate::fresh_rerun`): a fresh
+        // process costs seconds on a loaded host, and waiting for it here used
+        // to stall the loop on every new corpus entry. Its report, when it
+        // arrives, takes the same finding path and retires the input from the
+        // pool. Until a clean result arrives the input is only a mutation base:
+        // it is saved in the queue then, and one still unchecked when the pass
+        // ends is kept in `corpus/<harness>/unchecked/` for the next pass.
+        // Where it runs, and at what priority: `fresh_rerun_placement`.
+        // An input whose news did not come back is sent too: something the
+        // target does once in a process's life, such as setting up a table, is
+        // what the re-run is for.
+        if made_progress
+            && from_fork_server
+            && driver_harness
+            && run.sanitizer.is_none()
+            && !input.is_empty()
+            && sent_for_rerun.insert(crash_input_key(&input))
+        {
+            if keep {
+                saved_queue.await_check_of(&input);
+            }
+            arrived.extend(fresh_reruns!().submit(input.clone()));
+        } else {
+            let cleared = saved_input.as_ref().is_some_and(|saved| saved.cleared);
+            if keep && !input.is_empty() && (cleared || !(from_fork_server && driver_harness)) {
+                save!(&input);
+            }
+            if let Some(reruns) = fresh_reruns.as_mut() {
+                arrived.extend(reruns.take_checked());
             }
         }
         if !input.is_empty() && keep {
@@ -7573,31 +8531,53 @@ fn run_builtin_with_progress(
             }) {
                 lane.retained_inputs = lane.retained_inputs.saturating_add(1);
             }
-            lineage.retain(&input, parents);
             if let Some(dir) = live_corpus_dir.as_deref() {
                 write_live_corpus_entry(dir, &input);
             }
-            pool_bytes = pool_bytes.saturating_add(input.len());
+        }
+        if is_seed {
+            // It has its place in the pool. One that shows nothing the seeds
+            // before it did not is picked less than those that did.
+            let energy = if keep { input_energy } else { 0 };
+            let edges = edges_hit.as_deref().filter(|_| keep);
+            pool.seed_ran(iteration, energy, time, edges);
+            if !stopped {
+                pool[iteration].suggested = suggested;
+            }
+        } else if !input.is_empty() && keep {
             // The tree is kept while it still derives the input (a `--frame`
-            // repair may have changed it) and fits the pool's byte budget.
-            let tree = input_tree.take().filter(|tree| {
-                grammar.as_ref().is_some_and(|g| g.sentence(tree) == input)
-                    && pool_bytes.saturating_add(tree.footprint()) <= corpus_limits.bytes
-            });
-            pool_bytes = pool_bytes.saturating_add(tree.as_ref().map_or(0, |t| t.footprint()));
-            let entry = PoolEntry {
-                bytes: input,
-                energy: input_energy,
-                selections: 0,
-                cmplog: None,
-                splice_sites: None,
-                colored_head: None,
-                typed_spans: None,
-                retired: false,
-                tree,
-            };
-            pool_weights.push(pool_entry_weight(&entry));
-            pool.push(entry);
+            // repair may have changed it) and the pool has room for it.
+            let tree = input_tree
+                .take()
+                .filter(|tree| grammar.as_ref().is_some_and(|g| g.sentence(tree) == input));
+            let mut entry = PoolEntry::kept(input, input_energy, time);
+            entry.suggested = suggested;
+            entry.tree = tree;
+            if !pool.has_room_for(&entry) {
+                entry.tree = None;
+                if !pool.has_room_for(&entry) && !std::mem::replace(&mut pool_was_full, true) {
+                    bhfeprintln!(
+                        "bhf fuzz: the corpus is full, at {} input(s) and {} MiB: an input that \
+                         reaches something new takes the place of the one least worth mutating \
+                         (BHF_MAX_CORPUS_ENTRIES, BHF_MAX_CORPUS_BYTES)",
+                        pool.len(),
+                        pool.bytes() / crate::resource_limits::MIB
+                    );
+                }
+            }
+            let entries = pool.len();
+            if let Some(index) = pool.keep(entry, edges_hit.as_deref(), &mut suggestions) {
+                ahead.begin_anew(|base| pool.put_back(base));
+                if index < entries {
+                    ahead.replaced(index);
+                }
+                lineage.retain(index, &pool[index].bytes, parents);
+                if let Some(saved) = &saved_input {
+                    earlier.kept(saved);
+                    // This run's inputs may be as long as the earlier one's.
+                    input_length.at_least(pool[index].bytes.len());
+                }
+            }
         }
 
         // The re-run results that came in during this iteration, after its own
@@ -7615,46 +8595,77 @@ fn run_builtin_with_progress(
     }
     let loop_ended = Instant::now();
 
+    let told_to_stop = interrupt::requested();
+    if told_to_stop {
+        bhfeprintln!(
+            "bhf fuzz: stopping, once what this run found is saved (another signal ends it at once)"
+        );
+    }
+
     // End of pass: wait for the outstanding re-runs while the pass has time
     // left (all of them when it has no `--time`, none once it has its
-    // findings), then keep what is still unchecked for the next pass, out of
-    // the queue.
+    // findings, a moment when it was told to stop), then keep what is still
+    // unchecked for the next pass, out of the queue.
     adopt_fresh_reruns!(std::mem::take(&mut arrived));
+    if !finding_cap_reached!() && !told_to_stop {
+        send_carried_over!(|_: &FreshReruns<FreshRerunResult>, _| {
+            pass_deadline.is_none_or(|deadline| Instant::now() < deadline)
+        });
+        adopt_fresh_reruns!(std::mem::take(&mut arrived));
+    }
+    let left = pass_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
     let wait = if finding_cap_reached!() {
         Some(Duration::ZERO)
+    } else if told_to_stop {
+        Some(left.map_or(STOPPED_DRAIN, |left| left.min(STOPPED_DRAIN)))
     } else {
-        pass_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        left
     };
     if let Some(finished) = fresh_reruns.as_mut().map(|reruns| reruns.finish(wait)) {
         adopt_fresh_reruns!(finished.checked);
         unchecked_inputs.extend(finished.unchecked);
     }
+    if let Some(cov) = cov_tracker.as_mut() {
+        if ran_aside {
+            cov.discard_run();
+        }
+        cov.publish();
+    }
+    for input in earlier.never_ran() {
+        save!(&input);
+    }
     let mut unchecked_keys = HashSet::new();
     unchecked_inputs.retain(|input| unchecked_keys.insert(crash_input_key(input)));
+    // One that an earlier run saved was checked then, and the next run has it
+    // from the queue.
+    unchecked_inputs.retain(|input| !earlier.has_run(input));
     if let Some(reruns) = fresh_reruns.take() {
         fresh_rerun_summary.submitted = reruns.submitted();
-        fresh_rerun_summary.unchecked = unchecked_inputs.len();
-        match save_unchecked_inputs(&unchecked_dir, &unchecked_inputs) {
-            Ok(0) => {}
-            Ok(left_out) => bhfeprintln!(
-                "bhf fuzz: {left_out} unchecked input(s) did not fit in {} (at most \
-                 {MAX_SAVED_UNCHECKED_INPUTS}) and were left out of the corpus",
-                unchecked_dir.display()
-            ),
-            Err(error) => {
-                bhfeprintln!("bhf fuzz: warning: could not save unchecked inputs: {error}");
-            }
+        fresh_rerun_summary.forked = fresh_rerun_job.as_ref().map_or(0, |job| job.forked());
+        fresh_rerun_summary.kept_memory = heap_watch.looked_into();
+    }
+    // Those of the last pass that this one did not come to are where they were.
+    fresh_rerun_summary.unchecked = unchecked_inputs.len() + carried_over.len();
+    match save_unchecked_inputs(&unchecked_dir, &unchecked_inputs) {
+        Ok(0) => {}
+        Ok(left_out) => bhfeprintln!(
+            "bhf fuzz: {left_out} unchecked input(s) did not fit in {} (at most \
+             {MAX_SAVED_UNCHECKED_INPUTS}) and were left out of the corpus",
+            unchecked_dir.display()
+        ),
+        Err(error) => {
+            bhfeprintln!("bhf fuzz: warning: could not save unchecked inputs: {error}");
         }
-        if !unchecked_inputs.is_empty() {
-            fresh_rerun_summary.unchecked_dir = Some(unchecked_dir.clone());
-            bhfeprintln!(
-                "bhf fuzz: {} new corpus input(s) were not re-run in a fresh process \
-                 before the pass ended; they are kept out of the corpus queue, in {}, \
-                 for the next pass to check first",
-                unchecked_inputs.len(),
-                unchecked_dir.display()
-            );
-        }
+    }
+    if fresh_rerun_summary.unchecked > 0 {
+        fresh_rerun_summary.unchecked_dir = Some(unchecked_dir.clone());
+        bhfeprintln!(
+            "bhf fuzz: {} new corpus input(s) were not re-run in a fresh process \
+             before the pass ended; they are kept out of the corpus queue, in {}, \
+             for the next pass to check first",
+            fresh_rerun_summary.unchecked,
+            unchecked_dir.display()
+        );
     }
     // An empty unchecked dir is gone.
     let _ = fs::remove_dir(&unchecked_dir);
@@ -7744,6 +8755,9 @@ fn run_builtin_with_progress(
              process (global-state artifacts) and were not emitted"
         );
     }
+    if let Some(note) = stateful_crashes.summary.note_of_none_saved() {
+        bhfeprintln!("bhf fuzz: {note}");
+    }
     let skipped_unreproduced = sanitizer_dedup.skipped_unreproduced_hits();
     if skipped_unreproduced > 0 {
         bhfeprintln!(
@@ -7774,14 +8788,15 @@ fn run_builtin_with_progress(
         );
     }
 
-    // #401/#412: flush the coverage-guided corpus (the in-memory pool — seeds plus
-    // every retained input) to `corpus/<hid>/queue/`, content-hash named, so the
-    // explored corpus is replayable for neutral coverage measurement /
-    // `corpus minimize` instead of lost on exit. The pool is retention-gated
-    // (coverage-or-signature progress) and bounded by the derived corpus budget, so
-    // `corpus_persisted` tracks `corpus_new` and stays bounded even when coverage
-    // reads zero. Best-effort: a persistence I/O error must not fail an otherwise-
-    // successful run.
+    // #401/#412: the coverage-guided corpus (the in-memory pool — seeds plus
+    // every retained input) goes to `corpus/<hid>/queue/`, content-hash named, so
+    // the explored corpus is replayable for neutral coverage measurement /
+    // `corpus minimize` instead of lost on exit. Most of it was saved as the pass
+    // went ([`SavedQueue`]): this adds what is left, such as the seeds that showed
+    // nothing new. The pool is retention-gated (coverage-or-signature progress)
+    // and bounded by the derived corpus budget, so `corpus_persisted` tracks
+    // `corpus_new` and stays bounded even when coverage reads zero. Best-effort: a
+    // persistence I/O error must not fail an otherwise-successful run.
     //
     // The corpus is about to hold this pass's inputs, of this harness's input
     // format, whether or not the pass found anything: record that format.
@@ -7799,24 +8814,18 @@ fn run_builtin_with_progress(
     };
     let queueable = |(index, entry): &(usize, &PoolEntry)| {
         let key = crash_input_key(&entry.bytes);
-        !entry.retired
+        !entry.retired()
             && !unrun_seeds.contains(index)
             && !crashing_inputs.contains(&key)
             && !unchecked_keys.contains(&key)
     };
-    let corpus_persisted = match corpus.persist_coverage_corpus(
-        &prepared.harness_id,
+    saved_queue.save(
         pool.iter()
             .enumerate()
             .filter(|entry| queueable(entry))
             .map(|(_, entry)| &entry.bytes),
-    ) {
-        Ok(count) => count,
-        Err(error) => {
-            bhfeprintln!("bhf fuzz: warning: could not persist coverage corpus: {error}");
-            0
-        }
-    };
+    );
+    let corpus_persisted = saved_queue.written();
     lineage.persist();
     if let (Some(harness_dir), Some(lanes)) = (prepared.harness_path.parent(), portfolio_feedback) {
         let payload = serde_json::json!({
@@ -7844,9 +8853,13 @@ fn run_builtin_with_progress(
     // findings/ tree; returning Err here would make the attempt loop discard them
     // and downgrade the target to a finding-less `Built`. A run that produced any
     // finding produced signal — return Ok so the crashes survive into the report.
-    if executions > 0 && rejected_count == executions && finding_ids.is_empty() {
+    // An input that the pass was over before it had finished is no exception.
+    if rejected_count > 0
+        && rejected_count + hangs.not_rerun == executions
+        && finding_ids.is_empty()
+    {
         return Err(format!(
-            "harness rejected all {executions} executed input(s) (assert/abort/non-zero exit, \
+            "harness rejected all {rejected_count} executed input(s) (assert/abort/non-zero exit, \
              including the empty seed) — it cannot fuzz: it needs a valid seed past its input \
              gate, or the harness is broken"
         ));
@@ -7861,7 +8874,13 @@ fn run_builtin_with_progress(
     // never aborts the run nor becomes a target finding. Reuses the run's
     // finding emitter so an extension finding carries the harness identity.
     let stages = extension_stage.map(extension_stage::ExtensionStage::finish);
-    let extension_block = prepared.extension_manifest.as_deref().map(|manifest| {
+    let evaluated = prepared.extension_manifest.as_deref().filter(|_| {
+        if told_to_stop {
+            bhfeprintln!("bhf fuzz: the extension's oracle did not see this run's corpus");
+        }
+        !told_to_stop
+    });
+    let extension_block = evaluated.map(|manifest| {
         let mut block = crate::extension::drive_fuzz_extension(
             manifest,
             &emitter,
@@ -7882,6 +8901,7 @@ fn run_builtin_with_progress(
     }
     let elapsed_secs = start.elapsed().as_secs_f64();
     let coverage = coverage_from_env(&prepared.extra_env, &prepared.harness_path);
+    let watched = state_watch.map(|watch| watch.seen()).unwrap_or_default();
     let summary = FuzzRunSummary {
         schema_version: 1,
         harness_id: prepared.harness_id,
@@ -7895,7 +8915,17 @@ fn run_builtin_with_progress(
         corpus_new,
         corpus_duplicates,
         corpus_persisted,
-        execution: builtin_execution_summary(protocol, forkserver_started),
+        saved_corpus: earlier.summary(),
+        rng_seed: Some(prepared.rng_seed),
+        execution: builtin_execution_summary(
+            protocol,
+            forkserver_started.then(|| {
+                persistent_runs.run_again += calibration.reruns() + watched.looks;
+                persistent_runs.renewed = watched.renewed;
+                (persistent_runs, prepared.process_ends.so_far())
+            }),
+            stateful_crashes.summary,
+        ),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
         coverage,
@@ -7911,12 +8941,12 @@ fn run_builtin_with_progress(
         unreproduced_sanitizer_hits: sanitizer_dedup.unreproduced_hits(),
         fresh_reruns: (fresh_rerun_summary.submitted > 0).then_some(fresh_rerun_summary),
         hangs: (hangs.observed > 0).then_some(hangs),
-        stability: calibration.summary(),
+        stability: calibration.summary(watched.stuck),
         symcc: symcc_stage.as_ref().map(|stage| stage.summary().clone()),
         differential: differential.map(DifferentialPeer::finish),
         workers: None,
     };
-    if let Some(hint) = summary.stability.as_ref().and_then(StabilitySummary::hint) {
+    for hint in summary.stability.iter().flat_map(StabilitySummary::hints) {
         bhfeprintln!("{hint}");
     }
     if prepared.print_final_stats {
@@ -7968,6 +8998,11 @@ impl RuntraceLogCursor {
             offset,
             delta_limit: max_event_delta_bytes(),
         }
+    }
+
+    /// Whether there is a log, and what an input left in it is asked after each.
+    fn reads_a_log(&self) -> bool {
+        self.log.is_some()
     }
 
     fn read_new_events(&mut self) -> Vec<crate::auto::runtrace::RuntraceEvent> {
@@ -8083,9 +9118,14 @@ impl SanitizerClusterDedup {
         corpus::finding::sanitizer_dedupe_key_scoped(report, &self.scope)
     }
 
-    /// Count a hit of `key` when its root cause is settled: reported (or
-    /// pre-seeded) or given up. `false` when it is neither, so the hit still
-    /// needs its confirmation.
+    /// Whether the root cause `key` is settled: reported (or pre-seeded) or
+    /// given up.
+    fn is_settled(&self, key: &str) -> bool {
+        self.seen.contains_key(key) || self.abandoned.contains_key(key)
+    }
+
+    /// Count a hit of `key` when its root cause [is settled](Self::is_settled).
+    /// `false` when it is not, so the hit still needs its confirmation.
     fn note_settled_hit(&mut self, key: &str) -> bool {
         if let Some(count) = self.seen.get_mut(key) {
             *count = count.saturating_add(1);
@@ -8184,6 +9224,7 @@ fn replay_afl_input(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", harness.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -8596,6 +9637,7 @@ fn confirm_external_hang(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", main_afl.display()))?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input);
@@ -8607,7 +9649,7 @@ fn confirm_external_hang(
                 let output = collected_child_output(status, stderr_reader);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let _ = fs::remove_file(&input_file);
-                return Ok(match corpus::parse_sanitizer_report(&stderr) {
+                return Ok(match crash_of(&output.status, &stderr) {
                     Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
                     None => HangConfirmation::Finished,
                 });
@@ -8799,12 +9841,7 @@ impl<'a> ExternalIngest<'a> {
         // that is not the target rejecting the input is a reachable crash: a
         // COBOL program's libcob runtime reports its own errors and faults
         // (#302).
-        let report = corpus::parse_sanitizer_report(&stderr).or_else(|| {
-            (crate::fatal_signal::classify(&replayed.status, &stderr).is_some()
-                && !is_input_rejection(&replayed.status, &stderr))
-            .then(|| fatal_signal_report(&replayed.status, &stderr))
-        });
-        let Some(report) = report else {
+        let Some(report) = crash_of(&replayed.status, &stderr) else {
             return Ok(());
         };
         let key = self.dedup.key(&report);
@@ -8849,12 +9886,11 @@ impl<'a> ExternalIngest<'a> {
         record_finding_arguments(
             &prepared.work_dir,
             &id.0,
-            &prepared.harness_path,
+            &replay_min::HarnessRunner::direct(&prepared.harness_path),
             input,
             self.feed,
             &prepared.extra_env,
-            AFL_REPLAY_TRACE_TIMEOUT,
-            None,
+            TraceLimits::of(report, AFL_REPLAY_TRACE_TIMEOUT, prepared.rss_limit_mb),
         );
         self.finding_ids.push(id.0);
         Ok(())
@@ -9126,7 +10162,8 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
         // v4 aborts in pre-flight on a custom `ASAN_OPTIONS` without it ("Custom
         // ASAN_OPTIONS set without symbolize=0 - please fix!", afl-fuzz-init.c), so
         // this is the one child that needs the opposite setting. Merging keeps every
-        // other key the operator or the builtin path supplied.
+        // other key the operator or the builtin path supplied. It reads no report of
+        // an `abort()` either, whose signal it sees.
         for key in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] {
             let inherited = prepared
                 .extra_env
@@ -9136,7 +10173,10 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
                 .or_else(|| std::env::var(key).ok());
             afl_cmd.env(
                 key,
-                multicore_fuzz::merge_sanitizer_options(inherited.as_deref(), "symbolize=0"),
+                multicore_fuzz::merge_sanitizer_options(
+                    inherited.as_deref(),
+                    "symbolize=0:handle_abort=0",
+                ),
             );
         }
         // Issue #45: point `-Q`/`-O` at a non-PATH AFL++ build and scope binary-only
@@ -9452,6 +10492,8 @@ fn run_afl_plus_plus(prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, String
         corpus_duplicates: 0,
         // AFL++'s queue, taken into the bhf corpus (#275).
         corpus_persisted,
+        saved_corpus: None,
+        rng_seed: None,
         execution: afl_execution_summary(),
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),
@@ -9597,13 +10639,16 @@ pub(crate) const PER_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow the parent process without bound.
 fn max_captured_stderr_bytes() -> usize {
     crate::resource_limits::dynamic_bytes(
-        "BHF_MAX_HARNESS_OUTPUT_BYTES",
+        MAX_HARNESS_OUTPUT_ENV,
         1024,
         4 * crate::resource_limits::MIB,
         4 * crate::resource_limits::MIB,
-        64 * crate::resource_limits::MIB,
+        MOST_HARNESS_OUTPUT_BYTES,
     )
 }
+
+const MAX_HARNESS_OUTPUT_ENV: &str = "BHF_MAX_HARNESS_OUTPUT_BYTES";
+const MOST_HARNESS_OUTPUT_BYTES: usize = 64 * crate::resource_limits::MIB;
 
 /// Maximum event-log data admitted from one execution. The event runtime is
 /// normally tiny, but the scanned program is untrusted and can inherit or write
@@ -9619,43 +10664,53 @@ fn max_event_delta_bytes() -> u64 {
 }
 
 fn read_bounded_head_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let head_cap = cap / 2;
-    let tail_cap = cap.saturating_sub(head_cap);
-    let mut head = Vec::with_capacity(head_cap);
-    let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap);
-    let mut truncated = false;
+    let mut text = BoundedText::new(cap);
     let mut chunk = [0_u8; 64 * 1024];
-    while let Ok(read) = reader.read(&mut chunk) {
-        if read == 0 {
-            break;
-        }
-        let mut bytes = &chunk[..read];
-        if head.len() < head_cap {
-            let take = bytes.len().min(head_cap - head.len());
-            head.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-        }
-        if !bytes.is_empty() {
-            if tail.len().saturating_add(bytes.len()) > tail_cap {
-                let excess = tail
-                    .len()
-                    .saturating_add(bytes.len())
-                    .saturating_sub(tail_cap);
-                let remove = excess.min(tail.len());
-                tail.drain(..remove);
-                truncated = true;
-                if bytes.len() > tail_cap {
-                    bytes = &bytes[bytes.len() - tail_cap..];
-                }
-            }
-            tail.extend(bytes);
+    while let Ok(read @ 1..) = reader.read(&mut chunk) {
+        text.push(&chunk[..read]);
+    }
+    text.into_bytes()
+}
+
+/// Output that arrives in pieces, kept up to a size: its start and its end,
+/// with a line where the middle was left out.
+struct BoundedText {
+    head: Vec<u8>,
+    head_cap: usize,
+    tail: VecDeque<u8>,
+    tail_cap: usize,
+    truncated: bool,
+}
+
+impl BoundedText {
+    fn new(cap: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            head_cap: cap / 2,
+            tail: VecDeque::new(),
+            tail_cap: cap - cap / 2,
+            truncated: false,
         }
     }
-    if truncated {
-        head.extend_from_slice(b"\n[bhf: diagnostic output truncated]\n");
+
+    fn push(&mut self, bytes: &[u8]) {
+        let (head, rest) = bytes.split_at(bytes.len().min(self.head_cap - self.head.len()));
+        self.head.extend_from_slice(head);
+        let excess = (self.tail.len() + rest.len()).saturating_sub(self.tail_cap);
+        self.truncated |= excess > 0;
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail
+            .extend(&rest[rest.len().saturating_sub(self.tail_cap)..]);
     }
-    head.extend(tail);
-    head
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = self.head;
+        if self.truncated {
+            bytes.extend_from_slice(b"\n[bhf: diagnostic output truncated]\n");
+        }
+        bytes.extend(self.tail);
+        bytes
+    }
 }
 
 fn read_bounded_file_head_tail(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
@@ -9671,7 +10726,7 @@ fn read_bounded_file_head_tail(path: &Path, cap: usize) -> std::io::Result<Vec<u
     let tail_cap = cap.saturating_sub(head_cap);
     let mut bytes = Vec::with_capacity(cap.saturating_add(48));
     (&mut file).take(head_cap as u64).read_to_end(&mut bytes)?;
-    bytes.extend_from_slice(b"\n[bhf: AFL output truncated]\n");
+    bytes.extend_from_slice(b"\n[bhf: output truncated]\n");
     file.seek(SeekFrom::Start(len.saturating_sub(tail_cap as u64)))?;
     (&mut file).take(tail_cap as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -9728,7 +10783,32 @@ struct SpawnTweaks<'a> {
     /// with the stack it was interrupted at, then up to this long for it to
     /// finish printing before the process group is killed.
     stack_on_timeout: Option<Duration>,
+    /// The inputs that the same process is to run after the first.
+    then: &'a [PathBuf],
+    /// The harness reads its input from stdin, and not from the file that its
+    /// command line names.
+    on_stdin: bool,
 }
+
+/// One run of a harness in a process of its own.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct OneRun {
+    runner: replay_min::HarnessRunner,
+    /// The files with its inputs, the harness's last arguments.
+    inputs: Vec<PathBuf>,
+    /// The first of them is its stdin, and none is an argument.
+    on_stdin: bool,
+    /// The directory it starts in.
+    scratch: PathBuf,
+    timeout: Duration,
+    rss_limit_mb: usize,
+    /// As in [`SpawnTweaks`].
+    low_priority: bool,
+    stack_on_timeout: Option<Duration>,
+}
+
+/// How a process ended, what it wrote to stderr, and how long it took.
+type Ran = (std::process::Output, Duration);
 
 /// How much lower than bhf's own a background re-run's process runs on Unix.
 #[cfg(unix)]
@@ -9817,7 +10897,9 @@ fn own_priority_class() -> u32 {
 #[cfg(windows)]
 fn lower_spawn_priority(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
-    command.creation_flags(priority_class::lowered(own_priority_class()));
+    // They take the place of the ones that were set before.
+    let priority = priority_class::lowered(own_priority_class());
+    command.creation_flags(replay_min::process::OWN_CONSOLE | priority);
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -9854,6 +10936,14 @@ fn restore_spawn_priority(child: &std::process::Child) {
 
 #[cfg(not(windows))]
 fn restore_spawn_priority(_child: &std::process::Child) {}
+
+/// How long a run that was told to stop has to save what it found.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// And a campaign, whose workers have [`STOP_GRACE`] first.
+const CAMPAIGN_STOP_GRACE: Duration = Duration::from_secs(30);
+/// How much of it goes to the fresh runs that are still out. An input whose run
+/// does not come back by then is checked by the next run.
+const STOPPED_DRAIN: Duration = Duration::from_secs(1);
 
 /// The longest a timed-out process has, once asked for its stack, to print
 /// it and exit before it is killed. A sanitizer symbolizes the stack first.
@@ -9912,89 +11002,170 @@ fn signal_for_stack(child: &mut std::process::Child, grace: Duration) {
 #[cfg(not(unix))]
 fn signal_for_stack(_child: &mut std::process::Child, _grace: Duration) {}
 
-/// Run `harness_path <input_path>` with a wall-clock timeout. On
-/// timeout, kill the process and return a synthetic exit status plus
-/// a marker on stderr so the caller can distinguish hang-vs-crash. A run
-/// whose MSan runtime could not start (see
-/// [`crate::auto::msan::msan_could_not_start`]) never ran the input, and is
-/// run again.
-#[allow(clippy::too_many_arguments)]
+/// Run the harness of `runner` on `input_path` with a wall-clock timeout, in its
+/// sandbox if it has one. On timeout, kill the process and return a synthetic
+/// exit status plus a marker on stderr so the caller can distinguish
+/// hang-vs-crash.
 fn run_with_timeout(
-    harness_path: &Path,
+    runner: &replay_min::HarnessRunner,
     input_path: &Path,
     timeout: Duration,
     extra_env: &[(String, String)],
     scratch: &Path,
     rss_limit_mb: usize,
-    qemu_prefix: Option<(&Path, &[String])>,
     tweaks: SpawnTweaks<'_>,
 ) -> Result<std::process::Output, String> {
+    run_and_time(
+        runner,
+        input_path,
+        timeout,
+        extra_env,
+        scratch,
+        rss_limit_mb,
+        tweaks,
+    )
+    .map(|(output, _)| output)
+}
+
+/// [`run_with_timeout`], and how long the harness took. A run that ended before
+/// its harness started ([`crate::replay::never_started`]) says nothing of the
+/// input, and is made again.
+fn run_and_time(
+    runner: &replay_min::HarnessRunner,
+    input_path: &Path,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+    scratch: &Path,
+    rss_limit_mb: usize,
+    tweaks: SpawnTweaks<'_>,
+) -> Result<Ran, String> {
+    let run = OneRun {
+        runner: runner
+            .clone()
+            .with_env(extra_env.iter().cloned())
+            .with_rw_binds([shared_scratch(scratch).to_path_buf()]),
+        inputs: [&[input_path.to_path_buf()], tweaks.then].concat(),
+        on_stdin: tweaks.on_stdin,
+        scratch: scratch.to_path_buf(),
+        timeout,
+        rss_limit_mb,
+        low_priority: tweaks.low_priority,
+        stack_on_timeout: tweaks.stack_on_timeout,
+    };
     let mut attempt = 1;
     loop {
-        let output = run_with_timeout_once(
-            harness_path,
-            input_path,
-            timeout,
-            extra_env,
-            scratch,
-            rss_limit_mb,
-            qemu_prefix,
-            tweaks,
-        )?;
+        #[cfg(unix)]
+        let in_its_sandbox = sandboxed::run(&run, tweaks.cancel);
+        #[cfg(not(unix))]
+        let in_its_sandbox: Option<Result<Ran, String>> = None;
+        let ran = match in_its_sandbox {
+            Some(ran) => ran?,
+            None => {
+                let run = OneRun {
+                    runner: run.runner.clone().without_its_sandbox(),
+                    ..run.clone()
+                };
+                run_in_a_process(&run, tweaks.cancel, tweaks.restore_priority)?
+            }
+        };
         if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::auto::msan::msan_could_not_start(&output.stderr)
+            || !crate::replay::never_started(&ran.0.stderr)
         {
-            return Ok(output);
+            return Ok(ran);
         }
         attempt += 1;
     }
 }
 
-/// One run of [`run_with_timeout`].
-#[allow(clippy::too_many_arguments)]
-fn run_with_timeout_once(
-    harness_path: &Path,
-    input_path: &Path,
-    timeout: Duration,
-    extra_env: &[(String, String)],
-    scratch: &Path,
+/// The run's scratch directory when `scratch` is one in it for a single run:
+/// what a sandbox lets the harness write is then the same for all of them.
+fn shared_scratch(scratch: &Path) -> &Path {
+    match scratch.parent() {
+        Some(parent) if parent.ends_with(SCRATCH_DIR) => parent,
+        _ => scratch,
+    }
+}
+
+/// The line that ends the stderr of a run killed at its time limit, which is
+/// how [`single_input_outcome`] knows one.
+fn timed_out_note(timeout: Duration) -> String {
+    format!("\nbhf: harness exceeded per-input timeout of {timeout:?} - killed\n")
+}
+
+/// [`timed_out_note`] for a run killed at `--rss-limit-mb`.
+fn too_big_note(rss_limit_mb: usize, rss_mb: usize) -> String {
+    format!("\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB (used {rss_mb} MB) - killed\n")
+}
+
+/// The size in MiB of the harness started as the process `pid`, when it is above
+/// the limit; a limit of 0 is none.
+fn above_its_limit(pid: u32, rss_limit_mb: usize) -> Option<usize> {
+    if rss_limit_mb == 0 {
+        return None;
+    }
+    process_rss_mb(pid).filter(|&rss| rss > rss_limit_mb)
+}
+
+/// What the process `pid` wrote, which has ended by itself. Windows still tells how
+/// large it was: one that was too large between two looks at it is as one that was
+/// killed for it.
+#[cfg(windows)]
+fn ended_within_its_limit(
+    mut output: std::process::Output,
+    pid: u32,
     rss_limit_mb: usize,
-    qemu_prefix: Option<(&Path, &[String])>,
-    tweaks: SpawnTweaks<'_>,
-) -> Result<std::process::Output, String> {
-    // A foreign-arch harness runs under qemu-user (`qemu-aarch64 [args] harness
-    // input`); the host path keeps the exact direct `harness input` invocation.
-    let mut timeout_cmd = match qemu_prefix {
-        Some((program, args)) => {
-            let mut cmd = std::process::Command::new(program);
-            cmd.args(args).arg(harness_path);
-            // A crash under the emulator must not make it dump its own
-            // address space.
-            replay_min::process::disable_core_dumps(&mut cmd);
-            cmd
-        }
-        // An interpreted lane's harness where its launcher cannot run (#305).
-        None => match crate::launch_spec::launch_for(harness_path) {
-            Some(launch) => {
-                let mut cmd = std::process::Command::new(&launch.program);
-                cmd.args(&launch.args);
-                cmd.envs(launch.env.iter().map(|(key, value)| (key, value)));
-                cmd
-            }
-            None => std::process::Command::new(harness_path),
-        },
-    };
+) -> std::process::Output {
+    use std::os::windows::process::ExitStatusExt as _;
+    if let Some(rss) = above_its_limit(pid, rss_limit_mb) {
+        output.status = std::process::ExitStatus::from_raw(1);
+        let note = too_big_note(rss_limit_mb, rss);
+        output.stderr.extend_from_slice(note.as_bytes());
+    }
+    output
+}
+
+#[cfg(not(windows))]
+fn ended_within_its_limit(
+    output: std::process::Output,
+    _pid: u32,
+    _rss_limit_mb: usize,
+) -> std::process::Output {
+    output
+}
+
+/// Make `run`, without a sandbox of its own. It is killed, and an error, once
+/// `cancel` is set. Once `restore_priority` is, a lowered process is returned to
+/// normal priority where the platform allows it.
+fn run_in_a_process(
+    run: &OneRun,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    restore_priority: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Ran, String> {
+    let begun = Instant::now();
+    let OneRun {
+        runner,
+        timeout,
+        rss_limit_mb,
+        ..
+    } = run;
+    let (timeout, rss_limit_mb, harness_path) = (*timeout, *rss_limit_mb, runner.harness_path());
+    let ran = |output: std::process::Output| Ok((output, begun.elapsed()));
+    let mut timeout_cmd = runner
+        .command_wrapped(&run.inputs[0])
+        .map_err(|error| error.to_string())?;
+    if run.on_stdin {
+        let input = fs::File::open(&run.inputs[0])
+            .map_err(|error| format!("read '{}': {error}", run.inputs[0].display()))?;
+        timeout_cmd.stdin(input);
+    } else {
+        timeout_cmd.args(&run.inputs).stdin(Stdio::null());
+    }
     timeout_cmd
-        .current_dir(scratch)
-        .arg(input_path)
-        .stdin(Stdio::null())
+        .current_dir(&run.scratch)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        timeout_cmd.env(k, v);
-    }
     apply_runaway_rlimits(&mut timeout_cmd);
-    if tweaks.low_priority {
+    if run.low_priority {
         lower_spawn_priority(&mut timeout_cmd);
     }
     let mut child = timeout_cmd.spawn().map_err(|error| {
@@ -10003,8 +11174,9 @@ fn run_with_timeout_once(
             harness_path.display()
         )
     })?;
+    let _tree = tree_of(&child);
     let stderr_reader = drain_child_stderr(child.stderr.take());
-    let mut lowered = tweaks.low_priority;
+    let mut lowered = run.low_priority;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -10015,24 +11187,23 @@ fn run_with_timeout_once(
         if rss_limit_mb > 0 {
             wait = wait.min(PER_SPAWN_RSS_SAMPLE_INTERVAL);
         }
-        if tweaks.cancel.is_some() || (lowered && tweaks.restore_priority.is_some()) {
+        if cancel.is_some() || (lowered && restore_priority.is_some()) {
             wait = wait.min(PER_SPAWN_CANCEL_CHECK_INTERVAL);
         }
         match replay_min::process::wait_exit_within(&mut child, wait) {
-            Ok(Some(status)) => return Ok(collected_child_output(status, stderr_reader)),
+            Ok(Some(status)) => {
+                let output = collected_child_output(status, stderr_reader);
+                return ran(ended_within_its_limit(output, child.id(), rss_limit_mb));
+            }
             Ok(None) => {
                 if lowered
-                    && tweaks
-                        .restore_priority
+                    && restore_priority
                         .is_some_and(|restore| restore.load(std::sync::atomic::Ordering::SeqCst))
                 {
                     restore_spawn_priority(&child);
                     lowered = false;
                 }
-                if tweaks
-                    .cancel
-                    .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst))
-                {
+                if cancel.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst)) {
                     if lowered {
                         restore_spawn_priority(&child);
                     }
@@ -10048,7 +11219,7 @@ fn run_with_timeout_once(
                     if lowered {
                         restore_spawn_priority(&child);
                     }
-                    if let Some(grace) = tweaks.stack_on_timeout {
+                    if let Some(grace) = run.stack_on_timeout {
                         signal_for_stack(&mut child, grace);
                     }
                     kill_process_group(&mut child);
@@ -10059,32 +11230,24 @@ fn run_with_timeout_once(
                         )
                     })?;
                     let mut output = collected_child_output(status, stderr_reader);
-                    let marker = format!(
-                        "\nbhf: harness exceeded per-input timeout of {:?} - killed\n",
-                        timeout
-                    );
-                    output.stderr.extend_from_slice(marker.as_bytes());
-                    return Ok(output);
+                    output
+                        .stderr
+                        .extend_from_slice(timed_out_note(timeout).as_bytes());
+                    return ran(output);
                 }
-                if rss_limit_mb > 0 {
-                    if let Some(rss) = process_rss_mb(child.id()) {
-                        if rss > rss_limit_mb {
-                            kill_process_group(&mut child);
-                            let status = child.wait().map_err(|error| {
-                                format!(
-                                    "failed to reap OOM harness '{}': {error}",
-                                    harness_path.display()
-                                )
-                            })?;
-                            let mut output = collected_child_output(status, stderr_reader);
-                            let marker = format!(
-                                "\nbhf: harness exceeded RSS limit of {rss_limit_mb} MB \
-                                 (used {rss} MB) - killed\n"
-                            );
-                            output.stderr.extend_from_slice(marker.as_bytes());
-                            return Ok(output);
-                        }
-                    }
+                if let Some(rss) = above_its_limit(child.id(), rss_limit_mb) {
+                    kill_process_group(&mut child);
+                    let status = child.wait().map_err(|error| {
+                        format!(
+                            "failed to reap OOM harness '{}': {error}",
+                            harness_path.display()
+                        )
+                    })?;
+                    let mut output = collected_child_output(status, stderr_reader);
+                    output
+                        .stderr
+                        .extend_from_slice(too_big_note(rss_limit_mb, rss).as_bytes());
+                    return ran(output);
                 }
             }
             Err(error) => {
@@ -10129,7 +11292,7 @@ fn run_c_libfuzzer_single_input(
     rss_limit_mb: usize,
     deadline: Option<Duration>,
 ) -> Result<HarnessRun, String> {
-    run_c_libfuzzer_single_input_in(
+    let run = run_c_libfuzzer_single_input_in(
         runner,
         work_dir,
         &ensure_harness_scratch(work_dir)?,
@@ -10139,7 +11302,9 @@ fn run_c_libfuzzer_single_input(
         rss_limit_mb,
         deadline,
         SpawnTweaks::default(),
-    )
+    )?;
+    announce_hang(&run);
+    Ok(run)
 }
 
 /// [`run_c_libfuzzer_single_input`] with the process started in `scratch`
@@ -10162,23 +11327,29 @@ fn run_c_libfuzzer_single_input_in(
     // `run_with_timeout` already enforces `per_input_timeout` as the hang-kill
     // backstop; the deadline oracle is a *finer* "must respond within D" budget
     // (D <= per_input_timeout) whose overrun is a finding rather than a discard.
-    let exec_start = Instant::now();
-    let output = run_with_timeout(
-        runner.harness_path(),
+    let ran = run_and_time(
+        runner,
         &input_path,
         per_input_timeout,
         extra_env,
         scratch,
         rss_limit_mb,
-        runner.qemu_prefix(),
         tweaks,
     );
-    let elapsed = exec_start.elapsed();
-    let output = output.inspect_err(|_| {
-        let _ = fs::remove_file(&input_path);
-    })?;
     let _ = fs::remove_file(&input_path);
+    let (output, elapsed) = ran?;
+    single_input_outcome(runner, &output, elapsed, per_input_timeout, deadline)
+}
 
+/// What a run of `runner`'s harness on one input came to, from how its process
+/// ended after `elapsed` and what it wrote to stderr.
+fn single_input_outcome(
+    runner: &replay_min::HarnessRunner,
+    output: &std::process::Output,
+    elapsed: Duration,
+    per_input_timeout: Duration,
+    deadline: Option<Duration>,
+) -> Result<HarnessRun, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Deadline oracle (opt-in; unchanged when `deadline` is None). A run that
     // overran the response budget D is a real BHF-555 timing finding, NOT the
@@ -10193,8 +11364,6 @@ fn run_c_libfuzzer_single_input_in(
             // Announced only once fresh re-runs confirm it (#209).
             let overrun = deadline_overrun(deadline, elapsed);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(corpus::SanitizerReport {
                     // Synthesized like the RSS-limit OOM report: the rule_id is what
                     // classifies it, and there is no real sanitizer stack to attach.
@@ -10209,9 +11378,7 @@ fn run_c_libfuzzer_single_input_in(
                     message: format!("harness {overrun}"),
                     ..Default::default()
                 }),
-                stderr: None,
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
     }
@@ -10221,12 +11388,9 @@ fn run_c_libfuzzer_single_input_in(
         }
         if let Some(report) = corpus::parse_sanitizer_report(&stderr) {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(report),
                 stderr: Some(stderr.to_string()),
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // A timed-out input is not a fuzz failure - it just means this
@@ -10237,23 +11401,14 @@ fn run_c_libfuzzer_single_input_in(
         // finding (libFuzzer saves OOM units), surfaced via a synthesized report.
         if stderr.contains("exceeded RSS limit") {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(rss_limit_report()),
-                stderr: None,
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         if stderr.contains("exceeded per-input timeout") {
-            bhfeprintln!("bhf: input hung beyond {:?}", per_input_timeout);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
                 hung: Some(per_input_timeout),
+                ..HarnessRun::default()
             });
         }
         // Hands-off robustness (#15): a diagnosed assertion/panic SIGABRT or a
@@ -10263,12 +11418,8 @@ fn run_c_libfuzzer_single_input_in(
         // keeps exploring past the bad input.
         if is_input_rejection(&output.status, &stderr) {
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: true,
-                hung: None,
+                report_lost: lost_report::may_be_lost(output.status, &stderr),
+                ..HarnessRun::without_a_crash(&stderr)
             });
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no sanitizer
@@ -10279,22 +11430,12 @@ fn run_c_libfuzzer_single_input_in(
         // crash lost). A real ASan/UBSan bug is still classified precisely by its
         // report above; this is the fallback for an unlocalized signal crash.
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
             sanitizer: Some(fatal_signal_report(&output.status, &stderr)),
             stderr: Some(stderr.to_string()),
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         });
     }
-    Ok(HarnessRun {
-        events: Vec::new(),
-        testcases: Vec::new(),
-        sanitizer: None,
-        stderr: None,
-        rejected: false,
-        hung: None,
-    })
+    Ok(HarnessRun::default())
 }
 
 fn load_cmplog_for_run(
@@ -10354,10 +11495,13 @@ fn load_cmplog_for_run(
     }
 }
 
+/// `persistent` is `None` for a run without a persistent process.
 fn builtin_execution_summary(
     protocol: HarnessProtocol,
-    forkserver_started: bool,
+    persistent: Option<(PersistentRuns, fork_server::ProcessEnds)>,
+    stateful_crashes: stateful_crash::StatefulCrashes,
 ) -> ExecutionRunSummary {
+    let (persistent_runs, process_ends) = persistent.unzip();
     let harness_protocol = match protocol {
         HarnessProtocol::BhfFramed => "bhf_framed",
         HarnessProtocol::LibFuzzerSingleInput => "libfuzzer_single_input",
@@ -10365,9 +11509,12 @@ fn builtin_execution_summary(
     };
     ExecutionRunSummary {
         harness_protocol: harness_protocol.to_owned(),
-        forkserver: forkserver_started,
-        persistent: forkserver_started,
+        forkserver: process_ends.is_some(),
+        persistent: process_ends.is_some(),
         persistent_iterations: None,
+        persistent_runs,
+        process_ends,
+        stateful_crashes: (stateful_crashes.seen > 0).then_some(stateful_crashes),
     }
 }
 
@@ -10377,6 +11524,9 @@ fn afl_execution_summary() -> ExecutionRunSummary {
         forkserver: true,
         persistent: true,
         persistent_iterations: Some(10_000),
+        persistent_runs: None,
+        process_ends: None,
+        stateful_crashes: None,
     }
 }
 
@@ -10623,23 +11773,65 @@ fn in_loop_symbolize() -> bool {
     std::env::var("BHF_IN_LOOP_SYMBOLIZE").is_ok_and(|value| value == "1")
 }
 
+/// What AddressSanitizer keeps for its reports and never needs in the loop,
+/// where a report is only a signature: the crash is re-run, and every kept
+/// input is run once more, in a fresh process with ASan's own settings.
+///
+/// * `quarantine_size_mb`: how much freed memory waits before it is used
+///   again, 256 MiB by default. A long-lived process fills it, and from then
+///   on every allocation is memory the caches have long forgotten; 16 MiB is
+///   far more than one input frees.
+/// * `malloc_context_size=0`: no stack is recorded for each allocation and
+///   free. A report's own stack is not one of these.
+/// * `max_uar_stack_size_log`: the fake stack that finds uses after a return,
+///   1 MiB for each of 11 frame sizes by default, all of which ASan walks after
+///   every `longjmp` or C++ `throw` (63% of libpng's time). With 64 KiB each,
+///   a frame of a deeper recursion is on the real stack.
+const IN_LOOP_ASAN_DEFAULTS: &str =
+    "quarantine_size_mb=16:malloc_context_size=0:max_uar_stack_size_log=16";
+
 /// `env` for the builtin loop's own executions. Unless `symbolize`, each
 /// sanitizer's options get `symbolize=0` (a report names `module+offset`
 /// frames, which [`InLoopSymbolization`] tells crashes apart by) and
 /// `abort_on_error=0` (the sanitizer exits non-zero after its report, which
-/// classifies it, instead of aborting through the core pattern). bhf's keys
-/// go last, so these win.
+/// classifies it, instead of aborting through the core pattern), with an exit
+/// code that says so where the report is not to be had ([`lost_report`]). bhf's
+/// keys go last, so these win. ASan's options start with [`IN_LOOP_ASAN_DEFAULTS`],
+/// which the operator's own values replace.
 fn in_loop_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
+    let mut env = quick_report_env(env, symbolize);
+    if symbolize {
+        return env;
+    }
+    for (key, value) in env.iter_mut() {
+        if key == "ASAN_OPTIONS" {
+            *value = corpus::sanitizer_options::merge(Some(IN_LOOP_ASAN_DEFAULTS), value);
+        }
+    }
+    env
+}
+
+/// The variables that sanitizers' runtimes take their options from.
+const SANITIZER_OPTIONS: &[&str] = &[
+    "ASAN_OPTIONS",
+    "HWASAN_OPTIONS",
+    "UBSAN_OPTIONS",
+    "MSAN_OPTIONS",
+    "TSAN_OPTIONS",
+];
+
+/// [`in_loop_env`] with a sanitizer's own settings otherwise, for a run in a
+/// process of its own: one input frees little, and a leak is told apart by the
+/// stack that allocated it.
+fn quick_report_env(env: &[(String, String)], symbolize: bool) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     if symbolize {
         return env;
     }
     for (key, value) in env.iter_mut() {
-        if matches!(
-            key.as_str(),
-            "ASAN_OPTIONS" | "HWASAN_OPTIONS" | "UBSAN_OPTIONS" | "MSAN_OPTIONS" | "TSAN_OPTIONS"
-        ) {
-            *value = corpus::sanitizer_options::merge(Some(value), "symbolize=0:abort_on_error=0");
+        if SANITIZER_OPTIONS.contains(&key.as_str()) {
+            let options = lost_report::options_of_the_loop();
+            *value = corpus::sanitizer_options::merge(Some(value), &options);
         }
     }
     env
@@ -10658,7 +11850,7 @@ enum InLoopCrash {
 }
 
 /// The builtin loop's view of its unsymbolized crashes: the signature of each
-/// (rule, kind and the top frames' `module+offset`) and the root-cause key its
+/// (rule, kind, check and the top frames' `module+offset`) and the root-cause key its
 /// symbolized re-run was reported under, so a crash with a signature seen
 /// before costs no re-run.
 struct InLoopSymbolization {
@@ -10685,13 +11877,49 @@ impl InLoopSymbolization {
         if frames.is_empty() || !report.stack.is_empty() {
             return None;
         }
-        let top = &frames[..frames.len().min(Self::FRAMES)];
+        let filled_it = recursion::calls(&report.kind, &frames);
+        let place = if filled_it.is_empty() {
+            frames[..frames.len().min(Self::FRAMES)].join(",")
+        } else {
+            filled_it.join(",")
+        };
+        // Exceptions of all types end in the same calls.
+        let check = report.check.as_ref().map(|check| format!(":{check}"));
         Some(format!(
-            "unsymbolized:{}:{}:{}",
+            "unsymbolized:{}:{}{}:{place}",
             report.rule_id,
             report.kind,
-            top.join(",")
+            check.unwrap_or_default()
         ))
+    }
+
+    /// The key a crash with `signature` was reported under before.
+    fn key(&self, signature: &str) -> Option<&String> {
+        self.keys
+            .get(signature)
+            .or_else(|| recursion::reported(signature, &self.keys))
+    }
+
+    /// The run of an input that crashed the persistent process, which left
+    /// `output`, when its report is a duplicate by [`Self::classify`]: then all
+    /// there is to do about the input is count it, and it needs no run of its own.
+    fn counted(
+        &self,
+        output: &std::process::Output,
+        dedup: &SanitizerClusterDedup,
+    ) -> Option<HarnessRun> {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report = corpus::parse_sanitizer_report(&stderr)?;
+        let signature = Self::signature(&report, Some(&stderr))?;
+        let settled = dedup.is_settled(&signature)
+            || self
+                .key(&signature)
+                .is_some_and(|key| dedup.is_settled(key));
+        settled.then(|| HarnessRun {
+            sanitizer: Some(report),
+            stderr: Some(stderr.into_owned()),
+            ..HarnessRun::default()
+        })
     }
 
     fn classify(
@@ -10707,10 +11935,56 @@ impl InLoopSymbolization {
         if settled(&signature, dedup) {
             return InLoopCrash::Duplicate;
         }
-        match self.keys.get(&signature) {
+        match self.key(&signature) {
             Some(key) if settled(key, dedup) => InLoopCrash::Duplicate,
             _ => InLoopCrash::Symbolize(signature),
         }
+    }
+
+    /// The persistent process left `crash` on an input that crashed `alone` too: the
+    /// next one that looks like `crash` is counted as that. Its own signature can be
+    /// another, since what is below the target on the stack is the driver, which runs
+    /// an input alone from another place.
+    ///
+    /// Not where a runtime said alone why it aborts, as of an uncaught exception. The
+    /// persistent process leaves the `abort()` then, and it is the same for the next
+    /// exception, whatever that is.
+    fn crashed_as(
+        &mut self,
+        crash: &std::process::Output,
+        alone: &HarnessRun,
+        dedup: &SanitizerClusterDedup,
+    ) {
+        let stderr = alone.stderr.as_deref();
+        let left = String::from_utf8_lossy(&crash.stderr);
+        let (Some(report), Some(reported)) =
+            (corpus::parse_sanitizer_report(&left), &alone.sanitizer)
+        else {
+            return;
+        };
+        let is_alike = (report.rule_id, &report.kind) == (reported.rule_id, &reported.kind)
+            && Self::same_place(&left, stderr.unwrap_or_default());
+        // Without their reports, all that end there come to the same.
+        if !is_alike && !alone.report_lost {
+            return;
+        }
+        let key = match Self::signature(reported, stderr) {
+            Some(alone) => self.keys.get(&alone).cloned().unwrap_or(alone),
+            None => dedup.key(reported),
+        };
+        if let Some(signature) = Self::signature(&report, Some(&left)) {
+            self.symbolized(signature, key);
+        }
+    }
+
+    /// Whether two unsymbolized reports have the same place, called from the same one.
+    fn same_place(one: &str, other: &str) -> bool {
+        let place = |stderr| {
+            let mut frames = corpus::sanitizer::unsymbolized_frames(stderr);
+            frames.truncate(stateful_crash::FRAMES);
+            frames
+        };
+        place(one) == place(other)
     }
 
     /// The re-run of `signature`'s input was reported under `key`.
@@ -10801,232 +12075,6 @@ fn which_executable(name: &str) -> Result<PathBuf, String> {
     Err(format!(
         "'{name}' not found on PATH; install AFL++ (apt install afl++ or build from source) before using --engine afl++"
     ))
-}
-
-/// Entropic seed weight (#382): a seed's selection weight rises with the
-/// coverage novelty it contributed (`energy`) and decays with how many times it
-/// has already been chosen (`selections`), so the mutator pours energy into
-/// high-yield, under-explored seeds and backs off ones it has already mined.
-fn entropic_weight(energy: u32, selections: u64) -> u64 {
-    (u64::from(energy) + 1).saturating_mul(1024) / (selections + 1)
-}
-
-/// A pool entry's selection weight: its [`entropic_weight`], or none once it
-/// is retired. A retired entry (a known crasher) is never picked while
-/// another is left.
-fn pool_entry_weight(entry: &PoolEntry) -> u64 {
-    if entry.retired {
-        0
-    } else {
-        entropic_weight(entry.energy, entry.selections)
-    }
-}
-
-/// Pick a pool index weighted by [`entropic_weight`] (#382). Falls back to
-/// uniform choice when all weights are zero, and 0 for an empty pool.
-///
-/// The pick as it is defined, over the whole pool: the loop picks through
-/// [`PoolWeights`], which the tests hold to this.
-#[cfg(test)]
-fn choose_entropic_index_pool(pool: &[PoolEntry], rng: &mut MutationRng) -> usize {
-    if pool.is_empty() {
-        return 0;
-    }
-    let weights: Vec<u64> = pool.iter().map(pool_entry_weight).collect();
-    let total: u64 = weights.iter().sum();
-    if total == 0 {
-        return rng.choose_index(pool.len()).unwrap_or(0);
-    }
-    let mut r = rng.next_u64() % total;
-    for (index, weight) in weights.iter().enumerate() {
-        if r < *weight {
-            return index;
-        }
-        r -= *weight;
-    }
-    pool.len() - 1
-}
-
-/// The pool's selection weights ([`pool_entry_weight`]) in a Fenwick tree.
-/// Every execution picks a base, and a pick that weighed the whole pool again
-/// cost a division per entry: with tens of thousands of entries, more than
-/// the execution itself. Here a pick, and the update after one, is O(log n),
-/// and draws from the generator exactly as [`choose_entropic_index_pool`]
-/// does, for the same index.
-///
-/// The pool only grows, and an entry's weight changes where its selections
-/// do or it is retired: each of those places updates its weight here.
-#[derive(Default)]
-struct PoolWeights {
-    /// Each entry's weight, by pool index.
-    weights: Vec<u64>,
-    /// `tree[i]` is the sum of the weights of the `lowest_set_bit(i + 1)`
-    /// entries that end at index `i`.
-    tree: Vec<u64>,
-    total: u64,
-}
-
-impl PoolWeights {
-    fn of(pool: &[PoolEntry]) -> Self {
-        let mut weights = Self::default();
-        for entry in pool {
-            weights.push(pool_entry_weight(entry));
-        }
-        weights
-    }
-
-    /// Add the weight of an entry pushed onto the pool.
-    fn push(&mut self, weight: u64) {
-        let node = self.weights.len() + 1;
-        let covered = node & node.wrapping_neg();
-        let mut sum = weight;
-        let mut child = node - 1;
-        while child > node - covered {
-            sum += self.tree[child - 1];
-            child -= child & child.wrapping_neg();
-        }
-        self.weights.push(weight);
-        self.tree.push(sum);
-        self.total += weight;
-    }
-
-    /// Set the weight of the entry at `index`.
-    fn set(&mut self, index: usize, weight: u64) {
-        let old = std::mem::replace(&mut self.weights[index], weight);
-        if old == weight {
-            return;
-        }
-        self.total = self.total - old + weight;
-        let mut node = index + 1;
-        while node <= self.tree.len() {
-            self.tree[node - 1] = self.tree[node - 1] - old + weight;
-            node += node & node.wrapping_neg();
-        }
-    }
-
-    /// Take the weight of the pool entry at `index` again, after its
-    /// selections changed or it was retired.
-    fn refresh(&mut self, index: usize, entry: &PoolEntry) {
-        self.set(index, pool_entry_weight(entry));
-    }
-
-    /// The first index whose weights, summed from the first entry's, exceed
-    /// `r`: an entry of no weight is never it. `r` is below the total.
-    fn index_at(&self, mut r: u64) -> usize {
-        let mut index = 0;
-        let mut step = self.tree.len().next_power_of_two();
-        while step > 0 {
-            let next = index + step;
-            if next <= self.tree.len() && self.tree[next - 1] <= r {
-                index = next;
-                r -= self.tree[next - 1];
-            }
-            step >>= 1;
-        }
-        index
-    }
-
-    /// Pick a pool index as [`choose_entropic_index_pool`] does.
-    fn choose(&self, rng: &mut MutationRng) -> usize {
-        if self.weights.is_empty() {
-            return 0;
-        }
-        if self.total == 0 {
-            return rng.choose_index(self.weights.len()).unwrap_or(0);
-        }
-        self.index_at(rng.next_u64() % self.total)
-    }
-}
-
-/// The pool entry a mutation of `base_index` splices from: the next one that
-/// is not retired (a known crasher), else the base itself.
-fn splice_peer(pool: &[PoolEntry], base_index: usize) -> usize {
-    (1..pool.len())
-        .map(|step| (base_index + step) % pool.len())
-        .find(|index| !pool[*index].retired)
-        .unwrap_or(base_index)
-}
-
-/// Max byte positions a colorization pass probes per base (#400). Bounds the
-/// extra execs (each probe is one fork-server run) so colorization stays once-per-
-/// base overhead rather than scaling with arbitrarily long inputs.
-const MAX_COLORIZE_PROBES: usize = 64;
-/// Don't colorize inputs shorter than this — too little to gain offset precision.
-const MIN_COLORIZE_LEN: usize = 4;
-
-/// RedQueen colorization (#400). Replace as many of `base`'s bytes as possible
-/// with random values that do **not** change its edge-coverage footprint, so each
-/// don't-care position holds a near-unique value. Then `cmplog`'s single-byte /
-/// short operands splice at the exact offset they were compared instead of at
-/// every occurrence of a common byte (0x00, ' ') — the precision fix RedQueen
-/// needs on parsers full of repeated bytes (cJSON's `*c=='{'` char gates).
-///
-/// Coverage is measured in isolation by zeroing the shared bitmap before each
-/// probe and reading the exact footprint; the cumulative #398 feedback is saved
-/// up front and **restored** at the end, so colorization's probe execs never
-/// leak edges into corpus retention. Returns the original base unchanged if the
-/// fork-server dies mid-pass (the caller's next real run respawns it).
-fn colorize_base(
-    cov: &mut CoverageTracker,
-    fork: &mut ForkServer,
-    base: &[u8],
-    rng: &mut MutationRng,
-    deadline: Option<Instant>,
-) -> Vec<u8> {
-    if base.len() < MIN_COLORIZE_LEN {
-        return base.to_vec();
-    }
-    let backup = cov.snapshot();
-    cov.zero();
-    if matches!(fork.run_one(base), ForkOutcome::Died) {
-        cov.restore(&backup);
-        return base.to_vec();
-    }
-    let base_cov = cov.snapshot();
-    let mut colored = base.to_vec();
-    let probes = base.len().min(MAX_COLORIZE_PROBES);
-    for i in 0..probes {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break;
-        }
-        let original = colored[i];
-        let candidate = rng.next_u8();
-        if candidate == original {
-            continue;
-        }
-        colored[i] = candidate;
-        cov.zero();
-        match fork.run_one(&colored) {
-            ForkOutcome::Died => {
-                // The probe crashed or hung; revert it and stop (the colored
-                // input must stay coverage-equivalent and non-crashing).
-                colored[i] = original;
-                break;
-            }
-            ForkOutcome::Ran(_) => {
-                if !cov.matches(&base_cov) {
-                    // This byte affects control flow — keep the original value.
-                    colored[i] = original;
-                }
-            }
-        }
-    }
-    cov.restore(&backup);
-    colored
-}
-
-/// Run `base` once with RedQueen cmplog capture armed and return the comparison
-/// operand pairs it produced (#400). The capture exec's findings/coverage are
-/// intentionally ignored — this is pure input-to-state evidence-gathering, paid
-/// once per base and then cached on its [`PoolEntry`].
-fn capture_cmplog(reader: &CmpShmReader, fork: &mut ForkServer, base: &[u8]) -> cmplog::CmpLog {
-    reader.arm();
-    // The driver fills the ring as a side effect of running `base`; whether the
-    // run produced events / a crash is irrelevant to operand capture.
-    let _ = fork.run_one(base);
-    let log = reader.read_log();
-    reader.disarm();
-    log
 }
 
 /// Load a `--grammar` JSON file into a [`Grammar`]. The file is a JSON object mapping
@@ -11388,113 +12436,24 @@ struct PortfolioLaneFeedback {
     scheduling_energy_awarded: u64,
 }
 
+impl PortfolioLaneFeedback {
+    /// An input of the lane ran, showed this, and is worth that much energy.
+    fn ran(&mut self, novelty: CoverageNovelty, energy: u32) {
+        self.executions = self.executions.saturating_add(1);
+        self.new_edges = self.new_edges.saturating_add(novelty.new_edges);
+        self.new_buckets = self.new_buckets.saturating_add(novelty.new_buckets);
+        self.comparison_advances = self
+            .comparison_advances
+            .saturating_add(novelty.comparison_advances);
+        self.scheduling_energy_awarded = self
+            .scheduling_energy_awarded
+            .saturating_add(u64::from(energy));
+    }
+}
+
 pub(crate) fn expand_sequence_portfolio_seeds(harness_dir: &Path, seeds: &mut Vec<Vec<u8>>) {
     if let Some(geometry) = SequenceGeometry::load(harness_dir) {
         geometry.expand_portfolio_seeds(seeds);
-    }
-}
-
-/// Where a mutation puts a colorized base and peer together
-/// ([`PoolEntry::mutation_base`]), kept from one mutation to the next.
-#[derive(Default)]
-struct MutationScratch {
-    base: Vec<u8>,
-    peer: Vec<u8>,
-}
-
-/// Build one mutated child from pool entry `base_index`. Prefers that entry's
-/// per-input RedQueen cmplog (#400) so `CmpLogSplice` injects the operands it
-/// observed at the offsets they were compared; falls back to the global
-/// pre-mined log (`global_cmplog`) so non-driver paths keep their behavior.
-/// Returns the child, what it descends from and, for a `--grammar`
-/// derivation or tree mutation (#329), the child's derivation tree.
-#[allow(clippy::too_many_arguments)]
-fn mutate_from_pool(
-    pool: &[PoolEntry],
-    base_index: usize,
-    dictionary: &Dictionary,
-    global_cmplog: Option<&cmplog::CmpLog>,
-    grammar: Option<&Grammar>,
-    config: MutatorConfig,
-    sequence: Option<SequenceGeometry>,
-    scratch: &mut MutationScratch,
-    rng: &mut MutationRng,
-) -> (
-    Vec<u8>,
-    crate::fuzz_lineage::InputParents,
-    Option<fuzz_engine_builtin::grammar::Derivation>,
-) {
-    // Built per mutation, so it has no earlier output to steer clear of.
-    let suite = MutatorSuite::without_memory(config);
-    let full_base = pool
-        .get(base_index)
-        .map(|entry| entry.mutation_base(&mut scratch.base))
-        .unwrap_or(&[]);
-    let base = &full_base[..full_base.len().min(config.max_len)];
-    let peer_index = splice_peer(pool, base_index);
-    let full_peer = pool
-        .get(peer_index)
-        .map(|entry| entry.mutation_base(&mut scratch.peer))
-        .unwrap_or(&[]);
-    let peer = &full_peer[..full_peer.len().min(config.max_len)];
-    let mut mutation_input = MutationInput::new(base, dictionary).with_peer(peer);
-    if let Some(spans) = pool
-        .get(base_index)
-        .and_then(|entry| entry.typed_spans.as_deref())
-    {
-        mutation_input = mutation_input.with_typed_spans(spans);
-    }
-    // The base's own CmpLog, with the splice sites kept for it, else the
-    // run's `--cmplog-log`.
-    match pool.get(base_index) {
-        Some(entry) if entry.cmplog.is_some() => {
-            if let Some(log) = entry.cmplog.as_ref() {
-                mutation_input = mutation_input.with_cmplog(log);
-            }
-            if let Some(sites) = entry.kept_splice_sites(base.len()) {
-                mutation_input = mutation_input.with_cmplog_sites(sites);
-            }
-        }
-        _ => {
-            if let Some(log) = global_cmplog {
-                mutation_input = mutation_input.with_cmplog(log);
-            }
-        }
-    }
-    if let Some(g) = grammar {
-        // #329: the base's and the peer's derivation trees, for the tree
-        // mutations.
-        mutation_input = mutation_input.with_grammar(g).with_grammar_trees(
-            pool.get(base_index).and_then(|entry| entry.tree.as_ref()),
-            pool.get(peer_index).and_then(|entry| entry.tree.as_ref()),
-        );
-    }
-    // A sequence harness's op program lives in a fixed-stride control block, so
-    // it can be described to the mutator as ordered spans instead of being
-    // edited blind. Computed per base: the block sits at the end, so its offsets
-    // move with the input's length.
-    let sequence_layout = sequence.and_then(|geometry| geometry.layout_for(base));
-    if let Some(layout) = sequence_layout.as_ref() {
-        mutation_input = mutation_input.with_operation_sequence(layout);
-    }
-
-    let (bytes, kind, tree) = match suite.mutate(&mutation_input, rng) {
-        Some(result) => (result.bytes, Some(result.kind), result.tree),
-        None => (vec![rng.next_u8()], None, None),
-    };
-    // AdaFuzz.Input.Load_From_Stdin exits the harness loop on empty input,
-    // which leaves no event log behind and breaks first-run dogfooding when
-    // no --seed-input is supplied. Guarantee at least one byte every time.
-    if bytes.is_empty() {
-        (
-            vec![rng.next_u8()],
-            crate::fuzz_lineage::InputParents::Generated,
-            None,
-        )
-    } else {
-        let parents =
-            crate::fuzz_lineage::InputParents::from_mutation(base_index, peer_index, kind);
-        (bytes, parents, tree)
     }
 }
 
@@ -11534,6 +12493,7 @@ fn len_control_step(
 fn mutator_config(structured_inputs: StructuredInputMode, max_len: usize) -> MutatorConfig {
     MutatorConfig {
         max_len,
+        generator_share: None,
         structured_records: structured_inputs.structured_records_enabled(),
         structured_json: structured_inputs.structured_json_enabled(),
         structured_xml: structured_inputs.structured_xml_enabled(),
@@ -11886,25 +12846,8 @@ fn native_target_exe(harness: &Path) -> Option<PathBuf> {
     std::path::absolute(harness).ok()
 }
 
-/// The directory of the `BHF_RUNTRACE_LOG` path in `extra_env`, if set, so
-/// it can be bound into the sandbox for the harness to write runtrace events.
-fn runtrace_log_dir(extra_env: &[(String, String)]) -> Option<PathBuf> {
-    extra_env
-        .iter()
-        .find(|(key, _)| key == "BHF_RUNTRACE_LOG")
-        .and_then(|(_, value)| Path::new(value).parent().map(Path::to_path_buf))
-}
-
-/// Loader environment a setuid Firejail removes before launching the target.
-/// The runner carries it through Firejail's explicit `--env=` channel; direct
-/// and bubblewrap runs continue to inherit the ordinary `Command` environment.
-pub(crate) fn sandbox_loader_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
-    extra_env
-        .iter()
-        .filter(|(key, _)| key == "LD_PRELOAD" || key == "LD_LIBRARY_PATH")
-        .cloned()
-        .collect()
-}
+/// The runtrace log of a run whose events nothing reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// #416: inputs already recorded as crash findings, read from
 /// `<work>/findings/*/testcase.bin`. A crashing input is a finding, not a clean
@@ -12121,6 +13064,33 @@ fn run_harness_with_protocol(
     protocol: HarnessProtocol,
     deadline: Option<Duration>,
 ) -> Result<HarnessRun, String> {
+    run_harness_unless(
+        None,
+        runner,
+        work_dir,
+        input,
+        extra_env,
+        per_input_timeout,
+        rss_limit_mb,
+        protocol,
+        deadline,
+    )
+}
+
+/// [`run_harness_with_protocol`], for a process that is killed once `cancelled` is
+/// set: the run is an error then, or says that the input hung.
+#[allow(clippy::too_many_arguments)]
+fn run_harness_unless(
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    runner: &replay_min::HarnessRunner,
+    work_dir: &Path,
+    input: &[u8],
+    extra_env: &[(String, String)],
+    per_input_timeout: Duration,
+    rss_limit_mb: usize,
+    protocol: HarnessProtocol,
+    deadline: Option<Duration>,
+) -> Result<HarnessRun, String> {
     // The external BHF driver also accepts one input by filename when it is
     // spawned outside its framed loop. In particular, a fork-server crash must
     // be isolated through that argv path; raw stdin makes the driver exit
@@ -12129,118 +13099,66 @@ fn run_harness_with_protocol(
         || (protocol == HarnessProtocol::BhfFramed
             && read_bounded_marker_text(runner.harness_path(), true).is_none())
     {
-        return run_c_libfuzzer_single_input(
+        let run = run_c_libfuzzer_single_input_in(
             runner,
             work_dir,
+            &ensure_harness_scratch(work_dir)?,
             input,
             extra_env,
             per_input_timeout,
             rss_limit_mb,
             deadline,
-        );
+            SpawnTweaks {
+                cancel: cancelled,
+                ..SpawnTweaks::default()
+            },
+        )?;
+        announce_hang(&run);
+        return Ok(run);
     }
     let events_path = temp_event_path(work_dir)?;
     // Gone however the run ends: an error return used to leave it behind.
     let _events_file = RemovedOnDrop(&events_path);
     let scratch = ensure_harness_scratch(work_dir)?;
-    // When a runtrace log is configured (the executable oracles read it), bind
-    // its directory read-write into the sandbox so the harness can write events
-    // from inside it. No-op when not sandboxed or when it is the events dir.
-    let mut runner_owned = runner
+    // The whole input is its stdin: the AdaFuzz runtime reads framed stdin only
+    // under BHF_FRAMED, set by the fork-server.
+    let input_path = write_fuzz_input(work_dir, input)?;
+    let _input_file = RemovedOnDrop(&input_path);
+    let events_env = (
+        "BHF_EVENTS_PATH".to_owned(),
+        events_path.display().to_string(),
+    );
+    let runner = &runner
         .clone()
-        .with_sandbox_env(sandbox_loader_env(extra_env));
-    if let Some(dir) = runtrace_log_dir(extra_env) {
-        runner_owned = runner_owned.with_rw_binds([dir]);
-    }
-    let runner = &runner_owned;
-    let mut command = runner
-        .command_for_events(&events_path)
-        .map_err(|error| error.to_string())?;
-    command
-        .current_dir(&scratch)
-        .env("BHF_EVENTS_PATH", &events_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        command.env(k, v);
-    }
-    apply_runaway_rlimits(&mut command);
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "failed to start harness '{}': {error}",
-            runner.harness_path().display()
-        )
-    })?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "failed to open harness stdin".to_owned())?;
-        // Raw input: per-spawn feeds the whole input as stdin (the AdaFuzz
-        // runtime reads framed stdin only under BHF_FRAMED, set by the
-        // fork-server). Closing stdin afterwards is the harness loop's EOF.
-        //
-        // A harness that exits (or stops reading) before consuming the whole
-        // input closes the pipe, so `write_all` returns BrokenPipe. That is NOT a
-        // harness error — the process ran, and its exit code / stderr below are
-        // the real signal (an immediate `exit N` rejection, or a sanitizer crash
-        // on the first bytes). Swallow BrokenPipe; only a genuine I/O error aborts.
-        if let Err(error) = stdin.write_all(input) {
-            if error.kind() != std::io::ErrorKind::BrokenPipe {
-                kill_process_group(&mut child);
-                let _ = child.wait();
-                return Err(format!("write harness stdin: {error}"));
-            }
-        }
-    }
-    // Signal EOF to the harness's read loop. `wait_with_output` used to drop the
-    // stdin handle implicitly; we poll for exit below (to enforce a wall-clock
-    // timeout), so close it explicitly here or the harness blocks awaiting EOF.
-    drop(child.stdin.take());
-    // Drain stderr on a thread so a chatty harness cannot fill the pipe buffer
-    // and stall on write. The collector itself is bounded because target output
-    // is untrusted and this path executes once per fuzz input.
-    let stderr_reader = drain_child_stderr(child.stderr.take());
-    // Enforce `per_input_timeout` as a WALL-CLOCK bound. A hung harness sits at
-    // 0% CPU blocked on I/O, so `apply_runaway_rlimits`' RLIMIT_CPU (CPU-time)
-    // never fires for it — `wait_with_output` here would block the engine
-    // forever. The C/libFuzzer lane already wall-clock-bounds its wait in
-    // `run_c_libfuzzer_single_input`; this is the matching guard for the
-    // event-log per-spawn lane (the #412 deadlock class).
-    let exit_status = match replay_min::process::wait_exit_within(&mut child, per_input_timeout) {
-        Ok(Some(status)) => Some(status),
-        Ok(None) => {
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            None
-        }
-        Err(error) => {
-            // The harness may still be running: stop it, as a timeout does.
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            return Err(format!(
-                "wait for harness '{}': {error}",
-                runner.harness_path().display()
-            ));
-        }
+        .with_env([events_env])
+        .with_rw_binds(events_path.parent().map(Path::to_path_buf));
+    // The timeout is a wall-clock bound: a hung harness sits at 0% CPU blocked
+    // on I/O, so `apply_runaway_rlimits`' RLIMIT_CPU never fires for it.
+    let tweaks = SpawnTweaks {
+        cancel: cancelled,
+        on_stdin: true,
+        ..SpawnTweaks::default()
     };
-    let stderr_bytes = stderr_reader
-        .and_then(join_stderr_drain)
-        .unwrap_or_default();
+    let output = run_with_timeout(
+        runner,
+        &input_path,
+        per_input_timeout,
+        extra_env,
+        &scratch,
+        0,
+        tweaks,
+    )?;
+    let stderr_bytes = output.stderr;
+    let hung = stderr_bytes.ends_with(timed_out_note(per_input_timeout).as_bytes());
+    let exit_status = (!hung).then_some(output.status);
     let Some(status) = exit_status else {
         // Timed out: a hung input produces no coverage. Discard any partial
         // event log and return a no-event run marked hung, rather than
         // hanging the engine; the pass confirms the hang (#207).
         let _ = fs::remove_file(&events_path);
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
-            sanitizer: None,
-            stderr: None,
-            rejected: false,
             hung: Some(per_input_timeout),
+            ..HarnessRun::default()
         });
     };
     if !status.success() {
@@ -12256,12 +13174,9 @@ fn run_harness_with_protocol(
         if let Some(report) = corpus::parse_sanitizer_report(&stderr) {
             let _ = fs::remove_file(&events_path);
             return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
                 sanitizer: Some(report),
                 stderr: Some(stderr.to_string()),
-                rejected: false,
-                hung: None,
+                ..HarnessRun::default()
             });
         }
         // Hands-off robustness (#15): a diagnosed assertion/panic SIGABRT or a
@@ -12270,26 +13185,16 @@ fn run_harness_with_protocol(
         // past the bad input instead of aborting.
         let _ = fs::remove_file(&events_path);
         if is_input_rejection(&status, &stderr) {
-            return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: true,
-                hung: None,
-            });
+            return Ok(HarnessRun::without_a_crash(&stderr));
         }
         // A genuine crash SIGNAL (silent SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE) with no report is a
         // reachable crash on this input — record it as a BHF-210 finding (surfaces
         // it + keeps the cascade fuzzing) rather than a hard error that aborts the
         // whole pass. Precise ASan/UBSan bugs still classify via their report above.
         return Ok(HarnessRun {
-            events: Vec::new(),
-            testcases: Vec::new(),
             sanitizer: Some(fatal_signal_report(&status, &stderr)),
             stderr: Some(stderr.to_string()),
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         });
     }
 
@@ -12309,14 +13214,7 @@ fn run_harness_with_protocol(
             // when stdin was empty and the AdaFuzz.Input loop exited
             // immediately). Treat as a zero-event clean run rather than a
             // hard error.
-            return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
-                hung: None,
-            });
+            return Ok(HarnessRun::default());
         }
         Err(error) => {
             return Err(format!(
@@ -12336,10 +13234,7 @@ fn run_harness_with_protocol(
     Ok(HarnessRun {
         events,
         testcases,
-        sanitizer: None,
-        stderr: None,
-        rejected: false,
-        hung: None,
+        ..HarnessRun::default()
     })
 }
 
@@ -12448,7 +13343,8 @@ fn is_instrumentation_frame(function: &str) -> bool {
 
 /// How many hangs one pass re-runs to confirm. A re-run costs twice the
 /// per-input timeout, and an input that hangs a loop is usually one of many
-/// mutants that do: past this many, later hangs are counted, not re-run.
+/// mutants that do: past this many, later hangs are counted, not re-run
+/// ([`HangRunSummary::is_worth_a_rerun`]).
 const MAX_HANG_CONFIRMATIONS: usize = 4;
 
 /// The executions of one builtin pass that were killed at the per-input
@@ -12457,7 +13353,8 @@ const MAX_HANG_CONFIRMATIONS: usize = 4;
 pub struct HangRunSummary {
     /// The per-input timeout, in milliseconds.
     pub timeout_ms: u64,
-    /// Executions killed at the per-input timeout.
+    /// Executions killed at the per-input timeout, or after what
+    /// [`ForkServer::expect_hangs`] gives them.
     pub observed: usize,
     /// Hangs that hung again when re-run in a fresh process with twice the
     /// timeout. Each is a finding, or a later hit of one.
@@ -12467,6 +13364,22 @@ pub struct HangRunSummary {
     /// Hangs not re-run: the pass had already re-run
     /// [`MAX_HANG_CONFIRMATIONS`], or too little of its time was left.
     pub not_rerun: usize,
+}
+
+impl HangRunSummary {
+    /// The pass has re-run as many as it does, and most of them hung again: the
+    /// next one tells nothing new.
+    fn are_known(&self) -> bool {
+        self.confirmed + self.cleared >= MAX_HANG_CONFIRMATIONS && self.confirmed > self.cleared
+    }
+
+    /// Whether to re-run the next one. Any input can be slow on a busy machine, and says
+    /// nothing about one that hangs: the re-runs of such inputs go on while they have
+    /// taken (`slow`) no more than a tenth of the `pass`.
+    fn is_worth_a_rerun(&self, slow: Duration, pass: Duration) -> bool {
+        self.confirmed < MAX_HANG_CONFIRMATIONS
+            && (self.confirmed + self.cleared < MAX_HANG_CONFIRMATIONS || slow * 10 < pass)
+    }
 }
 
 /// What re-running a hung input showed.
@@ -12531,7 +13444,12 @@ fn hang_report_slack(confirm: Duration) -> Duration {
 /// driver to report the frames it is running), asking the process for its
 /// stack if it hangs again: it has up to [`HANG_STACK_GRACE`] to print it, or
 /// what is left of the pass after the re-run if that is less. Not re-run when
-/// the pass has less time left than the re-run itself.
+/// the pass has less time left than the re-run itself, and no further once bhf is
+/// to stop.
+///
+/// The process is started for it: `start_up` is what that took the first time, and
+/// one that takes four times as long is not taken for a hang.
+#[allow(clippy::too_many_arguments)]
 fn confirm_hang(
     runner: &replay_min::HarnessRunner,
     work_dir: &Path,
@@ -12540,9 +13458,10 @@ fn confirm_hang(
     per_input_timeout: Duration,
     rss_limit_mb: usize,
     pass_deadline: Option<Instant>,
+    start_up: Duration,
 ) -> Result<HangConfirmation, String> {
     let confirm = per_input_timeout.saturating_mul(2);
-    let limit = confirm + hang_report_slack(confirm);
+    let limit = confirm + hang_report_slack(confirm).max(start_up.saturating_mul(4));
     let grace = match pass_deadline {
         Some(deadline) => {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -12555,25 +13474,30 @@ fn confirm_hang(
     };
     let input_path = write_fuzz_input(work_dir, input)?;
     let output = run_with_timeout(
-        runner.harness_path(),
+        runner,
         &input_path,
         limit,
         &hang_stack_env(extra_env, confirm),
         &ensure_harness_scratch(work_dir)?,
         rss_limit_mb,
-        runner.qemu_prefix(),
         SpawnTweaks {
             stack_on_timeout: Some(grace),
+            cancel: Some(interrupt::flag()),
             ..SpawnTweaks::default()
         },
     );
     let _ = fs::remove_file(&input_path);
-    let stderr = String::from_utf8_lossy(&output?.stderr).into_owned();
+    if output.is_err() && interrupt::requested() {
+        return Ok(HangConfirmation::NotRerun);
+    }
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Stopped at the limit, or a driver reported its target still running.
     let hung = stderr.contains("exceeded per-input timeout")
         || stderr.contains(corpus::sanitizer::HANG_MARKER);
     if !hung {
-        return Ok(match corpus::parse_sanitizer_report(&stderr) {
+        let run = single_input_outcome(runner, &output, Duration::ZERO, limit, None)?;
+        return Ok(match run.sanitizer {
             Some(report) => HangConfirmation::Crashed(Box::new(report), stderr),
             None => HangConfirmation::Finished,
         });
@@ -12640,14 +13564,14 @@ fn dotnet_symbolized_report(
         return None;
     }
     let input_path = write_fuzz_input(work_dir, input).ok()?;
+    let launch = crate::launch_spec::launch_for(&launcher);
     let output = run_with_timeout(
-        &launcher,
+        &runner.of_harness(launcher, launch),
         &input_path,
         per_input_timeout,
         extra_env,
         &ensure_harness_scratch(work_dir).ok()?,
         rss_limit_mb,
-        None,
         SpawnTweaks::default(),
     );
     let _ = fs::remove_file(&input_path);
@@ -12884,11 +13808,42 @@ pub(crate) fn run_crash_scope(harness: &Path, work_dir: &Path, harness_id: &str)
     corpus::cluster::crash_scope(harness_id, target.as_deref())
 }
 
-/// Bounds on the argument-trace re-run of a new finding: the run's per-input
-/// timeout, but never less than a sanitized harness needs to start and never
-/// more than a single replay is allowed.
-const ARG_TRACE_TIMEOUT_MIN: Duration = Duration::from_secs(5);
-const ARG_TRACE_TIMEOUT_MAX: Duration = Duration::from_secs(30);
+/// The limits of the argument-trace re-run of a new finding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TraceLimits {
+    timeout: Duration,
+    /// 0 for none.
+    rss_limit_mb: usize,
+}
+
+impl TraceLimits {
+    /// The run's per-input timeout, but never less than a sanitized harness
+    /// needs to start and report, and never more than a single replay is
+    /// allowed.
+    const TIMEOUT_MIN: Duration = Duration::from_secs(5);
+    const TIMEOUT_MAX: Duration = Duration::from_secs(30);
+
+    /// For a finding with `report`. The run is held to the memory limit of the
+    /// run that found it, which one that ran past it does again; and one that
+    /// hangs, which it does after its arguments were printed, is given the time
+    /// that confirmed it.
+    fn of(
+        report: &corpus::SanitizerReport,
+        per_input_timeout: Duration,
+        rss_limit_mb: usize,
+    ) -> Self {
+        let timeout = if report.rule_id == HANG_RULE {
+            per_input_timeout.saturating_mul(2).min(Self::TIMEOUT_MAX)
+        } else {
+            per_input_timeout.clamp(Self::TIMEOUT_MIN, Self::TIMEOUT_MAX)
+        };
+        Self {
+            timeout,
+            rss_limit_mb,
+        }
+    }
+}
+
 /// The AFL++ lane has no per-input timeout of its own here.
 const AFL_REPLAY_TRACE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -12917,20 +13872,19 @@ pub(crate) fn harness_has_arg_trace(harness: &Path) -> bool {
 /// the trace run's own sanitizer report, when it printed one: the traced
 /// pointers are addresses in that run, not in the finding's (see
 /// [`corpus::decoded_args::record_trace_of_run`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_arguments(
-    harness: &Path,
+    runner: &replay_min::HarnessRunner,
     work_dir: &Path,
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
-    timeout: Duration,
-    qemu_prefix: Option<(&Path, &[String])>,
+    limits: TraceLimits,
 ) -> (
     corpus::decoded_args::TraceOutcome,
     Option<corpus::sanitizer::SanitizerReport>,
 ) {
     use corpus::decoded_args::TraceOutcome;
+    let harness = runner.harness_path();
     // A harness that hands the input to the project's own
     // `LLVMFuzzerTestOneInput` has no parameters to decode.
     let mut source_dirs: Vec<PathBuf> = harness
@@ -12961,19 +13915,14 @@ pub(crate) fn trace_arguments(
             None,
         );
     }
-    let mut env = extra_env.to_vec();
+    // Printing the arguments reaches edges that are not the target's.
+    let mut env = fresh_rerun_env(extra_env);
     env.retain(|(key, _)| key != corpus::decoded_args::TRACE_ARGS_ENV);
     env.push((
         corpus::decoded_args::TRACE_ARGS_ENV.to_owned(),
         "1".to_owned(),
     ));
-    let stderr = match mode {
-        TraceInput::ArgvFile => {
-            run_traced_argv(harness, work_dir, input, &env, timeout, qemu_prefix)
-        }
-        TraceInput::Stdin => run_traced_stdin(harness, work_dir, input, &env, timeout),
-    };
-    match stderr {
+    match run_traced(runner, work_dir, input, mode, &env, limits) {
         Ok(stderr) => {
             let text = String::from_utf8_lossy(&stderr);
             let args = corpus::decoded_args::parse_arg_trace(&text);
@@ -12998,104 +13947,48 @@ pub(crate) fn trace_arguments(
     }
 }
 
-fn run_traced_argv(
-    harness: &Path,
+/// What `runner`'s harness writes to stderr when it runs on `input`, which it
+/// reads as `mode` says.
+fn run_traced(
+    runner: &replay_min::HarnessRunner,
     work_dir: &Path,
     input: &[u8],
+    mode: TraceInput,
     env: &[(String, String)],
-    timeout: Duration,
-    qemu_prefix: Option<(&Path, &[String])>,
+    limits: TraceLimits,
 ) -> Result<Vec<u8>, String> {
-    let dir = work_dir.join("fuzz_inputs");
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("create fuzz inputs dir '{}': {error}", dir.display()))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!("trace-{}-{nonce}.bin", std::process::id()));
-    fs::write(&path, input)
-        .map_err(|error| format!("write trace input '{}': {error}", path.display()))?;
+    let path = write_fuzz_input(work_dir, input)?;
+    let _input_file = RemovedOnDrop(&path);
     let output = run_with_timeout(
-        harness,
+        runner,
         &path,
-        timeout,
+        limits.timeout,
         env,
         &ensure_harness_scratch(work_dir)?,
-        0,
-        qemu_prefix,
-        SpawnTweaks::default(),
+        limits.rss_limit_mb,
+        SpawnTweaks {
+            on_stdin: matches!(mode, TraceInput::Stdin),
+            cancel: Some(interrupt::flag()),
+            ..SpawnTweaks::default()
+        },
     );
-    let _ = fs::remove_file(&path);
     Ok(output?.stderr)
-}
-
-fn run_traced_stdin(
-    harness: &Path,
-    work_dir: &Path,
-    input: &[u8],
-    env: &[(String, String)],
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let mut command = std::process::Command::new(harness);
-    command
-        .current_dir(ensure_harness_scratch(work_dir)?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    apply_runaway_rlimits(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("spawn '{}': {error}", harness.display()))?;
-    let stderr_reader = drain_child_stderr(child.stderr.take());
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input);
-    }
-    match replay_min::process::wait_exit_within(&mut child, timeout) {
-        Ok(Some(status)) => Ok(collected_child_output(status, stderr_reader).stderr),
-        Ok(None) => {
-            kill_process_group(&mut child);
-            let status = child
-                .wait()
-                .map_err(|error| format!("reap '{}': {error}", harness.display()))?;
-            Ok(collected_child_output(status, stderr_reader).stderr)
-        }
-        Err(error) => {
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            Err(format!("poll '{}': {error}", harness.display()))
-        }
-    }
 }
 
 /// Record the decoded arguments of a new C/C++ finding: re-run its testcase
 /// once with the argument trace on and write them to its `decoded.json` and
 /// `finding.json` (see [`corpus::decoded_args::record_trace`]). Called once per
 /// emitted finding, which is once per new crash cluster.
-#[allow(clippy::too_many_arguments)]
 fn record_finding_arguments(
     work_dir: &Path,
     finding_id: &str,
-    harness: &Path,
+    runner: &replay_min::HarnessRunner,
     input: &[u8],
     mode: TraceInput,
     extra_env: &[(String, String)],
-    per_input_timeout: Duration,
-    qemu_prefix: Option<(&Path, &[String])>,
+    limits: TraceLimits,
 ) {
-    let timeout = per_input_timeout.clamp(ARG_TRACE_TIMEOUT_MIN, ARG_TRACE_TIMEOUT_MAX);
-    let (outcome, run_report) = trace_arguments(
-        harness,
-        work_dir,
-        input,
-        mode,
-        extra_env,
-        timeout,
-        qemu_prefix,
-    );
+    let (outcome, run_report) = trace_arguments(runner, work_dir, input, mode, extra_env, limits);
     let finding_dir = corpus::layout::finding_dir(work_dir, finding_id);
     if let Err(error) = corpus::decoded_args::record_trace_of_run(
         &finding_dir,
@@ -13121,7 +14014,7 @@ fn finding_reproduces_per_spawn(
         &prepared.work_dir,
         input,
         &prepared.extra_env,
-        prepared.per_input_timeout,
+        prepared.time_to_repeat(),
         prepared.rss_limit_mb,
         prepared.deadline,
     )?;
@@ -13154,12 +14047,13 @@ fn resolve_fork_server(force_on: bool, force_off: bool) -> bool {
     std::env::var("BHF_FORK_SERVER").as_deref() != Ok("0")
 }
 
-/// A persistent harness process driven one input at a time over the framed
-/// stdin protocol. Used only for the common clean path; a hard crash falls back
-/// to per-spawn `run_harness` (which isolates and reports it precisely) and the
-/// caller respawns the server.
-struct ForkServer {
+/// A harness started for the loop and driven one input at a time over the
+/// framed stdin protocol ([`fork_server`]). Used only for the common clean
+/// path; a hard crash falls back to per-spawn `run_harness` (which isolates and
+/// reports it precisely) and the caller starts another one.
+struct StartedHarness {
     child: std::process::Child,
+    _tree: replay_min::process::Tree,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
     /// The frame of the input being sent, kept to build the next one in.
@@ -13174,9 +14068,9 @@ struct ForkServer {
     /// The most event log one input may add ([`max_event_delta_bytes`]),
     /// taken when the process starts.
     event_delta_limit: u64,
-    /// The process's resident size, when the run has an RSS limit to hold
-    /// it to.
+    /// The process's resident size, where the system tells.
     resident: Option<ResidentSize>,
+    growth: Growth,
     /// Per-input RSS ceiling (MB), mirrored from the run so the persistent
     /// process enforces `--rss-limit-mb` too. 0 disables. Without this the
     /// fork-server path (the common driver path since #399) silently ignored the
@@ -13185,27 +14079,11 @@ struct ForkServer {
     /// Per-input protocol wait, inherited from the run's effective timeout.
     /// Keeping this on the server prevents its persistent fast path from using a
     /// looser timeout than the per-spawn fallback or the enclosing pass budget.
-    run_timeout_ms: i32,
+    run_timeout: Duration,
+    /// The wait for the first input, until it was sent.
+    first_input_timeout: Option<Duration>,
     /// The harness asked for hex frames ([`TEXT_FRAMES_READY`]).
     text_frames: bool,
-    /// Which of the run's persistent processes this is: a new one has run
-    /// no input yet (#345).
-    serial: u64,
-    /// The inputs sent to it since [`Self::take_sent`] last took them, when a
-    /// second build's process follows this one
-    /// (`bhf fuzz --differential-harness`, [`Self::followed`]); `None`
-    /// otherwise.
-    sent: Option<Vec<Vec<u8>>>,
-}
-
-/// The serial of the next [`ForkServer`] a run starts.
-static NEXT_FORK_SERVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-enum ForkOutcome {
-    /// Boxed: a run result carries the parsed sanitizer report.
-    Ran(Box<HarnessRun>),
-    /// The process exited/crashed/hung handling this input; respawn + re-run.
-    Died,
 }
 
 /// How long a harness that may not speak the framed protocol gets to write its
@@ -13218,8 +14096,15 @@ const FORK_HANDSHAKE_PROBE: Duration = Duration::from_secs(2);
 /// the run to a fresh process per input.
 const FORK_STARTUP_FLOOR: Duration = Duration::from_secs(10);
 
+/// The least a persistent process gets for its first input, or the `--timeout`
+/// asked for if that is less. The runtime of a managed language compiles what
+/// the first input reaches, a few tenths of a second for .NET. In a pass
+/// shorter than that, every process was taken to hang on its first input, and
+/// the target counted as never entered.
+const FIRST_INPUT_FLOOR: Duration = Duration::from_secs(2);
+
 /// The last part of a pass (one over this share of `--time`) in which the loop
-/// stops issuing inputs once the fresh re-runs still out need the time left.
+/// issues no inputs while the fresh re-runs still out need the time left.
 const FRESH_RERUN_DRAIN_SHARE: u32 = 4;
 /// The least of a pass the loop may give to its fresh re-runs: all of a
 /// shorter pass. A quarter of a pass of a few seconds is too little to check
@@ -13230,25 +14115,64 @@ const FRESH_RERUN_DRAIN_SHARE: u32 = 4;
 /// it would outlast a short pass.
 const FRESH_RERUN_DRAIN_FLOOR: Duration = Duration::from_secs(5);
 
+/// How long the loop waits for a re-run at a time, between two looks at whether
+/// it is to stop.
+const DRAIN_LOOK: Duration = Duration::from_millis(50);
+
 /// How much of the end of a `budget`-long pass the loop may give to the fresh
 /// re-runs still out: [`FRESH_RERUN_DRAIN_SHARE`] of it, but at least
 /// [`FRESH_RERUN_DRAIN_FLOOR`], and all of a pass shorter than that. Within it
-/// the loop stops issuing inputs once their measured re-run time
-/// ([`FreshReruns::drain_estimate`]) needs what is left.
-fn fresh_rerun_drain_window(budget: Duration) -> Duration {
-    (budget / FRESH_RERUN_DRAIN_SHARE).max(budget.min(FRESH_RERUN_DRAIN_FLOOR))
+/// the loop issues no inputs while their measured re-run time
+/// ([`FreshReruns::drain_estimate`]) needs what is left. Where they are not
+/// [`FORKED`] they always need it in a short pass, and get half of that.
+fn fresh_rerun_drain_window(budget: Duration, forked: bool) -> Duration {
+    let most = if forked { budget } else { budget / 2 };
+    (budget / FRESH_RERUN_DRAIN_SHARE).max(most.min(FRESH_RERUN_DRAIN_FLOOR))
+}
+
+/// A campaign without seeds has an input whose comparisons its driver records. It is
+/// bhf's own, so that no finding is said to come from a seed of the user's.
+#[cfg(test)]
+#[test]
+fn a_campaign_without_seeds_starts_with_an_input_that_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("main");
+    for (language, records) in [("PY", true), ("JS", true), ("JVM", true), ("LUA", false)] {
+        fs::write(&launcher, format!("#!/bin/sh\n# BHF_{language}_LAUNCHER\n")).unwrap();
+        let started_from = |seeds: &[&[u8]]| {
+            let mut seeds: Vec<Vec<u8>> = seeds.iter().map(|seed| seed.to_vec()).collect();
+            start_beside_the_empty_input(&launcher, &mut seeds);
+            seeds
+        };
+        let seeds = started_from(&[b""]);
+        let recorded: Vec<&[u8]> = seeds
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|seed| !seed.is_empty())
+            .collect();
+        assert_eq!(recorded.len(), usize::from(records), "{language}");
+        assert!(recorded
+            .iter()
+            .all(|seed| crate::auto::attempt::BOOTSTRAP_SEEDS.contains(seed)));
+        assert_eq!(started_from(&[b"", b"seed"]).len(), 2, "{language}");
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn a_short_pass_may_give_all_its_time_to_its_fresh_reruns() {
-    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis));
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), true);
     // A pass of `bhf auto --per-target-time 2`, split three ways.
     assert_eq!(window(333), Duration::from_millis(333));
     assert_eq!(window(4_000), Duration::from_secs(4));
     assert_eq!(window(5_000), Duration::from_secs(5));
     assert_eq!(window(8_000), Duration::from_secs(5));
     // A longer pass keeps three quarters of its time for fuzzing.
+    assert_eq!(window(20_000), Duration::from_secs(5));
+    assert_eq!(window(60_000), Duration::from_secs(15));
+    // Process starts would take all of a short pass, and leave the loop nothing.
+    let window = |millis| fresh_rerun_drain_window(Duration::from_millis(millis), false);
+    assert_eq!(window(4_000), Duration::from_secs(2));
     assert_eq!(window(20_000), Duration::from_secs(5));
     assert_eq!(window(60_000), Duration::from_secs(15));
 }
@@ -13379,22 +14303,22 @@ fn confirm_deadline(
             let _ = fs::remove_file(&input_path);
             break;
         }
-        let started = Instant::now();
-        let output = run_with_timeout(
-            runner.harness_path(),
+        let ran = run_and_time(
+            runner,
             &input_path,
             timeout,
             extra_env,
             &scratch,
             rss_limit_mb,
-            runner.qemu_prefix(),
-            SpawnTweaks::default(),
+            SpawnTweaks {
+                cancel: Some(interrupt::flag()),
+                ..SpawnTweaks::default()
+            },
         );
-        let took = started.elapsed();
         let _ = fs::remove_file(&input_path);
-        if output.is_err() {
+        let Ok((_, took)) = ran else {
             break;
-        }
+        };
         check.runs.push(took);
     }
     check
@@ -13406,7 +14330,14 @@ fn announce_deadline_finding(overrun: &str) {
     bhfeprintln!("bhf: input {overrun} - recording BHF-555 finding");
 }
 
-/// How long `ForkServer::spawn` waits for the ready byte. A harness known to
+/// Say on stderr that a run did not end within the time an input has.
+fn announce_hang(run: &HarnessRun) {
+    if let Some(timeout) = run.hung {
+        bhfeprintln!("bhf: input hung beyond {timeout:?}");
+    }
+}
+
+/// How long the start of a [`ForkServer`] waits for the ready byte. A harness known to
 /// speak the framed protocol gets the `--timeout` asked for
 /// (`requested_timeout`, before the loop caps it at the pass), but at least
 /// [`FORK_STARTUP_FLOOR`], however short the pass is (#432): cut to a pass
@@ -13459,22 +14390,23 @@ fn fork_handshake_waits_for_a_slow_start_of_a_framed_harness() {
 
 /// How long past a campaign's `--time` its orchestrator lets a worker run
 /// before it stops it: [`multicore_fuzz::DEFAULT_KILL_GRACE`] for the end of
-/// its pass, plus the wait for its fork-server to start, which a worker's
-/// `--time` does not count (#432). `timeout` is the campaign's `--timeout`.
+/// its pass, plus the wait for its fork-server to start and for the process of
+/// the empty input, which a worker's `--time` does not count (#432). `timeout`
+/// is the campaign's `--timeout`.
 fn campaign_kill_grace(timeout: Option<Duration>) -> Duration {
     let start_up = fork_handshake_timeout(timeout.unwrap_or(PER_INPUT_TIMEOUT), None, true);
-    multicore_fuzz::DEFAULT_KILL_GRACE.saturating_add(start_up)
+    multicore_fuzz::DEFAULT_KILL_GRACE.saturating_add(start_up.saturating_mul(2))
 }
 
 #[cfg(test)]
 #[test]
 fn a_campaign_lets_its_workers_start_their_fork_servers() {
     let secs = Duration::from_secs;
-    // The 5 s for the end of a pass, and the 10 s every framed harness may
-    // take to start, or the longer `--timeout` it is given.
-    assert_eq!(campaign_kill_grace(None), secs(15));
-    assert_eq!(campaign_kill_grace(Some(secs(1))), secs(15));
-    assert_eq!(campaign_kill_grace(Some(secs(30))), secs(35));
+    // The 5 s for the end of a pass, and twice the 10 s every framed harness
+    // may take to start, or the longer `--timeout` it is given.
+    assert_eq!(campaign_kill_grace(None), secs(25));
+    assert_eq!(campaign_kill_grace(Some(secs(1))), secs(25));
+    assert_eq!(campaign_kill_grace(Some(secs(30))), secs(65));
 }
 
 /// The inputs a run ran in a fresh process each because the fork-server of
@@ -13558,11 +14490,9 @@ fn fork_run_timeout_ms(timeout: Duration) -> i32 {
     timeout.as_millis().clamp(1, i32::MAX as u128) as i32
 }
 
-/// What waiting for one sync byte from the harness gave.
+/// Why waiting for one sync byte from the harness gave none.
 #[derive(Debug, PartialEq, Eq)]
-enum SyncByte {
-    /// The byte arrived.
-    Received,
+enum NoSyncByte {
     /// The pipe closed: the harness exited or died.
     Closed,
     /// Nothing arrived in time; the harness is still running.
@@ -13602,7 +14532,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let started = Instant::now();
     assert_eq!(
         read_sync_byte(silent.stdout.as_mut().unwrap(), Duration::from_millis(200)),
-        SyncByte::TimedOut
+        Err(NoSyncByte::TimedOut)
     );
     let waited = started.elapsed();
     assert!(waited >= Duration::from_millis(150), "{waited:?}");
@@ -13613,7 +14543,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let mut writer = shell("echo ready", "echo ready");
     assert_eq!(
         read_sync_byte(writer.stdout.as_mut().unwrap(), Duration::from_secs(3)),
-        SyncByte::Received
+        Ok(b'r')
     );
     let _ = writer.wait();
 
@@ -13623,7 +14553,7 @@ fn fork_server_pipe_wait_times_out_on_a_silent_child() {
     let _ = exited.wait();
     assert_eq!(
         read_sync_byte(exited.stdout.as_mut().unwrap(), Duration::from_secs(3)),
-        SyncByte::Closed
+        Err(NoSyncByte::Closed)
     );
 }
 
@@ -13638,32 +14568,25 @@ fn fork_server_wait_inherits_short_pass_budget() {
 /// Wait at most `timeout` for the harness's next sync byte on its stdout. The
 /// thread blocks until the harness writes or exits (`poll` on Unix, one
 /// overlapped read on Windows), so a reply wakes it at once even on a loaded
-/// machine.
-fn read_sync_byte(stdout: &mut std::process::ChildStdout, timeout: Duration) -> SyncByte {
-    match read_harness_byte(stdout, timeout) {
-        Ok(_) => SyncByte::Received,
-        Err(outcome) => outcome,
-    }
-}
-
-/// [`read_sync_byte`], keeping the byte: the ready byte says how the harness
-/// reads its frames ([`TEXT_FRAMES_READY`]). `Err` is never `Received`.
-fn read_harness_byte(
+/// machine. The first byte says how the harness reads its frames
+/// ([`TEXT_FRAMES_READY`]), and one after an input may say what it kept
+/// ([`fork_server::RAN_AND_KEPT`]).
+fn read_sync_byte(
     stdout: &mut std::process::ChildStdout,
     timeout: Duration,
-) -> Result<u8, SyncByte> {
+) -> Result<u8, NoSyncByte> {
     use std::io::Read;
     #[cfg(windows)]
     if let Some(outcome) = win_pipe::read_byte_within(stdout, timeout) {
         return outcome;
     }
     if !stdout_readable_within(stdout, fork_run_timeout_ms(timeout)) {
-        return Err(SyncByte::TimedOut);
+        return Err(NoSyncByte::TimedOut);
     }
     let mut byte = [0u8; 1];
     match stdout.read_exact(&mut byte) {
         Ok(()) => Ok(byte[0]),
-        Err(_) => Err(SyncByte::Closed),
+        Err(_) => Err(NoSyncByte::Closed),
     }
 }
 
@@ -13674,7 +14597,7 @@ fn read_harness_byte(
 /// read completes is boosted and runs at once.
 #[cfg(windows)]
 mod win_pipe {
-    use super::SyncByte;
+    use super::NoSyncByte;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::time::Duration;
@@ -13764,7 +14687,7 @@ mod win_pipe {
     pub(super) fn read_byte_within(
         stdout: &std::process::ChildStdout,
         timeout: Duration,
-    ) -> Option<Result<u8, SyncByte>> {
+    ) -> Option<Result<u8, NoSyncByte>> {
         let handle = stdout.as_raw_handle();
         if !is_overlapped(handle) {
             return None;
@@ -13795,7 +14718,7 @@ mod win_pipe {
                 &mut overlapped,
             );
             if started == 0 && GetLastError() != ERROR_IO_PENDING {
-                Err(SyncByte::Closed)
+                Err(NoSyncByte::Closed)
             } else {
                 if started == 0 {
                     let millis = timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
@@ -13807,12 +14730,12 @@ mod win_pipe {
                     if transferred == 1 {
                         Ok(byte)
                     } else {
-                        Err(SyncByte::Closed)
+                        Err(NoSyncByte::Closed)
                     }
                 } else if GetLastError() == ERROR_OPERATION_ABORTED {
-                    Err(SyncByte::TimedOut)
+                    Err(NoSyncByte::TimedOut)
                 } else {
-                    Err(SyncByte::Closed)
+                    Err(NoSyncByte::Closed)
                 }
             }
         };
@@ -13828,13 +14751,12 @@ mod win_pipe {
 #[cfg(unix)]
 fn stdout_readable_within(stdout: &std::process::ChildStdout, timeout_ms: i32) -> bool {
     use std::os::unix::io::AsRawFd;
-    let mut pfd = libc::pollfd {
+    let mut fds = [libc::pollfd {
         fd: stdout.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    // SAFETY: `pfd` is a valid initialized pollfd for the duration of the call.
-    unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
+    }];
+    replay_min::process::poll(&mut fds, timeout_ms) > 0
 }
 
 /// Windows has no `poll` for an anonymous pipe; `PeekNamedPipe` reports the
@@ -13898,47 +14820,99 @@ fn stdout_readable_within(_stdout: &std::process::ChildStdout, _timeout_ms: i32)
 type FreshRerunResult = Result<Option<HarnessRun>, String>;
 
 /// Start the fresh-process re-runs for this pass (see `crate::fresh_rerun`),
-/// placed by [`fresh_rerun_placement`].
+/// placed by [`fresh_rerun_placement`]. `handshake_timeout` is what the
+/// harness gets to start in, once, to fork them.
 fn start_fresh_reruns(
     prepared: &PreparedFuzzRun,
     pass_deadline: Option<Instant>,
-) -> FreshReruns<FreshRerunResult> {
-    let runner = prepared.runner.clone();
-    let work_dir = prepared.work_dir.clone();
-    let env = fresh_rerun_env(&prepared.extra_env);
-    let (timeout, rss_limit_mb, deadline) = (
-        prepared.per_input_timeout,
-        prepared.rss_limit_mb,
-        prepared.deadline,
-    );
-    let placement = fresh_rerun_placement(usable_cpus(), deadline.is_some());
-    let drain_from = pass_deadline.zip(prepared.time).map(|(end, budget)| {
-        end.checked_sub(fresh_rerun_drain_window(budget))
-            .unwrap_or(end)
+    handshake_timeout: Duration,
+) -> (FreshReruns<FreshRerunResult>, Arc<FreshRerunJob>) {
+    let env = quick_report_env(&fresh_rerun_env(&prepared.extra_env), in_loop_symbolize());
+    let placement = fresh_rerun_placement(usable_cpus(), prepared.deadline.is_some(), FORKED);
+    let job = Arc::new(FreshRerunJob {
+        runner: prepared.runner.clone(),
+        work_dir: prepared.work_dir.clone(),
+        limits: FreshRerunLimits {
+            timeout: prepared.per_input_timeout,
+            rss_limit_mb: prepared.rss_limit_mb,
+            deadline: prepared.deadline,
+            pass_deadline,
+            lower_priority: placement.lower_priority,
+            drain_from: pass_deadline.zip(prepared.time).map(|(end, budget)| {
+                end.checked_sub(fresh_rerun_drain_window(budget, FORKED))
+                    .unwrap_or(end)
+            }),
+        },
+        always_check_leaks: leak_check_asked_for(
+            std::env::var("ASAN_OPTIONS").ok().as_deref(),
+            std::env::var("LSAN_OPTIONS").ok().as_deref(),
+        ),
+        forks: std::sync::Mutex::new(ForkedReruns {
+            forks: zygote::Forks::of(
+                &prepared.runner,
+                &prepared.work_dir,
+                env.clone(),
+                handshake_timeout,
+            ),
+            dir: None,
+            forked: 0,
+        }),
+        env,
     });
-    FreshReruns::start(
-        move |input: &[u8], context: &RerunContext<'_>| {
-            run_fresh_rerun(
-                &runner,
-                &work_dir,
-                input,
-                &env,
-                FreshRerunLimits {
-                    timeout,
-                    rss_limit_mb,
-                    deadline,
-                    pass_deadline,
-                    lower_priority: placement.lower_priority,
-                    drain_from,
-                },
-                context,
-            )
+    let reruns = FreshReruns::start(
+        {
+            let job = Arc::clone(&job);
+            move |input: &[u8], context: &RerunContext<'_>| job.run(input, context)
         },
         placement.workers,
-        crate::fresh_rerun::MAX_OUTSTANDING_INPUTS,
-        crate::fresh_rerun::MAX_OUTSTANDING_BYTES,
-    )
+        PASS_BOUNDS,
+    );
+    (reruns, job)
 }
+
+/// Whether the operator's own `ASAN_OPTIONS` or `LSAN_OPTIONS` ask for the leak
+/// check, which then runs at the end of every fresh re-run.
+fn leak_check_asked_for(asan: Option<&str>, lsan: Option<&str>) -> bool {
+    [asan, lsan]
+        .into_iter()
+        .flatten()
+        .any(|options| options.contains("detect_leaks=1") || options.contains("detect_leaks=true"))
+}
+
+/// What re-runs an input in a fresh process.
+struct FreshRerunJob {
+    runner: replay_min::HarnessRunner,
+    work_dir: PathBuf,
+    env: Vec<(String, String)>,
+    limits: FreshRerunLimits,
+    /// See [`leak_check_asked_for`].
+    always_check_leaks: bool,
+    /// Held while a re-run is forked. One asked for meanwhile, by the loop for
+    /// itself, does not wait: it gets a process of its own.
+    forks: std::sync::Mutex<ForkedReruns>,
+}
+
+/// The re-runs that are forks of one harness process ([`zygote`]).
+struct ForkedReruns {
+    forks: zygote::Forks,
+    /// The directory they run in, one after the other, empty before each.
+    dir: Option<PathBuf>,
+    /// How many there were.
+    forked: usize,
+}
+
+impl Drop for ForkedReruns {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// One in this many forked re-runs looks for leaks though its heap balances:
+/// a run can also lose a block that the target's start-up allocated. The first
+/// one looks too, for what the start-up itself lost.
+const LEAK_CHECK_EVERY: usize = 32;
 
 /// Where a pass's fresh re-runs run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13953,7 +14927,8 @@ struct FreshRerunPlacement {
 /// - Two or more CPUs: one background worker, its processes at a lower
 ///   priority (nice +10; below-normal on Windows, back to normal once the
 ///   loop stops). On a busy machine they take a CPU only when the loop
-///   leaves one idle.
+///   leaves one idle. Where they are not `forked`, up to four workers, for half
+///   of the CPUs: a new input waits for a process start there.
 /// - One CPU with `--deadline`: inline, as the loop's own step. A re-run
 ///   sharing the only CPU with the loop takes longer than the input does.
 /// - One CPU without a deadline: one background worker at the loop's
@@ -13963,10 +14938,14 @@ struct FreshRerunPlacement {
 /// Whatever the placement, a deadline (BHF-555) report from a background
 /// re-run is re-checked inline, at the loop's priority, before it is a
 /// finding (see `adopt_fresh_reruns!`).
-fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlacement {
+fn fresh_rerun_placement(
+    cpus: usize,
+    response_deadline: bool,
+    forked: bool,
+) -> FreshRerunPlacement {
     match (cpus > 1, response_deadline) {
         (true, _) => FreshRerunPlacement {
-            workers: 1,
+            workers: if forked { 1 } else { (cpus / 2).min(4) },
             lower_priority: true,
         },
         (false, true) => FreshRerunPlacement {
@@ -13983,14 +14962,18 @@ fn fresh_rerun_placement(cpus: usize, response_deadline: bool) -> FreshRerunPlac
 #[cfg(test)]
 #[test]
 fn fresh_reruns_run_inline_only_on_one_cpu_with_a_response_deadline() {
-    let placement = |cpus, deadline| {
-        let placed = fresh_rerun_placement(cpus, deadline);
-        (placed.workers, placed.lower_priority)
-    };
-    assert_eq!(placement(1, true), (0, false));
-    assert_eq!(placement(1, false), (1, false));
-    assert_eq!(placement(2, false), (1, true));
-    assert_eq!(placement(8, true), (1, true));
+    for forked in [true, false] {
+        let placement = |cpus, deadline| {
+            let placed = fresh_rerun_placement(cpus, deadline, forked);
+            (placed.workers, placed.lower_priority)
+        };
+        assert_eq!(placement(1, true), (0, false));
+        assert_eq!(placement(1, false), (1, false));
+        assert_eq!(placement(2, false), (1, true));
+        let several = |workers| (if forked { 1 } else { workers }, true);
+        assert_eq!(placement(6, false), several(3));
+        assert_eq!(placement(16, true), several(4));
+    }
 }
 
 /// The CPUs this process may run on: its affinity and CPU quota (a cgroup's
@@ -14042,22 +15025,29 @@ struct FreshRerunLimits {
 
 /// Whether a re-run starting at `now` starts its process at a lower priority.
 /// Only a background one does, where the placement lowers re-runs, and only
-/// before the pass's drain window and while the loop still runs (`draining`
-/// unset). Once either has come, the loop may be about to wait for the re-run
-/// and has nothing left to give way to, and an unprivileged Unix process could
-/// not raise a nice back later: lowered then, a re-run on a busy machine takes
-/// many times as long and the pass ends before it is checked.
+/// before the pass's drain window and while the loop has not waited for one
+/// (`draining` unset). Once either has come, the loop may be about to wait for
+/// the re-run, which then has nothing left to give way to, and an unprivileged
+/// Unix process could not raise a nice back later: lowered then, a re-run on a
+/// busy machine takes many times as long and the pass ends before it is checked.
+/// Nor does one with more than [`LOWERED_BACKLOG`] others waiting behind it:
+/// beside a loop that leaves no CPU idle, lowered re-runs never catch up.
 fn fresh_rerun_starts_lowered(
     background: bool,
     limits: &FreshRerunLimits,
     draining: bool,
+    waiting: usize,
     now: Instant,
 ) -> bool {
     background
         && limits.lower_priority
         && !draining
+        && waiting <= LOWERED_BACKLOG
         && limits.drain_from.is_none_or(|from| now < from)
 }
+
+/// See [`fresh_rerun_starts_lowered`].
+const LOWERED_BACKLOG: usize = 16;
 
 #[cfg(test)]
 #[test]
@@ -14073,13 +15063,17 @@ fn a_fresh_rerun_the_pass_may_wait_for_runs_at_normal_priority() {
     };
     let later = Some(now + Duration::from_secs(5));
     let earlier = Some(now - Duration::from_millis(1));
-    let lowered = |background, lower_priority, drain_from, draining| {
+    let lowered_with = |background, lower_priority, drain_from, draining, waiting| {
         fresh_rerun_starts_lowered(
             background,
             &limits(lower_priority, drain_from),
             draining,
+            waiting,
             now,
         )
+    };
+    let lowered = |background, lower_priority, drain_from, draining| {
+        lowered_with(background, lower_priority, drain_from, draining, 0)
     };
     // Before the drain window, beside the running loop: lowered.
     assert!(lowered(true, true, later, false));
@@ -14088,75 +15082,174 @@ fn a_fresh_rerun_the_pass_may_wait_for_runs_at_normal_priority() {
     assert!(!lowered(true, true, later, true));
     assert!(!lowered(true, true, None, true));
     assert!(!lowered(true, true, earlier, false));
+    // Neither with a backlog behind it.
+    assert!(lowered_with(true, true, later, false, LOWERED_BACKLOG));
+    assert!(!lowered_with(true, true, later, false, LOWERED_BACKLOG + 1));
     // Never lowered where the placement does not lower, or inline.
     assert!(!lowered(true, false, later, false));
     assert!(!lowered(false, true, later, false));
 }
 
-/// Re-run `input` in a fresh process, in a scratch directory of its own (a
-/// target can keep files in its working directory, and a background re-run
-/// runs beside the fork-server), within what is left of the pass. A re-run the
-/// end of the pass cuts short, or that the pass cancels, is `Ok(None)`.
-fn run_fresh_rerun(
-    runner: &replay_min::HarnessRunner,
-    work_dir: &Path,
-    input: &[u8],
-    env: &[(String, String)],
-    limits: FreshRerunLimits,
-    context: &RerunContext<'_>,
-) -> FreshRerunResult {
-    use std::sync::atomic::Ordering;
-    let left = limits
-        .pass_deadline
-        .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    let timeout = left.map_or(limits.timeout, |left| limits.timeout.min(left));
-    if timeout.is_zero() || context.cancelled.load(Ordering::SeqCst) {
-        return Ok(None);
+impl FreshRerunJob {
+    /// Re-run `input` in a process that ran nothing before it, in a scratch
+    /// directory of its own (a target can keep files in its working directory,
+    /// and a background re-run runs beside the fork-server), within what is
+    /// left of the pass. A re-run the end of the pass cuts short, or that the
+    /// pass cancels, is `Ok(None)`.
+    fn run(&self, input: &[u8], context: &RerunContext<'_>) -> FreshRerunResult {
+        use std::sync::atomic::Ordering;
+        let limits = &self.limits;
+        let left = limits
+            .pass_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let timeout = left.map_or(limits.timeout, |left| limits.timeout.min(left));
+        if timeout.is_zero() || context.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let low_priority = fresh_rerun_starts_lowered(
+            context.placement == Placement::Background,
+            limits,
+            context.draining.load(Ordering::SeqCst),
+            context.waiting,
+            Instant::now(),
+        );
+        let started = Instant::now();
+        let run = match self.run_forked(input, timeout, low_priority, context) {
+            Some(run) => run,
+            None => self.run_alone(input, &self.env, timeout, low_priority, context),
+        };
+        let run = run.and_then(|run| {
+            lost_report::settled(run, &self.env, |env| {
+                self.run_alone(input, env, timeout, low_priority, context)
+            })
+        });
+        if context.cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let run = run?;
+        // Killed at the end of the pass rather than at its own timeout: the
+        // input was not checked.
+        if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
+            return Ok(None);
+        }
+        announce_hang(&run);
+        Ok(Some(run))
     }
-    let scratch = fresh_rerun_scratch(work_dir)?;
-    let mut env: Vec<(String, String)> = env
-        .iter()
-        .filter(|(key, _)| !SCRATCH_TEMP_VARS.contains(&key.as_str()))
-        .cloned()
-        .collect();
-    for key in SCRATCH_TEMP_VARS {
-        env.push(((*key).to_owned(), scratch.display().to_string()));
+
+    /// The re-run as a fork of the harness process kept for them; `None` when
+    /// it needs a process of its own.
+    fn run_forked(
+        &self,
+        input: &[u8],
+        timeout: Duration,
+        lowered: bool,
+        context: &RerunContext<'_>,
+    ) -> Option<Result<HarnessRun, String>> {
+        let mut reruns = self.forks.try_lock().ok()?;
+        if !reruns.forks.available() {
+            return None;
+        }
+        let dir = match reruns.dir.take() {
+            Some(dir) => dir,
+            None => fresh_rerun_scratch(&self.work_dir).ok()?,
+        };
+        let check_leaks = self.always_check_leaks || reruns.forked.is_multiple_of(LEAK_CHECK_EVERY);
+        let started = Instant::now();
+        let ended = reruns.forks.run(
+            input,
+            &zygote::ForkedRun {
+                dir: Some(&dir),
+                timeout,
+                rss_limit_mb: self.limits.rss_limit_mb,
+                lowered,
+                leak_gate: !check_leaks,
+                cancel: Some(context.cancelled),
+            },
+        );
+        let elapsed = started.elapsed();
+        // Nothing the run started is left to write to its directory.
+        if emptied(&dir) {
+            reruns.dir = Some(dir);
+        }
+        match ended {
+            zygote::Forked::Ran(output) => {
+                reruns.forked += 1;
+                Some(single_input_outcome(
+                    &self.runner,
+                    &output,
+                    elapsed,
+                    timeout,
+                    self.limits.deadline,
+                ))
+            }
+            zygote::Forked::Cancelled => Some(Err("the re-run was cancelled".to_owned())),
+            zygote::Forked::NotRun => None,
+        }
     }
-    let background = context.placement == Placement::Background;
-    let low_priority = fresh_rerun_starts_lowered(
-        background,
-        &limits,
-        context.draining.load(Ordering::SeqCst),
-        Instant::now(),
-    );
-    let started = Instant::now();
-    let run = run_c_libfuzzer_single_input_in(
-        runner,
-        work_dir,
-        &scratch,
-        input,
-        &env,
-        timeout,
-        limits.rss_limit_mb,
-        limits.deadline,
-        SpawnTweaks {
-            low_priority,
-            cancel: background.then_some(context.cancelled),
-            restore_priority: background.then_some(context.draining),
-            ..SpawnTweaks::default()
-        },
-    );
-    let _ = fs::remove_dir_all(&scratch);
-    if context.cancelled.load(Ordering::SeqCst) {
-        return Ok(None);
+
+    /// The re-run in a process started for it, in `env`.
+    fn run_alone(
+        &self,
+        input: &[u8],
+        env: &[(String, String)],
+        timeout: Duration,
+        low_priority: bool,
+        context: &RerunContext<'_>,
+    ) -> Result<HarnessRun, String> {
+        let scratch = fresh_rerun_scratch(&self.work_dir)?;
+        let mut env: Vec<(String, String)> = env
+            .iter()
+            .filter(|(key, _)| !SCRATCH_TEMP_VARS.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        for key in SCRATCH_TEMP_VARS {
+            env.push(((*key).to_owned(), scratch.display().to_string()));
+        }
+        let background = context.placement == Placement::Background;
+        let run = run_c_libfuzzer_single_input_in(
+            &self.runner,
+            &self.work_dir,
+            &scratch,
+            input,
+            &env,
+            timeout,
+            self.limits.rss_limit_mb,
+            self.limits.deadline,
+            SpawnTweaks {
+                low_priority,
+                cancel: background.then_some(context.cancelled),
+                restore_priority: background.then_some(context.draining),
+                ..SpawnTweaks::default()
+            },
+        );
+        let _ = fs::remove_dir_all(&scratch);
+        run
     }
-    let run = run?;
-    // Killed at the end of the pass rather than at its own timeout: the input
-    // was not checked.
-    if run.sanitizer.is_none() && timeout < limits.timeout && started.elapsed() >= timeout {
-        return Ok(None);
+
+    /// How many re-runs were forks.
+    fn forked(&self) -> usize {
+        self.forks.lock().map_or(0, |reruns| reruns.forked)
     }
-    Ok(Some(run))
+}
+
+/// Remove what is in `dir`. Whether it is there and empty now.
+fn emptied(dir: &Path) -> bool {
+    let clear = || -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    };
+    let empty = clear().is_ok();
+    if !empty {
+        let _ = fs::remove_dir_all(dir);
+    }
+    empty
 }
 
 /// The temp-dir variables a fresh re-run points at its own scratch directory.
@@ -14187,7 +15280,9 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
     const SHARED_WITH_THE_FORK_SERVER: &[&str] = &[
         "BHF_COV_SHM",
         "BHF_COV_CNT_SHM",
+        COV_MAP_BYTES_ENV,
         COV_EXTENT_ENV,
+        COV_SEEN_ENV,
         "BHF_STACK_DEPTH_SHM",
         "BHF_CMP_PROGRESS_SHM",
         "BHF_CMP_SHM",
@@ -14196,13 +15291,12 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
         "BHF_CMPLOG",
         "BHF_CMP_EVIDENCE",
     ];
-    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     extra_env
         .iter()
         .filter(|(key, _)| !SHARED_WITH_THE_FORK_SERVER.contains(&key.as_str()))
         .map(|(key, value)| {
             if key == "BHF_RUNTRACE_LOG" {
-                (key.clone(), null_device.to_owned())
+                (key.clone(), NULL_DEVICE.to_owned())
             } else {
                 (key.clone(), value.clone())
             }
@@ -14212,7 +15306,7 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
 
 /// The most inputs kept unchecked for one harness. Past it a pass leaves the
 /// rest out, which never queues them: nothing unchecked reaches the queue.
-const MAX_SAVED_UNCHECKED_INPUTS: usize = 4 * crate::fresh_rerun::MAX_OUTSTANDING_INPUTS;
+const MAX_SAVED_UNCHECKED_INPUTS: usize = 1024;
 
 /// The file an unchecked input is kept in: named by its sha256, like a queue
 /// entry, so saving it twice keeps one copy.
@@ -14223,11 +15317,11 @@ fn unchecked_input_path(dir: &Path, input: &[u8]) -> PathBuf {
     ))
 }
 
-/// Up to one re-run queue's worth of the inputs an earlier pass left
-/// unchecked in `dir`, with their files, by file name.
-fn read_unchecked_inputs(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+/// The inputs an earlier pass left unchecked in `dir`, with their files, by
+/// file name.
+fn read_unchecked_inputs(dir: &Path) -> VecDeque<(PathBuf, Vec<u8>)> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return VecDeque::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
@@ -14237,7 +15331,7 @@ fn read_unchecked_inputs(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     paths.sort();
     paths
         .into_iter()
-        .take(crate::fresh_rerun::MAX_OUTSTANDING_INPUTS)
+        .take(MAX_SAVED_UNCHECKED_INPUTS)
         .filter_map(|path| fs::read(&path).ok().map(|bytes| (path, bytes)))
         .collect()
 }
@@ -14253,42 +15347,26 @@ fn save_unchecked_inputs(dir: &Path, inputs: &[Vec<u8>]) -> std::io::Result<usiz
     let mut left_out = 0;
     for input in inputs {
         let path = unchecked_input_path(dir, input);
-        if path.exists() {
+        if corpus::is_whole(&path, input) {
             continue;
         }
         if held >= MAX_SAVED_UNCHECKED_INPUTS {
             left_out += 1;
             continue;
         }
-        fs::write(&path, input)?;
+        corpus::write_whole(&path, input)?;
         held += 1;
     }
     Ok(left_out)
 }
 
-/// A pool entry that crashed in a fresh process is a finding, not a mutation
-/// base or a queue entry: mark every copy of `input` in the pool so.
-fn retire_from_pool(pool: &mut [PoolEntry], weights: &mut PoolWeights, input: &[u8]) {
-    for (index, entry) in pool.iter_mut().enumerate() {
-        if entry.bytes == input {
-            entry.retired = true;
-            weights.refresh(index, entry);
-        }
-    }
-}
-
-/// Remove `input` from the harness's saved queue, where an earlier pass (or an
-/// older bhf) may have put it before a fresh run showed that it crashes.
-fn forget_queued_input(work_dir: &Path, harness_id: &str, input: &[u8]) {
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let _ = fs::remove_file(unchecked_input_path(&queue, input));
-}
-
-/// Start the run's fork-server again after it was stopped, `followed` by a
-/// second build's process when the run has one (#345), and never waiting past
-/// the end of the pass (`pass_deadline`) for it.
+/// Have a process that has run nothing in place of the one of the run's fork
+/// `server`, `followed` by a second build's when the run has one (#345), and
+/// never waiting past the end of the pass (`pass_deadline`) for a start of the
+/// harness.
 fn restart_fork_server(
     prepared: &PreparedFuzzRun,
+    server: Option<ForkServer>,
     pass_deadline: Option<Instant>,
     handshake_timeout: Duration,
     speaks_framed: bool,
@@ -14298,8 +15376,10 @@ fn restart_fork_server(
     if left.is_zero() {
         return None;
     }
-    start_fork_server(prepared, left, speaks_framed && left == handshake_timeout)
-        .map(|server| server.followed(followed))
+    server.and_then(ForkServer::start_over).or_else(|| {
+        let told = speaks_framed && left == handshake_timeout;
+        start_fork_server(prepared, left, told, followed)
+    })
 }
 
 /// How long a fork-server started now may wait for its ready byte:
@@ -14332,21 +15412,35 @@ fn a_fork_server_started_mid_pass_waits_no_longer_than_the_pass_has_left() {
 
 /// Start the run's fork-server, or `None` to run a fresh process per input. A
 /// harness known to speak the protocol that still misses the handshake says
-/// so, since every later input then pays a full process start.
+/// so, since every later input then pays a full process start. One that ends at once is
+/// started again before that: a sandbox can fail to start now and then.
 fn start_fork_server(
     prepared: &PreparedFuzzRun,
     handshake_timeout: Duration,
     speaks_framed: bool,
+    followed: bool,
 ) -> Option<ForkServer> {
-    match ForkServer::spawn(
-        &prepared.runner,
-        &prepared.work_dir,
-        &prepared.loop_env,
-        prepared.rss_limit_mb,
-        prepared.per_input_timeout,
-        handshake_timeout,
-    ) {
-        Ok(server) => Some(server),
+    let plan = ServerPlan {
+        runner: &prepared.runner,
+        work_dir: &prepared.work_dir,
+        env: &prepared.loop_env,
+        rss_limit_mb: prepared.rss_limit_mb,
+        run_timeout: prepared.per_input_timeout,
+        first_input_timeout: prepared.first_input_timeout,
+        in_step: followed,
+        ends: &prepared.process_ends,
+    };
+    let began = Instant::now();
+    let mut started = ForkServer::start(&plan, handshake_timeout);
+    for again in 1..if speaks_framed { zygote::STARTS } else { 1 } {
+        if started.is_ok() || began.elapsed() >= zygote::STARTS_WITHIN {
+            break;
+        }
+        let env = zygote::env_of_start(plan.env, again);
+        started = ForkServer::start(&ServerPlan { env: &env, ..plan }, handshake_timeout);
+    }
+    match started {
+        Ok(server) => Some(server.followed(followed)),
         Err(error) => {
             if speaks_framed {
                 bhfeprintln!(
@@ -14359,7 +15453,12 @@ fn start_fork_server(
     }
 }
 
-impl ForkServer {
+/// The error of a harness that did not get ready in time.
+fn no_ready_byte(handshake_timeout: Duration) -> String {
+    format!("fork-server: harness sent no ready byte within {handshake_timeout:?}")
+}
+
+impl StartedHarness {
     fn spawn(
         runner: &replay_min::HarnessRunner,
         work_dir: &Path,
@@ -14376,16 +15475,19 @@ impl ForkServer {
         // from then on the server owns it.
         let unstarted = RemovedOnDrop(&events_path);
         let scratch = ensure_harness_scratch(work_dir)?;
-        let mut runner_owned = runner
+        let runner = runner
             .clone()
-            .with_sandbox_env(sandbox_loader_env(extra_env));
-        if let Some(dir) = runtrace_log_dir(extra_env) {
-            runner_owned = runner_owned.with_rw_binds([dir]);
-        }
-        let runner = &runner_owned;
-        let mut command = runner
-            .command_for_events(&events_path)
-            .map_err(|error| error.to_string())?;
+            .with_env(extra_env.iter().cloned())
+            .with_rw_binds([scratch.clone()]);
+        #[cfg(unix)]
+        let (mut command, begin) = sandbox_keeper::command(&runner, &events_path)?;
+        #[cfg(not(unix))]
+        let (mut command, begin) = (
+            runner
+                .command_for_events(&events_path)
+                .map_err(|error| error.to_string())?,
+            String::new(),
+        );
         command
             .current_dir(&scratch)
             .env("BHF_EVENTS_PATH", &events_path)
@@ -14394,18 +15496,18 @@ impl ForkServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for (k, v) in extra_env {
-            command.env(k, v);
-        }
         apply_runaway_rlimits(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| format!("spawn fork-server harness: {error}"))?;
+        let tree = tree_of(&child);
         std::mem::forget(unstarted);
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "fork-server: no stdin".to_owned())?;
+        // A sandbox that did not start shows at the handshake.
+        let _ = stdin.write_all(begin.as_bytes());
         let mut stdout = child
             .stdout
             .take()
@@ -14414,26 +15516,25 @@ impl ForkServer {
         // No byte within the timeout means this harness does not speak the framed
         // protocol (a C/libFuzzer harness, a stale build, a test mock) -> bail so
         // the caller uses the per-spawn path.
-        let ready = match read_harness_byte(&mut stdout, handshake_timeout) {
+        let ready = match read_sync_byte(&mut stdout, handshake_timeout) {
             Ok(byte) => byte,
             Err(outcome) => {
                 kill_process_group(&mut child);
                 let _ = child.wait();
                 let _ = fs::remove_file(&events_path);
                 return Err(match outcome {
-                    SyncByte::TimedOut => format!(
-                        "fork-server: harness sent no ready byte within {handshake_timeout:?}"
-                    ),
-                    _ => "fork-server: harness exited before completing the protocol handshake"
-                        .to_owned(),
+                    NoSyncByte::TimedOut => no_ready_byte(handshake_timeout),
+                    NoSyncByte::Closed => {
+                        "fork-server: harness exited before completing the protocol handshake"
+                            .to_owned()
+                    }
                 });
             }
         };
-        let resident = (rss_limit_mb > 0)
-            .then(|| ResidentSize::of(child.id()))
-            .flatten();
+        let resident = ResidentSize::of(child.id());
         Ok(Self {
             child,
+            _tree: tree,
             stdin,
             stdout,
             frame: Vec::new(),
@@ -14443,32 +15544,24 @@ impl ForkServer {
             events_offset: 0,
             event_delta_limit: max_event_delta_bytes(),
             resident,
+            growth: Growth::default(),
             rss_limit_mb,
-            run_timeout_ms: fork_run_timeout_ms(run_timeout),
+            run_timeout,
+            first_input_timeout: None,
             text_frames: ready == TEXT_FRAMES_READY,
-            serial: NEXT_FORK_SERVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            sent: None,
         })
     }
 
-    /// This process, keeping the inputs it is sent for a second build's
-    /// process to run too (#345), when `followed`.
-    fn followed(mut self, followed: bool) -> Self {
-        if followed {
-            self.sent = Some(Vec::new());
-        }
+    /// This process, given `timeout` for its first input
+    /// ([`FIRST_INPUT_FLOOR`]).
+    fn first_input_within(mut self, timeout: Duration) -> Self {
+        self.first_input_timeout = Some(timeout);
         self
     }
 
-    /// The inputs sent to this process since the last call, in order, when
-    /// it is [`Self::followed`].
-    fn take_sent(&mut self) -> Vec<Vec<u8>> {
-        self.sent.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
-    /// Whether the persistent child's RSS now exceeds the configured ceiling.
-    /// Polling `/proc/<pid>/statm` mirrors the per-spawn path; `false` when no
-    /// limit is set or the stat is unavailable.
+    /// Whether the persistent child's RSS now exceeds the configured ceiling, as
+    /// the per-spawn path finds it out; `false` when no limit is set or nothing
+    /// tells.
     fn rss_exceeded(&self) -> bool {
         self.rss_limit_mb > 0
             && self
@@ -14478,34 +15571,62 @@ impl ForkServer {
                 .is_some_and(|rss| rss > self.rss_limit_mb)
     }
 
+    /// Whether the process keeps so much memory of the inputs it ran that
+    /// another had better take its place.
+    fn has_grown(&mut self) -> bool {
+        let resident = self.resident.as_ref();
+        self.growth.is_much(|| resident?.mb())
+    }
+
     fn run_one(&mut self, input: &[u8]) -> ForkOutcome {
-        if let Some(sent) = self.sent.as_mut() {
-            sent.push(input.to_vec());
-        }
-        // Write the framed input, then await the harness's sync byte (sent from
-        // its next Load_From_Stdin once it has flushed this input's events). A
-        // broken pipe / EOF means the process died; a timeout means this input
-        // hung the persistent process — both isolate via the per-spawn path.
         let framed = if self.text_frames {
             write_hex_frame(&mut self.stdin, &mut self.frame, input)
         } else {
             write_input_frame(&mut self.stdin, &mut self.frame, input)
         };
+        self.outcome_of_frame(framed, Duration::ZERO)
+    }
+
+    fn runs_ahead(&self) -> bool {
+        !self.text_frames
+    }
+
+    /// Have it run the inputs left for it in a file ([`ahead`]). How much memory
+    /// it has taken is looked at once they have run, and by then the one that
+    /// took it is still the last: it takes longer than [`ahead::TIME`] to fill
+    /// even the smallest default limit.
+    fn run_ahead(&mut self) -> ForkOutcome {
+        let framed = self.stdin.write_all(&ahead::FRAME.to_le_bytes());
+        // It begins none after that time, so the last has had its own by then.
+        self.outcome_of_frame(framed, ahead::TIME + ahead::TIME_STEP)
+    }
+
+    /// The frame was written, or not: await the harness's sync byte (sent from
+    /// its next Load_From_Stdin once it has flushed this input's events), for
+    /// `longer` than an input's time. A broken pipe / EOF means the process died,
+    /// and the input is run on its own via the per-spawn path; a timeout means
+    /// this input hung the persistent process.
+    fn outcome_of_frame(&mut self, framed: std::io::Result<()>, longer: Duration) -> ForkOutcome {
         if framed.and_then(|()| self.stdin.flush()).is_err() {
             return ForkOutcome::Died;
         }
-        match self.await_sync_within_rss_limit() {
-            SyncByte::Received => {}
-            SyncByte::Closed => return ForkOutcome::Died,
-            SyncByte::TimedOut => {
+        let ran = match self.await_sync_within_rss_limit(longer) {
+            Ok(byte) => byte,
+            Err(NoSyncByte::Closed) => return ForkOutcome::Died,
+            Err(NoSyncByte::TimedOut) => {
                 // Either the input hung the process or it blew past the RSS
-                // ceiling; kill the child and isolate via the per-spawn path,
-                // which polls RSS and synthesizes the BHF-209 out-of-memory
-                // finding.
+                // ceiling. Kill the child; the second is isolated via the
+                // per-spawn path, which polls RSS and synthesizes the BHF-209
+                // out-of-memory finding.
+                let over_the_limit = self.rss_exceeded();
                 kill_process_group(&mut self.child);
-                return ForkOutcome::Died;
+                return if over_the_limit {
+                    ForkOutcome::Died
+                } else {
+                    ForkOutcome::TimedOut
+                };
             }
-        }
+        };
         // The input may have driven RSS over the ceiling and only then sent its
         // sync byte (the harness frees nothing mid-loop); catch that too.
         if self.rss_exceeded() {
@@ -14513,25 +15634,27 @@ impl ForkServer {
             return ForkOutcome::Died;
         }
         match self.read_event_delta() {
-            Ok(run) => ForkOutcome::Ran(Box::new(run)),
+            Ok(run) => ForkOutcome::Ran(Box::new(HarnessRun {
+                kept_memory: ran == fork_server::RAN_AND_KEPT,
+                ..run
+            })),
             Err(_) => ForkOutcome::Died,
         }
     }
 
-    /// Wait for the harness's sync byte. With no RSS limit this is a single
-    /// bounded wait; with a limit it waits in short slices, giving up
-    /// (`TimedOut`) if the child's RSS breaches the ceiling or the whole-input
-    /// timeout elapses, so the caller can isolate it.
-    fn await_sync_within_rss_limit(&mut self) -> SyncByte {
-        let run_timeout = Duration::from_millis(self.run_timeout_ms as u64);
-        if self.rss_limit_mb == 0 {
-            return read_sync_byte(&mut self.stdout, run_timeout);
-        }
-        const RSS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+    /// Wait for the harness's sync byte, for `longer` than an input has. It waits in
+    /// short slices, giving up (`TimedOut`) if the child's RSS breaches the ceiling or
+    /// the whole-input timeout elapses, so the caller can isolate it, and when bhf is
+    /// to stop.
+    fn await_sync_within_rss_limit(&mut self, longer: Duration) -> Result<u8, NoSyncByte> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(25);
+        let run_timeout = self.first_input_timeout.take().unwrap_or(self.run_timeout) + longer;
         let deadline = Instant::now() + run_timeout;
         loop {
-            match read_sync_byte(&mut self.stdout, RSS_POLL_INTERVAL) {
-                SyncByte::TimedOut if !self.rss_exceeded() && Instant::now() < deadline => {}
+            let left = deadline.saturating_duration_since(Instant::now());
+            match read_sync_byte(&mut self.stdout, left.min(POLL_INTERVAL)) {
+                Err(NoSyncByte::TimedOut)
+                    if !left.is_zero() && !self.rss_exceeded() && !interrupt::requested() => {}
                 outcome => return outcome,
             }
         }
@@ -14543,14 +15666,7 @@ impl ForkServer {
             .current()
             .ok_or_else(|| "open fork-server event log: no readable file".to_owned())?;
         if size <= self.events_offset {
-            return Ok(HarnessRun {
-                events: Vec::new(),
-                testcases: Vec::new(),
-                sanitizer: None,
-                stderr: None,
-                rejected: false,
-                hung: None,
-            });
+            return Ok(HarnessRun::default());
         }
         let event_delta_limit = self.event_delta_limit;
         if size.saturating_sub(self.events_offset) > event_delta_limit {
@@ -14587,15 +15703,12 @@ impl ForkServer {
         Ok(HarnessRun {
             events,
             testcases,
-            sanitizer: None,
-            stderr: None,
-            rejected: false,
-            hung: None,
+            ..HarnessRun::default()
         })
     }
 }
 
-impl Drop for ForkServer {
+impl Drop for StartedHarness {
     fn drop(&mut self) {
         // Closing stdin is the EOF that ends the harness loop; then reap.
         kill_process_group(&mut self.child);
@@ -14608,9 +15721,9 @@ impl Drop for ForkServer {
 /// through (#345), as `prepare` set it up: its runner and its environment,
 /// which is the run's with each channel a build writes for itself (the
 /// observation record, the edge and hit-count maps, stack depth, comparison
-/// progress, target entry and the runtrace log) on a file of its own, and
-/// without the channels only the fuzzed build feeds (CmpLog capture, value
-/// profile, comparison evidence).
+/// progress and target entry) on a file of its own, without the channels only
+/// the fuzzed build feeds (CmpLog capture, value profile, comparison
+/// evidence), and with a runtrace log that goes nowhere.
 struct DifferentialPlan {
     harness_a: PathBuf,
     runner: replay_min::HarnessRunner,
@@ -14626,14 +15739,21 @@ const DIFFERENTIAL_OWN_CHANNELS: &[&str] = &[
     "BHF_COV_SHM",
     "BHF_COV_CNT_SHM",
     COV_EXTENT_ENV,
+    COV_SEEN_ENV,
     "BHF_STACK_DEPTH_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_TARGET_ENTRY_SHM",
-    "BHF_RUNTRACE_LOG",
 ];
 
-/// The channels only the fuzzed build of a differential run feeds.
-const DIFFERENTIAL_PRIMARY_CHANNELS: &[&str] = &["BHF_CMP_SHM", "BHF_VP_SHM", "BHF_CMP_EVIDENCE"];
+/// The channels only the fuzzed build of a differential run feeds, and the
+/// size of its edge maps ([`edge_map_bytes_for`]): the second build has edges
+/// of its own.
+const DIFFERENTIAL_PRIMARY_CHANNELS: &[&str] = &[
+    "BHF_CMP_SHM",
+    "BHF_VP_SHM",
+    "BHF_CMP_EVIDENCE",
+    COV_MAP_BYTES_ENV,
+];
 
 /// The most BHF-301 findings one differential run records: one per kind of
 /// disagreement, which the run's summary counts.
@@ -14655,8 +15775,12 @@ impl DifferentialPlan {
         let (primary_map, primary) =
             arm_shared_map(work_dir, crate::differential::in_loop::RECORD_BYTES)?;
         let primary_env = Self::with_record(extra_env, &primary);
-        let (peer_env, peer_maps) =
+        let (mut peer_env, peer_maps) =
             differential_peer_env(&primary_env, |bytes| arm_shared_map(work_dir, bytes))?;
+        let map_bytes = edge_map_bytes_for(runner.harness_path());
+        if map_bytes != BHF_COV_BITS {
+            peer_env.push((COV_MAP_BYTES_ENV.to_owned(), map_bytes.to_string()));
+        }
         let peer_record = peer_env
             .iter()
             .find(|(key, _)| key == "BHF_DIFF_SHM")
@@ -14692,9 +15816,9 @@ type HarnessEnv = Vec<(String, String)>;
 
 /// The second build's environment, from the fuzzed build's `env`: each of
 /// [`DIFFERENTIAL_OWN_CHANNELS`] on a new file `create` makes (as large as
-/// the fuzzed build's map; an empty log), none of
-/// [`DIFFERENTIAL_PRIMARY_CHANNELS`], and everything else as it is. Returns
-/// the files with it.
+/// the fuzzed build's map), none of [`DIFFERENTIAL_PRIMARY_CHANNELS`], no
+/// runtrace log, whose events only the fuzzed build is asked for, and
+/// everything else as it is. Returns the files with it.
 fn differential_peer_env<M>(
     env: &[(String, String)],
     mut create: impl FnMut(usize) -> Result<(M, String), String>,
@@ -14706,16 +15830,17 @@ fn differential_peer_env<M>(
             continue;
         }
         if !DIFFERENTIAL_OWN_CHANNELS.contains(&key.as_str()) {
-            peer.push((key.clone(), value.clone()));
+            let value = if key == "BHF_RUNTRACE_LOG" {
+                NULL_DEVICE
+            } else {
+                value
+            };
+            peer.push((key.clone(), value.to_owned()));
             continue;
         }
-        let bytes = if key == "BHF_RUNTRACE_LOG" {
-            0
-        } else {
-            fs::metadata(value)
-                .map_err(|error| format!("--differential-harness: read {key} {value}: {error}"))?
-                .len() as usize
-        };
+        let bytes = fs::metadata(value)
+            .map_err(|error| format!("--differential-harness: read {key} {value}: {error}"))?
+            .len() as usize;
         let (file, path) = create(bytes)?;
         files.push(file);
         peer.push((key.clone(), path));
@@ -14860,14 +15985,18 @@ impl DifferentialPeer {
             return None;
         }
         if self.fork.is_none() {
-            match ForkServer::spawn(
-                &self.plan.runner,
-                &prepared.work_dir,
-                &self.loop_env,
-                prepared.rss_limit_mb,
-                prepared.per_input_timeout,
-                handshake_timeout,
-            ) {
+            let plan = ServerPlan {
+                runner: &self.plan.runner,
+                work_dir: &prepared.work_dir,
+                env: &self.loop_env,
+                rss_limit_mb: prepared.rss_limit_mb,
+                run_timeout: prepared.per_input_timeout,
+                first_input_timeout: prepared.first_input_timeout,
+                in_step: true,
+                // The run's are the fuzzed build's.
+                ends: &Arc::default(),
+            };
+            match ForkServer::start(&plan, handshake_timeout) {
                 Ok(server) => self.fork = Some(server),
                 Err(error) => {
                     bhfeprintln!(
@@ -14898,10 +16027,10 @@ impl DifferentialPeer {
         prepared: &PreparedFuzzRun,
         handshake_timeout: Duration,
     ) -> bool {
-        let serial = primary.as_ref().map(|server| server.serial);
+        let serial = primary.as_ref().map(|server| server.serial());
         let mut sent = primary.map(ForkServer::take_sent).unwrap_or_default();
         if serial != self.following {
-            self.fork = None;
+            self.fork = self.fork.take().and_then(ForkServer::start_over);
             self.following = serial;
             self.lost_step = false;
         }
@@ -14915,19 +16044,20 @@ impl DifferentialPeer {
         if self.following.is_none() || self.per_spawn || sent.is_empty() {
             return false;
         }
-        let saved = self.coverage.as_ref().map(CoverageTracker::snapshot);
         for input in &sent {
             let Some(fork) = self.fork_server(prepared, handshake_timeout) else {
                 break;
             };
-            if let ForkOutcome::Died = fork.run_one(input) {
-                self.fork = None;
+            let ran = matches!(fork.run_one(input), ForkOutcome::Ran(_));
+            if let Some(cov) = self.coverage.as_mut() {
+                // None of these is an input to credit something to.
+                cov.discard_run();
+            }
+            if !ran {
+                self.fork = self.fork.take().and_then(ForkServer::start_over);
                 self.lost_step = true;
                 break;
             }
-        }
-        if let (Some(cov), Some(saved)) = (self.coverage.as_ref(), saved) {
-            cov.restore(&saved);
         }
         self.lost_step
     }
@@ -14953,9 +16083,7 @@ impl DifferentialPeer {
             handshake_timeout,
         );
         if let Some(cov) = self.coverage.as_ref() {
-            cov.zero_counts();
-            cov.zero_progress();
-            cov.zero_stack();
+            cov.begin_run();
         }
         clear_observation(&self.plan.peer_record);
         self.summary.executions += 1;
@@ -14964,8 +16092,7 @@ impl DifferentialPeer {
             if let Some(server) = self.fork_server(prepared, handshake_timeout) {
                 match server.run_one(input) {
                     ForkOutcome::Ran(run) => ran = Some(*run),
-                    ForkOutcome::Died => {
-                        self.fork = None;
+                    ForkOutcome::Crashed(_) | ForkOutcome::Died | ForkOutcome::TimedOut => {
                         self.lost_step = true;
                     }
                 }
@@ -14975,31 +16102,62 @@ impl DifferentialPeer {
             Some(run) => run,
             None => {
                 clear_observation(&self.plan.peer_record);
-                // No response deadline: a run's timing is not what the builds
-                // are compared on.
-                run_harness_with_protocol(
-                    &self.plan.runner,
-                    &prepared.work_dir,
-                    input,
-                    &self.loop_env,
-                    prepared.per_input_timeout,
-                    prepared.rss_limit_mb,
-                    self.protocol,
-                    None,
-                )?
+                // What a process recorded before it died on the input is not
+                // the input's: it is counted from this run.
+                if let Some(cov) = self.coverage.as_mut() {
+                    cov.discard_run();
+                    cov.begin_run();
+                }
+                self.run_alone(input, prepared)?
             }
         };
-        let novelty = self
-            .coverage
-            .as_mut()
-            .map(|t| CoverageNovelty {
-                new_edges: t.input_increased_coverage(),
-                new_buckets: t.input_grew_buckets(),
-                comparison_advances: t.input_advanced_comparisons(),
-                deeper_stack: t.input_deepened_stack(),
-            })
-            .unwrap_or_default();
+        if self.lost_step {
+            self.fork = self.fork.take().and_then(ForkServer::start_over);
+        }
+        let stopped = run.hung.is_some() || run.sanitizer.as_ref().is_some_and(stops_the_harness);
+        let novelty = match self.coverage.as_mut() {
+            Some(cov) if stopped => {
+                cov.discard_run();
+                CoverageNovelty::default()
+            }
+            Some(cov) => cov.credit_run(),
+            None => CoverageNovelty::default(),
+        };
         Ok((exec_observed(&run, &self.plan.peer_record), novelty))
+    }
+
+    /// Run `input` through the second build in a process of its own: a fork when
+    /// it has no persistent one that goes on, or else one started for it. No
+    /// response deadline: a run's timing is not what the builds are compared on.
+    fn run_alone(
+        &mut self,
+        input: &[u8],
+        prepared: &PreparedFuzzRun,
+    ) -> Result<HarnessRun, String> {
+        let (timeout, rss_limit_mb) = (prepared.per_input_timeout, prepared.rss_limit_mb);
+        let forked = self.fork.as_mut().and_then(|server| {
+            server.run_alone(input, timeout, rss_limit_mb, Some(interrupt::flag()))
+        });
+        let started = |env: &[(String, String)]| {
+            run_harness_unless(
+                Some(interrupt::flag()),
+                &self.plan.runner,
+                &prepared.work_dir,
+                input,
+                env,
+                timeout,
+                rss_limit_mb,
+                self.protocol,
+                None,
+            )
+        };
+        let run = match forked {
+            Some((output, elapsed)) => {
+                single_input_outcome(&self.plan.runner, &output, elapsed, timeout, None)
+            }
+            None => started(&self.loop_env),
+        };
+        lost_report::settled(run?, &self.loop_env, started)
     }
 
     /// The kind of disagreement ([`in_loop::finding_key`]) of the builds'
@@ -15052,7 +16210,8 @@ impl DifferentialPeer {
             )
         };
         clear_observation(record);
-        let run = run_harness_with_protocol(
+        let run = run_harness_unless(
+            Some(interrupt::flag()),
             runner,
             &prepared.work_dir,
             input,
@@ -15314,6 +16473,31 @@ mod exec_wait_tests {
         path
     }
 
+    /// Firejail ends before it starts the harness when something else on the
+    /// host is mounted at the wrong moment: that says nothing of the input.
+    #[test]
+    fn a_harness_that_the_sandbox_did_not_start_is_run_again() {
+        let work = scratch_dir("gave-up");
+        let harness = script(
+            &work,
+            "#!/bin/sh\nif mkdir \"$0.tried\" 2>/dev/null; then\n\
+             echo 'Access error: uid 1000, last mount name:/ dir:/m type:overlay' >&2\n\
+             echo 'Error: proc 7 cannot sync with peer: unexpected EOF' >&2\n\
+             exit 1\nfi\nexit 7\n",
+        );
+        let output = run_with_timeout(
+            &replay_min::HarnessRunner::direct(&harness),
+            Path::new("/dev/null"),
+            Duration::from_secs(10),
+            &[],
+            &work,
+            0,
+            SpawnTweaks::default(),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(7));
+    }
+
     /// A framed harness that takes longer than the old fixed 2 s to send its
     /// ready byte (a slow start, as under CPU contention) still gets its
     /// fork-server instead of dropping the run to a process per input.
@@ -15327,7 +16511,7 @@ mod exec_wait_tests {
         let runner = replay_min::HarnessRunner::direct(harness);
         let run_timeout = Duration::from_secs(10);
         let handshake = fork_handshake_timeout(run_timeout, None, true);
-        let server = ForkServer::spawn(&runner, &work, &[], 0, run_timeout, handshake);
+        let server = StartedHarness::spawn(&runner, &work, &[], 0, run_timeout, handshake);
         assert!(
             server.is_ok(),
             "a slow framed start must not fail the handshake: {:?}",
@@ -15345,7 +16529,7 @@ mod exec_wait_tests {
         let harness = script(&work, "#!/bin/sh\n# BHF_FRAMED\nexec sleep 30\n");
         let runner = replay_min::HarnessRunner::direct(harness);
         let started = Instant::now();
-        let error = ForkServer::spawn(
+        let error = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -15372,7 +16556,7 @@ mod exec_wait_tests {
             "#!/bin/sh\n# BHF_FRAMED\nprintf '\\001'\nexec sleep 30\n",
         );
         let runner = replay_min::HarnessRunner::direct(harness);
-        let mut server = ForkServer::spawn(
+        let mut server = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -15382,10 +16566,40 @@ mod exec_wait_tests {
         )
         .expect("the harness sends its ready byte");
         let started = Instant::now();
-        assert!(matches!(server.run_one(b"input"), ForkOutcome::Died));
+        assert!(matches!(server.run_one(b"input"), ForkOutcome::TimedOut));
         let waited = started.elapsed();
         assert!(waited >= Duration::from_secs(1), "{waited:?}");
         assert!(waited < Duration::from_secs(8), "{waited:?}");
+        drop(server);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// A process may take longer over its first input, where the runtime of a
+    /// managed language compiles what it reaches, and over that one alone.
+    #[test]
+    fn the_first_input_of_a_process_may_take_longer() {
+        let work = scratch_dir("slow-first-input");
+        let harness = script(
+            &work,
+            "#!/bin/sh\n# BHF_FRAMED\nprintf '\\001'\nsleep 1\nprintf '\\001'\nexec sleep 30\n",
+        );
+        let start = || {
+            StartedHarness::spawn(
+                &replay_min::HarnessRunner::direct(harness.clone()),
+                &work,
+                &[],
+                0,
+                Duration::from_millis(200),
+                Duration::from_secs(10),
+            )
+            .expect("the harness sends its ready byte")
+        };
+        assert!(matches!(start().run_one(b"input"), ForkOutcome::TimedOut));
+        let mut server = start().first_input_within(Duration::from_secs(20));
+        assert!(matches!(server.run_one(b"input"), ForkOutcome::Ran(_)));
+        let started = Instant::now();
+        assert!(matches!(server.run_one(b"input"), ForkOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(8));
         drop(server);
         let _ = fs::remove_dir_all(&work);
     }
@@ -15407,7 +16621,7 @@ mod exec_wait_tests {
             ),
         );
         let runner = replay_min::HarnessRunner::direct(harness);
-        let mut server = ForkServer::spawn(
+        let mut server = StartedHarness::spawn(
             &runner,
             &work,
             &[],
@@ -15465,13 +16679,12 @@ mod exec_wait_tests {
         let extra = extra_wakeups_for_a_longer_child(|secs| {
             fs::write(&input, format!("sleep {secs}\n")).unwrap();
             let output = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(10),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks::default(),
             )
             .unwrap();
@@ -15495,13 +16708,12 @@ mod exec_wait_tests {
         fs::write(&input, "nice >&2\n").unwrap();
         let niceness = |low_priority| {
             let output = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(10),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     low_priority,
                     ..SpawnTweaks::default()
@@ -15536,13 +16748,12 @@ mod exec_wait_tests {
             });
             let started = Instant::now();
             let result = run_with_timeout(
-                Path::new("/bin/sh"),
+                &replay_min::HarnessRunner::direct("/bin/sh"),
                 &input,
                 Duration::from_secs(60),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     cancel: Some(&cancel),
                     ..SpawnTweaks::default()
@@ -15641,13 +16852,12 @@ mod spawn_priority_windows_tests {
             )
             .unwrap();
             let output = run_with_timeout(
-                &powershell,
+                &replay_min::HarnessRunner::direct(&powershell),
                 &script,
                 Duration::from_secs(60),
                 &[],
                 &scratch,
                 0,
-                None,
                 SpawnTweaks {
                     low_priority,
                     restore_priority: restore,
@@ -15766,6 +16976,13 @@ pub(crate) fn find_harness_executable(
     ))
 }
 
+/// The summary of the last run of `harness_id` in `work_dir`.
+fn run_summary_path(work_dir: &Path, harness_id: &str) -> PathBuf {
+    work_dir
+        .join("fuzz_runs")
+        .join(format!("{harness_id}-latest.json"))
+}
+
 fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), String> {
     let runs_dir = work_dir.join("fuzz_runs");
     fs::create_dir_all(&runs_dir).map_err(|error| {
@@ -15776,7 +16993,7 @@ fn write_run_summary(work_dir: &Path, summary: &FuzzRunSummary) -> Result<(), St
     })?;
     let json = serde_json::to_string_pretty(summary)
         .map_err(|error| format!("render fuzz run summary: {error}"))?;
-    let latest = runs_dir.join(format!("{}-latest.json", summary.harness_id));
+    let latest = run_summary_path(work_dir, &summary.harness_id);
     fs::write(&latest, format!("{json}\n"))
         .map_err(|error| format!("write fuzz run summary '{}': {error}", latest.display()))
 }
@@ -15935,7 +17152,6 @@ fn parse_worker_count(value: &str) -> Result<FuzzWorkerCount, String> {
 #[cfg(all(test, unix))]
 mod signal_classification_tests {
     use super::is_input_rejection;
-    use crate::fatal_signal::BHF_WIN_CRASH_EXIT;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
@@ -16004,6 +17220,11 @@ mod signal_classification_tests {
     #[test]
     fn fatal_signal_reports_of_different_signals_have_different_identities() {
         let abort = super::fatal_signal_report(&ExitStatus::from_raw(6), "");
+        let heap = "free(): invalid pointer";
+        assert_eq!(
+            super::fatal_signal_report(&ExitStatus::from_raw(6), heap).message,
+            format!("harness crashed with SIGABRT: {heap}")
+        );
         let illegal = super::fatal_signal_report(&ExitStatus::from_raw(4), "");
         assert_eq!(abort.check.as_deref(), Some("SIGABRT"));
         assert_eq!(illegal.check.as_deref(), Some("SIGILL"));
@@ -16014,24 +17235,6 @@ mod signal_classification_tests {
         assert_ne!(
             corpus::finding::sanitizer_dedupe_key_scoped(&abort, "H-1"),
             corpus::finding::sanitizer_dedupe_key_scoped(&illegal, "H-1")
-        );
-    }
-
-    #[test]
-    fn windows_crash_sentinel_exit_is_a_crash_not_a_rejection() {
-        // Under wine a guest fault carries NO POSIX signal; the driver's vectored
-        // exception handler reports it via the BHF_WIN_CRASH_EXIT exit code.
-        // That code must classify as a crash; any other nonzero exit stays a
-        // rejection.
-        let crash = ExitStatus::from_raw(BHF_WIN_CRASH_EXIT << 8);
-        assert_eq!(crash.code(), Some(BHF_WIN_CRASH_EXIT));
-        assert!(
-            !is_input_rejection(&crash, ""),
-            "the Windows crash sentinel exit must be a crash, not a rejection",
-        );
-        assert!(
-            is_input_rejection(&ExitStatus::from_raw(2 << 8), ""),
-            "an ordinary nonzero exit remains an input rejection",
         );
     }
 }
@@ -16110,6 +17313,8 @@ mod differential_peer_env_tests {
             ("BHF_DIFF_SHM".to_owned(), map("diff-a", 16)),
             ("BHF_COV_SHM".to_owned(), map("cov-a", 64)),
             ("BHF_CMP_SHM".to_owned(), map("cmp-a", 32)),
+            // The number of edges is each build's own.
+            ("BHF_COV_MAP_BYTES".to_owned(), "131072".to_owned()),
             ("BHF_VP_SHM".to_owned(), map("vp-a", 8)),
             ("BHF_RUNTRACE_LOG".to_owned(), map("runtrace-a", 5)),
             ("ASAN_OPTIONS".to_owned(), "abort_on_error=1".to_owned()),
@@ -16132,17 +17337,18 @@ mod differential_peer_env_tests {
                 "ASAN_OPTIONS"
             ]
         );
-        // Maps as large as the fuzzed build's; the log starts empty.
-        assert_eq!(made, [16, 64, 0]);
-        assert_eq!(files, [1, 2, 3]);
-        for ((key, value), (_, own)) in peer.iter().zip(&env) {
-            if key == "ASAN_OPTIONS" {
-                assert_eq!(value, "abort_on_error=1");
-            } else {
-                assert_ne!(value, own, "{key}");
-                assert!(value.contains("peer-"), "{key}: {value}");
-            }
-        }
+        // Maps as large as the fuzzed build's. Nothing reads the second
+        // build's log, so it writes none.
+        assert_eq!(made, [16, 64]);
+        assert_eq!(files, [1, 2]);
+        let value = |name: &str| {
+            let of = peer.iter().find(|(key, _)| key == name);
+            of.unwrap().1.clone()
+        };
+        assert!(value("BHF_DIFF_SHM").ends_with("peer-0"));
+        assert!(value("BHF_COV_SHM").ends_with("peer-1"));
+        assert_eq!(value("BHF_RUNTRACE_LOG"), super::NULL_DEVICE);
+        assert_eq!(value("ASAN_OPTIONS"), "abort_on_error=1");
         // A channel the fuzzed build has no file for cannot be mirrored.
         let missing = vec![(
             "BHF_COV_CNT_SHM".to_owned(),
@@ -16322,7 +17528,7 @@ int bhf_run_one(const uint8_t *data, size_t size) {
 mod engine_list_tests {
     use super::{
         afl_cmplog_binary, parse_engine_list, read_bounded_head_tail, read_seed_file_prefix,
-        resolve_afl_fuzz, AflMode, FuzzEngine,
+        resolve_afl_fuzz, AflMode, BoundedText, FuzzEngine,
     };
     use std::path::Path;
 
@@ -16336,6 +17542,23 @@ mod engine_list_tests {
             .windows("diagnostic output truncated".len())
             .any(|window| window == b"diagnostic output truncated"));
         assert!(output.len() <= 16 + 64);
+    }
+
+    /// What is kept does not depend on the pieces the output came in, and
+    /// output that fits is kept as it is.
+    #[test]
+    fn bounded_text_is_the_same_however_it_arrives() {
+        let input: Vec<u8> = (0_u8..100).collect();
+        for (cap, len) in [(16, 100), (17, 40), (16, 17), (16, 16), (16, 5), (0, 9)] {
+            let input = &input[..len];
+            let whole = read_bounded_head_tail(input, cap);
+            assert_eq!(whole == input, len <= cap, "{cap} of {len}");
+            for piece in [1, 3, 8, 15, 64] {
+                let mut text = BoundedText::new(cap);
+                input.chunks(piece).for_each(|bytes| text.push(bytes));
+                assert_eq!(text.into_bytes(), whole, "{cap} of {len} in {piece}s");
+            }
+        }
     }
 
     #[test]
@@ -16812,154 +18035,8 @@ mod dedup_seed_tests {
 }
 
 #[cfg(test)]
-mod entropic_tests {
-    use super::{
-        choose_entropic_index_pool, entropic_weight, pool_entry_weight, retire_from_pool,
-        splice_peer, CoverageNovelty, PoolEntry, PoolWeights,
-    };
-    use fuzz_engine_builtin::MutationRng;
-
-    /// A pool entry keeps the head of its colorized variant, the only part
-    /// colorization can change, and its mutation base is that head and then
-    /// the rest of its bytes: the variant, without a second copy of them.
-    #[test]
-    fn a_colorized_base_is_its_kept_head_and_the_rest_of_the_bytes() {
-        let bytes: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
-        let mut colored = bytes.clone();
-        colored[0] = 0xee;
-        colored[63] = 0xdd;
-        let mut entry = PoolEntry::seed(bytes.clone());
-        let mut scratch = vec![1, 2, 3];
-        assert_eq!(entry.mutation_base(&mut scratch), bytes.as_slice());
-
-        entry.keep_colored(Some(colored.clone()));
-        assert_eq!(entry.colored_head.as_deref().map(<[u8]>::len), Some(64));
-        assert_eq!(entry.mutation_base(&mut scratch), colored.as_slice());
-        assert_eq!(entry.bytes, bytes, "the corpus bytes are as they were");
-
-        // An input shorter than the head, and one colorization left alone.
-        let mut short = PoolEntry::seed(vec![7, 8, 9, 10, 11]);
-        short.keep_colored(Some(vec![7, 0xaa, 9, 10, 11]));
-        assert_eq!(short.mutation_base(&mut scratch), [7, 0xaa, 9, 10, 11]);
-        short.keep_colored(None);
-        assert_eq!(short.mutation_base(&mut scratch), [7, 8, 9, 10, 11]);
-    }
-
-    /// The loop picks its bases through [`PoolWeights`]. Over a pool that
-    /// grows, is picked from and has entries retired, as the loop's does,
-    /// every pick is the index the pick over the whole pool gives, and the
-    /// two draw from the generator alike.
-    #[test]
-    fn the_weight_tree_picks_what_the_pick_over_the_whole_pool_picks() {
-        for seed in [1u64, 2, 0xC0FFEE] {
-            let mut ops = MutationRng::new(seed);
-            let mut tree_rng = MutationRng::new(seed ^ 0x5eed);
-            let mut pool_rng = tree_rng.clone();
-            let mut pool = vec![PoolEntry::seed(vec![0])];
-            let mut weights = PoolWeights::of(&pool);
-            for step in 0..6000usize {
-                match ops.next_u64() % 16 {
-                    // A new entry, of any energy the loop awards (some of none).
-                    0..=4 => {
-                        let mut entry = PoolEntry::seed(step.to_le_bytes().to_vec());
-                        entry.energy = match ops.next_u64() % 4 {
-                            0 => 0,
-                            1 => 1,
-                            2 => (ops.next_u64() % 64) as u32,
-                            _ => 4096,
-                        };
-                        weights.push(pool_entry_weight(&entry));
-                        pool.push(entry);
-                    }
-                    // An entry is retired (sometimes every one that is left).
-                    5 => {
-                        let index = (ops.next_u64() as usize) % pool.len();
-                        let input = pool[index].bytes.clone();
-                        retire_from_pool(&mut pool, &mut weights, &input);
-                    }
-                    6 if step % 1500 == 1499 => {
-                        for index in 0..pool.len() {
-                            let input = pool[index].bytes.clone();
-                            retire_from_pool(&mut pool, &mut weights, &input);
-                        }
-                    }
-                    _ => {}
-                }
-                let picked = weights.choose(&mut tree_rng);
-                assert_eq!(
-                    picked,
-                    choose_entropic_index_pool(&pool, &mut pool_rng),
-                    "seed {seed}, step {step}, pool of {}",
-                    pool.len()
-                );
-                assert_eq!(tree_rng.next_u64(), pool_rng.next_u64(), "same draws");
-                pool[picked].selections = pool[picked].selections.saturating_add(1);
-                weights.refresh(picked, &pool[picked]);
-            }
-            assert!(pool.len() > 1000, "the pool grew: {}", pool.len());
-        }
-        // An empty pool gives index 0, without a draw.
-        let mut rng = MutationRng::new(3);
-        assert_eq!(PoolWeights::default().choose(&mut rng), 0);
-        assert_eq!(rng.next_u64(), MutationRng::new(3).next_u64());
-    }
-
-    #[test]
-    fn entropic_weight_rises_with_energy_and_decays_with_selections() {
-        // Baseline: no novelty, never selected.
-        assert_eq!(entropic_weight(0, 0), 1024);
-        // More coverage novelty -> strictly higher weight.
-        assert_eq!(entropic_weight(4, 0), 5120);
-        assert!(entropic_weight(4, 0) > entropic_weight(1, 0));
-        // Repeated selection decays the weight (entropic back-off): a 4-energy
-        // seed picked 4 times sinks back to the unselected baseline, and a
-        // fresh seed eventually outweighs an over-mined one.
-        assert_eq!(entropic_weight(4, 4), 1024);
-        assert!(entropic_weight(0, 0) > entropic_weight(4, 9));
-    }
-
-    /// A pool entry a fresh re-run showed to crash is a finding: it is never
-    /// picked to mutate from, however much energy it had, nor spliced from.
-    #[test]
-    fn a_retired_entry_is_neither_a_base_nor_a_splice_peer() {
-        let mut pool = vec![
-            PoolEntry::seed(b"crash".to_vec()),
-            PoolEntry::seed(b"clean-1".to_vec()),
-            PoolEntry::seed(b"clean-2".to_vec()),
-        ];
-        pool[0].energy = 4096;
-        assert_eq!(splice_peer(&pool, 2), 0, "before: the next entry");
-        let mut weights = PoolWeights::of(&pool);
-        retire_from_pool(&mut pool, &mut weights, b"crash");
-        let mut rng = MutationRng::new(7);
-        for _ in 0..500 {
-            assert_ne!(choose_entropic_index_pool(&pool, &mut rng), 0);
-            assert_ne!(weights.choose(&mut rng), 0);
-        }
-        assert_eq!(splice_peer(&pool, 2), 1, "the retired entry is skipped");
-        assert_eq!(splice_peer(&pool, 1), 2);
-    }
-
-    #[test]
-    fn choose_entropic_index_favors_high_weight_seed() {
-        // A far-rarer/under-explored seed (index 1) must be picked far more
-        // often than a zero-novelty, heavily-mined one (index 0).
-        let mut pool = vec![PoolEntry::seed(vec![0]), PoolEntry::seed(vec![1])];
-        pool[0].energy = 0;
-        pool[0].selections = 50;
-        pool[1].energy = 100;
-        pool[1].selections = 0;
-        let mut rng = MutationRng::new(0xC0FFEE);
-        let weights = PoolWeights::of(&pool);
-        let mut counts = [0usize; 2];
-        for _ in 0..2000 {
-            counts[weights.choose(&mut rng)] += 1;
-        }
-        assert!(
-            counts[1] > counts[0] * 10,
-            "entropic choice should strongly favor the rare seed: {counts:?}"
-        );
-    }
+mod novelty_tests {
+    use super::CoverageNovelty;
 
     #[test]
     fn marginal_coverage_awards_more_energy_than_incidental_progress() {
@@ -16983,8 +18060,9 @@ mod entropic_tests {
 
 #[cfg(test)]
 mod grammar_tree_tests {
-    use super::{mutate_from_pool, PoolEntry};
-    use fuzz_engine_builtin::{Dictionary, Grammar, MutationRng, MutatorConfig};
+    use super::children::{mutate, Making, Materials};
+    use super::{PoolEntry, StructuredInputMode};
+    use fuzz_engine_builtin::{Dictionary, Grammar, MutationRng};
 
     fn grammar() -> Grammar {
         Grammar::from_rules(
@@ -17016,27 +18094,22 @@ mod grammar_tree_tests {
         entry.tree = Some(tree);
         let pool = vec![entry];
         let plain = vec![PoolEntry::seed(pool[0].bytes.clone())];
-        let config = MutatorConfig {
-            max_len: 64,
-            ..MutatorConfig::default()
-        };
         let dictionary = Dictionary::default();
+        let with = Materials {
+            dictionary: &dictionary,
+            cmplog: None,
+            grammar: Some(&grammar),
+            sequence: None,
+            structured: StructuredInputMode::Auto,
+            grow_to: 64,
+            max_len: 64,
+        };
         let children_with_trees = |pool: &[PoolEntry], rng: &mut MutationRng| {
             let mut count = 0;
             for _ in 0..300 {
-                let (bytes, _, tree) = mutate_from_pool(
-                    pool,
-                    0,
-                    &dictionary,
-                    None,
-                    Some(&grammar),
-                    config,
-                    None,
-                    &mut super::MutationScratch::default(),
-                    rng,
-                );
-                if let Some(tree) = tree {
-                    assert_eq!(grammar.sentence(&tree), bytes);
+                let child = mutate(pool, 0, &with, Making::Edit, rng);
+                if let Some(tree) = child.tree {
+                    assert_eq!(grammar.sentence(&tree), child.bytes);
                     count += 1;
                 }
             }
@@ -17051,8 +18124,9 @@ mod grammar_tree_tests {
 
 #[cfg(test)]
 mod typed_span_tests {
-    use super::{mutate_from_pool, typed_spans, PoolEntry};
-    use fuzz_engine_builtin::{Dictionary, MutationRng, MutatorConfig};
+    use super::children::{self, Making, Materials};
+    use super::{typed_spans, PoolEntry, StructuredInputMode};
+    use fuzz_engine_builtin::{Dictionary, MutationRng};
 
     /// The 32-bit boundary values the first argument of `outputs` took,
     /// little-endian at offset 0, with the rest of the base kept.
@@ -17072,32 +18146,22 @@ mod typed_span_tests {
     }
 
     fn mutate(entry: &PoolEntry) -> Vec<Vec<u8>> {
-        let pool = [PoolEntry {
-            typed_spans: entry.typed_spans.clone(),
-            ..PoolEntry::seed(entry.bytes.clone())
-        }];
+        let mut copy = PoolEntry::seed(entry.bytes.clone());
+        copy.typed_spans = entry.typed_spans.clone();
+        let pool = [copy];
         let dictionary = Dictionary::default();
-        let config = MutatorConfig {
+        let with = Materials {
+            dictionary: &dictionary,
+            cmplog: None,
+            grammar: None,
+            sequence: None,
+            structured: StructuredInputMode::Auto,
+            grow_to: 64,
             max_len: 64,
-            ..MutatorConfig::default()
         };
         let mut rng = MutationRng::new(299);
         (0..4000)
-            .map(|_| {
-                let mut scratch = super::MutationScratch::default();
-                mutate_from_pool(
-                    &pool,
-                    0,
-                    &dictionary,
-                    None,
-                    None,
-                    config,
-                    None,
-                    &mut scratch,
-                    &mut rng,
-                )
-                .0
-            })
+            .map(|_| children::mutate(&pool, 0, &with, Making::Edit, &mut rng).bytes)
             .collect()
     }
 
@@ -17127,87 +18191,8 @@ mod typed_span_tests {
 }
 
 #[cfg(test)]
-mod calibration_tests {
-    use super::{Calibration, CALIBRATION_RERUNS};
-
-    /// A target whose coverage follows its input alone: every entry keeps its
-    /// place and stability is 100%, with no hint.
-    #[test]
-    fn a_deterministic_target_is_fully_stable() {
-        let mut calibration = Calibration::default();
-        assert_eq!(calibration.stability_pct(), None);
-        assert!(calibration.summary().is_none());
-        for edges in [vec![1, 2, 3], vec![1, 2, 4, 5]] {
-            assert!(calibration.calibrate(&vec![edges; CALIBRATION_RERUNS]));
-        }
-        let summary = calibration.summary().unwrap();
-        assert_eq!(summary.stability_pct, 100.0);
-        assert_eq!((summary.observed_edges, summary.variable_edges), (5, 0));
-        assert_eq!(summary.calibrated_entries, 2);
-        assert_eq!(summary.unstable_entries_dropped, 0);
-        assert_eq!(summary.hint(), None);
-    }
-
-    /// A static counter picks the edge: runs of one input differ, the edges
-    /// that differ are variable, and an entry whose only news is such an
-    /// edge is left out, while the first one, whose shared edges are new,
-    /// stays.
-    #[test]
-    fn edges_that_vary_between_runs_of_an_input_lower_stability() {
-        let mut calibration = Calibration::default();
-        let shared = [1, 2, 3];
-        let runs = |cases: [u32; 4]| -> Vec<Vec<u32>> {
-            cases
-                .iter()
-                .map(|case| shared.iter().copied().chain([100 + case]).collect())
-                .collect()
-        };
-        assert!(
-            calibration.calibrate(&runs([0, 1, 2, 3])),
-            "new shared edges"
-        );
-        assert!(
-            !calibration.calibrate(&runs([4, 5, 6, 7])),
-            "only a varying edge"
-        );
-        // An unstable input that also reaches a new edge every time stays.
-        let mut deeper = runs([8, 9, 10, 11]);
-        for run in &mut deeper {
-            run.push(50);
-        }
-        assert!(calibration.calibrate(&deeper));
-
-        let summary = calibration.summary().unwrap();
-        assert_eq!(summary.observed_edges, 3 + 12 + 1);
-        assert_eq!(summary.variable_edges, 12);
-        assert_eq!(summary.stability_pct, 25.0);
-        assert_eq!(summary.unstable_entries_dropped, 1);
-        let hint = summary.hint().expect("a hint below 90%");
-        assert!(hint.contains("stability 25.0%"), "{hint}");
-        assert!(hint.contains("12 of the 16 edges"), "{hint}");
-        assert!(hint.contains("1 new corpus entry whose"), "{hint}");
-        assert!(hint.contains("--no-fork-server"), "{hint}");
-    }
-
-    /// 90% is the mark: at it, no hint; just under, one.
-    #[test]
-    fn the_hint_starts_below_ninety_percent() {
-        let mut calibration = Calibration::default();
-        let mut runs = vec![(0..10).collect::<Vec<u32>>(); CALIBRATION_RERUNS];
-        runs[1].pop();
-        calibration.calibrate(&runs);
-        let summary = calibration.summary().unwrap();
-        assert_eq!(summary.stability_pct, 90.0);
-        assert_eq!(summary.hint(), None);
-        let mut lower = summary;
-        lower.stability_pct = 89.9;
-        assert!(lower.hint().is_some());
-    }
-}
-
-#[cfg(test)]
 mod vp_tokens_tests {
-    use super::VpTokenLog;
+    use super::{VpTokenLog, BHF_VP_OPMAX};
     use std::io::{Seek, Write};
 
     #[test]
@@ -17216,7 +18201,13 @@ mod vp_tokens_tests {
         let dir = crate::test_support::TestDir::new("vp");
         let path = dir.join("vp.shm");
         let mut body = Vec::new();
-        for tok in [b"{".as_slice(), b"true", &[0x50, 0x4b, 0x03, 0x04]] {
+        let longest = [b'-'; BHF_VP_OPMAX];
+        for tok in [
+            b"{".as_slice(),
+            b"true",
+            &[0x50, 0x4b, 0x03, 0x04],
+            &longest,
+        ] {
             body.push(tok.len() as u8);
             body.extend_from_slice(tok);
         }
@@ -17234,6 +18225,7 @@ mod vp_tokens_tests {
                 b"{".to_vec(),
                 b"true".to_vec(),
                 vec![0x50, 0x4b, 0x03, 0x04],
+                longest.to_vec(),
             ]
         );
         // Read again, the log has nothing new; a token the driver appends
@@ -17289,10 +18281,451 @@ mod resolve_iterations_tests {
 #[cfg(all(test, unix))]
 mod coverage_tracker_tests {
     use super::{
-        count_nonzero_bytes, count_to_bucket, fold_new_classes, stack_depth_bucket,
-        CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS,
+        count_nonzero_bytes, count_to_bucket, fold_new_classes, stack_depth_bucket, unseen_bytes,
+        CoverageNovelty, CoverageTracker, BHF_COV_BITS, BUCKET_BITS, COV_SEEN_CLASSES,
+        COV_SEEN_ENV, COV_SEEN_NOTHING_NEW, COV_SEEN_WRITTEN, COV_TAIL_CHECK_EVERY,
     };
     use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+
+    /// The maps of a harness that counts hits, in a directory of their own.
+    struct Maps {
+        dir: crate::test_support::TestDir,
+        env: Vec<(String, String)>,
+    }
+
+    impl Maps {
+        fn new(tag: &str, channels: &[(&str, &str)]) -> Self {
+            let dir = crate::test_support::TestDir::new(tag);
+            let env = channels
+                .iter()
+                .map(|(key, file)| ((*key).to_owned(), dir.join(file).display().to_string()))
+                .collect();
+            Self { dir, env }
+        }
+
+        fn counted(tag: &str) -> Self {
+            Self::new(
+                tag,
+                &[("BHF_COV_SHM", "cov"), ("BHF_COV_CNT_SHM", "counts")],
+            )
+        }
+
+        fn path(&self, file: &str) -> PathBuf {
+            self.dir.join(file)
+        }
+
+        /// What a harness that ran an input leaves in the maps: these edges,
+        /// with how often each was hit.
+        fn hit(&self, edges: &[(u64, u8)]) {
+            for (edge, count) in edges {
+                set_edge(&self.path("cov"), *edge);
+                if self.path("counts").exists() {
+                    set_count(&self.path("counts"), *edge, *count);
+                }
+            }
+        }
+
+        fn edges(&self) -> Vec<usize> {
+            let map = std::fs::read(self.path("cov")).unwrap();
+            let set = map.iter().enumerate().filter(|(_, byte)| **byte != 0);
+            set.map(|(edge, _)| edge).collect()
+        }
+    }
+
+    /// One run of an input the tracker credits, and what was new in it.
+    fn run(tracker: &mut CoverageTracker, hit: impl FnOnce()) -> (usize, usize) {
+        tracker.begin_run();
+        hit();
+        let novelty = tracker.credit_run();
+        (novelty.new_edges, novelty.new_buckets)
+    }
+
+    /// Two runs take the same way when they hit the same edges, however often
+    /// each. Only a harness that counts an execution's hits tells.
+    #[test]
+    fn a_runs_path_is_the_edges_it_hit() {
+        let maps = Maps::counted("cov-path");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let mut path = |edges: &[(u64, u8)]| {
+            run(&mut tracker, || maps.hit(edges));
+            tracker.path_of_run().unwrap()
+        };
+        let there = path(&[(3, 1), (700, 1)]);
+        assert_eq!(path(&[(3, 9), (700, 200)]), there);
+        let others = [
+            &[][..],
+            &[(3, 1)],
+            &[(4, 1), (700, 1)],
+            // The same places of other words, and of another block.
+            &[(11, 1), (708, 1)],
+            &[(3 + 256, 1), (700 + 256, 1)],
+            &[(3, 1), (700, 1), (60_000, 1)],
+        ];
+        let mut paths: Vec<u64> = others.map(path).to_vec();
+        paths.push(there);
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), others.len() + 1);
+
+        let uncounted = Maps::new("cov-path-uncounted", &[("BHF_COV_SHM", "cov")]);
+        let mut tracker = CoverageTracker::new(&uncounted.env).unwrap();
+        run(&mut tracker, || uncounted.hit(&[(3, 1)]));
+        assert_eq!(tracker.path_of_run(), None);
+    }
+
+    /// The maps of a harness whose driver sees for itself when an input shows
+    /// nothing new, and what it knows for that.
+    fn telling(tag: &str) -> Maps {
+        let maps = Maps::new(
+            tag,
+            &[
+                ("BHF_COV_SHM", "cov"),
+                ("BHF_COV_CNT_SHM", "counts"),
+                ("BHF_COV_EXTENT_SHM", "extent"),
+                ("BHF_STACK_DEPTH_SHM", "stack"),
+                (COV_SEEN_ENV, "seen"),
+            ],
+        );
+        std::fs::write(maps.path("extent"), [0u8; 8]).unwrap();
+        maps
+    }
+
+    impl Maps {
+        fn put(&self, file: &str, at: u64, bytes: &[u8]) {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.path(file))
+                .unwrap();
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(bytes).unwrap();
+        }
+
+        /// The driver's word on the run.
+        fn say(&self, word: u32) {
+            self.put("seen", 0, &word.to_ne_bytes());
+        }
+
+        /// The engine's: whether it wants the counts whatever they show, and from
+        /// which depth on a stack is news.
+        fn asked(&self) -> (u32, u64) {
+            let page = std::fs::read(self.path("seen")).unwrap();
+            (
+                u32::from_ne_bytes(page[4..8].try_into().unwrap()),
+                u64::from_ne_bytes(page[8..16].try_into().unwrap()),
+            )
+        }
+
+        fn classes(&self, edge: usize) -> u8 {
+            std::fs::read(self.path("seen")).unwrap()[COV_SEEN_CLASSES + edge]
+        }
+
+        fn count(&self, edge: usize) -> u8 {
+            std::fs::read(self.path("counts")).unwrap()[edge]
+        }
+    }
+
+    /// The driver holds each input's counters against what the engine has seen,
+    /// and the engine reads the maps, and clears them, after an input that shows
+    /// something new.
+    #[test]
+    fn the_maps_are_left_alone_after_a_run_that_showed_nothing_new() {
+        let maps = telling("cov-telling");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let written = |edges: &[(u64, u8)]| {
+            maps.hit(edges);
+            maps.say(COV_SEEN_WRITTEN);
+        };
+        assert_eq!(run(&mut tracker, || written(&[(3, 1), (700, 5)])), (2, 2));
+        assert_eq!((maps.classes(3), maps.classes(700)), (1, 8));
+        assert_eq!(maps.classes(4), 0);
+
+        // Nobody looks at what is there then, or clears it.
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 0, "the run before left something");
+        maps.put("counts", 700, &[200]);
+        maps.say(COV_SEEN_NOTHING_NEW);
+        let novelty = tracker.credit_run();
+        assert!(!novelty.made_progress(), "{novelty:?}");
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 200);
+        tracker.discard_run();
+
+        // A harness that says nothing has written, for all that is known.
+        maps.put("counts", 700, &[200]);
+        assert_eq!(tracker.credit_run().new_buckets, 1);
+        assert_eq!(maps.classes(700), 8 | 128);
+        tracker.begin_run();
+        assert_eq!(maps.count(700), 0);
+
+        // What a crash reached is not seen, and stays news for the driver too.
+        written(&[(70, 1)]);
+        tracker.discard_run();
+        assert_eq!(maps.classes(70), 0);
+        assert_eq!(run(&mut tracker, || written(&[(70, 1)])), (1, 1));
+
+        // The counts of an input that is run again are wanted, new or not.
+        assert_eq!(maps.asked().0, 0);
+        assert!(tracker.edges_of_run().is_some());
+        tracker.begin_rerun();
+        assert_eq!(maps.asked().0, 1);
+        written(&[(70, 1)]);
+        assert_eq!(tracker.end_rerun().unwrap()[70], 1);
+        tracker.begin_run();
+        assert_eq!(maps.asked().0, 0);
+    }
+
+    /// A deeper stack is news as well, and the driver has to know from where on.
+    #[test]
+    fn the_driver_knows_how_deep_a_stack_is_new() {
+        let maps = telling("cov-telling-stack");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(maps.asked().1, 1, "any depth is");
+        for depth in [1u64, 2, 3, 5, 1000, 1024, 1_000_000] {
+            tracker.begin_run();
+            maps.put("stack", 0, &depth.to_ne_bytes());
+            maps.say(COV_SEEN_WRITTEN);
+            assert_eq!(tracker.credit_run().deeper_stack, 1, "{depth}");
+            let from = maps.asked().1;
+            assert_eq!(stack_depth_bucket(from - 1), stack_depth_bucket(depth));
+            assert!(stack_depth_bucket(from) > stack_depth_bucket(depth));
+        }
+    }
+
+    /// Something else writes the maps, so what the driver says of its own part of
+    /// them is not all there is.
+    #[test]
+    fn a_driver_that_is_not_the_only_one_to_write_is_not_asked() {
+        let maps = telling("cov-telling-foreign");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        maps.put("extent", 0, &100u32.to_ne_bytes());
+        let nothing = || maps.say(COV_SEEN_NOTHING_NEW);
+        assert_eq!(run(&mut tracker, nothing), (0, 0));
+        assert_eq!(maps.asked().0, 0);
+        // Past the 100 edges the driver has.
+        maps.hit(&[(9000, 1)]);
+        let new: usize = (0..COV_TAIL_CHECK_EVERY)
+            .map(|_| run(&mut tracker, nothing).0)
+            .sum();
+        assert_eq!(new, 1);
+        tracker.begin_run();
+        assert_eq!(maps.asked().0, 1, "all of the counts, from now on");
+    }
+
+    /// A crash is not kept in the corpus, so an edge it reached stays news for
+    /// an input that is. The report counts it all the same.
+    #[test]
+    fn what_a_crash_reached_is_new_to_a_later_input() {
+        let maps = Maps::counted("cov-discard");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(run(&mut tracker, || maps.hit(&[(1, 1)])), (1, 1));
+
+        tracker.begin_run();
+        maps.hit(&[(1, 9), (70, 1), (9000, 2)]);
+        tracker.discard_run();
+        assert_eq!(maps.edges(), [1], "nothing of it is left for the next run");
+        assert_eq!(tracker.reached(), 3);
+
+        // The edge, and both classes of hit counts: no input had them.
+        assert_eq!(run(&mut tracker, || maps.hit(&[(1, 9), (70, 1)])), (1, 2));
+        assert_eq!(tracker.reached(), 3, "none is counted twice");
+        // The one only the crash reached is in the map the campaign leaves, and
+        // still new to the next one.
+        tracker.publish();
+        assert_eq!(maps.edges(), [1, 70, 9000]);
+        drop(tracker);
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(tracker.reached(), 3);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(70, 1)])).0, 0);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(9000, 1)])).0, 1);
+        assert_eq!(tracker.reached(), 3);
+    }
+
+    /// A run of an input that ran before (to record its comparisons) makes
+    /// what it shows known, and is not taken for the news of the run before.
+    #[test]
+    fn a_run_that_is_noted_leaves_the_news_as_they_were() {
+        let maps = Maps::counted("cov-note");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        run(&mut tracker, || maps.hit(&[(1, 1), (2, 1)]));
+        tracker.begin_run();
+        maps.hit(&[(3, 1)]);
+        tracker.note_run();
+        assert_eq!(tracker.news.edges, [1, 2]);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(3, 1)])), (0, 0));
+    }
+
+    /// What re-runs do not show is no news: here an edge that depends on what
+    /// ran before, a hit count that does, and at last everything.
+    #[test]
+    fn news_hold_as_far_as_the_reruns_show_them() {
+        let maps = Maps::counted("cov-rerun");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        assert_eq!(
+            run(&mut tracker, || maps.hit(&[(1, 1), (2, 1), (3, 4)])),
+            (3, 3)
+        );
+        let first = tracker.edges_of_run().expect("the harness counts hits");
+        assert_eq!(first.iter().filter(|hits| **hits != 0).count(), 3);
+        tracker.begin_rerun();
+        maps.hit(&[(1, 1), (3, 8), (50, 1)]);
+        let again = tracker.end_rerun().unwrap();
+        assert_eq!((again[1], again[2], again[3], again[50]), (1, 0, 8, 1));
+        assert_eq!(tracker.news.edges, [1, 3]);
+        assert_eq!(tracker.news.buckets, [(1, BUCKET_BITS[1])]);
+        let showed = tracker.end_recheck();
+        assert!(showed.the_same && showed.more, "{showed:?}");
+        assert_eq!(maps.edges(), [1, 2, 3, 50], "the map was not emptied");
+        // What the re-run reached is known from then on, and no input's news.
+        assert_eq!(run(&mut tracker, || maps.hit(&[(50, 1)])), (0, 0));
+
+        assert_eq!(run(&mut tracker, || maps.hit(&[(60, 1)])), (1, 1));
+        assert!(tracker.edges_of_run().is_some());
+        tracker.begin_rerun();
+        maps.hit(&[(1, 1)]);
+        assert!(tracker.end_rerun().is_some());
+        let showed = tracker.end_recheck();
+        assert!(!showed.the_same, "nothing of it came back");
+        assert!(!showed.more, "{showed:?}");
+    }
+
+    /// An input that changes the state of the target does something else when it runs
+    /// again. An edge that it reaches then tells; how often a loop runs does not.
+    #[test]
+    fn reruns_say_whether_they_reached_an_edge_that_no_run_had() {
+        let maps = Maps::counted("cov-rerun-more");
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        run(&mut tracker, || maps.hit(&[(1, 1)]));
+        for (first, again, more) in [((60, 1), (61, 1), true), ((62, 1), (1, 40), false)] {
+            assert_eq!(run(&mut tracker, || maps.hit(&[first])), (1, 1));
+            assert!(tracker.edges_of_run().is_some());
+            for _ in 0..3 {
+                tracker.begin_rerun();
+                maps.hit(&[again]);
+                assert!(tracker.end_rerun().is_some());
+            }
+            let showed = tracker.end_recheck();
+            assert_eq!((showed.the_same, showed.more), (false, more), "{again:?}");
+        }
+    }
+
+    /// The other channels are held to their re-runs as the edges are: a
+    /// comparison has to get as far again, and the stack as deep.
+    #[test]
+    fn comparison_progress_and_stack_depth_have_to_come_back() {
+        let maps = Maps::new(
+            "cov-rerun-channels",
+            &[
+                ("BHF_COV_SHM", "cov"),
+                ("BHF_COV_CNT_SHM", "counts"),
+                ("BHF_CMP_PROGRESS_SHM", "progress"),
+                ("BHF_STACK_DEPTH_SHM", "stack"),
+            ],
+        );
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let show = |progress: u8, depth: u64| {
+            maps.hit(&[(1, 1)]);
+            set_progress(&maps.path("progress"), 77, progress);
+            std::fs::write(maps.path("stack"), depth.to_ne_bytes()).unwrap();
+        };
+        run(&mut tracker, || show(1, 512));
+        for (progress, depth, holds) in [
+            // As far, further, and less far than the run that was credited.
+            ((2, 2), (512, 512), true),
+            ((3, 5), (512, 512), true),
+            ((7, 1), (512, 512), false),
+            ((0, 0), (4096, 4096), true),
+            ((0, 0), (8192, 512), false),
+        ] {
+            tracker.begin_run();
+            show(progress.0, depth.0);
+            assert!(tracker.credit_run().made_progress());
+            assert!(tracker.edges_of_run().is_some());
+            tracker.begin_rerun();
+            show(progress.1, depth.1);
+            assert!(tracker.end_rerun().is_some());
+            let showed = tracker.end_recheck();
+            assert_eq!(showed.the_same, holds, "{progress:?} {depth:?}");
+        }
+    }
+
+    /// Without hit counts a run's edges are told apart by emptying the edge
+    /// map before it, and the edges known before are put back after. A
+    /// harness that counts the hits of only some of its edges (a C extension
+    /// under a script) is treated so where the others are the news.
+    #[test]
+    fn a_harness_that_does_not_count_hits_is_rerun_into_an_empty_map() {
+        for counted in [false, true] {
+            let maps = if counted {
+                Maps::counted("cov-rerun-part")
+            } else {
+                Maps::new("cov-rerun-presence", &[("BHF_COV_SHM", "cov")])
+            };
+            let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+            run(&mut tracker, || maps.hit(&[(1, 1), (2, 1)]));
+            tracker.begin_run();
+            set_edge(&maps.path("cov"), 3);
+            set_edge(&maps.path("cov"), 4);
+            assert_eq!(tracker.credit_run().new_edges, 2);
+            assert!(tracker.edges_of_run().is_none());
+            tracker.begin_rerun();
+            assert_eq!(maps.edges(), [0usize; 0]);
+            set_edge(&maps.path("cov"), 1);
+            set_edge(&maps.path("cov"), 4);
+            let edges = tracker.end_rerun().expect("the re-run's edges");
+            assert_eq!((edges[1], edges[2], edges[3], edges[4]), (1, 0, 0, 1));
+            assert_eq!(tracker.news.edges, [4]);
+            assert!(tracker.end_recheck().the_same);
+            assert_eq!(maps.edges(), [1, 2, 3, 4]);
+            assert_eq!(tracker.reached(), 4);
+        }
+    }
+
+    /// A driver may write an edge to the map once in its process's life, so
+    /// that the emptied map stays empty: that says nothing against the input.
+    #[test]
+    fn a_driver_that_writes_an_edge_once_keeps_its_inputs() {
+        let maps = Maps::new("cov-rerun-once", &[("BHF_COV_SHM", "cov")]);
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        run(&mut tracker, || maps.hit(&[(1, 1)]));
+        assert_eq!(run(&mut tracker, || maps.hit(&[(9, 1)])), (1, 0));
+        assert!(tracker.edges_of_run().is_none());
+        tracker.begin_rerun();
+        assert!(tracker.end_rerun().is_none());
+        assert!(tracker.end_recheck().the_same);
+        assert_eq!(maps.edges(), [1, 9]);
+        assert_eq!(run(&mut tracker, || maps.hit(&[(9, 1)])), (0, 0));
+    }
+
+    /// A driver may write its process's own map over the shared one after every
+    /// input, as those of harnesses do that an older bhf built for JavaScript,
+    /// Perl, Ruby and PHP. It is empty again in a harness that was started
+    /// anew: an edge reached before that is not news after it, and none is lost
+    /// to the report.
+    #[test]
+    fn a_driver_that_writes_its_own_map_over_the_edges_repeats_no_news() {
+        let maps = Maps::new("cov-overwrite", &[("BHF_COV_SHM", "cov")]);
+        let mut tracker = CoverageTracker::new(&maps.env).unwrap();
+        let process_reached = |edges: &[usize]| {
+            let mut own = vec![0u8; BHF_COV_BITS];
+            for edge in edges {
+                own[*edge] = 1;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(maps.path("cov"))
+                .unwrap()
+                .write_all(&own)
+                .unwrap();
+        };
+        assert_eq!(run(&mut tracker, || process_reached(&[1, 2, 3])).0, 3);
+        // Another process, on its first input.
+        assert_eq!(run(&mut tracker, || process_reached(&[2])).0, 0);
+        assert_eq!(run(&mut tracker, || process_reached(&[2, 3, 40])).0, 1);
+        assert_eq!(tracker.reached(), 4);
+        tracker.publish();
+        assert_eq!(maps.edges(), [1, 2, 3, 40]);
+    }
 
     /// The driver's edge count bounds what each execution's scans read and
     /// what is cleared before one. Edges an earlier pass left past the bound
@@ -17316,7 +18749,7 @@ mod coverage_tracker_tests {
         std::fs::write(&cov, vec![0u8; BHF_COV_BITS]).unwrap();
         set_edge(&cov, 40_000);
         let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
-        assert_eq!(tracker.count(), 1);
+        assert_eq!(tracker.reached(), 1);
         assert_eq!(tracker.bound, BHF_COV_BITS, "no count from the driver yet");
         let publish = |edges: u32| {
             let mut word = std::fs::OpenOptions::new()
@@ -17326,22 +18759,19 @@ mod coverage_tracker_tests {
             word.write_all(&edges.to_ne_bytes()).unwrap();
         };
         let exec = |tracker: &mut CoverageTracker, edges: &[(u64, u8)]| -> (usize, usize) {
-            tracker.zero_counts();
-            for (edge, count) in edges {
-                set_edge(&cov, *edge);
-                set_count(&cnt, *edge, *count);
-            }
-            (
-                tracker.input_increased_coverage(),
-                tracker.input_grew_buckets(),
-            )
+            run(tracker, || {
+                for (edge, count) in edges {
+                    set_edge(&cov, *edge);
+                    set_count(&cnt, *edge, *count);
+                }
+            })
         };
 
         // The driver numbered 1000 edges: the scans cover the blocks to byte 1000.
         publish(1000);
         assert_eq!(exec(&mut tracker, &[(1, 1), (1000, 3)]), (2, 2));
         assert_eq!(tracker.bound, 1024);
-        assert_eq!(tracker.count(), 3, "the earlier pass's edge still counts");
+        assert_eq!(tracker.reached(), 3, "the earlier pass's edge still counts");
         assert!(!tracker.bound_given_up);
         // Many executions on, nothing is new, and the bound holds.
         for _ in 0..40 {
@@ -17354,7 +18784,7 @@ mod coverage_tracker_tests {
         publish(5000);
         assert_eq!(exec(&mut tracker, &[(4999, 1)]), (1, 1));
         assert_eq!(tracker.bound, 5120);
-        assert_eq!(tracker.count(), 5);
+        assert_eq!(tracker.reached(), 5);
         // More edges than the map has bytes: all of it.
         assert_eq!(
             CoverageTracker::bound_for(u32::MAX, BHF_COV_BITS),
@@ -17374,8 +18804,83 @@ mod coverage_tracker_tests {
         assert_eq!(CoverageTracker::bound_for(0, BHF_COV_BITS), BHF_COV_BITS);
     }
 
-    /// Something that writes the maps past the driver's edge count is not the
-    /// driver (a runtime that hashes its coverage over the whole map). The
+    /// SQLite's 84,000 edges do not fit in 64 KiB, and an edge that shares the
+    /// byte of an earlier one is never new. A harness with that many gets maps
+    /// with a byte for each, unless its driver was built before it could be
+    /// told their size.
+    #[test]
+    fn a_harness_with_more_edges_than_the_usual_map_gets_a_larger_one() {
+        let dir = crate::test_support::TestDir::new("cov-map-bytes");
+        // An edge is a byte of this section, so a table of them is a harness
+        // with that many edges, as far as its file says.
+        let harness = |name: &str, edges: usize, driver: &str| {
+            let source = dir.join(format!("{name}.c"));
+            std::fs::write(
+                &source,
+                format!(
+                    "__attribute__((used, section(\"__sancov_cntrs\"))) unsigned char edges[{edges}];\n\
+                     const char *driver = \"{driver}\";\n\
+                     int main(void) {{ return driver[0]; }}\n"
+                ),
+            )
+            .unwrap();
+            let binary = dir.join(name);
+            std::process::Command::new("cc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .is_ok_and(|status| status.success())
+                .then_some(binary)
+        };
+        if !cfg!(target_os = "linux") || harness("probe", 1, "").is_none() {
+            eprintln!("skip: needs cc and an ELF binary");
+            return;
+        }
+        let bytes = |name: &str, edges: usize, driver: &str| {
+            super::edge_map_bytes_for(&harness(name, edges, driver).unwrap())
+        };
+        assert_eq!(bytes("fits", 65_535, "BHF_COV_MAP_BYTES"), 65_536);
+        assert_eq!(bytes("large", 65_536, "BHF_COV_MAP_BYTES"), 131_072);
+        assert_eq!(bytes("sqlite", 84_358, "BHF_COV_MAP_BYTES"), 131_072);
+        assert_eq!(bytes("larger", 131_072, "BHF_COV_MAP_BYTES"), 262_144);
+        assert_eq!(bytes("old-driver", 84_358, "BHF_FRAMED"), 65_536);
+        assert_eq!(super::edge_map_bytes_for(&dir.join("missing")), 65_536);
+
+        // The loop maps as much as the harness was told to, and an edge past
+        // 64 KiB is one of its own.
+        let map = |name: &str| dir.join(name).display().to_string();
+        let mut env = vec![
+            ("BHF_COV_SHM".to_owned(), map("coverage.shm")),
+            ("BHF_COV_CNT_SHM".to_owned(), map("coverage_cnt.shm")),
+            (super::COV_MAP_BYTES_ENV.to_owned(), "131072".to_owned()),
+        ];
+        let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
+        for file in ["coverage.shm", "coverage_cnt.shm"] {
+            assert_eq!(std::fs::metadata(dir.join(file)).unwrap().len(), 131_072);
+        }
+        set_edge(&dir.join("coverage.shm"), 5);
+        assert_eq!(tracker.input_increased_coverage(), 1);
+        set_edge(&dir.join("coverage.shm"), 65_536 + 5);
+        set_count(&dir.join("coverage_cnt.shm"), 65_536 + 5, 1);
+        assert_eq!(tracker.input_increased_coverage(), 1);
+        assert_eq!(tracker.input_grew_buckets(), 1);
+        tracker.zero_counts();
+        assert_eq!(tracker.input_grew_buckets(), 0);
+        let summary = super::coverage_from_env(&env, &dir.join("fits"));
+        assert_eq!(summary.edges, 2);
+
+        // A reader of 64 KiB does not cut the file under the harness, and a
+        // size no driver takes is not used.
+        env[2].1 = "100000".to_owned();
+        assert_eq!(super::edge_map_bytes(&env), BHF_COV_BITS);
+        drop(CoverageTracker::new(&env[..2]).expect("the usual map"));
+        assert_eq!(
+            std::fs::metadata(dir.join("coverage.shm")).unwrap().len(),
+            131_072
+        );
+    }
+
     /// A harness whose word says it writes no hit-count map is not asked for
     /// one: the map is neither cleared nor read, and its edges count as
     /// before. It is taken at its word only while the map is clear: a count
@@ -17397,11 +18902,11 @@ mod coverage_tracker_tests {
         ];
         let mut tracker = CoverageTracker::new(&env).expect("tracker maps the maps");
         // Before the harness has said anything, the counts are read.
-        tracker.zero_counts();
-        set_edge(&cov, 7);
-        set_count(&cnt, 7, 1);
-        assert_eq!(tracker.input_increased_coverage(), 1);
-        assert_eq!(tracker.input_grew_buckets(), 1);
+        let hit = || {
+            set_edge(&cov, 7);
+            set_count(&cnt, 7, 1);
+        };
+        assert_eq!(run(&mut tracker, hit), (1, 1));
         assert!(!tracker.counts_off);
 
         // An agent that hashes its edges over the whole map and keeps no
@@ -17414,18 +18919,15 @@ mod coverage_tracker_tests {
             .unwrap()
             .write_all(&word)
             .unwrap();
-        tracker.zero_counts();
-        set_edge(&cov, 40_000);
         assert_eq!(
-            tracker.input_increased_coverage(),
-            1,
+            run(&mut tracker, || set_edge(&cov, 40_000)),
+            (1, 0),
             "edges count as before"
         );
         assert!(
             tracker.counts_off,
             "the map was clear when the harness said so"
         );
-        assert_eq!(tracker.input_grew_buckets(), 0);
         assert_eq!(tracker.bound, BHF_COV_BITS, "hashed edges: the whole map");
 
         // A count written all the same: not read at once, and not cleared.
@@ -17439,8 +18941,9 @@ mod coverage_tracker_tests {
                 "the count is seen within {} executions",
                 super::COV_TAIL_CHECK_EVERY
             );
-            assert_eq!(tracker.input_increased_coverage(), 0);
-            let grew = tracker.input_grew_buckets();
+            let novelty = tracker.credit_run();
+            assert_eq!(novelty.new_edges, 0);
+            let grew = novelty.new_buckets;
             if !tracker.counts_off {
                 break grew;
             }
@@ -17450,17 +18953,15 @@ mod coverage_tracker_tests {
         assert_eq!(grew, 1, "the look that finds the count reads it");
         assert!(tracker.no_counts_claim_broken);
         // From here on the map is cleared and read again, whatever the word says.
-        tracker.zero_counts();
-        set_count(&cnt, 11, 1);
-        assert_eq!(tracker.input_increased_coverage(), 0);
-        assert_eq!(tracker.input_grew_buckets(), 1);
+        assert_eq!(run(&mut tracker, || set_count(&cnt, 11, 1)), (0, 1));
         for _ in 0..2 * super::COV_TAIL_CHECK_EVERY {
-            tracker.zero_counts();
-            tracker.input_increased_coverage();
+            run(&mut tracker, || ());
             assert!(!tracker.counts_off);
         }
     }
 
+    /// Something that writes the maps past the driver's edge count is not the
+    /// driver (a runtime that hashes its coverage over the whole map). The
     /// part of the maps the scans leave out is looked at every few
     /// executions: the first look after such a write gives the bound up, and
     /// the edge is counted.
@@ -17486,11 +18987,11 @@ mod coverage_tracker_tests {
                 .unwrap()
                 .write_all(&500u32.to_ne_bytes())
                 .unwrap();
-            tracker.zero_counts();
-            set_edge(&cov, 7);
-            set_count(&cnt, 7, 1);
-            assert_eq!(tracker.input_increased_coverage(), 1);
-            assert_eq!(tracker.input_grew_buckets(), 1);
+            let hit = |edge, count| {
+                set_edge(&cov, edge);
+                set_count(&cnt, edge, count);
+            };
+            assert_eq!(run(&mut tracker, || hit(7, 1)), (1, 1));
             assert_eq!(tracker.bound, 512);
 
             // The other writer sets an edge the driver has no number for.
@@ -17508,19 +19009,15 @@ mod coverage_tracker_tests {
                     "the write is seen within {} executions",
                     super::COV_TAIL_CHECK_EVERY
                 );
-                found = tracker.input_increased_coverage();
-                tracker.input_grew_buckets();
-                tracker.zero_counts();
+                found = tracker.credit_run().new_edges;
+                tracker.begin_run();
             }
             assert_eq!(found, 1, "the edge past the bound is counted");
             assert!(tracker.bound_given_up);
             assert_eq!(tracker.bound, BHF_COV_BITS);
-            assert_eq!(tracker.count(), 2);
+            assert_eq!(tracker.reached(), 2);
             // From here on the maps are read whole.
-            set_edge(&cov, 60_000);
-            set_count(&cnt, 60_000, 2);
-            assert_eq!(tracker.input_increased_coverage(), 1);
-            assert_eq!(tracker.input_grew_buckets(), 1);
+            assert_eq!(run(&mut tracker, || hit(60_000, 2)), (1, 1));
         }
     }
 
@@ -17539,6 +19036,7 @@ mod coverage_tracker_tests {
         for set_one_in in [0u64, 1, 2, 9, 200, 5000] {
             let mut seen_by_words = vec![0u8; BHF_COV_BITS];
             let mut seen_by_bytes = vec![0u8; BHF_COV_BITS];
+            let mut set_before = vec![0u8; BHF_COV_BITS];
             // Several executions' maps over the same history of classes.
             for _ in 0..4 {
                 let mut map = vec![0u8; BHF_COV_BITS];
@@ -17564,26 +19062,47 @@ mod coverage_tracker_tests {
                     map.iter().filter(|byte| **byte != 0).count(),
                     "one byte in {set_one_in} set"
                 );
-                let mut novel_by_bytes = 0usize;
+                let mut novel_by_bytes = Vec::new();
+                let mut unseen_by_bytes = Vec::new();
                 for (edge, count) in map.iter().enumerate() {
                     if *count == 0 {
                         continue;
                     }
+                    if set_before[edge] == 0 {
+                        unseen_by_bytes.push(edge as u32);
+                    }
                     let bit = 1u8 << count_to_bucket(*count);
                     if seen_by_bytes[edge] & bit == 0 {
                         seen_by_bytes[edge] |= bit;
-                        novel_by_bytes += 1;
+                        novel_by_bytes.push((edge as u32, bit));
                     }
                 }
-                let novel = fold_new_classes(&words, &mut seen_by_words, |count| {
-                    BUCKET_BITS[usize::from(count)]
-                });
-                assert_eq!(novel, novel_by_bytes, "one byte in {set_one_in} set");
+                let mut news = Vec::new();
+                let novel = fold_new_classes(
+                    &words,
+                    &mut seen_by_words,
+                    |count| BUCKET_BITS[usize::from(count)],
+                    &mut news,
+                );
+                assert_eq!(novel, news.len());
+                assert_eq!(news, novel_by_bytes, "one byte in {set_one_in} set");
                 assert_eq!(seen_by_words, seen_by_bytes);
+                assert_eq!(unseen_bytes(&words, &set_before), unseen_by_bytes);
+                for edge in unseen_by_bytes {
+                    set_before[edge as usize] = 0xff;
+                }
             }
         }
         assert_eq!(count_nonzero_bytes(&[]), 0);
+        // Nothing past the part of the map that is read.
+        assert_eq!(
+            unseen_bytes(&[1; 2], &[0; 64]),
+            [0, 8].map(|byte| byte + LOW_BYTE)
+        );
     }
+
+    /// Where the low byte of a word is in memory.
+    const LOW_BYTE: u32 = if cfg!(target_endian = "little") { 0 } else { 7 };
 
     // Set one bitmap byte (an "edge") the way the driver's coverage runtime would.
     // A write() to the file shares the page cache with the tracker's MAP_SHARED
@@ -18222,13 +19741,14 @@ mod fuzz_child_env_tests {
             [
                 (
                     "ASAN_OPTIONS".to_owned(),
-                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1"
+                    "verbosity=0:symbolize=0:abort_on_error=1:halt_on_error=1:symbolize=1:\
+                     handle_abort=1"
                         .to_owned()
                 ),
                 (
                     "UBSAN_OPTIONS".to_owned(),
                     "suppressions=/dev/null:abort_on_error=1:halt_on_error=1:symbolize=1:\
-                     print_stacktrace=1:report_error_type=1"
+                     handle_abort=1:print_stacktrace=1:report_error_type=1"
                         .to_owned()
                 ),
             ]
@@ -18237,7 +19757,7 @@ mod fuzz_child_env_tests {
         assert_eq!(leak[0].1, asan_required(true, false));
         assert_eq!(
             leak[0].1,
-            "abort_on_error=1:halt_on_error=1:symbolize=1:detect_leaks=1"
+            "abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1:detect_leaks=1"
         );
     }
 
@@ -18254,7 +19774,7 @@ mod fuzz_child_env_tests {
         };
         assert_eq!(
             value("ASAN_OPTIONS"),
-            "abort_on_error=0:halt_on_error=1:symbolize=1"
+            "abort_on_error=0:halt_on_error=1:symbolize=1:handle_abort=1"
         );
         let ubsan = value("UBSAN_OPTIONS");
         let aborts: Vec<&str> = ubsan
@@ -18293,6 +19813,11 @@ mod auto_path_tests {
             "unlinking the temp file bhf itself created for the input is \
              housekeeping, not a target finding"
         );
+        let in_memory = ConfirmedSink {
+            subject: "/dev/shm/bhf_in-1000-000/0000002a".to_owned(),
+            ..own_testcase.clone()
+        };
+        assert!(sink_subject_is_bhf_housekeeping(&in_memory, work));
 
         // A target deleting an attacker-named file OUTSIDE the work dir is the
         // real BHF-440 and must survive.
@@ -18438,6 +19963,250 @@ mod auto_path_tests {
         );
     }
 
+    /// A crash of the persistent process whose root cause is settled is counted
+    /// from its own report. Any other one needs a run of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_with_a_settled_signature_is_counted_without_a_run() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let (report, stderr) = unsymbolized(&["0x12b1b2", "0x13f001"]);
+        assert!(symbolization.counted(&output(&stderr), &dedup).is_none());
+        let InLoopCrash::Symbolize(signature) =
+            symbolization.classify(&report, Some(&stderr), &mut dedup)
+        else {
+            panic!("a new signature is symbolized");
+        };
+        let symbolized = sanitizer_report("BHF-201", vec!["copy_record", "bhf_run_one"]);
+        let key = dedup.first_sighting(&symbolized).unwrap();
+        symbolization.symbolized(signature, key.clone());
+        // Seen, and not reported yet.
+        assert!(symbolization.counted(&output(&stderr), &dedup).is_none());
+        dedup.consumed(key.clone());
+        let run = symbolization.counted(&output(&stderr), &dedup).unwrap();
+        assert_eq!(run.stderr.as_deref(), Some(stderr.as_str()));
+        assert_eq!(
+            dedup.duplicate_hits().get(&key),
+            None,
+            "counted once, below"
+        );
+        let report = run.sanitizer.expect("the report it was counted by");
+        assert_eq!(
+            symbolization.classify(&report, run.stderr.as_deref(), &mut dedup),
+            InLoopCrash::Duplicate
+        );
+        assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+
+        // Another call path, a report that names its functions, which has no
+        // such signature, and a signal without a report.
+        let (_, other) = unsymbolized(&["0x12b1b2", "0x140aa0"]);
+        assert!(symbolization.counted(&output(&other), &dedup).is_none());
+        let named = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+                     WRITE of size 9 at 0x1 thread T0\n\
+                     \x20   #0 0x55d0c3a1b2c4 in copy_record /w/target.c:9:3\n\n\
+                     SUMMARY: AddressSanitizer: heap-buffer-overflow /w/target.c:9:3\n";
+        assert!(corpus::parse_sanitizer_report(named).is_some_and(|named| !named.stack.is_empty()));
+        assert!(symbolization.counted(&output(named), &dedup).is_none());
+        assert!(symbolization.counted(&output(""), &dedup).is_none());
+
+        // One that was given up is settled too.
+        let InLoopCrash::Symbolize(signature) = ({
+            let (report, _) = unsymbolized(&["0x12b1b2", "0x140aa0"]);
+            symbolization.classify(&report, Some(&other), &mut dedup)
+        }) else {
+            panic!("a new signature is symbolized");
+        };
+        for _ in 0..MAX_UNCONFIRMED_SANITIZER_ATTEMPTS {
+            dedup.unconfirmed(signature.clone());
+        }
+        assert!(symbolization.counted(&output(&other), &dedup).is_some());
+    }
+
+    /// An input that nests takes a way of its own through the functions of a
+    /// recursion, and runs out of stack in any of them.
+    #[test]
+    fn a_stack_overflow_is_counted_by_the_calls_that_were_reported() {
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let overflow = |frames: &[&str]| {
+            let (_, stderr) = unsymbolized(frames);
+            let stderr = stderr.replace("heap-buffer-overflow", "stack-overflow");
+            (corpus::parse_sanitizer_report(&stderr).unwrap(), stderr)
+        };
+        let (value, list, object) = ("0x12b1b2", "0x13f001", "0x15a000");
+        let (report, stderr) = overflow(&[value, list, value, object, value, list, value, object]);
+        let InLoopCrash::Symbolize(signature) =
+            symbolization.classify(&report, Some(&stderr), &mut dedup)
+        else {
+            panic!("a new signature is symbolized");
+        };
+        let key = dedup
+            .first_sighting(&sanitizer_report(report.rule_id, vec!["value"]))
+            .unwrap();
+        symbolization.symbolized(signature, key.clone());
+        dedup.consumed(key.clone());
+
+        let (copy, other) = ("0x9f10", "0x170000");
+        for (frames, counted) in [
+            (vec![copy, list, value, list, value, list], true),
+            (vec![object, value, object, value, object, value], true),
+            (vec![value, other, value, other, value, list], false),
+        ] {
+            let (report, stderr) = overflow(&frames);
+            let crash = symbolization.classify(&report, Some(&stderr), &mut dedup);
+            assert_eq!(crash == InLoopCrash::Duplicate, counted, "{frames:?}");
+        }
+        assert_eq!(dedup.duplicate_hits().get(&key), Some(&2));
+    }
+
+    /// The end of a persistent process that printed a report with `frames` of `kind`.
+    #[cfg(unix)]
+    fn left_with(kind: &str, frames: &[&str]) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        let (_, stderr) = unsymbolized(frames);
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.replace("heap-buffer-overflow", kind).into_bytes(),
+        }
+    }
+
+    /// The run of an input alone that wrote `said` and then the report of
+    /// [`left_with`].
+    #[cfg(unix)]
+    fn crashed_alone(said: &str, kind: &str, frames: &[&str]) -> HarnessRun {
+        let report = left_with(kind, frames).stderr;
+        let stderr = said.to_owned() + &String::from_utf8(report).unwrap();
+        HarnessRun {
+            sanitizer: corpus::parse_sanitizer_report(&stderr),
+            stderr: Some(stderr),
+            ..HarnessRun::default()
+        }
+    }
+
+    /// The two stacks of one crash differ below the target's frames, where the
+    /// driver runs an input alone from another place than in the loop.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_is_counted_by_what_the_persistent_process_leaves_of_it() {
+        for (kind, function) in [("heap-buffer-overflow", "copy_record"), ("ABRT", "give_up")] {
+            let mut dedup = SanitizerClusterDedup::new(Vec::new());
+            let mut symbolization = InLoopSymbolization::remembering(64);
+            let run = crashed_alone("", kind, &["0x12b1b2", "0x13f001", "0x15a000"]);
+            let alone = run.sanitizer.as_ref().unwrap();
+            let left = left_with(kind, &["0x12b1b2", "0x13f001", "0x15b000"]);
+            let InLoopCrash::Symbolize(signature) =
+                symbolization.classify(alone, run.stderr.as_deref(), &mut dedup)
+            else {
+                panic!("a new signature is symbolized");
+            };
+            let key = dedup
+                .first_sighting(&sanitizer_report(alone.rule_id, vec![function]))
+                .unwrap();
+            symbolization.symbolized(signature, key.clone());
+            dedup.consumed(key.clone());
+            assert!(symbolization.counted(&left, &dedup).is_none());
+
+            symbolization.crashed_as(&left, &run, &dedup);
+            let again = symbolization.counted(&left, &dedup).expect(kind);
+            assert_eq!(
+                symbolization.classify(
+                    again.sanitizer.as_ref().unwrap(),
+                    again.stderr.as_deref(),
+                    &mut dedup
+                ),
+                InLoopCrash::Duplicate
+            );
+            assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+
+            // Another crash of the process on that input is not what the input does.
+            for other in [
+                left_with(kind, &["0x12b1b2", "0x140aa0", "0x15b000"]),
+                left_with(kind, &["0x12b1c0", "0x13f001", "0x15b000"]),
+                left_with("heap-use-after-free", &["0x12b1b2", "0x13f001", "0x15b000"]),
+            ] {
+                symbolization.crashed_as(&other, &run, &dedup);
+                assert!(symbolization.counted(&other, &dedup).is_none());
+            }
+        }
+    }
+
+    /// Exceptions that a function without a way out for them ends abort by the same
+    /// calls. What the runtime writes tells them apart, and the persistent process is
+    /// not heard to say it.
+    #[cfg(unix)]
+    #[test]
+    fn an_exception_is_told_by_its_type_and_not_by_where_it_ended_the_process() {
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let frames = ["0xa5ff4", "0xbb0d9", "0xa5a54", "0x12c3a4", "0x105900"];
+        let left = left_with("ABRT", &frames);
+        for exception in ["std::out_of_range", "std::length_error"] {
+            let threw = format!(
+                "terminate called after throwing an instance of '{exception}'\n  what():  vector\n"
+            );
+            let run = crashed_alone(&threw, "ABRT", &frames);
+            let report = run.sanitizer.as_ref().unwrap();
+            assert_eq!(report.rule_id, "BHF-231");
+            let InLoopCrash::Symbolize(signature) =
+                symbolization.classify(report, run.stderr.as_deref(), &mut dedup)
+            else {
+                panic!("{exception} is a new one");
+            };
+            let key = dedup.first_sighting(report).expect(exception);
+            symbolization.symbolized(signature, key.clone());
+            dedup.consumed(key.clone());
+            symbolization.crashed_as(&left, &run, &dedup);
+            assert!(
+                symbolization.counted(&left, &dedup).is_none(),
+                "{exception}"
+            );
+            // The same one again is counted once it was heard.
+            assert_eq!(
+                symbolization.classify(report, run.stderr.as_deref(), &mut dedup),
+                InLoopCrash::Duplicate
+            );
+            assert_eq!(dedup.duplicate_hits().get(&key), Some(&1));
+        }
+    }
+
+    /// Of a target that has no stderr, all the crashes are one finding.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_whose_report_is_lost_is_counted_as_any_other_such() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut dedup = SanitizerClusterDedup::new(Vec::new());
+        let mut symbolization = InLoopSymbolization::remembering(64);
+        let aborted = std::process::ExitStatus::from_raw(6);
+        let run = HarnessRun {
+            sanitizer: Some(fatal_signal_report(&aborted, "")),
+            stderr: Some(String::new()),
+            ..HarnessRun::default()
+        };
+        let report = run.sanitizer.as_ref().unwrap();
+        assert_eq!(
+            symbolization.classify(report, run.stderr.as_deref(), &mut dedup),
+            InLoopCrash::AsIs
+        );
+        dedup.consumed(dedup.key(report));
+        let left = left_with("heap-buffer-overflow", &["0x12b1b2", "0x13f001"]);
+        // The input alone aborts, and nothing says that a report is lost.
+        symbolization.crashed_as(&left, &run, &dedup);
+        assert!(symbolization.counted(&left, &dedup).is_none());
+        let lost = HarnessRun {
+            report_lost: true,
+            ..run
+        };
+        symbolization.crashed_as(&left, &lost, &dedup);
+        assert!(symbolization.counted(&left, &dedup).is_some());
+    }
+
     /// The read part of an event log is given back to the file system without
     /// the log changing for its reader or its writer: the same length, the
     /// unread bytes where they were, and an append lands at the end as before.
@@ -18548,11 +20317,15 @@ mod auto_path_tests {
         let loop_env = in_loop_env(&env, false);
         assert_eq!(
             loop_env[0].1,
-            "detect_leaks=1:symbolize=1:symbolize=0:abort_on_error=0"
+            format!(
+                "{IN_LOOP_ASAN_DEFAULTS}:detect_leaks=1:symbolize=1:\
+                 symbolize=0:abort_on_error=0:exitcode=88"
+            ),
+            "the operator's own values come after bhf's defaults, and win"
         );
         assert_eq!(
             loop_env[1].1,
-            "halt_on_error=1:symbolize=0:abort_on_error=0"
+            "halt_on_error=1:symbolize=0:abort_on_error=0:exitcode=88"
         );
         assert_eq!(loop_env[2], env[2]);
         // BHF_IN_LOOP_SYMBOLIZE=1 keeps the loop as it was.
@@ -19021,6 +20794,102 @@ mod auto_path_tests {
         assert!(run.rejected);
     }
 
+    /// Where the harness may not be traced, LeakSanitizer gives up at the end of each
+    /// run that went well.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_whose_leak_check_is_refused_went_well() {
+        let work = tmpdir();
+        for end in ["exit 23", "kill -ABRT $$"] {
+            let script = format!(
+                "#!/bin/sh\n>&2 echo '==7==LeakSanitizer has encountered a fatal error.'\n{end}\n"
+            );
+            let run = run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(write_script(&work, "refused.sh", &script)),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap();
+            assert!(run.sanitizer.is_none() && !run.rejected, "{end}");
+        }
+    }
+
+    /// A sanitizer that reports an `abort()` ends the process with a status of its
+    /// own, whatever the abort was for.
+    #[test]
+    #[cfg(unix)]
+    fn an_abort_that_a_sanitizer_reports_is_judged_by_what_was_said_before() {
+        let work = tmpdir();
+        let run = |name: &str, said: &str| {
+            let script = format!(
+                "#!/bin/sh\ncat >&2 <<'END'\n{said}\
+                 ==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f T0)\n\
+                 \x20   #0 0x7f01 in abort stdlib/abort.c:79:7\n\
+                 \x20   #1 0x5501 in read_blob /src/widget/records.c:7:47\n\nEND\nexit 1\n"
+            );
+            let harness = write_script(&work, name, &script);
+            run_c_libfuzzer_single_input(
+                &replay_min::HarnessRunner::direct(harness),
+                &work,
+                b"x",
+                &[],
+                Duration::from_secs(5),
+                0,
+                None,
+            )
+            .unwrap()
+        };
+        let silent = run("silent.sh", "");
+        let crash = silent.sanitizer.expect("a crash");
+        assert_eq!(
+            (crash.rule_id, crash.check.as_deref()),
+            ("BHF-210", Some("SIGABRT"))
+        );
+        assert_eq!(crash.stack[0].function, "read_blob");
+        assert!(silent.stderr.is_some_and(|log| log.contains("read_blob")));
+
+        let failed = "main: records.c:7: read_blob: Assertion `size == 5' failed.\n";
+        let rejected = run("assert.sh", failed);
+        assert!(rejected.sanitizer.is_none());
+        assert!(rejected.rejected);
+        assert!(rejected.stderr.is_some_and(|said| said.contains(failed)));
+    }
+
+    /// An input that ran out of its time is run again with more, and can crash
+    /// then by a signal that nothing reports.
+    #[test]
+    #[cfg(unix)]
+    fn a_hang_that_ends_in_a_signal_is_a_crash() {
+        let work = tmpdir();
+        let confirmed = |name: &str, body: &str| {
+            let harness = write_script(&work, name, body);
+            let runner = replay_min::HarnessRunner::direct(harness.clone());
+            let time = Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let start_up = Duration::ZERO;
+            let by_the_loop =
+                confirm_hang(&runner, &work, b"x", &[], time, 0, None, start_up).unwrap();
+            let feed = TraceInput::ArgvFile;
+            let of_afl =
+                confirm_external_hang(&harness, &work, b"x", &[], deadline, time, feed).unwrap();
+            [by_the_loop, of_afl].map(|confirmation| match confirmation {
+                HangConfirmation::Crashed(report, _) => report.check.unwrap(),
+                HangConfirmation::Finished => "finished".to_owned(),
+                _ => panic!("it does not hang"),
+            })
+        };
+        assert_eq!(
+            confirmed("segv.sh", "#!/bin/sh\nkill -SEGV $$\n"),
+            ["SIGSEGV", "SIGSEGV"]
+        );
+        let assertion = "#!/bin/sh\necho \"a.c:1: f: Assertion 'x' failed.\" >&2\nkill -ABRT $$\n";
+        assert_eq!(confirmed("assert.sh", assertion), ["finished", "finished"]);
+    }
+
     #[test]
     #[cfg(unix)]
     fn silent_abort_without_sanitizer_is_a_bhf210_crash_finding() {
@@ -19251,6 +21120,35 @@ mod auto_path_tests {
         );
     }
 
+    /// An input that the end of the pass cut off is none that the harness took.
+    #[test]
+    #[cfg(unix)]
+    fn a_harness_that_rejects_every_input_it_finishes_is_built_not_fuzzed() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        write_c_libfuzzer_harness(
+            &work_dir,
+            "H-CUT-OFF",
+            "#!/bin/sh\nif mkdir \"$0.tried\" 2>/dev/null; then exit 1; fi\nexec sleep 20\n",
+        );
+        let result = run_one_target_programmatic(
+            &work_dir,
+            "H-CUT-OFF",
+            vec![b"seed".to_vec(), b"another".to_vec()],
+            5,
+            Some(Duration::from_millis(400)),
+            None,
+            0,
+            &[],
+            actionability::RunMode::Reporting,
+            None,
+            &[],
+            None,
+        );
+        let err = result.expect_err("it took no input");
+        assert!(err.contains("rejected all 1 "), "{err}");
+    }
+
     #[test]
     #[cfg(unix)]
     fn supplied_silent_abort_seed_becomes_a_finding() {
@@ -19384,6 +21282,40 @@ exit 0
         assert!(!format.buffer_len_dimension);
     }
 
+    /// What prints the arguments is in the harness and has edges: the trace run is not
+    /// to write the maps of the pass it is made in.
+    #[test]
+    #[cfg(unix)]
+    fn the_argument_trace_run_has_none_of_the_passes_maps() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        let traced = root.join("traced");
+        let script = format!(
+            "#!/bin/sh\n[ \"$BHF_TRACE_ARGS\" = 1 ] && env > '{}'\nexit 0\n",
+            traced.display()
+        );
+        let harness = write_c_libfuzzer_harness(&work_dir, "H-MAPS", &script);
+        let mut env = vec![("KEPT".to_owned(), "1".to_owned())];
+        let maps = [
+            "BHF_COV_SHM",
+            "BHF_COV_CNT_SHM",
+            COV_SEEN_ENV,
+            "BHF_CMP_SHM",
+        ];
+        for map in maps {
+            env.push((map.to_owned(), root.join("map").display().to_string()));
+        }
+        let limits = TraceLimits {
+            timeout: Duration::from_secs(20),
+            rss_limit_mb: 0,
+        };
+        let runner = replay_min::HarnessRunner::direct(harness);
+        trace_arguments(&runner, &work_dir, b"x", TraceInput::ArgvFile, &env, limits);
+        let seen = fs::read_to_string(&traced).unwrap();
+        assert!(seen.contains("KEPT=1"), "{seen}");
+        assert!(maps.iter().all(|map| !seen.contains(map)), "{seen}");
+    }
+
     /// A new finding is re-run once with the argument trace on, and its
     /// decoded arguments land in decoded.json and finding.json, with the
     /// overflowed parameter named on the access.
@@ -19506,13 +21438,15 @@ exit 0
              exit 0\n",
         );
         let (outcome, _) = trace_arguments(
-            &harness,
+            &replay_min::HarnessRunner::direct(&harness),
             &work_dir,
             &[42],
             TraceInput::Stdin,
             &[],
-            Duration::from_secs(10),
-            None,
+            TraceLimits {
+                timeout: Duration::from_secs(10),
+                rss_limit_mb: 0,
+            },
         );
         let corpus::decoded_args::TraceOutcome::Traced(args) = outcome else {
             panic!("no trace: {outcome:?}");
@@ -19598,13 +21532,12 @@ exit 0
         let launch_cwd = std::env::current_dir().unwrap();
 
         let _ = run_with_timeout(
-            &fake,
+            &replay_min::HarnessRunner::direct(&fake),
             &input,
             Duration::from_secs(5),
             &[],
             &scratch,
             0,
-            None,
             SpawnTweaks::default(),
         );
 
@@ -19962,6 +21895,66 @@ exit 0
         assert_eq!(len_control_step(4000, 4096, 100, 99, false), (4096, 0));
     }
 
+    /// The first inputs may be as long as the longest seed, which the target
+    /// is known to read, and never longer than any may be.
+    #[test]
+    fn the_length_starts_at_the_longest_seeds() {
+        assert_eq!(
+            initial_length([].into_iter(), 4096),
+            INITIAL_LEN_CONTROL_LEN
+        );
+        assert_eq!(
+            initial_length([3, 7].into_iter(), 4096),
+            INITIAL_LEN_CONTROL_LEN
+        );
+        assert_eq!(initial_length([3, 700, 90].into_iter(), 4096), 700);
+        assert_eq!(initial_length([700].into_iter(), 512), 512);
+        assert_eq!(initial_length([3].into_iter(), 16), 16);
+    }
+
+    /// Seeds that would fill the corpus leave a quarter of it to what the run
+    /// finds, by their number and by their bytes.
+    #[test]
+    fn seeds_leave_room_in_the_corpus() {
+        let kept = |count: usize, len: usize, entries: usize, bytes: usize| {
+            let mut seeds = vec![vec![1u8; len]; count];
+            leave_room_for_finds(&mut seeds, 1024, CorpusLimits { entries, bytes });
+            assert!(seeds.iter().all(|seed| seed.len() == len.min(1024)));
+            seeds.len()
+        };
+        assert_eq!(kept(1000, 1, 100, 1 << 20), 75);
+        assert_eq!(kept(1000, 100, 1 << 20, 10_000), 75);
+        assert_eq!(kept(75, 100, 100, 10_000), 75, "all of them fit");
+        // A seed is cut to `--max-len`, and there is always one.
+        assert_eq!(kept(2, 5000, 100, 1 << 20), 2);
+        assert_eq!(kept(3, 100, 1, 10), 1);
+        let mut none = Vec::new();
+        bound_seed_corpus(&mut none, 1024);
+        assert_eq!(none, [Vec::<u8>::new()]);
+    }
+
+    /// Of an earlier run's comparisons, the constants come first and all of
+    /// them; the other operands, mostly pieces of that run's inputs, are held
+    /// to a number.
+    #[test]
+    fn an_earlier_runs_log_gives_its_constants_and_some_of_the_rest() {
+        let mut log = cmplog::CmpLog::new();
+        let mut record = |site_id, a: &[u8], b: &[u8]| {
+            log.record(cmplog::CmpEntry {
+                site_id,
+                operand_a: a.to_vec(),
+                operand_b: b.to_vec(),
+                kind: cmplog::CmpKind::BufferEquality,
+            });
+        };
+        for n in 0..2_000u32 {
+            record(1, &(0x4000_0000 + n * 7919).to_le_bytes(), b"MAGIC");
+        }
+        let tokens = logged_tokens(&log, &[]);
+        assert_eq!(tokens[0], b"MAGIC");
+        assert_eq!(tokens.len(), 1 + UNPROVEN_LOGGED_TOKENS);
+    }
+
     #[test]
     fn resolve_max_len_spec_handles_auto_number_and_default() {
         // "auto" never truncates a larger seed and otherwise uses the adaptive ceiling.
@@ -19994,18 +21987,34 @@ exit 0
     }
 
     #[test]
-    fn worker_passthrough_includes_rss_limit_only_when_set() {
+    fn the_memory_limit_is_a_quarter_of_what_there_is_unless_it_is_given() {
         let args_dir = tmpdir();
         let mut args = fuzz_args_for_worker_passthrough(&args_dir, StructuredInputMode::Auto);
-        args.rss_limit_mb = 0;
-        assert!(!worker_passthrough_args(&args)
-            .iter()
-            .any(|a| a == "--rss-limit-mb"));
-        args.rss_limit_mb = 2048;
-        let passthrough = worker_passthrough_args(&args);
-        assert!(passthrough
-            .windows(2)
-            .any(|pair| pair[0] == "--rss-limit-mb" && pair[1] == "2048"));
+        // Of every worker, too: each would work out another one.
+        let limit = |args: &FuzzArgs| {
+            let passthrough = worker_passthrough_args(args);
+            let at = passthrough.iter().position(|a| a == "--rss-limit-mb");
+            let given: usize = passthrough[at.unwrap() + 1].parse().unwrap();
+            assert!(given.abs_diff(args.rss_limit_mb()) <= given / 4);
+            given
+        };
+        for (given, expected) in [
+            (None, 512..=8192),
+            (Some(0), 0..=0),
+            (Some(20_000), 20_000..=20_000),
+        ] {
+            args.rss_limit_mb = given;
+            let limit = limit(&args);
+            assert!(expected.contains(&limit), "{given:?}: {limit}");
+            let flag = given_flags(&args).contains(&"--rss-limit-mb");
+            assert_eq!(flag, given.is_some());
+        }
+        // Not the memory its target takes is what WinAFL limits.
+        args.engine = FuzzEngine::Winafl;
+        args.rss_limit_mb = None;
+        assert_eq!(args.rss_limit_mb(), 0);
+        args.rss_limit_mb = Some(300);
+        assert_eq!(args.rss_limit_mb(), 300);
     }
 
     #[test]
@@ -20058,6 +22067,23 @@ exit 0
     /// A confirmed hang's report starts at the looping frame, below the
     /// instrumentation callback the stop signal interrupted, and carries no
     /// sanitizer of its own: the signal's report is not the finding.
+    #[test]
+    fn slow_inputs_do_not_use_up_the_reruns_of_hangs() {
+        let seconds = Duration::from_secs;
+        let after = |confirmed, cleared| HangRunSummary {
+            confirmed,
+            cleared,
+            ..HangRunSummary::default()
+        };
+        assert!(after(3, 0).is_worth_a_rerun(seconds(0), seconds(1)));
+        assert!(!after(4, 0).is_worth_a_rerun(seconds(0), seconds(1000)));
+        assert!(after(0, 3).is_worth_a_rerun(seconds(6), seconds(7)));
+        assert!(!after(0, 4).is_worth_a_rerun(seconds(8), seconds(60)));
+        assert!(after(0, 4).is_worth_a_rerun(seconds(8), seconds(100)));
+        assert!(after(2, 9).is_worth_a_rerun(seconds(18), seconds(200)));
+        assert!(!after(4, 9).is_worth_a_rerun(seconds(18), seconds(200)));
+    }
+
     #[test]
     fn a_hang_report_starts_at_the_looping_frame() {
         let stderr = "AddressSanitizer:DEADLYSIGNAL\n\
@@ -20359,10 +22385,10 @@ exit 0
         assert_eq!(fs::read(&outside).unwrap(), [0]);
     }
 
-    /// #332: a campaign pass reports its workers' hangs and fresh-process
-    /// re-runs summed, the inputs left unchecked as the campaign holds them,
-    /// and the stability of its least stable worker; a pass whose workers
-    /// had none of them has no such block.
+    /// #332: a campaign pass reports its workers' hangs, fresh-process re-runs
+    /// and stuck processes summed, the inputs left unchecked as the campaign
+    /// holds them, and the stability of its least stable worker; a pass whose
+    /// workers had none of them has no such block.
     #[test]
     fn a_campaign_pass_sums_its_workers_hangs_reruns_and_stability() {
         let worker = |observed: usize, confirmed: usize, stability_pct: f64| {
@@ -20392,7 +22418,7 @@ exit 0
                 },
             })
         };
-        let summaries = [
+        let mut summaries = [
             worker(5, 4, 95.0),
             serde_json::json!({ "executions": 7 }),
             worker(2, 1, 80.0),
@@ -20424,7 +22450,16 @@ exit 0
         assert_eq!(none_held.unchecked_dir, None);
         let stability = campaign_stability(summaries.iter()).unwrap();
         assert_eq!(stability.stability_pct, 80.0);
-        assert!(stability.hint().is_some());
+        assert!(stability.stuck.is_none());
+        assert_eq!(stability.hints().count(), 1);
+        for (worker, processes) in [(0, 3), (2, 4)] {
+            summaries[worker]["stability"]["stuck"] =
+                serde_json::json!({ "processes": processes, "edges_reached": 1, "edges": 9 });
+        }
+        let stability = campaign_stability(summaries.iter()).unwrap();
+        assert_eq!(stability.stability_pct, 80.0);
+        assert_eq!(stability.stuck.as_ref().unwrap().processes, 7);
+        assert_eq!(stability.hints().count(), 2);
 
         let quiet = [serde_json::json!({ "executions": 7 })];
         assert_eq!(campaign_hangs(quiet.iter()), None);
@@ -20566,7 +22601,7 @@ exit 0
         args.dict_file = Some(args_dir.join("tokens.dict"));
         args.cmplog_log = Some(args_dir.join("cmplog.txt"));
         args.len_control = DEFAULT_LEN_CONTROL + 1;
-        args.rss_limit_mb = 64;
+        args.rss_limit_mb = Some(64);
         args.fork_server = true;
         args.no_fork_server = true;
         args.qemu_user = Some(PathBuf::from("qemu-arm"));
@@ -20578,7 +22613,8 @@ exit 0
         args.runtime_oracles = RuntimeOracleMode::On;
         args.seed_inputs = vec!["A".to_owned()];
         args.seed_files = vec![args_dir.join("seed.bin")];
-        args.max_len = DEFAULT_MAX_LEN + 1;
+        args.no_saved_corpus = true;
+        args.max_len = Some(32);
         args.timeout = Some(Duration::from_secs(1));
         args.deadline = Some(Duration::from_secs(2));
 
@@ -20724,6 +22760,7 @@ exit 0
                 },
                 per_worker,
                 dropped_duplicates: 0,
+                rng_seed: 0,
             };
         let exit = |per_worker| no_worker_completed(&summary(per_worker));
         // Every worker failed the same way: keep its exit code.
@@ -20871,7 +22908,7 @@ exit 0
     fn worker_passthrough_includes_max_len() {
         let args_dir = tmpdir();
         let mut args = fuzz_args_for_worker_passthrough(&args_dir, StructuredInputMode::Auto);
-        args.max_len = 128;
+        args.max_len = Some(128);
         let passthrough = worker_passthrough_args(&args);
         assert!(
             passthrough
@@ -21293,7 +23330,12 @@ exit 0
             HarnessProtocol::BhfFramed
         );
         assert_eq!(
-            builtin_execution_summary(HarnessProtocol::BhfFramed, true).harness_protocol,
+            builtin_execution_summary(
+                HarnessProtocol::BhfFramed,
+                None,
+                super::stateful_crash::StatefulCrashes::default()
+            )
+            .harness_protocol,
             "bhf_framed"
         );
     }
@@ -22359,6 +24401,79 @@ exit 0
 
     #[test]
     #[cfg(unix)]
+    fn an_input_may_be_as_long_as_the_longest_sample_unless_max_len_says() {
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        write_c_libfuzzer_harness(&work_dir, "H-SAMPLES", "#!/bin/sh\nexit 0\n");
+        let sample = |name: &str, len: usize| {
+            let path = root.join(name);
+            fs::write(&path, vec![b'S'; len]).unwrap();
+            path
+        };
+        let short = sample("short", 10);
+        let prepared = |max_len: Option<usize>, samples: &[&PathBuf]| {
+            let mut args = afl_programmatic_args(
+                &work_dir,
+                "H-SAMPLES",
+                Vec::new(),
+                Some(Duration::from_secs(1)),
+                &[],
+                actionability::RunMode::Reporting,
+                0,
+                &[],
+                4096,
+            );
+            args.engine = FuzzEngine::Builtin;
+            args.max_len = max_len;
+            args.seed_files = samples.iter().map(|&sample| sample.clone()).collect();
+            let run = prepare(args).unwrap();
+            let longest = run.seeds.iter().map(Vec::len).max().unwrap();
+            (run.max_len, longest)
+        };
+        assert_eq!(prepared(None, &[&short]), (DEFAULT_MAX_LEN, 10));
+        let image = sample("image", 10_000);
+        assert_eq!(prepared(None, &[&short, &image]), (10_000, 10_000));
+        assert_eq!(prepared(Some(64), &[&short, &image]), (64, 64));
+        let film = sample("film", LONGEST_DEFAULT_MAX_LEN + 5);
+        assert_eq!(
+            prepared(None, &[&film]),
+            (LONGEST_DEFAULT_MAX_LEN, LONGEST_DEFAULT_MAX_LEN)
+        );
+        // What an earlier run saved is as good a sample as a seed.
+        let queue = work_dir.join("corpus/H-SAMPLES/queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("saved"), vec![b'Q'; 20_000]).unwrap();
+        assert_eq!(prepared(None, &[&image]), (20_000, 10_000));
+        assert_eq!(prepared(Some(12_000), &[&image]), (12_000, 10_000));
+    }
+
+    #[test]
+    fn of_seed_files_that_do_not_fit_in_memory_the_longest_are_left_out() {
+        let root = tmpdir();
+        let files: Vec<PathBuf> = [50, 400, 20, 300, 10]
+            .into_iter()
+            .map(|len| {
+                let path = root.join(len.to_string());
+                fs::write(&path, vec![b'S'; len]).unwrap();
+                path
+            })
+            .collect();
+        let within = |cap, budget| -> Vec<String> {
+            seed_files_within(files.clone(), cap, budget)
+                .iter()
+                .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(within(1000, 780), ["50", "400", "20", "300", "10"]);
+        assert_eq!(within(1000, 779), ["50", "20", "300", "10"]);
+        assert_eq!(within(1000, 40), ["20", "10"]);
+        // As much of a file counts as an input may have.
+        assert_eq!(within(30, 130), ["50", "400", "20", "300", "10"]);
+        assert_eq!(within(1000, 5), ["10"], "one is better than none");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn afl_programmatic_prepare_keeps_a_numeric_max_len_for_afl_fuzz() {
         let root = tmpdir();
         let work_dir = root.join("bhf_work");
@@ -22567,6 +24682,52 @@ exit 0
                 assert_eq!(json["afl"]["no_affinity"], "no_free_core", "{json:#}");
             }
         }
+    }
+
+    /// afl-fuzz tells a crash by its signal, and refuses a sanitizer's options
+    /// that symbolize.
+    #[test]
+    #[cfg(unix)]
+    fn a_sanitizer_under_afl_fuzz_reports_no_abort() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir();
+        let work_dir = root.join("bhf_work");
+        let dir = work_dir.join("build").join("H-AFLOPT");
+        write_c_libfuzzer_harness(&work_dir, "H-AFLOPT", "#!/bin/sh\nexit 0\n");
+        fs::copy(dir.join("main"), dir.join("main_afl")).unwrap();
+        let afl_dir = root.join("afl");
+        fs::create_dir_all(&afl_dir).unwrap();
+        let seen = afl_dir.join("options");
+        let script = afl_dir.join("afl-fuzz");
+        let body = format!("#!/bin/sh\necho \"$ASAN_OPTIONS\" > '{}'\n", seen.display());
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut prepared = prepare_afl_programmatic(
+            &work_dir,
+            "H-AFLOPT",
+            vec![b"seed".to_vec()],
+            Some(Duration::from_secs(1)),
+            &[],
+            actionability::RunMode::Reporting,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        prepared.afl_path = Some(afl_dir);
+        prepared.afl_max_len = None;
+        run_afl_plus_plus(prepared).expect("the AFL pass runs");
+        let options = fs::read_to_string(seen).unwrap();
+        let last = |key: &str| {
+            let mut values = options
+                .trim()
+                .split(':')
+                .filter_map(|item| item.split_once('='));
+            values.rfind(|(name, _)| *name == key).unwrap().1
+        };
+        assert_eq!(last("abort_on_error"), "1", "{options}");
+        assert_eq!(last("symbolize"), "0", "{options}");
+        assert_eq!(last("handle_abort"), "0", "{options}");
     }
 
     /// #444, #275: afl-fuzz exits leaving the persistent child of its CmpLog
@@ -23057,24 +25218,25 @@ computed = "crc16(op, len, seq, body, opt)"
             time: None,
             timeout: None,
             deadline: None,
-            max_len: DEFAULT_MAX_LEN,
+            max_len: None,
             len_control: DEFAULT_LEN_CONTROL,
             print_final_stats: false,
             quiet: true,
-            rss_limit_mb: 0,
+            rss_limit_mb: None,
             fork_server: false,
             no_fork_server: false,
             differential_harness: None,
             seed_inputs: Vec::new(),
             seed_files: Vec::new(),
             campaign_seed_files: Vec::new(),
+            no_saved_corpus: false,
             qemu_user: None,
             qemu_args: Vec::new(),
             seed_bytes: Vec::new(),
             seeds_layout_prefixed: false,
             sanitizers: Vec::new(),
             symbolic_seed_sources: Vec::new(),
-            rng_seed: 1,
+            rng_seed: Some(1),
             sandbox: SandboxModeArg::None,
             mode: actionability::RunMode::Reporting,
             sandbox_tool: None,
@@ -23106,131 +25268,7 @@ computed = "crc16(op, len, seq, body, opt)"
 }
 
 #[cfg(all(test, unix))]
-mod redqueen_cmplog_tests {
-    use super::{
-        CmpShmReader, CoverageTracker, BHF_CMP_BYTES, BHF_CMP_CAP, BHF_CMP_OPMAX, BHF_CMP_REC,
-    };
-
-    /// A path for a shared-memory image, in a dir removed when the guard drops.
-    fn tmp_path(tag: &str) -> (crate::test_support::TestDir, std::path::PathBuf) {
-        let dir = crate::test_support::TestDir::new(&format!("rq-{tag}"));
-        let path = dir.join("shm");
-        (dir, path)
-    }
-
-    /// Write a `BHF_CMP_SHM` image with the given (count, records) and the
-    /// usual header, then return its dir's guard + an env vec pointing
-    /// `CmpShmReader` at it.
-    fn write_cmp_image(
-        tag: &str,
-        count: u32,
-        records: &[(u8, u8, Vec<u8>, Vec<u8>)],
-    ) -> (crate::test_support::TestDir, Vec<(String, String)>) {
-        let mut buf = vec![0u8; BHF_CMP_BYTES];
-        // header: [u32 armed=0][u32 count]
-        buf[4..8].copy_from_slice(&count.to_le_bytes());
-        for (i, (la, lb, a, b)) in records.iter().enumerate() {
-            let off = 8 + i * BHF_CMP_REC;
-            buf[off] = *la;
-            buf[off + 1] = *lb;
-            let a_end = (a.len()).min(BHF_CMP_OPMAX);
-            buf[off + 2..off + 2 + a_end].copy_from_slice(&a[..a_end]);
-            let b_end = (b.len()).min(BHF_CMP_OPMAX);
-            buf[off + 2 + BHF_CMP_OPMAX..off + 2 + BHF_CMP_OPMAX + b_end]
-                .copy_from_slice(&b[..b_end]);
-        }
-        let (dir, path) = tmp_path(tag);
-        std::fs::write(&path, &buf).unwrap();
-        let env = vec![("BHF_CMP_SHM".to_owned(), path.display().to_string())];
-        (dir, env)
-    }
-
-    #[test]
-    fn read_log_round_trips_planted_pairs_with_dedup_and_skips() {
-        let records = vec![
-            // a planted scalar pair
-            (
-                4u8,
-                4u8,
-                vec![0x44, 0x33, 0x22, 0x11],
-                vec![0x88, 0x77, 0x66, 0x55],
-            ),
-            // an exact duplicate -> deduped away
-            (
-                4,
-                4,
-                vec![0x44, 0x33, 0x22, 0x11],
-                vec![0x88, 0x77, 0x66, 0x55],
-            ),
-            // a distinct two-byte pair
-            (2, 2, vec![0xAB, 0xCD], vec![0xEF, 0x01]),
-            // both operands empty -> skipped
-            (0, 0, vec![], vec![]),
-        ];
-        let (_dir, env) = write_cmp_image("roundtrip", records.len() as u32, &records);
-        let reader = CmpShmReader::new(&env).expect("map cmp shm");
-        let log = reader.read_log();
-
-        // dup collapsed, empty skipped -> exactly two unique entries.
-        assert_eq!(log.entries.len(), 2);
-        assert!(log
-            .entries
-            .iter()
-            .any(|e| e.operand_a == vec![0x44, 0x33, 0x22, 0x11]
-                && e.operand_b == vec![0x88, 0x77, 0x66, 0x55]));
-        assert!(log
-            .entries
-            .iter()
-            .any(|e| e.operand_a == vec![0xAB, 0xCD] && e.operand_b == vec![0xEF, 0x01]));
-        // splice_candidates must locate the planted operand in a matching input.
-        let input = b"\x44\x33\x22\x11....".to_vec();
-        let cands = log.splice_candidates(&input);
-        assert!(
-            cands
-                .iter()
-                .any(|c| c.offset == 0 && c.replacement == vec![0x88, 0x77, 0x66, 0x55]),
-            "splice candidate at the planted offset must be found"
-        );
-    }
-
-    #[test]
-    fn read_log_clamps_corrupt_count_and_operand_lengths() {
-        // A corrupt child could write count > CAP and len > OPMAX; the reader must
-        // clamp both rather than read out of bounds.
-        let records = vec![(
-            200u8, // len_a far over OPMAX
-            200u8, // len_b far over OPMAX
-            vec![0x5A; BHF_CMP_OPMAX],
-            vec![0xA5; BHF_CMP_OPMAX],
-        )];
-        let (_dir, env) = write_cmp_image("clamp", (BHF_CMP_CAP as u32) + 9999, &records);
-        let reader = CmpShmReader::new(&env).expect("map cmp shm");
-        let log = reader.read_log();
-        // Only one real record was written; the rest of the (clamped-to-CAP) range
-        // is zeroed -> empty -> skipped. Operand lengths clamp to OPMAX.
-        assert_eq!(log.entries.len(), 1);
-        assert_eq!(log.entries[0].operand_a.len(), BHF_CMP_OPMAX);
-        assert_eq!(log.entries[0].operand_b.len(), BHF_CMP_OPMAX);
-    }
-
-    #[test]
-    fn arm_zeroes_count_and_sets_armed_disarm_clears() {
-        let (dir, env) = write_cmp_image("arm", 7, &[(2, 2, vec![1, 2], vec![3, 4])]);
-        let path = dir.join("shm");
-        let reader = CmpShmReader::new(&env).expect("map cmp shm");
-        reader.arm();
-        let after_arm = std::fs::read(&path).unwrap();
-        assert_ne!(after_arm[0], 0, "armed byte set");
-        assert_eq!(&after_arm[4..8], &[0, 0, 0, 0], "count zeroed by arm");
-        reader.disarm();
-        let after_disarm = std::fs::read(&path).unwrap();
-        assert_eq!(
-            &after_disarm[0..4],
-            &[0, 0, 0, 0],
-            "armed cleared by disarm"
-        );
-    }
-
+mod coverage_source_tests {
     /// The edge map of a GCC `trace-pc` harness is labelled with that
     /// instrumentation, not clang's `trace-pc-guard`, in `run.json` and in the
     /// binary record a finding carries.
@@ -23296,30 +25334,6 @@ mod redqueen_cmplog_tests {
             .get("coverage_instrumentation")
             .is_none());
         assert_eq!(crate::fuzz::coverage_from_env(&[], &script).source, "none");
-    }
-
-    #[test]
-    fn coverage_tracker_snapshot_zero_restore_round_trips() {
-        let (_dir, path) = tmp_path("cov");
-        std::fs::write(&path, vec![0u8; crate::fuzz::BHF_COV_BITS]).unwrap();
-        let env = vec![("BHF_COV_SHM".to_owned(), path.display().to_string())];
-        let tracker = CoverageTracker::new(&env).expect("map cov shm");
-        // Simulate an exec setting some edges, snapshot it.
-        tracker.restore(&{
-            let mut m = vec![0u8; super::BHF_COV_BITS];
-            m[10] = 1;
-            m[20] = 1;
-            m
-        });
-        assert_eq!(tracker.count(), 2);
-        let snap = tracker.snapshot();
-        // Zero wipes the bitmap (isolated per-probe measurement).
-        tracker.zero();
-        assert_eq!(tracker.count(), 0);
-        // Restore brings the cumulative state back exactly -> no #398 pollution.
-        tracker.restore(&snap);
-        assert_eq!(tracker.count(), 2);
-        let _ = std::fs::remove_file(path);
     }
 }
 

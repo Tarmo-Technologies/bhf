@@ -33,6 +33,13 @@ pub fn require_tool_with(available: bool, what: &str, required: bool) -> bool {
     available
 }
 
+/// Whether a capsule can be rebuilt here with its `build.sh`. A Windows without
+/// Git's `usr\bin`, MSYS2 or w64devkit on `PATH` has no `sh`, and rebuilds
+/// only what has a `build.ps1`.
+pub fn have_posix_shell() -> bool {
+    require_tool(which::which("sh").is_ok(), "sh")
+}
+
 /// rustup's `cargo` proxy (`$CARGO_HOME/bin/cargo`), which takes a
 /// `+toolchain` argument, else `cargo` from PATH. Under `cargo test` on
 /// Windows, rustup puts the running toolchain's own `bin` first on PATH, and
@@ -387,4 +394,104 @@ pub fn covered_lines(path: &Path) -> std::collections::BTreeSet<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// A target for [`build_driver_harness`] that a run gets into byte by byte:
+/// each further one of `path` is a new edge, and `path!` an overflow.
+pub const PATH_TARGET: &str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static volatile unsigned reached;
+int bhf_run_one(const uint8_t *data, size_t size) {
+    if (size > 0 && data[0] == 'p') { reached = 1;
+        if (size > 1 && data[1] == 'a') { reached = 2;
+            if (size > 2 && data[2] == 't') { reached = 3;
+                if (size > 3 && data[3] == 'h') { reached = 4;
+                    if (size > 4 && data[4] == '!') {
+                        volatile char *heap = malloc(4);
+                        heap[size] = 1;
+                        free((void *)heap);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+"#;
+
+/// A target for [`build_driver_harness`] that lets inputs in which start with
+/// `gate`, by a hash that no mutation comes to. The ninth byte is then compared
+/// with `K`, which one mutation solves.
+pub fn behind_a_hash(gate: &[u8; 8]) -> String {
+    let hash = gate.iter().fold(2_166_136_261_u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(16_777_619)
+    });
+    format!(
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         static volatile unsigned reached;\n\
+         int bhf_run_one(const uint8_t *data, size_t size) {{\n\
+             if (size < 9) return 0;\n\
+             uint32_t hash = 2166136261u;\n\
+             for (int i = 0; i < 8; i++) hash = (hash ^ data[i]) * 16777619u;\n\
+             if (hash != {hash}u) return 0;\n\
+             reached = 1;\n\
+             if (data[8] == 'K') reached = 2;\n\
+             return 0;\n\
+         }}\n"
+    )
+}
+
+/// Build the C file `target`, which defines `bhf_run_one`, with bhf's driver,
+/// ASan and coverage as the harness `id` of `work`. False when there is no
+/// clang.
+pub fn build_driver_harness(work: &Path, id: &str, target: &str) -> bool {
+    let present = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !require_tool(present, "clang") {
+        eprintln!("skipping: clang unavailable");
+        return false;
+    }
+    let dir = work.join("harnesses").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("target.c"), target).unwrap();
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c_runtime/bhf_driver.c");
+    let built = Command::new("clang")
+        .current_dir(&dir)
+        .args(["-O1", "-g", "-fsanitize=address"])
+        .arg("-fsanitize-coverage=trace-pc-guard,trace-cmp")
+        .args(["-o", "main", "target.c"])
+        .arg(&driver)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    true
+}
+
+/// The inputs in the saved queue of harness `id` in `work`, sorted.
+pub fn saved_queue(work: &Path, id: &str) -> Vec<Vec<u8>> {
+    let mut inputs: Vec<Vec<u8>> = fs::read_dir(work.join("corpus").join(id).join("queue"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| fs::read(entry.path()).unwrap())
+        .collect();
+    inputs.sort();
+    inputs
+}
+
+/// Leave `inputs` as a run of harness `id` in `work` does that kept them and
+/// ended before it could check them in a fresh process.
+pub fn leave_unchecked(work: &Path, id: &str, inputs: &[&[u8]]) {
+    let dir = work.join("corpus").join(id).join("unchecked");
+    fs::create_dir_all(&dir).unwrap();
+    for (n, input) in inputs.iter().enumerate() {
+        fs::write(dir.join(format!("{n}.bin")), input).unwrap();
+    }
 }

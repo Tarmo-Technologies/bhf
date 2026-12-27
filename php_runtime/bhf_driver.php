@@ -38,7 +38,7 @@ $cov_files = [];
 
 // Fold what pcov collected for one input (file => line => hits) into the map.
 function bhf_fold_lines(array $data): void {
-    global $cov, $cov_prefix, $cov_files, $covered;
+    global $cov, $cov_new, $cov_prefix, $cov_files, $covered;
     foreach ($data as $file => $lines) {
         if (!isset($cov_files[$file])) {
             $cov_files[$file] =
@@ -57,6 +57,7 @@ function bhf_fold_lines(array $data): void {
                 $covered["$file:$line"] = true;
             }
             $v = ord($cov[$idx]);
+            if ($v === 0) $cov_new[] = $idx;
             if ($v < 0xFF) $cov[$idx] = chr($v + 1);
         }
     }
@@ -70,22 +71,47 @@ function bhf_fold_coverage(): void {
 }
 
 // The map's file, opened once: the engine reads the one file for as long as
-// this process runs, and opening and closing it for every input was a third
-// of what a flush cost.
+// this process runs. The processes of a run share it, so each writes only the
+// edges it hit, and each of them once.
 $cov_file = null;
+// The edges that are not in the file yet, and one that this process put there.
+$cov_new = [];
+$cov_written = null;
+
+// Before an input: when the engine has cleared the file, to see what this input
+// hits, no edge is in it any more.
+function bhf_begin_cov(): void {
+    global $cov, $cov_file, $cov_new, $cov_written;
+    if ($cov_written === null) return;
+    fseek($cov_file, $cov_written);
+    if (fread($cov_file, 1) !== "\0") return;
+    $cov = str_repeat("\0", COV_BITS);
+    $cov_new = [];
+}
+
+function bhf_open_cov(): void {
+    global $cov_file;
+    $path = getenv('BHF_COV_SHM');
+    $file = $path ? @fopen($path, 'c+b') : false;
+    if (!$file) return;
+    // A byte that is read is the file's, not one PHP has kept of it.
+    stream_set_read_buffer($file, 0);
+    if (fstat($file)['size'] < COV_BITS) ftruncate($file, COV_BITS);
+    $cov_file = $file;
+}
 
 function bhf_flush_cov(): void {
-    global $cov, $cov_file;
-    if ($cov_file === null) {
-        $path = getenv('BHF_COV_SHM');
-        if (!$path) return;
-        $f = @fopen($path, 'cb');
-        if (!$f) return;
-        $cov_file = $f;
+    global $cov, $cov_file, $cov_new, $cov_written;
+    if (!$cov_new) return;
+    if ($cov_file === null) bhf_open_cov();
+    if ($cov_file === null) return;
+    foreach ($cov_new as $idx) {
+        fseek($cov_file, $idx);
+        fwrite($cov_file, $cov[$idx]);
+        $cov_written = $idx;
     }
-    fseek($cov_file, 0);
-    fwrite($cov_file, $cov);
     fflush($cov_file);
+    $cov_new = [];
 }
 
 function bhf_dump_covered(): void {
@@ -193,11 +219,22 @@ function bhf_arm_hang_report(): void {
     pcntl_alarm(max(1, intdiv((int)$after + 999, 1000)));
 }
 
-// The file the runtrace shim reads the current input from, when bhf preloads
-// it (#301): the shim cannot see this process's bytes otherwise, so a sink the
-// target reached could not be traced back to the input. One per process, since
-// bhf runs fresh processes beside this one; removed at exit.
-$BHF_SHIM_INPUT_FILE = (string)getenv('BHF_SHIM_INPUT_FILE') !== ''
+// When bhf preloads the runtrace shim (#301), the shim has to know the input
+// that runs: it cannot see this process's bytes otherwise, so a sink the target
+// reached could not be traced back to them. It makes a file in memory for them
+// and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+// of the current input. At 16 MiB it has the last input with an even number, at
+// 32 MiB the last one with an odd number, each after its length. The number is
+// written last, so that it never names an input that is only half there.
+const BHF_SHIM_INPUT_ROOM = 16 << 20;
+$BHF_SHIM_INPUT = getenv('BHF_SHIM_INPUT_FD') !== false
+    ? @fopen('php://fd/' . getenv('BHF_SHIM_INPUT_FD'), 'r+b')
+    : false;
+$bhf_shim_inputs = 0;
+
+// A shim that makes no such file reads the input from one on disk: one per
+// process, since bhf runs fresh processes beside this one; removed at exit.
+$BHF_SHIM_INPUT_FILE = !$BHF_SHIM_INPUT && (string)getenv('BHF_SHIM_INPUT_FILE') !== ''
     ? getenv('BHF_SHIM_INPUT_FILE') . '.' . getmypid()
     : null;
 if ($BHF_SHIM_INPUT_FILE !== null) {
@@ -209,13 +246,22 @@ if ($BHF_SHIM_INPUT_FILE !== null) {
 }
 
 function bhf_publish_input(string $data): void {
-    global $BHF_SHIM_INPUT_FILE;
-    if ($BHF_SHIM_INPUT_FILE === null) return;
-    @file_put_contents($BHF_SHIM_INPUT_FILE, $data);
+    global $BHF_SHIM_INPUT, $BHF_SHIM_INPUT_FILE, $bhf_shim_inputs;
+    if ($BHF_SHIM_INPUT) {
+        $bhf_shim_inputs++;
+        $data = substr($data, 0, BHF_SHIM_INPUT_ROOM - 8);
+        fseek($BHF_SHIM_INPUT, (1 + $bhf_shim_inputs % 2) * BHF_SHIM_INPUT_ROOM);
+        fwrite($BHF_SHIM_INPUT, pack('Q', strlen($data)) . $data);
+        fseek($BHF_SHIM_INPUT, 0);
+        fwrite($BHF_SHIM_INPUT, pack('Q', $bhf_shim_inputs));
+    } elseif ($BHF_SHIM_INPUT_FILE !== null) {
+        @file_put_contents($BHF_SHIM_INPUT_FILE, $data);
+    }
 }
 
 function bhf_run_input(string $data): void {
     global $BHF_RUN_ONE, $have_pcov;
+    bhf_begin_cov();
     bhf_publish_input($data);
     if ($have_pcov) \pcov\clear();
     ob_start();

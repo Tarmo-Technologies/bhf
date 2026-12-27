@@ -14,8 +14,9 @@
 //!   before every import. The source tree is copied to `$SRC/<name>`, so the
 //!   build never writes into the operator's checkout.
 //! - `$CC`/`$CXX` are clang, and `$CFLAGS`/`$CXXFLAGS` OSS-Fuzz's address
-//!   build with the SanitizerCoverage bhf's driver reads (`trace-pc-guard`,
-//!   `trace-cmp`) in place of libFuzzer's `fuzzer-no-link`, and a
+//!   build with the SanitizerCoverage bhf's driver reads (the edges and
+//!   comparisons of any clang harness) in place of libFuzzer's
+//!   `fuzzer-no-link`, and a
 //!   `-fdebug-prefix-map` from `$SRC/<name>` to the source tree, so a crash
 //!   stack names the project's files, not their copy.
 //! - `$LIB_FUZZING_ENGINE` is an archive of bhf's own driver
@@ -89,7 +90,9 @@ const FUZZ_TARGET_MARKER: &[u8] = b"LLVMFuzzerTestOneInput";
 const BASE_FLAGS: &str =
     "-O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION";
 const SANITIZER_FLAGS: &str = "-fsanitize=address -fsanitize-address-use-after-scope";
-const COVERAGE_FLAGS: &str = "-fsanitize-coverage=trace-pc-guard,trace-cmp";
+fn coverage_flags() -> &'static str {
+    harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag()
+}
 
 /// The `bhf_run_one` bhf's driver calls for each input, forwarding it to the
 /// fuzz target's libFuzzer entry point. `bhf_target_enter` marks the entry
@@ -1514,7 +1517,7 @@ fn build_env(
     copy: Option<(&Path, &Path)>,
 ) -> Vec<(String, String)> {
     let path = |p: &Path| p.display().to_string();
-    let mut flags = format!("{BASE_FLAGS} {SANITIZER_FLAGS} {COVERAGE_FLAGS}");
+    let mut flags = format!("{BASE_FLAGS} {SANITIZER_FLAGS} {}", coverage_flags());
     if let Some((Some(from), Some(to))) = copy.map(|(from, to)| (from.to_str(), to.to_str())) {
         if !from.contains('=')
             && !from.contains(char::is_whitespace)
@@ -1539,7 +1542,7 @@ fn build_env(
         ("LIB_FUZZING_ENGINE".to_owned(), path(engine)),
         ("SANITIZER".to_owned(), "address".to_owned()),
         ("SANITIZER_FLAGS".to_owned(), SANITIZER_FLAGS.to_owned()),
-        ("COVERAGE_FLAGS".to_owned(), COVERAGE_FLAGS.to_owned()),
+        ("COVERAGE_FLAGS".to_owned(), coverage_flags().to_owned()),
         ("FUZZING_ENGINE".to_owned(), "libfuzzer".to_owned()),
         ("FUZZING_LANGUAGE".to_owned(), "c++".to_owned()),
         ("ARCHITECTURE".to_owned(), architecture.to_owned()),
@@ -1578,7 +1581,7 @@ fn build_engine(layout: &Layout, tools: &Tools) -> Result<PathBuf> {
         // adds no edges of its own.
         run_tool(
             Command::new(&tools.cc)
-                .args(["-O1", "-g", "-c", "-o"])
+                .args(["-O2", "-g", "-c", "-o"])
                 .arg(object)
                 .arg(source),
             "compile bhf's fuzzing engine",
@@ -2327,7 +2330,7 @@ mod tests {
         assert_eq!(env["TMPDIR"], "/w/ossfuzz/work/tmp");
         for flags in [&env["CFLAGS"], &env["CXXFLAGS"]] {
             assert!(flags.contains("-fsanitize=address"), "{flags}");
-            assert!(flags.contains("trace-pc-guard,trace-cmp"), "{flags}");
+            assert!(flags.contains(coverage_flags()), "{flags}");
             assert!(flags.contains("-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION"));
             assert!(!flags.contains("-fsanitize=fuzzer"), "{flags}");
             // Debug info names the tree's files, not their copy in $SRC.

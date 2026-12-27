@@ -24,13 +24,29 @@
 #[cfg(target_os = "linux")]
 pub mod dlsym;
 #[cfg(target_os = "linux")]
+mod event_count;
+#[cfg(target_os = "linux")]
+pub mod event_key;
+#[cfg(target_os = "linux")]
+pub mod execution_log;
+#[cfg(target_os = "linux")]
 pub mod fakes;
+#[cfg(target_os = "linux")]
+mod fd_set;
+#[cfg(target_os = "linux")]
+mod fork;
 #[cfg(target_os = "linux")]
 pub mod gate;
 #[cfg(target_os = "linux")]
 pub mod hooks;
 #[cfg(target_os = "linux")]
 pub mod jsonl;
+#[cfg(target_os = "linux")]
+mod log_size;
+#[cfg(target_os = "linux")]
+mod msan;
+#[cfg(target_os = "linux")]
+pub mod own_lock;
 #[cfg(target_os = "linux")]
 pub mod policy;
 #[cfg(target_os = "linux")]
@@ -39,7 +55,15 @@ pub mod reentrancy;
 pub mod registry;
 pub mod sdk;
 #[cfg(target_os = "linux")]
+pub mod search;
+#[cfg(target_os = "linux")]
+pub mod seen;
+#[cfg(target_os = "linux")]
+mod shape;
+#[cfg(target_os = "linux")]
 pub mod symbolizer;
+#[cfg(target_os = "linux")]
+pub mod tsan;
 
 /// Re-export the manifest types so the existing test/code paths
 /// continue to work while the data itself lives in the cli-safe

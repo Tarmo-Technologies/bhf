@@ -5,21 +5,17 @@
 /// Rule emitted for a fatal signal that has no more specific runtime diagnostic.
 pub(crate) const RULE_ID: &str = "BHF-210";
 
-/// The exit code used by the Windows harness exception handler.
+/// The exit code used by the Windows harness exception handler, as in
+/// `c_runtime/bhf_driver.c` and the harness templates.
 pub(crate) const BHF_WIN_CRASH_EXIT: i32 = 0x39;
+
+/// What such a handler prints before that.
+#[cfg(unix)]
+const WIN_CRASH_LINE: &str = "BHF_CRASH ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FatalSignal {
     pub(crate) name: String,
-}
-
-#[cfg(unix)]
-fn has_abort_rejection_diagnostic(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    (lower.contains("assertion") && lower.contains("failed"))
-        || lower.contains("assert failed")
-        || lower.contains("panicked at")
-        || lower.contains("panic:")
 }
 
 /// What sanitizer runtimes print when they cannot start on this host: the
@@ -56,9 +52,23 @@ pub(crate) fn sanitizer_runtime_start_failure(stderr: &str) -> Option<String> {
         .map(|line| line.trim().chars().take(240).collect())
 }
 
+/// Whether the process ended in the sanitizer's own reading of a `printf` or `scanf`
+/// format. It goes past the end of a format that breaks off after a `%`, and ends the
+/// process there with a failed check of its own. The C library reads that format and
+/// returns an error, so this is no crash of the target. A format that the input
+/// controls has its finding from the runtime oracle (BHF-408).
+pub(crate) fn sanitizer_gave_up_on_a_format(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("Sanitizer")
+            && line.contains("CHECK failed: ")
+            && line.contains("sanitizer_common_interceptors_format.inc")
+    })
+}
+
 /// Classify an undiagnosed fatal-signal exit. Plain non-zero exits, external
-/// termination signals, SIGPIPE, diagnosed assertion/panic aborts and a
-/// sanitizer runtime that could not start are not crashes for this purpose.
+/// termination signals, SIGPIPE, diagnosed assertion/panic aborts, a leak check
+/// that was refused, a sanitizer runtime that could not start and one that gave up
+/// on a format are not crashes for this purpose.
 #[cfg(unix)]
 pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Option<FatalSignal> {
     use std::os::unix::process::ExitStatusExt;
@@ -66,14 +76,19 @@ pub(crate) fn classify(status: &std::process::ExitStatus, stderr: &str) -> Optio
     if sanitizer_runtime_start_failure(stderr).is_some() {
         return None;
     }
-    if status.code() == Some(BHF_WIN_CRASH_EXIT) {
+    // Of a Windows harness run with wine. A native target can end with any exit
+    // code of its own.
+    if status.code() == Some(BHF_WIN_CRASH_EXIT) && stderr.contains(WIN_CRASH_LINE) {
         return Some(FatalSignal {
             name: "Windows exception (access violation / fault, via wine)".to_owned(),
         });
     }
 
     let signal = status.signal()?;
-    if signal == 6 && has_abort_rejection_diagnostic(stderr) {
+    let no_crash = corpus::abort::is_rejection(stderr)
+        || crate::leak_check::was_refused(stderr)
+        || sanitizer_gave_up_on_a_format(stderr);
+    if signal == 6 && no_crash {
         return None;
     }
     let name = match signal {
@@ -124,6 +139,32 @@ mod tests {
     fn diagnosed_abort_is_an_input_rejection() {
         assert_eq!(classify(&by_signal(6), "Assertion failed."), None);
         assert_eq!(classify(&by_signal(6), "thread panicked at source"), None);
+        // It is glibc that gives up here, not the target.
+        let heap = "debug: assertion of the last record failed\nfree(): invalid pointer\n";
+        assert!(classify(&by_signal(6), heap).is_some());
+    }
+
+    #[test]
+    fn an_abort_over_a_refused_leak_check_is_no_crash() {
+        let refused = "==7==LeakSanitizer has encountered a fatal error.\n";
+        assert_eq!(classify(&by_signal(6), refused), None);
+        assert!(classify(&by_signal(11), refused).is_some());
+    }
+
+    /// The runtimes of clang and gcc name the file of the check differently. Any
+    /// other failed check of theirs can come of memory that the target overwrote.
+    #[test]
+    fn an_abort_of_the_sanitizer_over_a_broken_format_is_no_crash() {
+        let clang = "AddressSanitizer: CHECK failed: sanitizer_common_interceptors_format.inc:515 \
+                     \"((*p)) == ((0))\" (0x25, 0x0) (tid=7)\n    #0 0x5e7 (/w/main+0xd0395)\n";
+        assert_eq!(classify(&by_signal(6), clang), None);
+        let gcc = "AddressSanitizer: CHECK failed: ../../../../src/libsanitizer/sanitizer_common/\
+                   sanitizer_common_interceptors_format.inc:547 \"((*p)) == ((0))\" (0x25, 0x0)\n";
+        assert_eq!(classify(&by_signal(6), gcc), None);
+        assert!(classify(&by_signal(11), clang).is_some());
+        let metadata = "AddressSanitizer: CHECK failed: asan_allocator.cpp:190 \"((old)) == \
+                        ((kAllocBegMagic))\" (0x0, 0xcc6e96b9cc6e96b9)\n";
+        assert!(classify(&by_signal(6), metadata).is_some());
     }
 
     #[test]
@@ -162,6 +203,20 @@ mod tests {
             assert_eq!(classify(&by_signal(signal), ""), None);
         }
         assert_eq!(classify(&ExitStatus::from_raw(2 << 8), ""), None);
+    }
+
+    /// wine reports no signal: the harness's own handler says that it crashed.
+    #[test]
+    fn the_exit_code_of_a_windows_crash_is_one_with_the_line_of_its_handler() {
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let said = "reading 3 records\nBHF_CRASH code=0xc0000005\n";
+        let crash = classify(&exit(super::BHF_WIN_CRASH_EXIT), said).expect("a crash");
+        assert!(crash.name.starts_with("Windows exception"), "{crash:?}");
+        assert_eq!(
+            classify(&exit(super::BHF_WIN_CRASH_EXIT), "bad header\n"),
+            None
+        );
+        assert_eq!(classify(&exit(2), said), None);
     }
 
     /// A sanitizer runtime that cannot start (GCC's ThreadSanitizer under

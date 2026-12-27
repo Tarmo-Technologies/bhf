@@ -30,12 +30,20 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use crate::auto::build_probe;
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::ReplayBounds;
+use crate::command_output::CutOff;
 
 const MAX_INPUTS: usize = 2000;
 const REPLAY_BUDGET: Duration = Duration::from_secs(30);
 const BUILD_RECIPE_FILE: &str = "coverage-build-recipe.json";
 const COVERAGE_DIAGNOSTIC_FILE: &str = "coverage-replay-diagnostic.txt";
+/// What a run says is unmeasured when a replay is cut off.
+const MEASURES: &str = "source coverage";
 const EXPERT_ORACLE_FILE: &str = "expert-oracle.json";
 const EXPERT_HARNESS_ENV: &str = "BHF_EXPERT_HARNESS";
 const EXPERT_COVERAGE_ENV: &str = "BHF_EXPERT_COVERED_LINES";
@@ -213,6 +221,22 @@ pub(crate) fn persist_build_recipe(harness_dir: &Path, build: &RecipeBuild) {
     }
 }
 
+/// Record a build with `extra_sources`, as C of the standard gnu89.
+#[cfg(all(test, unix))]
+pub(crate) fn record_test_build(work_dir: &Path, harness_dir: &Path, extra_sources: &[PathBuf]) {
+    let build = RecipeBuild {
+        work_dir,
+        extra_sources,
+        extra_includes: &[],
+        standard: Some("gnu89".to_owned()),
+        native: true,
+        cpp: false,
+        compiler_family: None,
+        recorded_by: "auto",
+    };
+    persist_build_recipe(harness_dir, &build);
+}
+
 pub(crate) fn clear_build_recipe(harness_dir: &Path) {
     let _ = std::fs::remove_file(harness_dir.join(BUILD_RECIPE_FILE));
 }
@@ -221,6 +245,37 @@ fn read_build_recipe(harness_dir: &Path) -> Option<CoverageBuildRecipe> {
     let bytes = std::fs::read(harness_dir.join(BUILD_RECIPE_FILE)).ok()?;
     let recipe: CoverageBuildRecipe = serde_json::from_slice(&bytes).ok()?;
     ((1..=BUILD_RECIPE_SCHEMA).contains(&recipe.schema_version) && recipe.native).then_some(recipe)
+}
+
+/// The parts of a harness's fuzzed build that its Makefile does not name.
+#[derive(Debug, Default)]
+pub(crate) struct RecordedBuild {
+    /// The files that repairs added: sources, and libraries of the project.
+    pub(crate) extra_sources: Vec<PathBuf>,
+    pub(crate) extra_includes: Vec<PathBuf>,
+    pub(crate) standard: Option<String>,
+}
+
+impl RecordedBuild {
+    /// Leave out the libraries, and return them.
+    pub(crate) fn leave_out_libraries(&mut self) -> Vec<PathBuf> {
+        let (sources, libraries) = std::mem::take(&mut self.extra_sources)
+            .into_iter()
+            .partition(|path| crate::generate_harness::is_c_family_source(path));
+        self.extra_sources = sources;
+        libraries
+    }
+}
+
+/// The recorded fuzzed build of the harness in `harness_dir`: none for one that
+/// was not built here, or for another platform.
+pub(crate) fn recorded_build(harness_dir: &Path) -> Option<RecordedBuild> {
+    let recipe = read_build_recipe(harness_dir)?;
+    Some(RecordedBuild {
+        extra_sources: recipe.extra_sources,
+        extra_includes: recipe.extra_includes,
+        standard: recipe.standard,
+    })
 }
 
 fn write_coverage_diagnostic(hdir: &Path, message: &str) {
@@ -258,62 +313,91 @@ impl CoverageTotals {
     }
 }
 
-/// Build + replay every C/C++ harness's corpus under source coverage, writing each
-/// harness's executed `(file:line)` set to `<harness>/covered-lines.txt` and its
+/// The `llvm-profdata` and `llvm-cov` a native target's coverage is measured
+/// with, when both are here.
+pub(crate) fn llvm_tools() -> Option<(String, String)> {
+    llvm_tool("llvm-profdata").zip(llvm_tool("llvm-cov"))
+}
+
+/// Build a target and replay its corpus under source coverage, writing its
+/// executed `(file:line)` set to `<harness>/covered-lines.txt` and its
 /// covered/instrumented counts to `coverage-summary.json`, and its report to
 /// `results/coverage/<harness>/` ([`write_coverage_report`]), cut to the files
-/// under `source_root`. Returns the totals.
-pub fn run_coverage_replay(work_dir: &Path, source_root: Option<&Path>) -> CoverageTotals {
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return CoverageTotals::default();
-    };
-    // Native replay needs LLVM's coverage tools. An interpreted harness can
-    // already own `covered-lines.txt`, however, and a caller can supply an
-    // expert covered-line sidecar for any language. Do not make that portable
-    // oracle disappear merely because llvm-cov is unavailable.
-    let llvm_tools = llvm_tool("llvm-profdata").zip(llvm_tool("llvm-cov"));
+/// under `source_root`.
+///
+/// Native replay needs LLVM's coverage tools. An interpreted harness can
+/// already own `covered-lines.txt`, however, and a caller can supply an expert
+/// covered-line sidecar for any language. That portable oracle does not
+/// disappear merely because llvm-cov is unavailable.
+///
+/// A native target is not measured when a run of its corpus is cut off, and
+/// `bounds` is told.
+pub(crate) fn measure(
+    work_dir: &Path,
+    target: &Target,
+    llvm: Option<&(String, String)>,
+    source_root: Option<&Path>,
+    bounds: &ReplayBounds,
+) -> CoverageTotals {
     let mut totals = CoverageTotals::default();
-    for entry in harnesses.flatten() {
-        let hdir = entry.path();
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        if let Some((covered, instrumented, blockers)) =
-            llvm_tools.as_ref().and_then(|(profdata, cov)| {
-                replay_one(work_dir, &hdir, &harness_id, profdata, cov, source_root)
-            })
-        {
-            totals.harnesses += 1;
-            totals.covered_lines += covered;
-            totals.instrumented_lines += instrumented;
-            totals.blockers += blockers;
-        }
-        if let Some((covered, instrumented)) = replay_ada(work_dir, &hdir, &harness_id, source_root)
-        {
-            totals.harnesses += 1;
-            totals.covered_lines += covered;
-            totals.instrumented_lines += instrumented;
-        }
-        if let Some(expert_coverage) = explicit_expert_coverage(&harness_id) {
-            run_external_expert_coverage_oracle(&hdir, &harness_id, &expert_coverage);
-        }
-        if let Some(verdict) = read_expert_oracle_verdict(&hdir) {
-            totals.expert_oracles += 1;
-            match verdict.as_str() {
-                "expert_parity" | "generated_exceeds_expert" => {
-                    totals.expert_parity_or_better += 1;
-                }
-                "expert_has_marginal_coverage" => totals.expert_marginal_gaps += 1,
-                "expert_build_unavailable" => totals.expert_build_unavailable += 1,
-                _ => {}
+    if let Some((covered, instrumented, blockers)) = llvm.and_then(|(profdata, cov)| {
+        replay_one(work_dir, target, profdata, cov, source_root, bounds)
+    }) {
+        totals.harnesses += 1;
+        totals.covered_lines += covered;
+        totals.instrumented_lines += instrumented;
+        totals.blockers += blockers;
+    }
+    if let Some((covered, instrumented)) = replay_ada(work_dir, target, source_root, bounds) {
+        totals.harnesses += 1;
+        totals.covered_lines += covered;
+        totals.instrumented_lines += instrumented;
+    }
+    if let Some(expert_coverage) = explicit_expert_coverage(&target.harness_id) {
+        run_external_expert_coverage_oracle(&target.dir, &target.harness_id, &expert_coverage);
+    }
+    if let Some(verdict) = read_expert_oracle_verdict(&target.dir) {
+        totals.expert_oracles += 1;
+        match verdict.as_str() {
+            "expert_parity" | "generated_exceeds_expert" => {
+                totals.expert_parity_or_better += 1;
             }
+            "expert_has_marginal_coverage" => totals.expert_marginal_gaps += 1,
+            "expert_build_unavailable" => totals.expert_build_unavailable += 1,
+            _ => {}
         }
     }
     totals
+}
+
+/// The coverage of all replayed targets together.
+pub fn totals(replayed: &Replayed) -> CoverageTotals {
+    let mut totals = CoverageTotals::default();
+    for (_, seen) in replayed.targets() {
+        let one = &seen.coverage;
+        totals.harnesses += one.harnesses;
+        totals.covered_lines += one.covered_lines;
+        totals.instrumented_lines += one.instrumented_lines;
+        totals.blockers += one.blockers;
+        totals.expert_oracles += one.expert_oracles;
+        totals.expert_parity_or_better += one.expert_parity_or_better;
+        totals.expert_marginal_gaps += one.expert_marginal_gaps;
+        totals.expert_build_unavailable += one.expert_build_unavailable;
+    }
+    totals
+}
+
+/// Take the source-coverage builds of the projects' own libraries, to resolve
+/// the archives of `sources` and link them. The harnesses of a project share
+/// its build, and it is started over when one of its libraries fails: no other
+/// harness may be linking against it meanwhile. `None` when `sources` has no
+/// such archive.
+fn take_coverage_archives(sources: &[PathBuf]) -> Option<MutexGuard<'static, ()>> {
+    static ARCHIVES: Mutex<()> = Mutex::new(());
+    sources
+        .iter()
+        .any(|source| build_probe::is_probe_static_library(source))
+        .then(|| ARCHIVES.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 fn read_expert_oracle_verdict(hdir: &Path) -> Option<String> {
@@ -324,12 +408,17 @@ fn read_expert_oracle_verdict(hdir: &Path) -> Option<String> {
 
 fn replay_one(
     work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
+    target: &Target,
     profdata: &str,
     cov: &str,
     source_root: Option<&Path>,
+    bounds: &ReplayBounds,
 ) -> Option<(usize, usize, usize)> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
     if !hdir.join("Makefile").is_file() {
         return None;
     }
@@ -346,83 +435,13 @@ fn replay_one(
     // Check for replay work before compiling a potentially large project-level
     // coverage archive. In particular, `--deps-only` writes a successful build
     // recipe but intentionally creates no corpus.
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let inputs: Vec<PathBuf> = std::fs::read_dir(&queue)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .take(MAX_INPUTS)
-        .collect();
+    let mut inputs = target.inputs();
+    inputs.truncate(MAX_INPUTS);
     if inputs.is_empty() {
         return None;
     }
 
-    // A probe-built archive carries the primary fuzz lane's sanitizers and edge
-    // instrumentation. Substitute the separately built source-coverage CMake
-    // archive; passing the primary archive unchanged either fails on unresolved
-    // sanitizer runtime symbols or silently omits the library from the coverage
-    // denominator.
-    let mut coverage_sources = recipe.extra_sources.clone();
-    for source in &mut coverage_sources {
-        if crate::auto::build_probe::is_probe_static_library(source) {
-            let primary = source.clone();
-            let Some(coverage) =
-                crate::auto::build_probe::coverage_variant_for_probe_archive(&primary)
-            else {
-                write_coverage_diagnostic(
-                    hdir,
-                    &format!(
-                        "could not recover the source-coverage counterpart of probe archive {}\n",
-                        primary.display()
-                    ),
-                );
-                return None;
-            };
-            *source = coverage;
-        }
-    }
-    // AUTO_EXTRA_SOURCES is not a Make prerequisite, so an old main_cov can look
-    // up-to-date after the repair closure changes. Force this generated lane to
-    // relink from the checkpointed recipe.
-    for stale in [hdir.join("main_cov"), hdir.join("main_cov.exe")] {
-        let _ = std::fs::remove_file(stale);
-    }
-    let runtime_libraries = COVERAGE_RUNTIME_LIBRARIES.join(" ");
-    let build_output = crate::build::try_run_c_make_build_with_target_and_ldflags(
-        work_dir,
-        harness_id,
-        &coverage_sources,
-        &recipe.extra_includes,
-        None,
-        Some("cov"),
-        recipe.standard.as_deref(),
-        (!runtime_libraries.is_empty()).then_some(runtime_libraries.as_str()),
-    );
-    let bin = crate::auto::layout::harness_exe(hdir, "main_cov");
-    if !build_output.status.success() || !bin.is_file() {
-        let stdout = diagnostic_tail(&build_output.stdout);
-        let stderr = diagnostic_tail(&build_output.stderr);
-        write_coverage_diagnostic(
-            hdir,
-            &format!(
-                "coverage harness build failed (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
-                build_output.status,
-            ),
-        );
-        // Said in run.json, summary.txt and run.md, not only in the diagnostic.
-        crate::auto::lanes::record(
-            hdir,
-            crate::auto::lanes::COVERAGE,
-            crate::auto::lanes::LaneStatus::failed("main_cov", &format!("{stderr}\n{stdout}")),
-        );
-        return None;
-    }
-    crate::auto::lanes::record(
-        hdir,
-        crate::auto::lanes::COVERAGE,
-        crate::auto::lanes::LaneStatus::built(),
-    );
+    let bin = build_main_cov(work_dir, target, &recipe)?;
     let deadline = Instant::now() + REPLAY_BUDGET;
     let prof_dir = hdir.join("cov_profraw");
     let _ = std::fs::remove_dir_all(&prof_dir);
@@ -431,20 +450,21 @@ fn replay_one(
     }
     let mut replayed = 0usize;
     for (i, path) in inputs.into_iter().enumerate() {
-        if replayed >= MAX_INPUTS || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
         replayed += 1;
         // Fresh process per input (argv[1]) so the profile flushes at exit.
-        let completed = crate::command_output::bounded_replay_output(
+        let (_, cut_off) = crate::command_output::bounded_replay_output(
             replay_command(&bin).arg(path).env(
                 "LLVM_PROFILE_FILE",
                 prof_dir.join(format!("cov-{i}.profraw")),
             ),
             Duration::from_secs(15),
         )
-        .is_ok_and(|(_, cut_off)| !cut_off);
-        if !completed {
+        .ok()?;
+        if let Some(cut_off) = cut_off {
+            bounds.note_cut_off(MEASURES, harness_id, cut_off);
             return None;
         }
     }
@@ -543,6 +563,85 @@ fn replay_one(
         cov,
     );
     Some((covered.len(), instrumented, blockers))
+}
+
+/// Build the target's `main_cov` from the recipe of its fuzzed build. A build
+/// that fails is recorded in the harness directory.
+fn build_main_cov(
+    work_dir: &Path,
+    target: &Target,
+    recipe: &CoverageBuildRecipe,
+) -> Option<PathBuf> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
+    let _archives = take_coverage_archives(&recipe.extra_sources);
+    // A probe-built archive carries the primary fuzz lane's sanitizers and edge
+    // instrumentation. Substitute the separately built source-coverage CMake
+    // archive; passing the primary archive unchanged either fails on unresolved
+    // sanitizer runtime symbols or silently omits the library from the coverage
+    // denominator.
+    let mut coverage_sources = recipe.extra_sources.clone();
+    for source in &mut coverage_sources {
+        if build_probe::is_probe_static_library(source) {
+            let primary = source.clone();
+            let Some(coverage) = build_probe::coverage_variant_for_probe_archive(&primary) else {
+                write_coverage_diagnostic(
+                    hdir,
+                    &format!(
+                        "could not recover the source-coverage counterpart of probe archive {}\n",
+                        primary.display()
+                    ),
+                );
+                return None;
+            };
+            *source = coverage;
+        }
+    }
+    // AUTO_EXTRA_SOURCES is not a Make prerequisite, so an old main_cov can look
+    // up-to-date after the repair closure changes. Force this generated lane to
+    // relink from the checkpointed recipe.
+    for stale in [hdir.join("main_cov"), hdir.join("main_cov.exe")] {
+        let _ = std::fs::remove_file(stale);
+    }
+    let runtime_libraries = COVERAGE_RUNTIME_LIBRARIES.join(" ");
+    let build_output = crate::build::try_run_c_make_build_with_target_and_ldflags(
+        work_dir,
+        harness_id,
+        &coverage_sources,
+        &recipe.extra_includes,
+        None,
+        Some("cov"),
+        recipe.standard.as_deref(),
+        (!runtime_libraries.is_empty()).then_some(runtime_libraries.as_str()),
+    );
+    let bin = crate::auto::layout::harness_exe(hdir, "main_cov");
+    if !build_output.status.success() || !bin.is_file() {
+        let stdout = diagnostic_tail(&build_output.stdout);
+        let stderr = diagnostic_tail(&build_output.stderr);
+        write_coverage_diagnostic(
+            hdir,
+            &format!(
+                "coverage harness build failed (status {}):\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
+                build_output.status,
+            ),
+        );
+        // Said in run.json, summary.txt and run.md, not only in the diagnostic.
+        crate::auto::lanes::record(
+            hdir,
+            crate::auto::lanes::COVERAGE,
+            crate::auto::lanes::LaneStatus::failed("main_cov", &format!("{stderr}\n{stdout}")),
+        );
+        return None;
+    }
+    crate::auto::lanes::record(
+        hdir,
+        crate::auto::lanes::COVERAGE,
+        crate::auto::lanes::LaneStatus::built(),
+    );
+    Some(bin)
 }
 
 #[derive(Debug, Serialize)]
@@ -1105,7 +1204,7 @@ fn build_and_replay_expert(
     if let Some(parent) = expert.parent() {
         includes.push(parent.to_path_buf());
     }
-    let probe = crate::auto::build_probe::probe_dir(project_root);
+    let probe = build_probe::probe_dir(project_root);
     let coverage_probe = probe.with_file_name(".bhf-build-cov");
     for conventional in [
         project_root.join("include"),
@@ -1142,7 +1241,7 @@ fn build_and_replay_expert(
     let primary_target_source = (!recipe
         .extra_sources
         .iter()
-        .any(|source| crate::auto::build_probe::is_probe_static_library(source)))
+        .any(|source| build_probe::is_probe_static_library(source)))
     .then(|| read_harness_target(hdir).map(|(source, _)| source))
     .flatten();
     if let Some(target_source) = primary_target_source.as_ref() {
@@ -1164,9 +1263,10 @@ fn build_and_replay_expert(
             command.arg(source);
         }
     }
+    let archives = take_coverage_archives(&recipe.extra_sources);
     for source in &recipe.extra_sources {
-        let source = if crate::auto::build_probe::is_probe_static_library(source) {
-            crate::auto::build_probe::coverage_variant_for_probe_archive(source)
+        let source = if build_probe::is_probe_static_library(source) {
+            build_probe::coverage_variant_for_probe_archive(source)
                 .ok_or_else(|| format!("no coverage variant for {}", source.display()))?
         } else {
             source.clone()
@@ -1179,6 +1279,7 @@ fn build_and_replay_expert(
         .arg(&binary);
     let output = crate::command_output::output_with_timeout(&mut command, Duration::from_secs(300))
         .map_err(|error| format!("run expert compiler: {error}"))?;
+    drop(archives);
     if !output.status.success() || !binary.is_file() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -1310,8 +1411,14 @@ fn replay_expert_coverage(
             Duration::from_secs(15),
         )
         .map_err(|error| format!("replay expert harness: {error}"))?;
-        if cut_off {
-            return Err("expert harness timed out during corpus replay".to_owned());
+        match cut_off {
+            None => {}
+            Some(CutOff::Time) => {
+                return Err("expert harness timed out during corpus replay".to_owned())
+            }
+            Some(CutOff::Memory) => {
+                return Err("expert harness ran out of memory during corpus replay".to_owned())
+            }
         }
         replayed += 1;
     }
@@ -1597,10 +1704,15 @@ fn function_table(lcov: &str) -> Vec<FunctionCoverage> {
 /// the covered and instrumented line counts.
 fn replay_ada(
     work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
+    target: &Target,
     source_root: Option<&Path>,
+    bounds: &ReplayBounds,
 ) -> Option<(usize, usize)> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
     if !hdir.join("main.adb").is_file() || hdir.join("covered-lines.txt").is_file() {
         return None;
     }
@@ -1610,14 +1722,8 @@ fn replay_ada(
         crate::fuzz::FuzzEngine::Builtin,
     )
     .ok()?;
-    let inputs: Vec<PathBuf> =
-        std::fs::read_dir(work_dir.join("corpus").join(harness_id).join("queue"))
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .take(MAX_INPUTS)
-            .collect();
+    let mut inputs = target.inputs();
+    inputs.truncate(MAX_INPUTS);
     if inputs.is_empty() {
         return None;
     }
@@ -1637,16 +1743,21 @@ fn replay_ada(
         let Ok(stdin) = std::fs::File::open(&input) else {
             continue;
         };
+        let mut command = Command::new(&bin);
+        crate::command_output::run_target_beside_binary(&mut command, &bin);
         // One input per process, from stdin (the harness's raw mode). A
-        // crash or a timeout still leaves the edges it reached.
-        let _ = crate::command_output::bounded_replay_output(
-            Command::new(&bin)
+        // crash or a run cut off still leaves the edges it reached.
+        let ran = crate::command_output::bounded_replay_output(
+            command
                 .env("BHF_COV_PCS", &pcs)
                 .env_remove("BHF_FRAMED")
                 .env_remove("BHF_COV_SHM")
                 .stdin(stdin),
             Duration::from_secs(15),
         );
+        if let Ok((_, Some(cut_off))) = ran {
+            bounds.note_cut_off(MEASURES, harness_id, cut_off);
+        }
     }
     let hit: std::collections::BTreeSet<u64> = std::fs::read_to_string(&pcs)
         .unwrap_or_default()
@@ -1899,18 +2010,37 @@ fn read_cmplog_sites(hdir: &Path) -> Vec<CmplogSite> {
         .collect()
 }
 
-/// Where each address of `binary` is: `(function, file, line)`, by
-/// `llvm-symbolizer`. Addresses are offsets from the image's start, as the
-/// driver records them; each is looked up a byte back, inside the call or
-/// compare whose return address it is.
-fn symbolize(
-    binary: &Path,
-    addresses: &[u64],
-) -> std::collections::HashMap<u64, (String, String, u64)> {
-    use std::io::Write as _;
-    let mut out = std::collections::HashMap::new();
-    // llvm-symbolizer, else binutils' addr2line: both print a function line
-    // and a `FILE:LINE[:COLUMN]` line per address.
+/// Where a code address is: its function, and the file and the line.
+type Places = std::collections::HashMap<u64, (String, String, u64)>;
+
+/// Where each address of `binary` is. Addresses are offsets from the image's
+/// start, as the driver records them; each is looked up a byte back, inside the
+/// call or compare whose return address it is. A symbolizer that does not get
+/// to the end of them places none: a report of a part of the lines would pass
+/// for one of all of them.
+fn symbolize(binary: &Path, addresses: &[u64]) -> Places {
+    let Some(mut command) = symbolizer_command(binary) else {
+        return Places::new();
+    };
+    match symbolizer_answers(&mut command, link_base(binary), addresses) {
+        Ok(answers) => places_in(&answers, addresses),
+        Err(why) => {
+            bhfeprintln!(
+                "bhf auto: {} did not place the code of {} on its source lines ({why}); the \
+                 coverage report is without what needs them",
+                command.get_program().to_string_lossy(),
+                binary.display()
+            );
+            Places::new()
+        }
+    }
+}
+
+/// `llvm-symbolizer`, else binutils' `addr2line`, for the addresses of
+/// `binary` it reads from stdin: both print a function line and a
+/// `FILE:LINE[:COLUMN]` line for each. Neither may ask a debuginfod server
+/// (`DEBUGINFOD_URLS`, set on stock Ubuntu) for the debug info of every library.
+fn symbolizer_command(binary: &Path) -> Option<Command> {
     let mut command = if let Some(symbolizer) = llvm_tool("llvm-symbolizer") {
         let mut command = Command::new(symbolizer);
         command.arg(format!("--obj={}", binary.display())).args([
@@ -1924,29 +2054,46 @@ fn symbolize(
         command.arg("-f").arg("-e").arg(binary);
         command
     } else {
-        return out;
+        return None;
     };
-    let base = link_base(binary);
-    let Ok(mut child) = command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return out;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        for address in addresses {
-            let _ = writeln!(stdin, "{:#x}", (base + address).saturating_sub(1));
-        }
+    command.env("DEBUGINFOD_URLS", "");
+    Some(command)
+}
+
+/// What the symbolizer says about all of `addresses`, or why it did not.
+fn symbolizer_answers(
+    symbolizer: &mut Command,
+    base: u64,
+    addresses: &[u64],
+) -> Result<String, String> {
+    /// More than a mangled name and a path take on average.
+    const MAX_ANSWER_BYTES: usize = 1024;
+    let questions: String = addresses
+        .iter()
+        .map(|address| format!("{:#x}\n", (base + address).saturating_sub(1)))
+        .collect();
+    let answers = crate::command_output::answers_with_timeout(
+        symbolizer,
+        questions.into_bytes(),
+        Duration::from_secs(300),
+        addresses.len().saturating_mul(MAX_ANSWER_BYTES),
+    )
+    .map_err(|error| error.to_string())?;
+    if answers.timed_out {
+        return Err("it took too long".to_owned());
     }
-    let Ok(output) = child.wait_with_output() else {
-        return out;
-    };
-    // Two lines per address: the function, then `FILE:LINE`, with
-    // ` (discriminator N)` after it sometimes; `??:0` or `??:?` when unknown.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines();
+    if answers.stdout_truncated {
+        return Err("it wrote too much".to_owned());
+    }
+    Ok(String::from_utf8_lossy(&answers.output.stdout).into_owned())
+}
+
+/// The places in a symbolizer's `answers`. Two lines per address: the function,
+/// then `FILE:LINE`, with ` (discriminator N)` after it sometimes; `??:0` or
+/// `??:?` when unknown.
+fn places_in(answers: &str, addresses: &[u64]) -> Places {
+    let mut places = Places::new();
+    let mut lines = answers.lines();
     for address in addresses {
         let (Some(function), Some(location)) = (lines.next(), lines.next()) else {
             break;
@@ -1957,11 +2104,11 @@ fn symbolize(
         };
         if let Ok(line) = line.parse::<u64>() {
             if line > 0 && file != "??" {
-                out.insert(*address, (function.to_owned(), file.to_owned(), line));
+                places.insert(*address, (function.to_owned(), file.to_owned(), line));
             }
         }
     }
-    out
+    places
 }
 
 /// The link-time address of `binary`'s image start (`__executable_start`):
@@ -2034,7 +2181,7 @@ fn comparison_blockers(
 fn blockers_at(
     branches: &std::collections::BTreeMap<(String, u64), (usize, usize)>,
     cmplog: &[CmplogSite],
-    places: &std::collections::HashMap<u64, (String, String, u64)>,
+    places: &Places,
     files: &[String],
 ) -> Vec<ComparisonBlocker> {
     use std::collections::BTreeMap;
@@ -2272,6 +2419,109 @@ fn llvm_tool(base: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_coverage_build_runs_in_its_own_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = replay_command(&temp.path().join("main_cov"));
+        assert_eq!(command.get_current_dir(), Some(temp.path()));
+    }
+
+    #[test]
+    fn one_harness_at_a_time_links_the_libraries_of_a_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(temp.path(), "H-C0001");
+        std::fs::create_dir_all(&target.dir).unwrap();
+        let probe = build_probe::probe_dir(temp.path());
+        std::fs::create_dir_all(&probe).unwrap();
+        let sources = [temp.path().join("extra.c"), probe.join("libproject.a")];
+        assert!(take_coverage_archives(&sources[..1]).is_none());
+        let recipe: CoverageBuildRecipe = serde_json::from_value(serde_json::json!({
+            "schema_version": BUILD_RECIPE_SCHEMA,
+            "native": true,
+            "extra_sources": sources,
+            "extra_includes": [],
+            "standard": null,
+        }))
+        .unwrap();
+
+        let archives = take_coverage_archives(&sources);
+        assert!(archives.is_some());
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| build_main_cov(temp.path(), &target, &recipe));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!next.is_finished(), "two harnesses have the archives");
+            drop(archives);
+            assert!(next.join().unwrap().is_none(), "no build made the archive");
+        });
+    }
+
+    /// The answers to so many addresses fill the pipe while the questions are
+    /// still being asked.
+    #[test]
+    #[cfg(unix)]
+    fn the_addresses_of_a_large_binary_are_placed() {
+        let temp = tempfile::tempdir().unwrap();
+        let source =
+            "int reached(int x) {\n  return x + 1;\n}\nint main(void) { return reached(-1); }\n";
+        std::fs::write(temp.path().join("w.c"), source).unwrap();
+        let built = Command::new("cc")
+            .current_dir(temp.path())
+            .args(["-g", "-O0", "-o", "w", "w.c"])
+            .status();
+        if !built.is_ok_and(|status| status.success()) || symbolizer_command(temp.path()).is_none()
+        {
+            eprintln!("skipping: no C compiler or no symbolizer");
+            return;
+        }
+        let binary = temp.path().join("w");
+        let (send, places) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let addresses: Vec<u64> = (0..20_000).collect();
+            let _ = send.send(symbolize(&binary, &addresses));
+        });
+        let places = places
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the symbolizer and its caller wait for each other");
+        let mut lines: Vec<u64> = places
+            .into_values()
+            .filter(|(function, file, _)| function == "reached" && file.ends_with("w.c"))
+            .map(|(_, _, line)| line)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines, [1, 2, 3]);
+    }
+
+    /// Half of a program's lines would pass for all of them.
+    #[test]
+    #[cfg(unix)]
+    fn a_symbolizer_that_does_not_answer_everything_places_nothing() {
+        let answers = |script: &str| {
+            let mut symbolizer = Command::new("sh");
+            symbolizer.args(["-c", script]);
+            symbolizer_answers(&mut symbolizer, 0x1000, &[0x11, 0x21])
+        };
+        assert_eq!(answers("cat"), Ok("0x1010\n0x1020\n".to_owned()));
+        let cut = answers("head -c 100000 /dev/zero");
+        assert_eq!(cut, Err("it wrote too much".to_owned()));
+    }
+
+    /// Ubuntu's `DEBUGINFOD_URLS` names a server the symbolizer would ask for
+    /// the debug info of every library, one download after another.
+    #[test]
+    fn placing_addresses_does_not_ask_a_debuginfod_server() {
+        let Some(command) = symbolizer_command(Path::new("main")) else {
+            eprintln!("skipping: no symbolizer");
+            return;
+        };
+        let mut envs = command.get_envs();
+        assert!(
+            envs.any(|(name, value)| name == "DEBUGINFOD_URLS"
+                && value.is_some_and(|value| value.is_empty())),
+            "{command:?}"
+        );
+    }
+
     /// Each call to the trace-pc callback marks the next instruction as an
     /// edge, and GNAT's symbol is the subprogram's dotted name.
     #[test]
@@ -2322,7 +2572,7 @@ mod tests {
             record("memcmp", [0x50, 0xb00], "41424141", "515a2178"),
             record("int", [0x2000, 0x100], "07000000", ""),
         ];
-        let mut places = std::collections::HashMap::new();
+        let mut places = Places::new();
         places.insert(0x900, ("parse".to_owned(), file.clone(), 9));
         places.insert(0x50, ("__interceptor_bcmp".to_owned(), "??".to_owned(), 1));
         places.insert(0xb00, ("parse".to_owned(), file.clone(), 11));
@@ -2735,7 +2985,10 @@ end_of_record\n";
         let measurement = parse_lcov_project(lcov, hdir);
         assert_eq!(
             measurement.covered,
-            ["/src/proj/heap_write.c:6", "/src/proj/c_runtime/runtime.c:2"]
+            [
+                "/src/proj/heap_write.c:6",
+                "/src/proj/c_runtime/runtime.c:2"
+            ]
         );
         assert_eq!(measurement.instrumented, 3);
     }

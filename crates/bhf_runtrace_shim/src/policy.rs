@@ -28,8 +28,8 @@ fn dir_with_trailing_slash(path: &[u8]) -> Option<&[u8]> {
 /// Caching is load-bearing for correctness, not just speed: `env::var_os`
 /// routes through the hooked `getenv`, so resolving this on every audited
 /// path would re-enter the shim repeatedly. The `OnceLock` bounds that to
-/// the first audited path per process.
-fn owned_dir_prefix() -> Option<&'static [u8]> {
+/// one call per process, when the shim is loaded.
+pub fn owned_dir_prefix() -> Option<&'static [u8]> {
     static PREFIX: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     PREFIX
         .get_or_init(|| {
@@ -81,6 +81,7 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
         if name == b"coverage.shm"
             || name == b"coverage_cnt.shm"
             || name == b"coverage_extent.shm"
+            || name == b"coverage_seen.shm"
             || name == b"vp.shm"
             || name == b"cmp.shm"
             || name == b"cmp_progress.shm"
@@ -95,12 +96,13 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
         return false;
     }
     // Real-system filesystems — let the target read /proc/self/maps,
-    // /sys/fs/cgroup/*, /dev/urandom, etc. without spamming the log.
+    // /sys/fs/cgroup/*, /dev/urandom, etc. without spamming the log. What is
+    // in /dev/shm is no device but a file, as in /tmp.
     if path.starts_with(b"/proc/")
         || path == b"/proc"
         || path.starts_with(b"/sys/")
         || path == b"/sys"
-        || path.starts_with(b"/dev/")
+        || (path.starts_with(b"/dev/") && !path.starts_with(b"/dev/shm/"))
         || path == b"/dev"
     {
         return false;
@@ -187,6 +189,24 @@ mod tests {
         assert!(should_audit_path(b"/etc/myconfig.conf"));
     }
 
+    /// The C driver has the input file of a target that takes a path there: what the
+    /// target does with it, and looks for beside it, is the target's doing.
+    #[test]
+    fn a_file_in_shared_memory_is_audited_and_a_device_is_not() {
+        for file in [
+            b"/dev/shm/bhf_in-1000-000/00000001".as_slice(),
+            b"/dev/shm/bhf_in-1000-000/00000001.idx",
+            b"/dev/shm/acme.lock",
+        ] {
+            let name = String::from_utf8_lossy(file);
+            assert!(should_audit_path(file), "{name}");
+        }
+        for device in [b"/dev/urandom".as_slice(), b"/dev/shm", b"/dev/shmem"] {
+            let name = String::from_utf8_lossy(device);
+            assert!(!should_audit_path(device), "{name}");
+        }
+    }
+
     #[test]
     fn bhf_work_path_not_audited() {
         assert!(!should_audit_path(
@@ -271,6 +291,7 @@ mod tests {
             b"/tmp/fix_cjson/wd/auto/H-C0007/coverage.shm".as_slice(),
             b"/tmp/wd/auto/H-1/coverage_cnt.shm".as_slice(),
             b"/tmp/wd/auto/H-1/coverage_extent.shm".as_slice(),
+            b"/tmp/wd/auto/H-1/coverage_seen.shm".as_slice(),
             // A standalone `bhf fuzz` run's maps, named by the run.
             b"/tmp/wd/fuzz_shm/4242-a1B2c3.shm".as_slice(),
             b"/var/tmp/run/vp.shm".as_slice(),

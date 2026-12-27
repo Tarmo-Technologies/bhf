@@ -349,3 +349,163 @@ fn line_events_follow_calls_through_c_functions_and_other_chunks() {
         );
     }
 }
+
+/// The hook keeps count of the functions that run. An error ends some without an
+/// event for them, where the target, or a chunk that is not the target's, catches
+/// it: the lines after that are still those of the function that runs, and so are
+/// they after a tail call, a function that C calls and a coroutine.
+#[test]
+fn line_events_are_those_of_the_function_that_runs_after_a_caught_error() {
+    let Some(lua) = lua() else {
+        eprintln!("skipping: no Lua 5.4 on PATH");
+        return;
+    };
+    let root = TestDir::new("lua-hook-caught");
+    let target_dir = root.join("target");
+    let vendor = root.join("vendor");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&vendor).unwrap();
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text.replace("DIR", root.to_str().unwrap())).unwrap();
+    };
+    write(
+        &vendor.join("helper.lua"),
+        "\
+local H = {}
+function H.guard(f)
+  local ok = pcall(f)
+  return ok and 1 or 2
+end
+function H.fail() local text = ('x'):rep(3); error(text) end
+return H
+",
+    );
+    write(
+        &target_dir.join("other.lua"),
+        "\
+local O = {}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function O.fail(n)
+  if n > 0 then return O.fail(n - 1) end
+  local short = ('x'):rep(3)
+  error(short)
+end
+function O.each(c) return c:upper() end
+return O
+",
+    );
+    write(
+        &target_dir.join("calc.lua"),
+        "\
+local helper = dofile('DIR/vendor/helper.lua')
+local other = dofile('DIR/target/other.lua')
+local M = {}
+function M.run(data)
+  local ok = pcall(other.fail, 2)
+  if ok then return 1 end
+  local two = helper.guard(function() other.fail(1) end)
+  local caught = pcall(helper.fail)
+  local text = data:gsub('.', other.each)
+  local step = coroutine.wrap(function(n) coroutine.yield(n) end)
+  local n = step(two)
+  local t = setmetatable({}, { __index = function(_, key)
+    return key .. text end })
+  local value = t.x
+  local ran, why = xpcall(other.fail, function(e) return e end, 0)
+  return value, why, n, caught
+end
+return M
+",
+    );
+    let harness = root.join("bhfgen.lua");
+    write(
+        &harness,
+        "local mod = dofile('DIR/target/calc.lua')\nreturn function(data)\n  return mod.run(data)\nend\n",
+    );
+    let covered = root.join("covered-lines.txt");
+    let out = run_driver(lua, &harness, &target_dir, &covered);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = std::fs::read_to_string(&covered).unwrap();
+    let lines = |file: &str| -> Vec<u32> {
+        let start = format!("{}:", target_dir.join(file).display());
+        let mut lines: Vec<u32> = listed
+            .lines()
+            .filter_map(|line| line.strip_prefix(&start))
+            .map(|line| line.parse().unwrap())
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(lines("calc.lua"), Vec::from_iter(1..=18), "{listed}");
+    let other: Vec<u32> = [1].into_iter().chain(20..=26).collect();
+    assert_eq!(lines("other.lua"), other, "{listed}");
+}
+
+/// An input is followed for as long as an input usually takes: what it reaches
+/// late in a loop counts, however often the loop went the same way before.
+#[test]
+fn a_branch_that_is_taken_late_in_a_loop_is_covered() {
+    let Some(lua) = lua() else {
+        eprintln!("skipping: no Lua 5.4 on PATH");
+        return;
+    };
+    let root = TestDir::new("lua-hook-late");
+    let target = root.join("late.lua");
+    std::fs::write(
+        &target,
+        "\
+local M = {}
+function M.run()
+  local n = 0
+  for i = 1, 300 do
+    n = n + i % 2
+    if i == 299 then
+      n = 7
+    end
+  end
+  return n
+end
+return M
+",
+    )
+    .unwrap();
+    let harness = root.join("bhfgen.lua");
+    std::fs::write(
+        &harness,
+        format!(
+            "local mod = dofile('{}')\nreturn function() return mod.run() end\n",
+            target.display()
+        ),
+    )
+    .unwrap();
+    let covered = root.join("covered-lines.txt");
+    let out = run_driver(lua, &harness, &target, &covered);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(&covered).unwrap();
+    assert!(lines.contains("late.lua:7"), "{lines}");
+}

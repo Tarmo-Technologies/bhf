@@ -38,51 +38,76 @@ end
 $cov_files = {}
 
 # One line event: the edge from the line before it. In the block itself: a
-# method call for every line is a twentieth of an execution.
+# method call for every line is a twentieth of an execution. The file is most
+# often that of the event before, whose path is the same object then.
+cov_path = cov_lines = nil
 COV_TP = TracePoint.new(:line) do |tp|
   path = tp.path
-  lines = $cov_files[path]
-  if lines.nil?
-    next if !$cov_prefix.empty? && !path.start_with?($cov_prefix)
-
-    lines = $cov_files[path] = {}
+  unless path.equal?(cov_path)
+    cov_path = path
+    cov_lines = $cov_files[path]
+    if cov_lines.nil? && ($cov_prefix.empty? || path.start_with?($cov_prefix))
+      cov_lines = $cov_files[path] = {}
+    end
   end
+  next if cov_lines.nil?
+
   lineno = tp.lineno
-  block = lines[lineno]
+  block = cov_lines[lineno]
   if block.nil?
-    block = lines[lineno] = bhf_fnv(path, lineno)
+    block = cov_lines[lineno] = bhf_fnv(path, lineno)
     $covered["#{path}:#{lineno}"] = true
   end
-  idx = ($cov_prev ^ block) & COV_MASK
-  v = $cov_map.getbyte(idx)
-  $cov_map.setbyte(idx, v + 1) if v < 0xFF
+  idx = $cov_prev ^ block
   $cov_prev = block >> 1
-end
+  next if $cov_map.getbyte(idx) != 0
 
-def bhf_reset_prev
-  $cov_prev = 0
+  $cov_map.setbyte(idx, 1)
+  $cov_new << idx
 end
 
 # The map's file, opened once: the engine reads the one file for as long as
-# this process runs, and opening and closing it for every input was half of
-# what a flush cost.
+# this process runs. The processes of a run share it, so each writes only the
+# edges it hit, and each of them once.
 $cov_file = nil
+# The edges that are not in the file yet, and one that this process put there.
+$cov_new = []
+$cov_written = nil
 
-def bhf_flush_cov
+# Before an input: when the engine has cleared the file, to see what this input
+# hits, no edge is in it any more.
+def bhf_begin_cov
+  $cov_prev = 0
+  return if $cov_written.nil?
+  $cov_file.sysseek($cov_written)
+  return if $cov_file.sysread(1) != "\0"
+  $cov_map = "\0".b * COV_BITS
+  $cov_new.clear
+rescue SystemCallError, IOError
+  nil
+end
+
+def bhf_open_cov
   path = ENV['BHF_COV_SHM']
   return if path.nil? || path.empty?
-  begin
-    if $cov_file.nil?
-      $cov_file = File.open(path, File::RDWR | File::CREAT)
-      $cov_file.binmode
-      $cov_file.sync = true
-    end
-    $cov_file.seek(0)
-    $cov_file.write($cov_map)
-  rescue StandardError
-    # best-effort: the file is opened again for the next input
-    $cov_file = nil
+  $cov_file = File.open(path, File::RDWR | File::CREAT)
+  $cov_file.binmode
+  $cov_file.truncate(COV_BITS) if $cov_file.size < COV_BITS
+end
+
+def bhf_flush_cov
+  return if $cov_new.empty?
+  bhf_open_cov if $cov_file.nil?
+  return if $cov_file.nil?
+  $cov_new.each do |idx|
+    $cov_file.sysseek(idx)
+    $cov_file.syswrite($cov_map.byteslice(idx, 1))
   end
+  $cov_written = $cov_new.last
+  $cov_new.clear
+rescue SystemCallError, IOError
+  # best-effort: the file is opened again for the next input
+  $cov_file = $cov_written = nil
 end
 
 def bhf_dump_covered
@@ -214,12 +239,28 @@ def bhf_handle_error(err)
   bhf_report_finding(cwe, "#{cls}: #{err.message}", err) if cwe
 end
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#301): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
+# When bhf preloads the runtrace shim (#301), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+BHF_SHIM_INPUT_ROOM = 16 << 20
+BHF_SHIM_INPUT =
+  begin
+    fd = ENV['BHF_SHIM_INPUT_FD'] and IO.for_fd(Integer(fd), 'r+b', autoclose: false)
+  rescue ArgumentError, SystemCallError
+    nil
+  end
+$bhf_shim_inputs = 0
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
 BHF_SHIM_INPUT_FILE =
-  ENV['BHF_SHIM_INPUT_FILE'].to_s.empty? ? nil : "#{ENV['BHF_SHIM_INPUT_FILE']}.#{Process.pid}"
+  if BHF_SHIM_INPUT.nil? && !ENV['BHF_SHIM_INPUT_FILE'].to_s.empty?
+    "#{ENV['BHF_SHIM_INPUT_FILE']}.#{Process.pid}"
+  end
 BHF_SHIM_INPUT_PID = Process.pid
 if BHF_SHIM_INPUT_FILE
   at_exit do
@@ -232,14 +273,21 @@ if BHF_SHIM_INPUT_FILE
 end
 
 def bhf_publish_input(data)
-  return unless BHF_SHIM_INPUT_FILE
-  File.binwrite(BHF_SHIM_INPUT_FILE, data)
+  if BHF_SHIM_INPUT
+    $bhf_shim_inputs += 1
+    data = data.byteslice(0, BHF_SHIM_INPUT_ROOM - 8)
+    place = (1 + $bhf_shim_inputs % 2) * BHF_SHIM_INPUT_ROOM
+    BHF_SHIM_INPUT.pwrite([data.bytesize].pack('Q') << data, place)
+    BHF_SHIM_INPUT.pwrite([$bhf_shim_inputs].pack('Q'), 0)
+  elsif BHF_SHIM_INPUT_FILE
+    File.binwrite(BHF_SHIM_INPUT_FILE, data)
+  end
 rescue SystemCallError
   nil
 end
 
 def bhf_run_input(data)
-  bhf_reset_prev
+  bhf_begin_cov
   bhf_publish_input(data)
   begin
     bhf_run_one(data)

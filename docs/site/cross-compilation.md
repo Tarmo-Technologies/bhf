@@ -70,7 +70,7 @@ runner = "qemu-aarch64"
 runner-args = ["-L", "/usr/aarch64-linux-gnu"]
 ```
 
-Each harness is built with the cross compiler and SanitizerCoverage (`trace-pc,trace-cmp` for GCC, `trace-pc-guard,trace-cmp` for clang, when the compiler accepts it) and runs as `<runner> <runner-args> <harness>`, so the sweep is coverage-guided with input-to-state comparison hooks. `run.json`, `finding.json` (`build.binary.coverage_instrumentation`) and the reports name the instrumentation the harness binary carries: `sancov-trace-pc` when GCC's debug information records code compiled with `trace-pc`, and `edge-bitmap` for a build the compiler made without coverage.
+Each harness is built with the cross compiler and SanitizerCoverage (`trace-pc,trace-cmp` for GCC, `inline-8bit-counters,trace-cmp,stack-depth` for clang and a Linux target, `trace-pc-guard,trace-cmp` for clang and any other, when the compiler accepts it) and runs as `<runner> <runner-args> <harness>`, so the sweep is coverage-guided with input-to-state comparison hooks. `run.json`, `finding.json` (`build.binary.coverage_instrumentation`) and the reports name the instrumentation the harness binary carries: `sancov-trace-pc` when GCC's debug information records code compiled with `trace-pc`, and `edge-bitmap` for a build the compiler made without coverage.
 
 ASan is not armed, because its shadow memory does not survive qemu-user. Hard faults are reported as crashes, and `cflags` can add trap-mode checks (`BHF_CROSS_GUARDS=1` arms the probed guard set). With no sanitizer runtime to intercept `memcmp`, `bcmp` and the `str*cmp` family, the harness is linked with `-Wl,--wrap=` for each of them, and bhf's driver reports those comparisons itself, so string and buffer gates still feed the fuzzer's comparison log. Without `runner-args`, a qemu-user runner gets `-L <sysroot>`, or `-L /usr/<triple>` when that directory exists. The triple comes from `--target-triple`, or from `<cc> -dumpmachine` when only `--cc` (or `CC`) names a cross compiler.
 
@@ -199,8 +199,21 @@ Harness execution can run inside a Linux sandbox you have installed:
 bhf replay --finding F-0001 \
   --harness build/H-TEST/main \
   --sandbox firejail \
-  --sandbox-tool /usr/bin/firejail \
-  --sandbox-strict
+  --sandbox-tool /opt/firejail/bin/firejail
 ```
 
-`--sandbox` takes `none`, `auto` (the default), `firejail` or `bubblewrap`; `auto` tries `bwrap` and then `firejail`. Without `--sandbox-strict`, missing sandbox tooling falls back to direct execution and records `sandbox.mode = "none"` in fuzz summaries and findings. With `--sandbox-strict`, bhf stops with a missing-sandbox error.
+`--sandbox` takes `none`, `auto` (the default), `firejail` or `bubblewrap`. A sandbox that is named has to work: when its tool is not on `PATH` (or where `--sandbox-tool` says), or cannot start a program on this host, bhf stops and says why. bhf tries that with itself, since it starts itself in the sandbox to run the harness there. `auto` tries `bwrap` and then `firejail`, or only the tool `--sandbox-tool` gives. When none works, the harness runs without a sandbox: bhf says so once, with the reasons, and records `sandbox.mode = "none"` in fuzz summaries and findings. With `--sandbox-strict` that is an error too. An unprivileged `bwrap` on Ubuntu 24.04 gets no user namespace while `kernel.apparmor_restrict_unprivileged_userns` is `1`, so `auto` uses firejail there.
+
+Every run of the harness that `bhf fuzz` with the built-in engine, `bhf replay`, `bhf minimize` and `bhf decode-args` make is in the sandbox. For `bhf fuzz` these are the forked ones of the fuzzing loop, and those that take a process of their own, such as the runs of `--no-fork-server` and the re-runs that confirm a hang. bhf starts the latter from inside of the sandbox, so the start of the sandbox itself is in no run's time and counts neither for `--timeout` nor for `--deadline`.
+
+`bhf auto` fuzzes as with `--sandbox auto`, but it also runs a harness for other reasons. These runs are on the host, with your user's access, and some of them with inputs that crash the harness: the trial of a harness it has built, the minimization of findings, the evidence for a finding's gates (which `bhf report --backfill` and `bhf explain` collect too), the check of a reproducer, and the replays of the kept inputs under other sanitizers, for the use of memory, for coverage and for `--differential`. Run `bhf auto` on code that you do not trust in a container or a virtual machine.
+
+In either sandbox the harness has no network and sees no processes but its own. The rest differs:
+
+| | firejail | bubblewrap |
+|---|---|---|
+| Reads | the user's files, but for those firejail's default profile hides. It hides `~/.cargo`, which is there, read-only, when bhf is installed in `~/.cargo/bin` | the host's files that the user can read. `/tmp`, `/var/tmp` and `/run` are empty, but for what the run needs of them: the harness, the project, the input, an emulator, and the directories where the harness or `LD_LIBRARY_PATH` says that its libraries are |
+| Writes | the user's files, but for those the profile protects | its scratch directory, the directories in the work directory that its coverage maps and logs go to, and a `/tmp` of its own; an interpreted lane's harness also its own directory |
+| Asks the kernel for | what firejail's default filter allows, and what the harness's sanitizer needs: `ptrace` for LeakSanitizer, `personality` for MemorySanitizer and ThreadSanitizer | anything the user may |
+
+A record that says `bubblewrap-fs-only` is of a host, such as a container, that keeps bubblewrap from a network namespace: the harness had the host's network.

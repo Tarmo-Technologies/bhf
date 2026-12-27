@@ -7,14 +7,21 @@
 
 use crate::auto::attempt::AttemptOptions;
 use crate::auto::candidate::Lang;
+use crate::auto::controls::{self, Controls};
 use crate::auto::decl_index::DeclarationIndex;
 use crate::auto::discovery::DirFilter;
+use crate::auto::permits::{Permits, PARKED};
+use crate::auto::replays::{Lanes, NotReplayed, Replays};
 use crate::auto::report::{write_reports, write_reports_with_output_limit};
+use crate::auto::sanitizer_replay::{ReplayBounds, ReplayLane};
+use crate::auto::source_names::SourceNames;
+use crate::auto::vscode::cmake::CONFIGURATIONS_ENV;
+use crate::auto::vscode::Settings;
 use crate::target_filter::{path_matches_exclusion, ExcludeCategory};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 /// The one command that covers the usual job, shown at the end of
 /// `bhf auto --help`. Long-form help spells out how to size each flag; the
@@ -133,10 +140,11 @@ pub struct AutoArgs {
     /// a key, spelled as the flag: per-target-time, max-targets, jobs, rss-limit-mb,
     /// max-work-dir-mb, max-corpus-mb, cxx-std, max-len, timeout, deadline, grammar,
     /// extra-include, extra-source, exclude-path, cxx-expected-exception, seed-file, seed-dir, sanitizers,
-    /// nonblocking, engine, languages, project, ada-deps, passes, force, rust-private, build-command,
-    /// run-untrusted, unsafe-search-and-run-build-commands, probe-build,
+    /// nonblocking, engine, languages, project, ada-deps, passes, force, rust-private, vscode-config,
+    /// build-command, run-untrusted, unsafe-search-and-run-build-commands, probe-build,
     /// msbuild-evaluate, winafl-path, dynamorio-path (`seed-mining = false` is
-    /// --no-seed-mining). The toolchain flags (--cc, --cxx, --cflags, --cxxflags,
+    /// --no-seed-mining, `vscode-import = false` is --no-vscode-import). The
+    /// toolchain flags (--cc, --cxx, --cflags, --cxxflags,
     /// --ldflags, --define, --toolchain-include, --sysroot, --target-triple,
     /// --runner, --runner-arg, --ada-*, --probe-backend) are keys of a
     /// `[toolchain]` / `[toolchain.ada]` table, the same table `bhf build --config`
@@ -267,9 +275,12 @@ pub struct AutoArgs {
     /// attempt; discovery and preflight do not count, so a large tree whose
     /// indexing takes minutes still gets fuzzed. Once it passes, bhf starts no
     /// new target (the running ones finish) and reports how many of the
-    /// discovered targets it reached. With `--min-target-time` it is instead
-    /// the total fuzzing time, divided across the targets attempted. Without
-    /// it, every target runs its own `--per-target-time`.
+    /// discovered targets it reached. The corpus replays after the sweep may
+    /// start for a quarter of the limit longer (10 seconds to 2 minutes),
+    /// counted from the end of the sweep when that is later. With
+    /// `--min-target-time` it is instead the total fuzzing time, divided across
+    /// the targets attempted. Without it, every target runs its own
+    /// `--per-target-time`.
     #[arg(long)]
     pub campaign_time: Option<u64>,
 
@@ -324,8 +335,9 @@ pub struct AutoArgs {
     #[arg(long = "single-pass")]
     pub single_pass: bool,
 
-    /// Targets to build and fuzz at the same time. Default: half the host's
-    /// cores (capped, at least 1); `--jobs 1` runs one target at a time. Each
+    /// Targets to build and fuzz at the same time, and to replay at the same
+    /// time after the sweep. Default: half the host's cores (capped, at least
+    /// 1); `--jobs 1` runs one target at a time. Each
     /// running fuzz uses up to `--rss-limit-mb` of memory, so allow `jobs x
     /// rss-limit-mb` plus room for bhf, the compilers and the OS; too high a
     /// value gets processes killed for lack of memory, as in a cgroup with
@@ -587,6 +599,25 @@ pub struct AutoArgs {
     #[arg(long = "msbuild-evaluate")]
     pub msbuild_evaluate: bool,
 
+    /// Configuration of the VS Code workspace to build with: one that
+    /// `.vscode/c_cpp_properties.json` names, or a configure preset of
+    /// `CMakePresets.json`. Default: the configuration for this system
+    /// (`Win32`, `Linux`, `Mac`), else the last, and the first preset that can
+    /// be used here. A name that is in neither file is an error. Config key
+    /// `vscode-config`.
+    #[arg(long = "vscode-config", value_name = "NAME")]
+    pub vscode_config: Option<String>,
+
+    /// Do not read the compile settings of VS Code
+    /// (`.vscode/c_cpp_properties.json`, `tasks.json`, `settings.json` and
+    /// `*.code-workspace` files) or CMake presets. By default bhf reads them,
+    /// running nothing: they describe the build of a source nothing else
+    /// describes, and add what a CMake, Make or other build file leaves out. A
+    /// compile database or a Visual Studio solution goes before them. Config
+    /// key `vscode-import = false`.
+    #[arg(long = "no-vscode-import")]
+    pub no_vscode_import: bool,
+
     /// Dependency scan: discover, build each target as far as it goes
     /// (stubbing what is missing) and write the missing-dependency list
     /// (`<work>/auto/missing-deps.txt`), without fuzzing. It finds every
@@ -736,8 +767,9 @@ pub struct AutoArgs {
     /// `address,undefined`. Each harness is compiled and linked with exactly
     /// that `-fsanitize=` set (plus coverage instrumentation), and every fuzz
     /// pass runs with the matching `<SAN>_OPTIONS`
-    /// (`abort_on_error=1:halt_on_error=1:detect_leaks=1`), so a UBSan or LSan
-    /// report is a crash the engine saves, as with `bhf fuzz --sanitizers`.
+    /// (`abort_on_error=1:halt_on_error=1:handle_abort=1:detect_leaks=1`), so
+    /// a UBSan or LSan report is a crash the engine saves, as with `bhf fuzz
+    /// --sanitizers`.
     /// `asan`, `ubsan` and `lsan` combine; `msan` and `tsan` each go alone. On
     /// an AArch64 host, `hwasan` (HWAddressSanitizer) takes ASan's place: it
     /// finds the same memory errors with pointer tags; it is refused beside
@@ -1038,6 +1070,13 @@ fn resolve_auto_seeds(
     seeds.into_iter().map(|seed| seed.bytes).collect()
 }
 
+/// Say which harnesses have no build for a sanitizer's replay of their corpus.
+fn say_unbuilt(replay: &str, unbuilt: &[String], flag: &str, what: &str) {
+    if let Some(note) = crate::auto::sanitizer_replay::unbuilt_note(unbuilt, flag, what) {
+        bhfeprintln!("bhf auto: {replay} — {note}");
+    }
+}
+
 fn sanitizer_replay_enabled(
     selection: &multicore_fuzz::SanitizerSelection,
     sanitizer: multicore_fuzz::Sanitizer,
@@ -1313,11 +1352,17 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // discovery. Later passes replace it with progressively richer evidence.
     // Even an early error or OOM therefore leaves a stable file and terminal
     // path instead of no handoff artifact at all.
+    let source_names = SourceNames::new(&path, &work);
     let empty_dependency_seed = crate::auto::dep_manifest::DependencyManifest::new();
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &empty_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &empty_dependency_seed,
+        &[],
+    )?;
     bhfeprintln!(
         "bhf auto: checkpointing offline requirements to {}",
-        work.join("auto/missing-deps.txt").display()
+        work.join("auto").join("missing-deps.txt").display()
     );
     let mut dependency_pointer_guard = DependencyPointerGuard::new(&work);
 
@@ -1399,7 +1444,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     }
     // #298: the targets the RealtimeSanitizer replay runs in a real-time
     // context, marked as their harnesses are generated.
-    if replay_lanes.contains(&crate::auto::sanitizer_replay::ReplayLane::Realtime) {
+    if replay_lanes.contains(&ReplayLane::Realtime) {
         crate::generate_harness::set_nonblocking_targets(if args.nonblocking.is_empty() {
             vec!["entry-points".to_owned()]
         } else {
@@ -1469,6 +1514,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             work.display(),
         );
     }
+    let _objects = crate::object_cache::open(&work, output_budget.max_bytes());
     if let Err(error) = crate::support_report::write_auto_context(&work, &args, work_state) {
         bhfeprintln!("warning: could not checkpoint privacy-safe support context: {error}");
     }
@@ -1705,7 +1751,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         &work,
         false,
     );
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &early_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &early_dependency_seed,
+        &[],
+    )?;
     let probe_requested = args.probe_build || args.run_untrusted || args.build_command.is_some();
     // The Visual Studio solution/configuration to import, for both the default
     // project import and the `--probe-build` MSBuild tier (which reads them
@@ -1766,6 +1817,26 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         "bhf auto: runtime audit is Linux-only; running on this OS without \
          LD_PRELOAD hooks. Build-time stubbing remains active."
     );
+
+    // What VS Code builds the tree with. How the developers of a CMake project
+    // configure it serves the probe of its build and the reading of its
+    // `CMakeLists.txt`.
+    let vscode_settings = match args.no_vscode_import {
+        true => None,
+        false => match Settings::open(&path, &work, args.vscode_config.as_deref()) {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                bhfeprintln!("error: {error:#}");
+                return Ok(2);
+            }
+        },
+    };
+    if let Some(settings) = &vscode_settings {
+        let configurations = work.join("auto/vscode/cmake.json");
+        if settings.write_cmake(&configurations)? {
+            std::env::set_var(CONFIGURATIONS_ENV, &configurations);
+        }
+    }
 
     // `--run-untrusted` is the umbrella consent gate: it implies `--probe-build`
     // (CMake/Make) and additionally runs an Ada build probe (alr/gprbuild).
@@ -1828,6 +1899,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             std::env::set_var(crate::generate_harness::PROJECT_COMPILE_DB_ENV, &db);
         }
     }
+    // The sources and headers that no database has by then are the ones the
+    // settings of VS Code have something to say of.
+    if let Some(settings) = &vscode_settings {
+        let db = work.join("auto/vscode/compile_commands.json");
+        if settings.write_database(&db)? {
+            std::env::set_var(crate::generate_harness::EDITOR_COMPILE_DB_ENV, &db);
+        }
+    }
 
     // A build probe can produce exact missing-package/tool diagnostics and can
     // also satisfy generated-output declarations. Refresh and checkpoint both
@@ -1844,7 +1923,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     } else {
         early_dependency_seed.clone()
     };
-    crate::auto::report::write_dependency_checkpoint(&path, &work, &project_dependency_seed, &[])?;
+    crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &project_dependency_seed,
+        &[],
+    )?;
 
     // Auto-generate CORBA/IDL scaffolding from any `.idl` files in the tree so an
     // Ada CORBA project's harnesses build without a manual `fake-corba` step.
@@ -2107,8 +2191,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     crate::auto::discovery::bhfprof("auto:requirements", _tr);
     dependency_seed.mark_checkpoint(0, false);
     let _tdc = std::time::Instant::now();
-    let mut dependency_checkpoint =
-        crate::auto::report::write_dependency_checkpoint(&path, &work, &dependency_seed, &[])?;
+    let mut dependency_checkpoint = crate::auto::report::write_dependency_checkpoint(
+        &source_names,
+        &work,
+        &dependency_seed,
+        &[],
+    )?;
     crate::auto::discovery::bhfprof("auto:dependency_checkpoint", _tdc);
     let _tmid = std::time::Instant::now();
 
@@ -2617,6 +2705,12 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     if args.msbuild_evaluate {
         build_knobs.push_str("|msbuild_evaluate");
     }
+    // The settings of an editor change for many reasons, so their effect on
+    // the compile commands counts and not the files.
+    let imported = imported_settings_digest();
+    if !imported.is_empty() {
+        build_knobs.push_str(&format!("|imported={imported}"));
+    }
     let current_build_fp = crate::auto::discovery::build_context_fingerprint(&path, &build_knobs);
     let build_ctx_file = crate::auto::layout::reports_dir(&work).join("build-context.fingerprint");
     let prior_build_fp = std::fs::read_to_string(&build_ctx_file)
@@ -2743,7 +2837,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // the new run's manifest before any remaining target starts.
     if !resumed_results.is_empty() {
         dependency_checkpoint = crate::auto::report::write_dependency_checkpoint(
-            &path,
+            &source_names,
             &work,
             &dependency_seed,
             &resumed_results,
@@ -2818,6 +2912,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             args.campaign_time.map(std::time::Duration::from_secs),
         );
     }
+    crate::command_output::set_replay_memory(args.rss_limit_mb);
     if std::env::var_os("BHF_PROFILE").is_some() {
         bhfeprintln!(
             "[prof] campaign_deadline in {:?} (split_mode={split_mode})",
@@ -2858,7 +2953,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // Keyboard control needs a controlling terminal; a piped or CI run gets
     // neither the keys nor the raw-mode switch.
     let controls =
-        crate::auto::controls::Controls::start(status.clone(), console.clone()).inspect(|_| {
+        Controls::start(status.clone(), console.clone(), controls::action_for).inspect(|_| {
             // Deliberately short and pointed at `[?]`: the full legend is a
             // permanent line of the block below, so repeating it here would
             // scroll away a second copy of what is already always on screen.
@@ -3068,7 +3163,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                     // `--resume` run (or one after an interrupt mid-sweep) reloads it.
                     crate::auto::report::persist_target_result(&work, &result, forced_phase);
                     crate::auto::report::checkpoint_dependency_result(
-                        &path,
+                        &source_names,
                         &work,
                         dependency_checkpoint,
                         &result,
@@ -3079,9 +3174,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                             result.candidate.harness_id
                         )
                     })?;
+                    let harness_id = result.candidate.harness_id.clone();
                     results.push(result);
                     if output_budget
-                        .checkpoint(&work)
+                        .checkpoint(&work, &harness_id)
                         .with_context(|| format!("measure work directory {}", work.display()))?
                     {
                         console.println(&format!(
@@ -3103,7 +3199,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
                     phase_options,
                     campaign_deadline,
                     already_fuzzed,
-                    &path,
+                    &source_names,
                     dependency_checkpoint,
                     &status,
                     &console,
@@ -3264,6 +3360,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
+    // The targets of this run are replayed before those it took over from the
+    // run it resumes.
+    let replay_order: Vec<String> = results
+        .iter()
+        .chain(&resumed_results)
+        .map(|result| result.candidate.harness_id.clone())
+        .collect();
+
     // Re-integrate `--resume`-reloaded targets into the report alongside the
     // freshly-attempted ones, restoring discovery (score-descending) order so the
     // combined report reads the same as a single uninterrupted run.
@@ -3296,37 +3400,68 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
+    // Replay each target's corpus through everything the fuzzed build does not
+    // measure. The findings are written below, in the order in which the passes
+    // that read them need them. A sanitizer replay runs each input for at most
+    // `min(--timeout, 30 s)`, once if it times out, skips an input that hung
+    // under another one, and stops a harness's corpus at its per-target budget.
+    let rtsan_compilers = options
+        .replay_lanes
+        .contains(&ReplayLane::Realtime)
+        .then(crate::auto::rtsan::rtsan_compilers);
+    let cfi_enabled = options.replay_lanes.contains(&ReplayLane::Cfi);
+    let replays = Replays {
+        work_dir: &work,
+        source_root: Some(&path),
+        lanes: Lanes {
+            msan: sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Msan),
+            tsan: sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Tsan),
+            memory: cfg!(target_os = "linux"),
+            rtsan: rtsan_compilers.clone().and_then(Result::ok),
+            cfi: cfi_enabled,
+            capabilities: crate::auto::capability::shim_preload(),
+            coverage: true,
+        },
+        bounds: &ReplayBounds::new(args.timeout, options.per_target_time, Some(&work)),
+        status: &status,
+        start_until: campaign_deadline.map(crate::auto::replays::last_start),
+        target_memory: (args.rss_limit_mb as u64).saturating_mul(1024 * 1024),
+    };
+    let controls = Controls::start(status.clone(), console.clone(), controls::replay_action_for);
+    let _treplays = std::time::Instant::now();
+    let replayed = replays.run(&replay_order);
+    crate::auto::discovery::bhfprof("auto:replays", _treplays);
+    drop(controls);
+    let not_replayed = replayed.not_replayed();
+    if let Some(not_replayed) = &not_replayed {
+        bhfeprintln!("bhf auto: {not_replayed}");
+    }
+    for note in replays.bounds.cut_off_notes() {
+        bhfeprintln!("bhf auto: {note}");
+    }
+
     // MemorySanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate MSan build to surface uninitialized-memory reads (CWE-457) that
-    // ASan/UBSan miss — no second fuzz loop. Runs before the confirmation join so an
-    // MSan crash can also confirm a static finding at the same site.
-    // Both replays run each input for at most `min(--timeout, 30 s)`, once if
-    // it times out, skip an input that hung under the other, and stop a
-    // harness's corpus at its per-target budget.
-    let replay_bounds = crate::auto::sanitizer_replay::ReplayBounds::new(
-        args.timeout,
-        options.per_target_time,
-        Some(&work),
-    );
-    let msan = if sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Msan) {
-        crate::auto::msan::run_msan_replay(&work, &replay_bounds)
-    } else {
-        0
-    };
-    if msan > 0 {
+    // ASan/UBSan miss — no second fuzz loop. Written before the confirmation join so
+    // an MSan crash can also confirm a static finding at the same site.
+    let msan = crate::auto::msan::write_findings(&work, &replayed);
+    if msan.findings > 0 {
         bhfeprintln!(
-            "bhf auto: MemorySanitizer — {msan} uninitialized-memory read(s) found by corpus replay"
+            "bhf auto: MemorySanitizer — {} uninitialized-memory read(s) found by corpus replay",
+            msan.findings
         );
     }
+    say_unbuilt(
+        "MemorySanitizer",
+        &msan.unbuilt,
+        "-fsanitize=memory",
+        "uninitialized reads",
+    );
 
     // ThreadSanitizer corpus replay (C): replay the ASan pass's corpus through a
     // separate TSan build to surface data races (CWE-362) that ASan/UBSan miss — no
     // second fuzz loop. Only targets that spawn threads per input surface a race.
-    let tsan = if sanitizer_replay_enabled(&options.sanitizers, multicore_fuzz::Sanitizer::Tsan) {
-        crate::auto::tsan::run_tsan_replay(&work, &replay_bounds)
-    } else {
-        crate::auto::tsan::TsanReplay::default()
-    };
+    let tsan = crate::auto::tsan::write_findings(&work, &replayed);
     if tsan.findings > 0 {
         bhfeprintln!(
             "bhf auto: ThreadSanitizer — {} data race(s) found by corpus replay",
@@ -3339,8 +3474,8 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     if tsan.unmeasured > 0 {
         bhfeprintln!(
             "bhf auto: ThreadSanitizer — {} corpus input(s) never completed a replay run \
-             (it timed out, here or under MemorySanitizer); those inputs are UNMEASURED for \
-             data races, not clean",
+             (it timed out, here or under MemorySanitizer, or took more memory than \
+             --rss-limit-mb); those inputs are UNMEASURED for data races, not clean",
             tsan.unmeasured
         );
     }
@@ -3375,11 +3510,17 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             tsan.found_on_recheck
         );
     }
+    say_unbuilt(
+        "ThreadSanitizer",
+        &tsan.unbuilt,
+        "-fsanitize=thread",
+        "data races",
+    );
 
     // Memory-consumption profile (C/C++): replay the corpus in fresh processes and
     // flag an input whose peak resident set is far above baseline and amplified vs its
     // size — uncontrolled memory consumption (CWE-400) a crash-only fuzzer misses.
-    let memfindings = crate::auto::memprofile::run_mem_profile(&work);
+    let memfindings = crate::auto::memprofile::write_findings(&work, &replayed);
     if memfindings > 0 {
         bhfeprintln!(
             "bhf auto: memory profile — {memfindings} uncontrolled-consumption input(s) found by corpus replay"
@@ -3388,61 +3529,34 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
 
     // RealtimeSanitizer corpus replay (C/C++, #298): only when asked for; it
     // needs clang 20 or newer.
-    if options
-        .replay_lanes
-        .contains(&crate::auto::sanitizer_replay::ReplayLane::Realtime)
-    {
-        match crate::auto::rtsan::rtsan_compilers() {
-            Err(found) => bhfeprintln!(
-                "bhf auto: RealtimeSanitizer — skipped: it needs clang 20 or newer, and {found}"
-            ),
-            Ok(compilers) => {
-                let rtsan = crate::auto::rtsan::run_rtsan_replay(&work, &replay_bounds, &compilers);
-                bhfeprintln!(
-                    "bhf auto: RealtimeSanitizer — {} real-time unsafe call(s) found by corpus \
-                     replay of {} nonblocking target(s)",
-                    rtsan.findings,
-                    rtsan.nonblocking
-                );
-                if rtsan.nonblocking == 0 {
-                    bhfeprintln!(
-                        "bhf auto: RealtimeSanitizer — no target was marked nonblocking; name \
-                         them with --nonblocking (the default marks interrupt handlers and \
-                         RTOS task bodies)"
-                    );
-                }
-                if !rtsan.unbuilt.is_empty() {
-                    bhfeprintln!(
-                        "bhf auto: RealtimeSanitizer — {} harness(es) did not build with \
-                         -fsanitize=realtime: {}; their corpus is UNMEASURED",
-                        rtsan.unbuilt.len(),
-                        rtsan.unbuilt.join(", ")
-                    );
-                }
-            }
+    match rtsan_compilers {
+        None => {}
+        Some(Err(found)) => bhfeprintln!(
+            "bhf auto: RealtimeSanitizer — skipped: it needs clang 20 or newer, and {found}"
+        ),
+        Some(Ok(_)) => {
+            let rtsan = crate::auto::rtsan::write_findings(&work, &replayed);
+            bhfeprintln!("bhf auto: RealtimeSanitizer — {}", rtsan.headline());
+            say_unbuilt(
+                "RealtimeSanitizer",
+                &rtsan.unbuilt,
+                "-fsanitize=realtime",
+                "real-time unsafe calls",
+            );
         }
     }
 
     // Control-flow integrity corpus replay (C/C++, #297): only when asked for,
     // since its build is a whole-program LTO link.
-    if options
-        .replay_lanes
-        .contains(&crate::auto::sanitizer_replay::ReplayLane::Cfi)
-    {
-        let cfi = crate::auto::cfi::run_cfi_replay(&work, &replay_bounds);
-        bhfeprintln!(
-            "bhf auto: control-flow integrity — {} violation(s) found by corpus replay",
-            cfi.findings
+    if cfi_enabled {
+        let cfi = crate::auto::cfi::write_findings(&work, &replayed);
+        bhfeprintln!("bhf auto: control-flow integrity — {}", cfi.headline());
+        say_unbuilt(
+            "control-flow integrity",
+            &cfi.unbuilt,
+            "-fsanitize=cfi (it needs clang and an LTO link)",
+            "type confusion",
         );
-        if !cfi.unbuilt.is_empty() {
-            bhfeprintln!(
-                "bhf auto: control-flow integrity — {} harness(es) did not build with \
-                 -fsanitize=cfi (it needs clang and an LTO link): {}; their corpus is \
-                 UNMEASURED for type confusion",
-                cfi.unbuilt.len(),
-                cfi.unbuilt.join(", ")
-            );
-        }
     }
 
     // JVM sink-reachability oracle: the coverage agent records input-reachable
@@ -3484,12 +3598,14 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     // attack surface (BHF-668) — a map of what an attacker who controls the input can
     // make the program DO, which crash-only fuzzing never reports. Writes
     // `auto/capabilities.json` and one clustered finding per (harness, kind).
-    let capabilities = crate::auto::capability::run_capability_profile(&work);
+    let capabilities = crate::auto::capability::write_findings(&work, &replayed);
     if capabilities > 0 {
         bhfeprintln!(
             "bhf auto: capability profiling — {capabilities} input-triggered capability finding(s) (BHF-668)"
         );
     }
+    // The last of what the replays saw is on disk.
+    replayed.record();
 
     // #484: fuzz-confirmation join. Match static findings (--static / report-only)
     // against the run's runtime crashes + oracle hits by source site; upgrade the
@@ -3544,10 +3660,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         );
     }
 
-    // Compiled-lane line coverage for negative confirmation: build a source-coverage
-    // variant of each C/C++ harness and replay the corpus to learn which lines the
+    // Compiled-lane line coverage for negative confirmation: a source-coverage
+    // variant of each C/C++ harness replayed the corpus to learn which lines the
     // campaign executed (the interpreted lanes get this from their tracers directly).
-    let coverage = crate::auto::coverage_replay::run_coverage_replay(&work, Some(&path));
+    let coverage = crate::auto::coverage_replay::totals(&replayed);
     if coverage.blockers > 0 {
         bhfeprintln!(
             "bhf auto: {} comparison(s) reached but never passed \
@@ -3637,7 +3753,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
     crate::auto::discovery::bhfprof("auto:post_sweep", _tpost);
     let _twr = std::time::Instant::now();
     write_reports_with_output_limit(
-        &path,
+        &source_names,
         &results,
         &work,
         &started_at,
@@ -3652,6 +3768,7 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         output_budget.exhausted(),
         &options.sanitizers,
         &options.replay_lanes,
+        not_replayed.as_ref(),
     )?;
     crate::auto::discovery::bhfprof("auto:write_reports", _twr);
 
@@ -3700,6 +3817,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
         discovered_total,
         stopped_by_operator,
     );
+    let summary = AutoSummary {
+        not_replayed,
+        ..summary
+    };
 
     let mut rendered = summary.render();
     rendered.push_str(&crate::auto::provided::render_summary(&results));
@@ -3952,13 +4073,39 @@ fn emit_campaign_sbom(root: &Path, work: &Path) {
 /// in-crate flag all match. The flag is folded in because `discovery` changes the
 /// candidate set according to it (#83): a cache built with the flag OFF must not
 /// be reused once it is ON (it would suppress the new private targets), nor the
-/// reverse. The flag is read once per run and reflected here.
+/// reverse. The flag is read once per run and reflected here. So is what gives
+/// the sources their macros, which decide which preprocessor branches discovery
+/// reads, and is not in the tree digest: the digest of the compile databases
+/// bhf's project imports wrote (`imported`), and the `compiler`.
 fn discovery_cache_fingerprint(
     tree_digest: &str,
     preprocess: crate::auto::discovery::PreprocessMode,
     incrate_private: bool,
+    imported: &str,
+    compiler: &str,
 ) -> String {
-    format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}")
+    let mut fingerprint = format!("{tree_digest}-pp:{preprocess}-icp:{incrate_private}");
+    if !imported.is_empty() {
+        fingerprint.push_str(&format!("-db:{imported}"));
+    }
+    fingerprint.push_str(&format!("-cc:{compiler}"));
+    fingerprint
+}
+
+/// A digest of what this run's project imports wrote: compile databases, and
+/// how CMake projects are configured. Empty without any.
+fn imported_settings_digest() -> String {
+    use crate::generate_harness::{EDITOR_COMPILE_DB_ENV, PROJECT_COMPILE_DB_ENV};
+    [
+        PROJECT_COMPILE_DB_ENV,
+        EDITOR_COMPILE_DB_ENV,
+        CONFIGURATIONS_ENV,
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|file| crate::replay::sha256_file(Path::new(&file)))
+    .collect::<Vec<_>>()
+    .join("-")
 }
 
 fn discover_or_reuse(
@@ -3989,7 +4136,13 @@ fn discover_or_reuse(
     // discovery excludes). The flag is read once here and reflected in the cache
     // key — a warm cache is only reused when the flag matches.
     let incrate_private = crate::auto::rust_build::incrate_private_enabled();
-    let fingerprint = discovery_cache_fingerprint(&tree_digest, preprocess, incrate_private);
+    let fingerprint = discovery_cache_fingerprint(
+        &tree_digest,
+        preprocess,
+        incrate_private,
+        &imported_settings_digest(),
+        &crate::auto::source_macros::compiler_identity(),
+    );
     crate::auto::discovery::bhfprof("auto:fingerprint", _tf);
     // Persist the source identity SEPARATELY from the ranked-list cache, and do it
     // before discovery runs.
@@ -4286,28 +4439,6 @@ fn run_plan(
     )
 }
 
-/// Whether a parked worker may take the next candidate.
-///
-/// The pool cannot wedge at zero admitted workers: `limit` is clamped to at least
-/// 1, so `current >= limit` implies some worker holds a permit and will release
-/// it. That is why no slot needs an exemption — an exemption would let the pool
-/// exceed the operator's `--jobs`, which is the one thing admission control is
-/// there to prevent.
-fn may_admit(current: usize, limit: usize) -> bool {
-    current < limit
-}
-
-/// Releases a worker's concurrency permit when its candidate finishes, however
-/// it finishes — including the `?`-free error paths and a panic caught further
-/// up. A leaked permit permanently lowers the sweep's effective `--jobs`.
-struct AdmissionGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-
-impl Drop for AdmissionGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_sweep(
     candidates: Vec<crate::auto::candidate::Candidate>,
@@ -4321,7 +4452,7 @@ fn run_parallel_sweep(
     // it is reached and the in-flight ones finish. `initial_successes` seeds the
     // counter with resumed successes.
     initial_successes: usize,
-    source_root: &Path,
+    source_names: &SourceNames,
     checkpoint_base: &crate::auto::dep_manifest::DependencyManifest,
     // The concurrency level lives here rather than in a parameter: `+`/`-` retune
     // it mid-sweep, so it is read per candidate, not once at spawn.
@@ -4359,41 +4490,10 @@ fn run_parallel_sweep(
     // attempts; C/C++ and interpreted targets retain full `--jobs` parallelism.
     let ada_attempt_lock = Mutex::new(());
     // Spawn to the CEILING, not to `--jobs`: a thread that is not currently
-    // allowed to run parks in `admit` below. Raising concurrency at runtime then
-    // costs nothing but a permit — spawning new threads into a live
-    // `thread::scope` is not possible, so a pool sized to the initial `--jobs`
-    // could never grow.
+    // allowed to run waits for a permit below, so raising concurrency at runtime
+    // costs nothing but a permit.
     let worker_count = status.jobs_ceiling().min(n);
-    // Workers currently holding a permit. Compared against the live `--jobs`
-    // value on every iteration, so lowering concurrency parks the surplus workers
-    // as they finish their current target rather than killing it mid-build.
-    let admitted = AtomicUsize::new(0);
-    // Admission control for one candidate. Returns false when the worker should
-    // park (over the current limit) — the caller retries after a short sleep, so
-    // a raise takes effect within one poll interval.
-    let admit = || -> bool {
-        // [p]: park every worker. Checked here so a pause costs nothing but a
-        // failed admission — in-flight targets are never interrupted.
-        if status.paused() {
-            return false;
-        }
-        let limit = status.jobs();
-        let mut current = admitted.load(Ordering::SeqCst);
-        loop {
-            if !may_admit(current, limit) {
-                return false;
-            }
-            match admitted.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-    };
+    let permits = Permits::default();
 
     // Shadow every shared value with a reference so the per-worker closure can be
     // `move` — it must be, to take its own `slot` by value — while still sharing
@@ -4402,26 +4502,24 @@ fn run_parallel_sweep(
         stopped,
         cursor,
         reached,
-        admitted,
+        permits,
         candidates,
         success_count,
         stderr_lock,
         ada_attempt_lock,
         dependency_checkpoint,
         slots,
-        admit,
     ) = (
         &stopped,
         &cursor,
         &reached,
-        &admitted,
+        &permits,
         &candidates,
         &success_count,
         &stderr_lock,
         &ada_attempt_lock,
         &dependency_checkpoint,
         &slots,
-        &admit,
     );
     let profile = config::Profile::given();
     std::thread::scope(|scope| {
@@ -4447,14 +4545,16 @@ fn run_parallel_sweep(
                         break;
                     }
                 }
-                if !admit() {
+                // [p]: park every worker. Checked here so a pause costs nothing
+                // but a permit not taken; in-flight targets are never interrupted.
+                let limit = if status.paused() { 0 } else { status.jobs() };
+                let Some(_permit) = permits.take(limit) else {
                     // Parked: over the current `--jobs`. Poll rather than block on
                     // a condvar so a raise, a `q`, or the campaign deadline is
                     // noticed without another wakeup path.
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    std::thread::sleep(PARKED);
                     continue;
-                }
-                let _admission = AdmissionGuard(admitted);
+                };
                 let i = cursor.fetch_add(1, Ordering::SeqCst);
                 if i >= n {
                     break;
@@ -4595,7 +4695,7 @@ fn run_parallel_sweep(
                         crate::auto::report::persist_target_result(work, completed, options.force);
                         let mut checkpoint = dependency_checkpoint.lock().unwrap();
                         dependency_result = crate::auto::report::checkpoint_dependency_result(
-                            source_root,
+                            source_names,
                             work,
                             &mut checkpoint,
                             completed,
@@ -4614,7 +4714,7 @@ fn run_parallel_sweep(
                     }
                     if result.is_ok() {
                         let was_exhausted = output_budget.exhausted();
-                        match output_budget.checkpoint(work) {
+                        match output_budget.checkpoint(work, &completed_id) {
                             Ok(true) => {
                                 stopped.store(true, Ordering::SeqCst);
                                 if !was_exhausted {
@@ -4715,6 +4815,8 @@ struct AutoSummary {
     /// One line per extra build lane of a target that did not build: `<id>
     /// <name>: line coverage unavailable: make main_cov failed: <error>`.
     lost_lanes: Vec<String>,
+    /// The corpora the replays after the sweep left out, when there are any.
+    not_replayed: Option<NotReplayed>,
     built: usize,
     /// #95: targets that built and ran fuzz passes but whose entry-instrumented
     /// (C/C++/Ada) harness never observed the target-entry checkpoint — the run
@@ -4964,6 +5066,7 @@ impl AutoSummary {
             fuzzed_stub_only,
             fabricated_build_context,
             lost_lanes,
+            not_replayed: None,
             built,
             built_not_entered,
             skipped,
@@ -5005,7 +5108,7 @@ impl AutoSummary {
         if self.findings > 0 {
             let _ = writeln!(
                 s,
-                "  Evidence:     {}/",
+                "  Evidence:     {}{MAIN_SEPARATOR}",
                 corpus::layout::findings_dir(&self.work).display()
             );
         }
@@ -5128,7 +5231,6 @@ impl AutoSummary {
         }
 
         if !self.fabricated_build_context.is_empty() {
-            const SHOWN: usize = 5;
             let _ = writeln!(
                 s,
                 "  ⚠ Build context: {} target(s) compiled only with headers/macro values bhf \
@@ -5136,16 +5238,7 @@ impl AutoSummary {
                  targets[].build_fidelity)",
                 self.fabricated_build_context.len()
             );
-            for line in self.fabricated_build_context.iter().take(SHOWN) {
-                let _ = writeln!(s, "      {line}");
-            }
-            if self.fabricated_build_context.len() > SHOWN {
-                let _ = writeln!(
-                    s,
-                    "      … {} more",
-                    self.fabricated_build_context.len() - SHOWN
-                );
-            }
+            s.push_str(&first_few(&self.fabricated_build_context));
         }
 
         if !self.lost_lanes.is_empty() {
@@ -5154,9 +5247,14 @@ impl AutoSummary {
                 "  ⚠ Build lanes: {} lane(s) did not build (run.md, run.json targets[].lanes)",
                 self.lost_lanes.len()
             );
-            for line in &self.lost_lanes {
-                let _ = writeln!(s, "      {line}");
-            }
+            s.push_str(&first_few(&self.lost_lanes));
+        }
+
+        if let Some(not_replayed) = &self.not_replayed {
+            let _ = writeln!(
+                s,
+                "  ⚠ Replays: {not_replayed} (run.json summary.corpora_not_replayed)"
+            );
         }
 
         let _ = writeln!(s);
@@ -5168,17 +5266,36 @@ impl AutoSummary {
             "  requirements: {}",
             crate::auto::report::dependency_manifest_pointer(&self.work)
         );
-        let _ = writeln!(s, "  harnesses: {}/<harness-id>/", harness_root.display());
+        let _ = writeln!(
+            s,
+            "  harnesses: {}{MAIN_SEPARATOR}",
+            harness_root.join("<harness-id>").display()
+        );
         if self.findings > 0 {
             let _ = writeln!(
                 s,
-                "  findings:  {}/",
+                "  findings:  {}{MAIN_SEPARATOR}",
                 corpus::layout::findings_dir(&self.work).display()
             );
         }
         let _ = writeln!(s, "  summary:   {}", auto_dir.join("summary.txt").display());
         s
     }
+}
+
+/// The first of a warning's `lines`, one below the other, and how many more
+/// there are.
+fn first_few(lines: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut few: String = lines
+        .iter()
+        .take(SHOWN)
+        .map(|line| format!("      {line}\n"))
+        .collect();
+    if lines.len() > SHOWN {
+        few.push_str(&format!("      … {} more\n", lines.len() - SHOWN));
+    }
+    few
 }
 
 /// `2m 14s` for a minute or more, `14.3s` below that.
@@ -6162,7 +6279,7 @@ fn summarize_repairs(repairs: &[crate::auto::repair::Repair]) -> Option<String> 
     Some(parts.join(", "))
 }
 
-fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
+pub(super) fn build_error_brief(err: &build_classifier::BuildErrorKind) -> String {
     use build_classifier::BuildErrorKind::*;
     match err {
         MissingHeader { path } => format!("missing header '{path}'"),
@@ -6392,18 +6509,6 @@ mod tests {
         );
         assert!(!plan.contains("--max-targets"), "{plan}");
         assert!(plan.contains("add --force for a second"), "{plan}");
-    }
-
-    #[test]
-    fn admission_respects_a_lowered_jobs_value_but_never_starves_the_pool() {
-        // Three permits already out, limit lowered to 2: surplus workers park as
-        // they finish rather than being killed mid-build.
-        assert!(!may_admit(3, 2));
-        assert!(may_admit(1, 2));
-        // At `--jobs 1` a second worker never joins, so a lowered run really does
-        // become serial rather than merely reporting that it has.
-        assert!(!may_admit(1, 1));
-        assert!(may_admit(0, 1));
     }
 
     #[test]
@@ -7988,6 +8093,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 171,
@@ -8005,8 +8111,16 @@ mod tests {
             files_with_targets: 2,
             per_language: vec![("C", 191, 12)],
         };
-        // Paths are joined with the host separator; compare them with `/`.
-        let out = summary.render().replace('\\', "/");
+        let out = summary.render();
+        // Paths are joined with the host's separator, all along.
+        if cfg!(windows) {
+            for named in ["Evidence:", "requirements:", "harnesses:", "findings:"] {
+                let line = out.lines().find(|line| line.trim().starts_with(named));
+                let path = line.unwrap().split_once("/w").unwrap().1;
+                assert!(!path.contains('/'), "{path}");
+            }
+        }
+        let out = out.replace('\\', "/");
         assert!(out.contains("Duration:     2m 14s"), "{out}");
         // #405: campaign throughput = executions ÷ measured fuzz wall.
         assert!(out.contains("Throughput:   1000 exec/s"), "{out}");
@@ -8046,6 +8160,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 5,
@@ -8070,6 +8185,58 @@ mod tests {
         assert!(out.contains("0 built+fuzzed, 5 skipped"), "{out}");
     }
 
+    /// The summary of a run without targets.
+    fn empty_summary() -> AutoSummary {
+        AutoSummary::collect(
+            Path::new("/s"),
+            Path::new("/w"),
+            actionability::RunMode::Reporting,
+            std::time::Duration::from_secs(1),
+            "2000-01-01T00:00:00+00:00",
+            &[],
+            0,
+            0,
+            false,
+        )
+    }
+
+    /// A lane that fails for every target does not push the rest of the
+    /// summary off the screen.
+    #[test]
+    fn render_names_the_first_of_the_lost_lanes() {
+        let summary = AutoSummary {
+            lost_lanes: (1..=7).map(|lane| format!("lane {lane}")).collect(),
+            ..empty_summary()
+        };
+        let out = summary.render();
+        assert!(
+            out.contains("Build lanes: 7 lane(s) did not build"),
+            "{out}"
+        );
+        assert!(out.contains("      lane 5\n      … 2 more\n"), "{out}");
+    }
+
+    #[test]
+    fn render_says_which_corpora_were_not_replayed() {
+        assert!(!empty_summary().render().contains("Replays:"));
+        let summary = AutoSummary {
+            not_replayed: Some(NotReplayed {
+                harness_ids: vec!["H-C0001".to_owned()],
+                because: "the run was stopped".to_owned(),
+                unmeasured_for: vec!["data races".to_owned()],
+            }),
+            ..empty_summary()
+        };
+        let out = summary.render();
+        assert!(
+            out.contains(
+                "Replays: the corpora of 1 target(s) were not replayed after the sweep, because \
+                 the run was stopped; they are UNMEASURED for: data races"
+            ),
+            "{out}"
+        );
+    }
+
     #[test]
     fn render_annotates_targets_dropped_by_cap() {
         // #6: when --max-targets / the campaign split dropped lower-ranked
@@ -8087,6 +8254,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 0,
@@ -8129,6 +8297,7 @@ mod tests {
             fuzzed_stub_only: 0,
             fabricated_build_context: Vec::new(),
             lost_lanes: Vec::new(),
+            not_replayed: None,
             built: 0,
             built_not_entered: 0,
             skipped: 0,
@@ -8161,22 +8330,25 @@ mod tests {
         // once it is ON (which would suppress the new private targets) and vice
         // versa. Same inputs → stable key.
         use crate::auto::discovery::PreprocessMode;
-        let off = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false);
-        let on = discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, true);
+        let fingerprint = discovery_cache_fingerprint;
+        let auto = PreprocessMode::Auto;
+        let off = fingerprint("treedigest", auto, false, "", "clang");
+        let on = fingerprint("treedigest", auto, true, "", "clang");
         assert_ne!(off, on, "the flag must be part of the cache identity");
         assert_eq!(
             off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Auto, false),
+            fingerprint("treedigest", auto, false, "", "clang"),
             "the fingerprint is stable for identical inputs"
         );
-        // The preprocess mode and tree digest still participate.
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("treedigest", PreprocessMode::Never, false)
-        );
-        assert_ne!(
-            off,
-            discovery_cache_fingerprint("other", PreprocessMode::Auto, false)
-        );
+        // The preprocess mode and tree digest still participate, and what the
+        // macros of the sources come from.
+        for other in [
+            fingerprint("treedigest", PreprocessMode::Never, false, "", "clang"),
+            fingerprint("other", auto, false, "", "clang"),
+            fingerprint("treedigest", auto, false, "1f", "clang"),
+            fingerprint("treedigest", auto, false, "", "gcc"),
+        ] {
+            assert_ne!(off, other);
+        }
     }
 }

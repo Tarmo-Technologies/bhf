@@ -527,12 +527,14 @@ jobs:
   # build.sh under bubblewrap and under firejail and check that it builds,
   # has no network, cannot write outside $SRC, $WORK and $OUT, sees none of
   # the host's files, cannot reach the host's log socket, shared memory,
-  # devices or terminal, and gains no privileges. The hosted image's
+  # devices or terminal, and gains no privileges; and those of `bhf fuzz
+  # --sandbox`, whose campaigns find under both what they find outside of
+  # them, and of what a harness reads and writes in bubblewrap. The hosted image's
   # AppArmor policy (kernel.apparmor_restrict_unprivileged_userns=1) denies
   # an unprivileged bwrap its user namespace, so this job lifts it on its
   # own runner only; every other job keeps the image's policy and has no
   # firejail, so `--sandbox auto` finds no working sandbox. The hash shards
-  # run ossfuzz_import too, where the sandbox tests skip
+  # run both test binaries too, where the sandbox tests skip
   # (scripts/ci/allowed-skips.txt).
   ossfuzz-sandbox:
     name: Integration tests (bhf) (OSS-Fuzz import sandbox)
@@ -572,13 +574,14 @@ jobs:
 
       # BHF_OSSFUZZ_SANDBOX=1 fails a sandbox test whose sandbox does not
       # work instead of skipping it.
-      - name: OSS-Fuzz import tests
+      - name: OSS-Fuzz import and sandbox tests
         env:
           BHF_OSSFUZZ_SANDBOX: "1"
           BHF_REQUIRE_TOOLS: "1"
         run: |
           cargo nextest run --archive-file nightly-tests.tar.zst --workspace-remap . --extract-to . \
-            --no-fail-fast --profile ci -E 'binary(=ossfuzz_import)'
+            --no-fail-fast --profile ci \
+            -E 'binary_id(=bhf::ossfuzz_import) + binary_id(=bhf::sandbox) + binary_id(=replay_min::sandbox)'
 
       - name: Fail on unexpected skip lines
         if: ${{ always() }}

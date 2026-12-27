@@ -407,47 +407,44 @@ fn auto_engine_winafl_x86_finds_the_planted_heap_overflow_and_it_replays() {
 }
 
 /// An x86 smoke with the builtin engine: `--vs-arch x86` builds the 32-bit
-/// harness, and the planted overflow is found and replays.
+/// harness with any of the compilers, and the planted overflow is found and
+/// replays.
 #[cfg(windows)]
 #[test]
 fn auto_x86_builds_a_32_bit_harness_and_finds_the_planted_overflow() {
     let tmp = tempfile::tempdir().unwrap();
     let project = planted_project(tmp.path());
-    let work = tmp.path().join("work");
     let seed = tmp.path().join("overflow.rec");
     // 0x10 * 16 = 256 bytes into a 32-byte block.
     std::fs::write(&seed, b"BHF\x10sixteen bytes...").unwrap();
-    let output = bhf()
-        .args([
-            "auto",
-            "--vs-arch",
-            "x86",
-            "--per-target-time",
-            "20",
-            "--max-targets",
-            "1",
-        ])
-        .arg("--seed-file")
-        .arg(&seed)
-        .arg("--work-dir")
-        .arg(&work)
-        .arg(&project)
-        .output()
-        .unwrap();
-    let log = text(&output);
-    assert!(output.status.success(), "{log}");
-    let found = std::fs::read_dir(work.join("results").join("findings"))
-        .unwrap_or_else(|error| panic!("no findings dir ({error}):\n{log}"))
-        .flatten()
-        .find(|entry| {
-            std::fs::read_to_string(entry.path().join("finding.json"))
-                .is_ok_and(|record| record.contains("heap-buffer-overflow"))
-        })
-        .unwrap_or_else(|| panic!("no heap-buffer-overflow finding:\n{log}"));
-    let replay = bhf().arg("replay").arg(found.path()).output().unwrap();
-    assert!(
-        text(&replay).contains("heap-buffer-overflow"),
-        "{}",
-        text(&replay)
-    );
+    for compiler in [&[][..], &["--cc", "clang"], &["--cc", "cl"]] {
+        let work = tmp.path().join(format!("work{}", compiler.join("")));
+        let output = bhf()
+            .args(["auto", "--vs-arch", "x86", "--per-target-time", "10"])
+            .args(["--max-targets", "1"])
+            .args(compiler)
+            .arg("--seed-file")
+            .arg(&seed)
+            .arg("--work-dir")
+            .arg(&work)
+            .arg(&project)
+            .output()
+            .unwrap();
+        let log = text(&output);
+        assert!(output.status.success(), "{compiler:?}: {log}");
+        let found = std::fs::read_dir(work.join("results").join("findings"))
+            .unwrap_or_else(|error| panic!("{compiler:?}: no findings dir ({error}):\n{log}"))
+            .flatten()
+            .find(|entry| {
+                std::fs::read_to_string(entry.path().join("finding.json"))
+                    .is_ok_and(|record| record.contains("heap-buffer-overflow"))
+            })
+            .unwrap_or_else(|| panic!("{compiler:?}: no heap-buffer-overflow finding:\n{log}"));
+        let replay = bhf().arg("replay").arg(found.path()).output().unwrap();
+        assert!(
+            text(&replay).contains("heap-buffer-overflow"),
+            "{compiler:?}: {}",
+            text(&replay)
+        );
+    }
 }

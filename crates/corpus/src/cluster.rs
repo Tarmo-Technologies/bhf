@@ -356,7 +356,7 @@ fn is_rust_std_allocator_noise(lower_name: &str) -> bool {
 /// (bhf generated that function) or when it is in a glue file bhf writes
 /// ([`BHF_GLUE_FILES`]); otherwise it is the project's fuzz target.
 pub fn is_harness_scaffolding_leak(report: &SanitizerReport, bhf_entry: bool) -> bool {
-    if report.sanitizer != Some(Sanitizer::LeakSanitizer) {
+    if !report.is_leak() {
         return false;
     }
     let mut saw_harness = false;
@@ -572,8 +572,7 @@ fn recursion_frames(input: &[InputFrame]) -> Vec<String> {
 /// (its location is the check that failed), otherwise only when no
 /// informative frame survived normalization.
 pub fn sanitizer_site(report: &SanitizerReport, normalized_frames: &[String]) -> Option<String> {
-    let ubsan = report.sanitizer == Some(Sanitizer::UndefinedBehaviorSanitizer);
-    if ubsan || normalized_frames.is_empty() {
+    if report.is_ubsan_check() || normalized_frames.is_empty() {
         report.site()
     } else {
         None
@@ -877,23 +876,26 @@ fn earlier_frameless_report(
 /// catch-all heap-overflow rule, BHF-201, which this release gives a rule of
 /// its own (a stack overflow, an arithmetic exception or other deadly signal,
 /// an overlapping copy, a refused allocation, ...;
-/// [`crate::sanitizer::legacy_rule_id`]). Parsed again from its stored
-/// message, it takes this release's rule and kind, so the finding groups with
-/// the same crash found now. A Windows access violation or in-page error,
+/// [`crate::sanitizer::legacy_rule_id`]), or as an `abort()` that ASan
+/// reported (`ASAN_ABRT`), which is a fatal signal now. Parsed again from its
+/// stored message, it takes this release's rule and kind, so the finding groups
+/// with the same crash found now. A Windows access violation or in-page error,
 /// whose rule depends on the access the record stores, keeps its key.
 fn earlier_rule_report(
     raw: &serde_json::Value,
     exception: &serde_json::Value,
 ) -> Option<SanitizerReport> {
     use serde_json::Value;
-    if raw.get("rule_id").and_then(Value::as_str) != Some("BHF-201") {
+    let aborted = exception.get("name").and_then(Value::as_str) == Some("ASAN_ABRT");
+    if raw.get("rule_id").and_then(Value::as_str) != Some("BHF-201") && !aborted {
         return None;
     }
     let message = exception.get("message").and_then(Value::as_str)?;
     let report = crate::sanitizer::parse_sanitizer_report(message)?;
-    (report.sanitizer == Some(Sanitizer::AddressSanitizer)
-        && !crate::sanitizer::is_memory_fault_kind(&report.kind)
-        && crate::sanitizer::legacy_rule_id(&report) == Some("BHF-201"))
+    (aborted
+        || (report.sanitizer == Some(Sanitizer::AddressSanitizer)
+            && !crate::sanitizer::is_memory_fault_kind(&report.kind)
+            && crate::sanitizer::legacy_rule_id(&report) == Some("BHF-201")))
     .then_some(report)
 }
 

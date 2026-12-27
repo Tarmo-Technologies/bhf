@@ -33,6 +33,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a cancelled job has to end by itself: `bhf fuzz` saves what it has
+/// found within 10 s of being told to stop.
+const JOB_STOP_GRACE: Duration = Duration::from_secs(12);
+/// The `--time` of a job that has no budget: without one, `bhf fuzz` ends after
+/// a few hundred executions.
+const UNTIL_CANCELLED: &str = "87600h";
 /// How long past the child shutdown timeout dropping a [`Scheduler`] waits
 /// for its threads (#272): a worker stops its job within the shutdown
 /// timeout, and one still busy past this (posting a webhook, say) finishes
@@ -968,9 +974,11 @@ fn run_one_job(
         .arg(&job.harness_id)
         // The daemon records and rebuilds results/ itself; see results_refresh.
         .env(corpus::layout::RESULTS_DEFER_ENV, "1");
-    if job.time_budget_secs > 0 {
-        cmd.arg("--time").arg(format!("{}s", job.time_budget_secs));
-    }
+    cmd.arg("--time");
+    match job.time_budget_secs {
+        0 => cmd.arg(UNTIL_CANCELLED),
+        secs => cmd.arg(format!("{secs}s")),
+    };
     prepare_owned_child(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return JobOutcome::Finished(JobState::Failed);
@@ -991,13 +999,11 @@ fn run_one_job(
     }
     loop {
         if is_shutting_down(state) {
-            kill_owned_tree(&mut child, shutdown_timeout);
-            reap_after_kill(&mut child, shutdown_timeout);
+            stop_job(&mut child, state, shutdown_timeout);
             return JobOutcome::Interrupted;
         }
         if is_cancel_requested(state, &job.job_id) {
-            kill_owned_tree(&mut child, shutdown_timeout);
-            reap_after_kill(&mut child, shutdown_timeout);
+            stop_job(&mut child, state, shutdown_timeout);
             return JobOutcome::Finished(JobState::Cancelled);
         }
         match child.try_wait() {
@@ -1034,6 +1040,37 @@ fn run_one_job(
             }
         }
     }
+}
+
+/// Tell a job to stop, as Ctrl-C does, which has `bhf fuzz` save what it has
+/// found, and kill what is left of its process tree after [`JOB_STOP_GRACE`], or
+/// within `shutdown_timeout` once the scheduler shuts down.
+fn stop_job(child: &mut Child, state: &SharedState, shutdown_timeout: Duration) {
+    if ask_to_stop(child) {
+        let mut until = Instant::now() + JOB_STOP_GRACE;
+        let mut shutting_down = false;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+            if !shutting_down && is_shutting_down(state) {
+                shutting_down = true;
+                until = until.min(Instant::now() + shutdown_timeout / 2);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    kill_owned_tree(child, shutdown_timeout);
+    reap_after_kill(child, shutdown_timeout);
+}
+
+/// Whether the job has been told to stop by itself.
+#[cfg(unix)]
+fn ask_to_stop(child: &Child) -> bool {
+    // SAFETY: kill(2) on a child that has not been waited for.
+    i32::try_from(child.id()).is_ok_and(|pid| unsafe { libc::kill(pid, libc::SIGTERM) } == 0)
+}
+
+#[cfg(not(unix))]
+fn ask_to_stop(_child: &Child) -> bool {
+    false
 }
 
 #[cfg(unix)]

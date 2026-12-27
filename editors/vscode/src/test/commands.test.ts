@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
 
 import {
-  DEFAULT_FINDINGS_DIR,
   buildMinimizeProcess,
   buildReplayProcess,
   resolveReproducerPath,
@@ -16,10 +13,9 @@ import type { BhfFinding } from "../findings";
 
 const config: CommandConfig = {
   cliPath: "bhf",
-  findingsDir: "findings",
+  findingsDir: "/work/project/findings",
   harnessPath: "build/H 1/main",
   minimizeStrategy: "typed",
-  workspaceRoot: "/work/project",
 };
 
 const finding: BhfFinding = {
@@ -45,7 +41,7 @@ test("buildReplayProcess uses configured findings directory with harness overrid
   assert.deepEqual(
     buildReplayProcess(finding, {
       ...config,
-      findingsDir: "custom/findings",
+      findingsDir: "/work/project/custom/findings",
       harnessPath: "build/H 1/main",
     }),
     {
@@ -84,6 +80,16 @@ test("buildReplayProcess rejects finding IDs that escape the findings directory"
     /invalid ID/,
   );
   assert.throws(() => buildReplayProcess({ ...finding, id: "..\\outside" }, config), /invalid ID/);
+});
+
+test("a finding path with a variable in it is refused, as the editor would replace it", () => {
+  for (const build of [buildReplayProcess, buildMinimizeProcess]) {
+    assert.throws(() => build({ ...finding, id: "F-${file}" }, config), /\$\{file\}/);
+    assert.throws(
+      () => build(finding, { ...config, findingsDir: "/work/${command:x}/findings" }),
+      /command:x/,
+    );
+  }
 });
 
 test("buildMinimizeProcess includes strategy and harness as arguments", () => {
@@ -125,13 +131,4 @@ test("resolveReproducerPath preserves absolute repro paths", () => {
     ),
     "/tmp/repro.adb",
   );
-});
-
-test("the findings directory defaults to the one bhf auto writes", () => {
-  const manifest = JSON.parse(
-    readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"),
-  );
-  const setting = manifest.contributes.configuration.properties["bhf.findingsDir"];
-  assert.equal(DEFAULT_FINDINGS_DIR, "results/findings");
-  assert.equal(setting.default, DEFAULT_FINDINGS_DIR);
 });

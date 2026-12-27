@@ -262,10 +262,16 @@ fn crash_finding(work: &Path) -> Option<String> {
     ids.into_iter().next()
 }
 
+/// Skips a test whose toolchain is missing. The capsules of all these lanes are
+/// rebuilt with `build.sh`.
 macro_rules! skip_unless {
     ($cond:expr, $why:expr) => {
         if !$cond {
             eprintln!("skipping: {}", $why);
+            return;
+        }
+        if !support::have_posix_shell() {
+            eprintln!("skipping: no sh to rebuild a capsule with");
             return;
         }
     };
@@ -456,10 +462,21 @@ fn lua_finding_round_trips() {
     );
 }
 
+/// The tree is one module of a workspace, whose other one it does not use and the
+/// capsule cannot ship. The workspace, which the work directory is in as well, is for
+/// a newer Go than any: the rebuild asks the one that is installed.
 #[test]
 fn go_finding_round_trips() {
     skip_unless!(runs("go", &["version"]), "go not installed");
-    let run = Run::new(&[
+    let mut run = Run::new(&[
+        (
+            "../go.work",
+            "go 1.99.0\n\nuse (\n\t./src\n\t./unused\n)\n",
+        ),
+        (
+            "../unused/go.mod",
+            "module example.com/unused\n\ngo 1.21\n",
+        ),
         ("go.mod", "module example.com/widget\n\ngo 1.21\n"),
         (
             "recordparser/parser.go",
@@ -469,6 +486,10 @@ fn go_finding_round_trips() {
              return len(data)\n}\n",
         ),
     ]);
+    run.env = vec![
+        ("GOPROXY".into(), "off".into()),
+        ("GOTOOLCHAIN".into(), "auto".into()),
+    ];
     let id = run
         .auto("go", 10, &[])
         .expect("bhf auto must find the crash");
@@ -954,6 +975,10 @@ fn ada_finding_extending_the_operator_project_round_trips() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a harness built with GnuCOBOL's MinGW gcc has no capsule yet"
+)]
 #[test]
 fn cobol_finding_round_trips() {
     skip_unless!(

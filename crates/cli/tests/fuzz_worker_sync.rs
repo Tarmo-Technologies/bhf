@@ -91,6 +91,10 @@ fn workers_import_each_others_new_entries_while_the_campaign_runs() {
         .find(|name| name.starts_with("H-"))
         .unwrap_or_else(|| panic!("no harness: {auto_log}"));
 
+    // That pass may have found all there is, which leaves the workers nothing
+    // to find and share.
+    std::fs::remove_dir_all(work.join("corpus")).unwrap();
+
     let budget_secs = 8;
     let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
         .arg("fuzz")

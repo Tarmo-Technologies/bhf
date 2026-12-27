@@ -4,6 +4,7 @@ use crate::crash_identity;
 use crate::finding_arg::resolve_finding_arg;
 use crate::protocol_detect::{Detection, HarnessProtocol, ProtocolBasis};
 use crate::runner::{engine_for, harness_runner_for, HarnessEngine, SandboxModeArg};
+use replay_min::capture::{Capture, Keep};
 use replay_min::HarnessRunner;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -71,16 +72,17 @@ pub struct ReplayArgs {
     pub qemu_args: Vec<String>,
 
     /// Sandbox the harness runs in. `auto` uses bubblewrap, else firejail, and
-    /// runs without one when neither works on this host.
+    /// runs without one, which it says, when neither works on this host.
     #[arg(long, value_enum, default_value_t = SandboxModeArg::Auto)]
     pub sandbox: SandboxModeArg,
 
-    /// The firejail or bubblewrap executable to use.
+    /// The firejail or bubblewrap executable to use: with `auto`, the one it is
+    /// by its name.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     pub sandbox_tool: Option<PathBuf>,
 
-    /// Fail when the requested sandbox is unavailable, in place of running
-    /// without it.
+    /// Fail when `auto` finds no sandbox that works, in place of running without
+    /// one. A sandbox that is named always has to work.
     #[arg(long)]
     pub sandbox_strict: bool,
 
@@ -646,11 +648,10 @@ impl CRun {
             return Some(crate::fuzz::rss_limit_report());
         }
         let stderr = String::from_utf8_lossy(&self.stderr);
-        corpus::parse_sanitizer_report(&stderr).or_else(|| {
-            let status = self.status.filter(|_| !self.timed_out)?;
-            crate::fatal_signal::classify(&status, &stderr)
-                .map(|_| crate::fuzz::fatal_signal_report(&status, &stderr))
-        })
+        match self.status.filter(|_| !self.timed_out) {
+            Some(status) => crate::fuzz::crash_of(&status, &stderr),
+            None => corpus::parse_sanitizer_report(&stderr),
+        }
     }
 
     /// The crash this run reported, as bhf records a crash of the finding
@@ -677,6 +678,31 @@ impl CRun {
             self.duration,
         )
     }
+}
+
+/// How the harness ended, from the exit of the command it ran in. The sandbox
+/// launchers do as a shell does: for a harness that signal N killed, they exit
+/// with status 128 + N.
+#[cfg(unix)]
+pub(crate) fn harness_status(
+    runner: &HarnessRunner,
+    status: std::process::ExitStatus,
+) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    let signal = status.code().map_or(0, |code| code - 128);
+    if (1..=64).contains(&signal) && runner.sandbox_metadata().mode != "none" {
+        std::process::ExitStatus::from_raw(signal)
+    } else {
+        status
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn harness_status(
+    _runner: &HarnessRunner,
+    status: std::process::ExitStatus,
+) -> std::process::ExitStatus {
+    status
 }
 
 #[cfg(unix)]
@@ -846,9 +872,8 @@ pub(crate) fn recorded_rss_limit_mb(raw: &Value) -> Option<usize> {
 /// resident set passes it, as the fuzz loop's `--rss-limit-mb` watchdog does,
 /// and the run reports that out-of-memory crash.
 ///
-/// A run whose MSan runtime could not start (see
-/// [`crate::auto::msan::msan_could_not_start`]) never ran the testcase, and is
-/// run again.
+/// A run that ended before its harness started ([`never_started`]) never ran
+/// the testcase, and is made again.
 pub(crate) fn run_c_harness(
     runner: &HarnessRunner,
     input: CInput,
@@ -860,13 +885,19 @@ pub(crate) fn run_c_harness(
     let mut attempt = 1;
     loop {
         let run = run_c_harness_once(runner, input, testcase_path, timeout, env, rss_limit_mb)?;
-        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::auto::msan::msan_could_not_start(&run.stderr)
-        {
+        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS || !never_started(&run.stderr) {
             return Ok(run);
         }
         attempt += 1;
     }
+}
+
+/// Whether a run ended before its harness started, by what it wrote: MSan's
+/// runtime found its memory taken
+/// ([`crate::auto::msan::msan_could_not_start`]), or firejail gave up. The next
+/// try may do better.
+pub(crate) fn never_started(stderr: &[u8]) -> bool {
+    crate::auto::msan::msan_could_not_start(stderr) || replay_min::firejail_gave_up(stderr)
 }
 
 /// One run of [`run_c_harness`].
@@ -888,13 +919,11 @@ fn run_c_harness_once(
         ),
         CInput::ArgvFile => None,
     };
-    // Firejail takes the loader's variables out of the environment it starts
-    // the harness with, so they go to it as `--env=` arguments too, as when
-    // fuzzing: without them a replay under firejail ran without the runtrace
-    // shim the finding was recorded with.
+    // `env` is not set on `std::env`: the parent env is untouched between
+    // replays in one process.
     let mut cmd = runner
         .clone()
-        .with_sandbox_env(crate::fuzz::sandbox_loader_env(env))
+        .with_env(env.iter().cloned())
         .command_wrapped(testcase_path)
         .map_err(|error| format!("replay runner: {}", error_chain(&error)))?;
     if input == CInput::ArgvFile {
@@ -907,11 +936,6 @@ fn run_c_harness_once(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    // Command::env (not std::env::set_var) so the parent env is untouched
-    // between replays in one process.
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
     replay_min::process::isolate_process_group(&mut cmd);
     let started = Instant::now();
     let mut child =
@@ -921,11 +945,11 @@ fn run_c_harness_once(
     let stdout = child
         .stdout
         .take()
-        .map(|pipe| replay_min::process::drain(pipe, MAX_CAPTURED_OUTPUT));
+        .map(|pipe| Capture::start(pipe, Keep::Head(MAX_CAPTURED_OUTPUT)));
     let stderr = child
         .stderr
         .take()
-        .map(|pipe| replay_min::process::drain(pipe, MAX_CAPTURED_OUTPUT));
+        .map(|pipe| Capture::start(pipe, Keep::Head(MAX_CAPTURED_OUTPUT)));
     // Written on a thread, so a harness that never reads an input larger than
     // the pipe buffer cannot block the timeout below.
     let writer = bytes.and_then(|bytes| replay_min::process::feed_stdin(&mut child, bytes));
@@ -946,19 +970,17 @@ fn run_c_harness_once(
     if let Some(writer) = writer {
         let _ = replay_min::process::join_bounded(writer, replay_min::process::DRAIN_GRACE);
     }
-    let join = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
-        handle
-            .and_then(|handle| {
-                replay_min::process::join_bounded(handle, replay_min::process::DRAIN_GRACE)
-            })
+    let written = |capture: Option<Capture>| {
+        capture
+            .map(|capture| capture.finish(started + duration).bytes)
             .unwrap_or_default()
     };
     Ok(CRun {
-        status,
+        status: status.map(|status| harness_status(runner, status)),
         timed_out,
         duration,
-        stdout: join(stdout),
-        stderr: join(stderr),
+        stdout: written(stdout),
+        stderr: written(stderr),
         env: env.to_vec(),
         rss_exceeded,
     })
@@ -2233,6 +2255,9 @@ pub(crate) fn replay_c(
         } else {
             format!("no crash: {}", run.exit().text)
         });
+        if crate::leak_check::was_refused(&String::from_utf8_lossy(&run.stderr)) {
+            notes.push(crate::leak_check::NOTE.to_owned());
+        }
     }
     if let (crash_identity::Verdict::Unverified, Some(report)) = (verdict, &report) {
         notes.extend(unverified_notes(
@@ -2776,6 +2801,69 @@ mod silent_abort_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// An executable `/bin/sh` script named `name` in `dir`.
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// What a sandbox's launcher does with its command line.
+    const LAUNCH: &str =
+        "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; exit $?";
+
+    /// Run `runner`'s harness on a testcase in `dir`.
+    fn run_in(dir: &std::path::Path, runner: &HarnessRunner) -> super::CRun {
+        let testcase = dir.join("testcase.bin");
+        fs::write(&testcase, "input").expect("testcase");
+        let input = super::CInput::ArgvFile;
+        let timeout = std::time::Duration::from_secs(10);
+        super::run_c_harness(runner, input, &testcase, timeout, &[], None).expect("run")
+    }
+
+    /// A harness that a signal kills in a sandbox crashed as it does without
+    /// one. One that runs by itself and exits with status 139 did not.
+    #[test]
+    fn a_crash_in_a_sandbox_is_one_by_signal() {
+        let root = tempdir().expect("tempdir");
+        let root = root.path();
+        let sandbox = replay_min::SandboxConfig::bubblewrap(script(root, "bwrap", LAUNCH));
+        let crash = HarnessRunner::direct(script(root, "crash.sh", "kill -SEGV $$"));
+        let crashed = run_in(root, &crash.with_sandbox(sandbox));
+        assert_eq!(super::exit_parts(crashed.status), (None, Some(11)));
+        assert!(crashed.report().is_some());
+
+        let exited = run_in(
+            root,
+            &HarnessRunner::direct(script(root, "exit.sh", "exit 139")),
+        );
+        assert_eq!(super::exit_parts(exited.status), (Some(139), None));
+        assert!(exited.report().is_none());
+    }
+
+    /// Firejail ends before it starts the harness when something else on the
+    /// host is mounted at the wrong moment: that says nothing of the testcase.
+    #[test]
+    fn a_harness_that_firejail_did_not_start_is_run_again() {
+        let root = tempdir().expect("tempdir");
+        let root = root.path();
+        let gives_up_once = format!(
+            "case \"$*\" in *crash.sh*) if mkdir '{}' 2>/dev/null; then\n\
+             echo 'Access error: uid 1000, last mount name:/ dir:/m type:overlay - invalid \
+             read-only mount' >&2\n\
+             echo 'Error: proc 7 cannot sync with peer: unexpected EOF' >&2\n\
+             exit 1\n\
+             fi;; esac\n{LAUNCH}",
+            root.join("gave-up").display()
+        );
+        let sandbox = replay_min::SandboxConfig::firejail(script(root, "firejail", &gives_up_once));
+        let crash = HarnessRunner::direct(script(root, "crash.sh", "kill -SEGV $$"));
+        let crashed = run_in(root, &crash.with_sandbox(sandbox));
+        assert!(root.join("gave-up").is_dir());
+        assert_eq!(super::exit_parts(crashed.status), (None, Some(11)));
     }
 }
 

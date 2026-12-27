@@ -99,15 +99,12 @@ pub(super) fn ensure_binary(work_dir: &Path, harness_id: &str) -> Result<PathBuf
         "bhf fuzz: building {HONGGFUZZ_BINARY} with `make honggfuzz` in {}",
         harness_dir.display()
     );
-    let mut make = Command::new("make");
-    make.current_dir(harness_dir)
-        .arg("honggfuzz")
-        .arg(format!("HFUZZ_CC={}", hfuzz_cc.display()));
-    let force_includes = crate::build::repair_force_includes(harness_dir);
-    crate::build::apply_c_family_make_env(&mut make, &[], &[], &force_includes, None);
-    let output =
-        crate::command_output::output_with_timeout(&mut make, Duration::from_secs(30 * 60))
-            .map_err(|error| format!("run `make honggfuzz`: {error}"))?;
+    let args = [
+        "honggfuzz".to_owned(),
+        format!("HFUZZ_CC={}", hfuzz_cc.display()),
+    ];
+    let output = super::libfuzzer::make_for_engine(harness_dir, &args)
+        .map_err(|error| format!("run `make honggfuzz`: {error}"))?;
     let exe = crate::auto::layout::harness_exe(harness_dir, HONGGFUZZ_BINARY);
     if !output.status.success() || !exe.is_file() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -343,11 +340,16 @@ fn run_with(prepared: PreparedFuzzRun, honggfuzz: &Path) -> Result<FuzzRunSummar
         corpus_persisted: fs::read_dir(&corpus)
             .map(|entries| entries.count())
             .unwrap_or(0),
+        saved_corpus: None,
+        rng_seed: None,
         execution: ExecutionRunSummary {
             harness_protocol: "honggfuzz_persistent".to_owned(),
             forkserver: false,
             persistent: true,
             persistent_iterations: None,
+            persistent_runs: None,
+            process_ends: None,
+            stateful_crashes: None,
         },
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),

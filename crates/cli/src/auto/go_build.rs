@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Native Go fuzzing lane (M3.3): generate a harness `main` package that imports
-//! the target package via a module `replace`, `go build -cover -covermode=atomic`
-//! it to `harnesses/<id>/main`, and let the builtin engine drive it over the
+//! the target package via a module `replace`, `go build` it to
+//! `harnesses/<id>/main`, and let the builtin engine drive it over the
 //! `BHF_FRAMED` fork-server protocol — the SAME execution path as the C/Rust
 //! lanes, no third-party fuzzer.
 //!
-//! Coverage is REAL edge coverage (not black-box): per input the harness clears
-//! Go's `-cover` atomic counters, runs the target, then folds the SET of executed
-//! blocks (via `runtime/coverage.WriteCounters`, ignoring the count VALUE so a
-//! loop's trip count is never false novelty) into bhf's shared `BHF_COV_SHM`
-//! edge map — the same coverage-guided feedback the other lanes get. Parsing Go's
-//! internal covcounters format is version-guarded: a mismatch folds nothing
-//! (graceful black-box fallback), never a wrong signal.
+//! The target's module is compiled with the counters and the comparison calls that
+//! the Go compiler adds for a fuzzer, as `go test -fuzz` has it done
+//! (`-d=libfuzzer`). The harness's own runtime (`go_runtime/bhf_counters.go`) speaks
+//! what `c_runtime/bhf_driver.c` does: edges and hit counts in the engine's maps,
+//! inputs that show nothing new answered without a look at the maps, many of them in
+//! one round, and the operands of the comparisons when the engine asks for them. It
+//! needs neither cgo nor a C compiler. A module that does not build so gets the
+//! block counters of `go build -cover` (`go_runtime/bhf_blocks.go`): per input the
+//! SET of blocks that ran, ignoring the count VALUE so a loop's trip count is never
+//! false novelty. Parsing Go's internal covcounters format is version-guarded: a
+//! mismatch folds nothing (graceful black-box fallback), never a wrong signal.
 //!
 //! Go is compiled + statically typed, so the harness decodes by the parameter's
 //! declared type. A Go panic (nil deref, index OOB, divide-by-zero, ...) is
@@ -25,10 +29,15 @@
 //! ([`loose_package_module`]).
 
 use crate::auto::candidate::Candidate;
-use go_parser::{parse_go_data_types, parse_go_functions, parse_go_package, GoDataType, GoFunc};
+use crate::coverage_kind::{GO_BLOCKS_TAG, GO_COUNTERS_TAG};
+use go_parser::{
+    parse_go_data_types, parse_go_functions, parse_go_package, GoDataType, GoFunc, GoParam,
+};
+use harness_gen::arg_layout::{ArgLayout, LayoutStep, ParamLayout};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 pub enum GoBuildResult {
     Built {
@@ -148,7 +157,8 @@ pub fn build_go_harness(
 
     let must_target = target_rank::go_rank::is_must_function_name(&func.name);
     let main_go = generate_main_go(&import_path, &body, must_target);
-    let harness_files = std::iter::once(("bhf_harness.go", main_go.as_str())).chain(GO_OS_FILES);
+    let harness_files =
+        std::iter::once(("bhf_harness.go", main_go.as_str())).chain(GO_RUNTIME_FILES);
     for (name, text) in harness_files {
         if let Err(e) = std::fs::write(auto_dir.join(name), text) {
             return GoBuildResult::Failed {
@@ -163,144 +173,48 @@ pub fn build_go_harness(
             skip: false,
         };
     }
+    let layout_file = auto_dir.join(harness_gen::arg_layout::ARG_LAYOUT_FILE);
+    let written = match &call.layout {
+        Some(layout) => layout.write(&auto_dir),
+        None if layout_file.exists() => std::fs::remove_file(&layout_file),
+        None => Ok(()),
+    };
+    if let Err(error) = written {
+        return GoBuildResult::Failed {
+            reason: format!("write {}: {error}", layout_file.display()),
+            skip: false,
+        };
+    }
     if let Err(error) = write_structured_seed_inputs(&auto_dir, &call.structured_seed_inputs) {
         return GoBuildResult::Failed {
             reason: format!("write structured Go starting inputs: {error}"),
             skip: false,
         };
     }
-    let go_mod = format!(
-        "module {harness_module}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n",
-        harness_module = harness_module_path(&module_path),
-        module_path = module_path,
-        version = placeholder_module_version(&module_path),
-        // go.mod uses Go string-literal quoting, not shell quoting. A bare
-        // local replacement path breaks when the source directory has spaces.
-        // The copy of a package outside every module is named relative to the
-        // go.mod: it moves with the harness dir (a capsule ships both), and
-        // no spelling of the dir (a Windows 8.3 short name) has to match.
-        root = serde_json::to_string(&match mod_root.strip_prefix(&auto_dir) {
-            Ok(relative) => format!("./{}", relative.to_string_lossy().replace('\\', "/")),
-            Err(_) => mod_root.to_string_lossy().into_owned(),
-        })
-        .expect("serializing a path string cannot fail"),
-    );
-    if let Err(e) = std::fs::write(auto_dir.join("go.mod"), &go_mod) {
+    if let Err(e) = write_harness_go_mod(&auto_dir, &mod_root, &module_path) {
         return GoBuildResult::Failed {
             reason: format!("write go.mod: {e}"),
             skip: false,
         };
     }
-
-    // Resolve the dependency graph (offline-tolerant) then build the binary.
-    // GOTOOLCHAIN=local: use the INSTALLED Go, never auto-download a newer toolchain
-    // a target's `go 1.x` directive asks for (that needs network + is an env limit,
-    // not a bhf failure). The version-compatible majority then still builds.
     // `main.exe` on Windows, so the harness runs from cmd and PowerShell too.
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
-    // `go mod tidy` reaches the module graph and can sit indefinitely on a wedged
-    // proxy or a huge closure, so it is bounded like every other spawn.
-    let mut tidy = Command::new(&go);
-    tidy.args(["mod", "tidy"])
-        .current_dir(&auto_dir)
-        .env("GOFLAGS", "-mod=mod")
-        .env("GOTOOLCHAIN", "local");
-    let _ =
-        crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
-    // Real edge coverage (was black-box): build with `-cover -covermode=atomic` so
-    // the harness can read per-input executed-block sets via `runtime/coverage` and
-    // fold them into bhf's shared edge map — the same coverage-guided feedback
-    // the C/Rust/Python/Perl lanes get. `atomic` is required by `WriteCounters`.
-    let coverage_patterns = coverage_package_patterns(&module_path, &import_path);
-    let run_build = |overlay: Option<&Path>, cover_pattern: Option<&str>| {
-        let mut cmd = Command::new(&go);
-        cmd.args(["build", "-o"]).arg(&bin);
-        // Flags MUST precede the `.` package argument — `go build` stops parsing
-        // flags at the first non-flag, so an `-overlay` placed after `.` is
-        // silently treated as a package pattern and ignored.
-        if let Some(pattern) = cover_pattern {
-            cmd.args(["-cover", "-covermode=atomic"]);
-            // `-cover` alone instruments only the packages being BUILT, which
-            // here is just the generated harness `main` — the target library
-            // arrives as a dependency through the module `replace` and would be
-            // left uninstrumented, so the lane's "real edge coverage" would
-            // measure the harness fuzzing itself. `-coverpkg` includes both
-            // the target scope and generated main package; Go's coverage API
-            // needs the latter to initialize its counter mode.
-            cmd.arg(format!("-coverpkg={pattern}"));
-        }
-        if let Some(overlay) = overlay {
-            cmd.arg(format!("-overlay={}", overlay.display()));
-        }
-        cmd.arg(".")
-            .current_dir(&auto_dir)
-            .env("GOFLAGS", "-mod=mod")
-            .env("GOTOOLCHAIN", "local");
-        crate::command_output::output_with_timeout(
-            &mut cmd,
-            std::time::Duration::from_secs(30 * 60),
-        )
+    let scope = GoCoverageScope {
+        module_path: &module_path,
+        import_path: &import_path,
     };
-    let build_failed = |build: &Result<std::process::Output, std::io::Error>| {
-        build
-            .as_ref()
-            .map_or(true, |out| !out.status.success() || !bin.is_file())
-    };
-    // Module-wide coverage is deepest, but real modules often contain unrelated
-    // platform-only commands/packages (`windows`, `iter`, generated tools). A
-    // `{module}/...` instrumentation failure used to jump directly to a blind
-    // build even though the selected package itself was perfectly coverable.
-    // Retry the exact imported package first: that is the scope an expert harness
-    // needs to prove and guide execution of the selected target body.
-    let build_with_coverage_fallback = |overlay: Option<&Path>| {
-        let mut patterns = coverage_patterns.iter();
-        let mut build = run_build(
-            overlay,
-            Some(patterns.next().expect("module coverage pattern")),
-        );
-        for pattern in patterns {
-            if !build_failed(&build) {
-                break;
-            }
-            build = run_build(overlay, Some(pattern));
-        }
-        if build_failed(&build) {
-            run_build(overlay, None)
-        } else {
-            build
-        }
-    };
-    let mut build = build_with_coverage_fallback(None);
-    // Many modern modules DECLARE a newer `go` directive than the installed
-    // toolchain but never use its features. Under GOTOOLCHAIN=local that
-    // directive HARD-fails the build ("module … requires go >= 1.2x"), which
-    // previously blocked every such module wholesale. Retry once with a
-    // `-overlay` that lowers the TARGET module's go.mod directive to the local
-    // toolchain — non-mutating (the scanned tree is never edited). A module
-    // whose code is actually version-compatible now builds; one that genuinely
-    // uses newer features still fails on the real symbol and skips cleanly below.
-    let version_gated = build.as_ref().is_ok_and(|out| {
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("requires go >=")
-    });
-    if version_gated {
-        if let Some(overlay) = write_lowered_go_overlay(&auto_dir, &mod_root, &go) {
-            build = build_with_coverage_fallback(Some(&overlay));
-        }
-    }
+    let build = resolve_and_build(&go, &auto_dir, &mod_root, &bin, &scope);
     match build {
-        Ok(out) if out.status.success() && bin.is_file() => match load_failure(&bin, &auto_dir) {
-            Some(reason) => GoBuildResult::NotEntered { reason },
-            None => GoBuildResult::Built { forced },
+        Ok(out) if out.status.success() && bin.is_file() => match load_harness(&bin, &auto_dir) {
+            Err(reason) => GoBuildResult::NotEntered { reason },
+            Ok(_) => GoBuildResult::Built { forced },
         },
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             // A target needing external modules we can't fetch offline, or a newer Go
             // toolchain than installed, is an ENVIRONMENT limit, not a bhf failure
             // — skip cleanly.
-            let skip = stderr.contains("cannot find module")
-                || stderr.contains("missing go.sum")
-                || stderr.contains("dial tcp")
-                || stderr.contains("no required module")
+            let skip = is_unresolved(&out)
                 || stderr.contains("toolchain not available")
                 || stderr.contains("download go1")
                 || stderr.contains("requires go >=");
@@ -316,33 +230,127 @@ pub fn build_go_harness(
     }
 }
 
+/// Write the go.mod of the harness in `auto_dir`, for the target's module at
+/// `mod_root`, and beside it the sums of what that module needs.
+fn write_harness_go_mod(
+    auto_dir: &Path,
+    mod_root: &Path,
+    module_path: &str,
+) -> std::io::Result<()> {
+    let go_mod = format!(
+        "module {harness_module}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n{others}",
+        harness_module = harness_module_path(module_path),
+        version = placeholder_module_version(module_path),
+        // go.mod uses Go string-literal quoting, not shell quoting. A bare
+        // local replacement path breaks when the source directory has spaces.
+        // The copy of a package outside every module is named relative to the
+        // go.mod: it moves with the harness dir (a capsule ships both), and
+        // no spelling of the dir (a Windows 8.3 short name) has to match.
+        root = serde_json::to_string(&match mod_root.strip_prefix(auto_dir) {
+            Ok(relative) => format!("./{}", relative.to_string_lossy().replace('\\', "/")),
+            Err(_) => mod_root.to_string_lossy().into_owned(),
+        })
+        .expect("serializing a path string cannot fail"),
+        others = other_modules(mod_root, module_path),
+    );
+    copy_go_sum(mod_root, auto_dir);
+    std::fs::write(auto_dir.join("go.mod"), go_mod)
+}
+
+/// The sums of what the module at `mod_root` needs, for the harness in `auto_dir`:
+/// nothing then has to ask the network for them. Go adds to the file, also where the
+/// project's is read-only.
+fn copy_go_sum(mod_root: &Path, auto_dir: &Path) {
+    if let Ok(sums) = std::fs::read(mod_root.join("go.sum")) {
+        let _ = std::fs::write(auto_dir.join("go.sum"), sums);
+    }
+}
+
+/// Resolve the dependencies of the harness in `auto_dir`, for the target's module at
+/// `mod_root`, and build it.
+fn resolve_and_build(
+    go: &Path,
+    auto_dir: &Path,
+    mod_root: &Path,
+    bin: &Path,
+    scope: &GoCoverageScope,
+) -> std::io::Result<std::process::Output> {
+    let place = GoPlace::of_its_own(auto_dir);
+    // `go mod tidy` reaches the module graph and can sit indefinitely on a wedged
+    // proxy or a huge closure, so it is bounded like every other spawn.
+    let mut tidy = place.go(go);
+    tidy.args(["mod", "tidy"]);
+    let _ =
+        crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
+    let mut build = go_build_harness(go, auto_dir, bin, scope, &place);
+    // Many modern modules DECLARE a newer `go` directive than the installed
+    // toolchain but never use its features. Under GOTOOLCHAIN=local that
+    // directive HARD-fails the build ("module … requires go >= 1.2x"), which
+    // previously blocked every such module wholesale. Retry once with a
+    // `-overlay` that lowers the TARGET module's go.mod directive to the local
+    // toolchain — non-mutating (the scanned tree is never edited). A module
+    // whose code is actually version-compatible now builds; one that genuinely
+    // uses newer features still fails on the real symbol and skips cleanly.
+    let mut lowered = None;
+    if build.as_ref().is_ok_and(is_version_gated) {
+        lowered = write_lowered_go_overlay(auto_dir, mod_root, go);
+        if lowered.is_some() {
+            let overlay = lowered.as_deref();
+            build = go_build_harness(go, auto_dir, bin, scope, &GoPlace { overlay, ..place });
+        }
+    }
+    if build.as_ref().is_ok_and(is_unresolved) {
+        let inside = go_build_inside(go, auto_dir, mod_root, bin, scope, lowered.as_deref());
+        if inside.as_ref().is_some_and(|out| out.status.success()) {
+            return Ok(inside.expect("it was built"));
+        }
+    }
+    if build.as_ref().is_ok_and(|out| out.status.success()) {
+        drop_unneeded_directories(auto_dir);
+    }
+    build
+}
+
 /// The build's load gate (#398): run the built harness with
 /// [`GO_LOAD_ONLY_ENV`] set, so every package's `init` runs and `main` returns
 /// before it reads an input. A run that fails failed before the target could
 /// be called, on whatever input: a dependency's `init` that refuses this Go
 /// release, a `log.Fatal` as a package loads. Returns why, naming the package
-/// whose `init` panicked when the stack shows one; `None` when the harness
-/// loads, or when the run could not be started or was cut off (a hang as it
-/// loads is the fuzz pass's to report).
-fn load_failure(bin: &Path, dir: &Path) -> Option<String> {
+/// whose `init` panicked when the stack shows one.
+///
+/// One that loads says how many edges have a counter: that number, or `None`
+/// for a build that cannot tell, and when the run could not be started or was
+/// cut off (a hang as it loads is the fuzz pass's to report).
+fn load_harness(bin: &Path, dir: &Path) -> Result<Option<usize>, String> {
     let mut command = Command::new(bin);
     command
         .env(GO_LOAD_ONLY_ENV, "1")
         .env_remove("BHF_FRAMED")
         .current_dir(dir)
         .stdin(std::process::Stdio::null());
-    let (out, timed_out) = crate::command_output::output_with_timeout_flagged(
+    let Ok((out, timed_out)) = crate::command_output::output_with_timeout_flagged(
         &mut command,
         std::time::Duration::from_secs(60),
-    )
-    .ok()?;
+    ) else {
+        return Ok(None);
+    };
     if out.status.success() || timed_out {
-        return None;
+        return Ok(edges_reported(&String::from_utf8_lossy(&out.stdout)));
     }
-    Some(load_failure_reason(
+    Err(load_failure_reason(
         &String::from_utf8_lossy(&out.stderr),
         &out.status.to_string(),
     ))
+}
+
+/// What a harness that loaded says of its edges. A package's `init` may print, too.
+fn edges_reported(stdout: &str) -> Option<usize> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("bhf edges: "))
+        .next_back()?
+        .parse()
+        .ok()
 }
 
 /// Why a harness that ran no input failed, from its stderr: the panic and the
@@ -449,18 +457,7 @@ fn resolve_target(candidate: &Candidate) -> Result<(GoFunc, Vec<GoFunc>, Vec<GoD
         .source_path
         .parent()
         .ok_or_else(|| "Go target source has no package directory".to_owned())?;
-    let entries = std::fs::read_dir(package_dir)
-        .map_err(|error| format!("read Go package '{}': {error}", package_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("read Go package entry: {error}"))?;
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "go")
-            || path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with("_test.go"))
-        {
-            continue;
-        }
+    for path in package_sources(package_dir, None) {
         let package_source = if path == candidate.source_path {
             source.clone()
         } else {
@@ -566,6 +563,19 @@ fn lower_go_mod_directive(src: &str, local_minor: &str) -> String {
     out
 }
 
+/// The path in a `go.mod`'s `module` line, which may be quoted, as that of
+/// `gopkg.in/yaml.v3` is, and have a comment behind it.
+fn module_path_of(go_mod: &str) -> Option<String> {
+    let path = go_mod.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("module")?
+            .strip_prefix([' ', '\t'])
+    })?;
+    let path = path.split("//").next().unwrap_or(path);
+    let path = path.trim().trim_matches(['"', '`']);
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
 /// Walk up from the target file to the nearest `go.mod`; return (module root dir,
 /// module path).
 fn find_go_module(target_abs: &Path) -> Option<(PathBuf, String)> {
@@ -574,12 +584,7 @@ fn find_go_module(target_abs: &Path) -> Option<(PathBuf, String)> {
         let gomod = dir.join("go.mod");
         if gomod.is_file() {
             let text = std::fs::read_to_string(&gomod).ok()?;
-            let module = text.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("module ")
-                    .map(|m| m.trim().to_owned())
-            })?;
-            return Some((dir.to_path_buf(), module));
+            return Some((dir.to_path_buf(), module_path_of(&text)?));
         }
         dir = dir.parent()?;
     }
@@ -746,9 +751,159 @@ fn module_path_element(package_dir: &Path) -> String {
 fn harness_module_path(module_path: &str) -> String {
     let base = module_path.trim_end_matches('/');
     if base.is_empty() {
-        return "bhfharness".to_owned();
+        return GO_HARNESS_DIR.to_owned();
     }
-    format!("{base}/bhfharness")
+    format!("{base}/{GO_HARNESS_DIR}")
+}
+
+/// Where the module at `mod_root` has others from, for the go.mod of a harness, as Go
+/// takes this from the main module only: its `replace` directives, and what the
+/// workspace (`go.work`) that it is part of says. Not one for `module_path` itself.
+fn other_modules(mod_root: &Path, module_path: &str) -> String {
+    let canonical = |dir: &Path| crate::workdir::plain_canonical(dir);
+    let in_dir = |dir: &Path, path: &str| canonical(&dir.join(path)).to_string_lossy().into_owned();
+    let workspace = mod_root
+        .ancestors()
+        .find(|dir| dir.join("go.work").is_file())
+        .map(|dir| {
+            let used = go_mod_directives(&dir.join("go.work"))
+                .into_iter()
+                .filter(|(directive, words)| directive == "use" && !words.is_empty())
+                .map(|(_, words)| in_dir(dir, &words[0]))
+                .collect::<Vec<_>>();
+            (dir.join("go.work"), used)
+        })
+        .filter(|(_, used)| {
+            let root = canonical(mod_root);
+            used.iter().any(|dir| canonical(Path::new(dir)) == root)
+        });
+    let (work, used) = workspace.unzip();
+    let used = used.unwrap_or_default();
+
+    let mut replaced: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    // The workspace has the last word.
+    let files = work.into_iter().chain([mod_root.join("go.mod")]);
+    for file in files.chain(used.iter().map(|dir| Path::new(dir).join("go.mod"))) {
+        for (directive, words) in go_mod_directives(&file) {
+            let Some(arrow) = words.iter().position(|word| word == "=>") else {
+                continue;
+            };
+            let (old, mut new) = (words[..arrow].to_vec(), words[arrow + 1..].to_vec());
+            let known = replaced.iter().any(|(known, _)| *known == old);
+            if directive != "replace" || old.is_empty() || new.is_empty() || known {
+                continue;
+            }
+            if new[0].starts_with('.') {
+                new[0] = in_dir(file.parent().unwrap_or(mod_root), &new[0]);
+            }
+            replaced.push((old, new));
+        }
+    }
+    for dir in used {
+        let go_mod = std::fs::read_to_string(Path::new(&dir).join("go.mod")).unwrap_or_default();
+        let name = module_path_of(&go_mod);
+        if let Some(name) = name.filter(|name| !replaced.iter().any(|(old, _)| old[0] == *name)) {
+            replaced.push((vec![name], vec![dir]));
+        }
+    }
+    let quoted = |word: &String| serde_json::Value::from(word.as_str()).to_string();
+    let line = |words: &[String]| words.iter().map(quoted).collect::<Vec<_>>().join(" ");
+    replaced
+        .iter()
+        .filter(|(old, _)| old[0] != module_path)
+        .map(|(old, new)| format!("\nreplace {} => {}\n", line(old), line(new)))
+        .collect()
+}
+
+/// Take the `replace` directives out of the go.mod of the harness in `auto_dir`, which
+/// was built, that name a directory it has no use for. A capsule has to ship each of
+/// them, and cannot when one is outside the scanned tree. Go has written a `require`
+/// for every module in use. Of a module for a Go before 1.17 it reads all that this one
+/// requires, used or not.
+fn drop_unneeded_directories(auto_dir: &Path) {
+    let go_mod = auto_dir.join("go.mod");
+    let Ok(text) = std::fs::read_to_string(&go_mod) else {
+        return;
+    };
+    let directory_of = |words: &[String]| match words {
+        [.., arrow, new] if arrow == "=>" => Some(auto_dir.join(new)),
+        _ => None, // another module, with its version
+    };
+    let mut needed = std::collections::BTreeSet::new();
+    let mut to_read = vec![go_mod.clone()];
+    while let Some(file) = to_read.pop() {
+        for (directive, words) in go_mod_directives(&file) {
+            if directive != "require" || words.is_empty() || !needed.insert(words[0].clone()) {
+                continue;
+            }
+            let replaced = go_mod_directives(&go_mod)
+                .into_iter()
+                .find_map(|(what, line)| {
+                    (what == "replace" && line[0] == words[0]).then(|| directory_of(&line))?
+                });
+            let file = replaced.map(|dir| dir.join("go.mod"));
+            to_read.extend(file.filter(|file| go_directive_minor(file) < 17));
+        }
+    }
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        let words = go_mod_words(line);
+        let unneeded = matches!(&words[..], [replace, old, rest @ ..]
+            if replace == "replace" && !needed.contains(old) && directory_of(rest).is_some());
+        if !unneeded {
+            kept.push_str(line);
+        }
+    }
+    if kept != text {
+        let _ = std::fs::write(&go_mod, kept);
+    }
+}
+
+/// The N of `go 1.N` in a go.mod; one without it is for Go 1.16.
+fn go_directive_minor(go_mod: &Path) -> u32 {
+    let version = go_mod_directives(go_mod)
+        .into_iter()
+        .find(|(directive, _)| directive == "go");
+    let minor = version.and_then(|(_, words)| words.first()?.split('.').nth(1)?.parse().ok());
+    minor.unwrap_or(16)
+}
+
+/// The directives in a go.mod or go.work, each with its words, of a block too.
+fn go_mod_directives(file: &Path) -> Vec<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut block: Option<String> = None;
+    let mut directives = Vec::new();
+    for line in text.lines() {
+        let mut words = go_mod_words(line);
+        match &block {
+            _ if words.is_empty() => {}
+            Some(_) if words[0] == ")" => block = None,
+            Some(directive) => directives.push((directive.clone(), words)),
+            None if words.get(1).is_some_and(|word| word == "(") => block = Some(words.remove(0)),
+            None => directives.push((words.remove(0), words)),
+        }
+    }
+    directives
+}
+
+/// The words of a line of a go.mod, which can be quoted, without its comment.
+fn go_mod_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() && !rest.starts_with("//") {
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '`'));
+        let (word, after) = match quote {
+            Some(quote) => rest[1..].split_once(quote).unwrap_or((&rest[1..], "")),
+            None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+        };
+        words.push(if quote == Some('"') {
+            word.replace("\\\\", "\\")
+        } else {
+            word.to_owned()
+        });
+        rest = after.trim_start();
+    }
+    words
 }
 
 /// Coverage scopes in preference order. The generated main package must be in
@@ -779,10 +934,18 @@ fn coverage_package_patterns(module_path: &str, import_path: &str) -> Vec<String
 /// traefik, bubbletea, 3x-ui and CLIProxyAPI.
 ///
 /// `/v1` and an unsuffixed path keep the v0 pre-release spelling, which is what
-/// Go wants for a module that has not adopted the suffix.
+/// Go wants for a module that has not adopted the suffix. A `gopkg.in` path has
+/// its major version after a dot (`gopkg.in/yaml.v3`), and the same holds there.
 fn placeholder_module_version(module_path: &str) -> String {
-    match module_path.rsplit_once("/v") {
-        Some((_, major)) if major.parse::<u32>().is_ok_and(|n| n >= 2) => format!("v{major}.0.0"),
+    let major = match module_path.strip_prefix("gopkg.in/") {
+        Some(package) => package
+            .trim_end_matches("-unstable")
+            .rsplit_once(".v")
+            .map(|(_, major)| major),
+        None => module_path.rsplit_once("/v").map(|(_, major)| major),
+    };
+    match major.and_then(|major| major.parse::<u32>().ok()) {
+        Some(major) if major >= 2 => format!("v{major}.0.0"),
         _ => "v0.0.0-incompatible".to_owned(),
     }
 }
@@ -816,6 +979,9 @@ struct GoCall {
     /// Complete starting inputs, including the length-prefixed byte argument
     /// when a data-only JSON argument follows it.
     structured_seed_inputs: Vec<String>,
+    /// Where in the input each argument is, when that is all there is to its
+    /// decoding.
+    layout: Option<ArgLayout>,
 }
 
 /// How the harness obtains the receiver for a method target.
@@ -830,6 +996,9 @@ pub(crate) struct GoReceiver {
     /// `Some(detail)` only when the value was FABRICATED rather than constructed,
     /// so the report can floor a finding on it. A real constructor is not forced.
     forced: Option<String>,
+    /// The constructor, when it has parameters: `r0`, `r1`, ... are decoded for it
+    /// before `setup`.
+    constructor: Option<GoFunc>,
 }
 
 /// The receiver for a method target, or `None` for a plain function.
@@ -872,21 +1041,38 @@ fn receiver_synthesis(
         ));
     }
 
-    if let Some(ctor) = find_go_constructor(bare, siblings) {
-        // A `*T` constructor already yields a pointer; a `T` one needs its
-        // address so a pointer-receiver method is still callable.
-        let returns_pointer = ctor
-            .returns
-            .as_deref()
-            .is_some_and(|r| r.trim().starts_with('*'));
+    if let Some(ctor) = find_go_constructor(func, bare, siblings) {
+        let results = target_rank::go_rank::result_types(ctor);
+        let makes_pointer = results[0].starts_with('*');
+        let args: Vec<_> = (0..ctor.params.len()).map(|i| format!("r{i}")).collect();
+        let make = format!("tgt.{}({})", ctor.name, args.join(", "));
+        // It can refuse the input that it is given.
+        let refused = match (results.len() > 1, makes_pointer) {
+            (true, true) => "err != nil || recv == nil",
+            (true, false) => "err != nil",
+            (false, true) if !args.is_empty() => "recv == nil",
+            _ => "",
+        };
+        let names = if results.len() > 1 {
+            "recv, err"
+        } else {
+            "recv"
+        };
+        let mut setup = format!("\t{names} := {make}\n");
+        if !refused.is_empty() {
+            setup.push_str(&format!("\tif {refused} {{\n\t\treturn\n\t}}\n"));
+        }
         return Ok(Some(GoReceiver {
-            setup: format!("\trecv := tgt.{}()\n", ctor.name),
-            callee: if returns_pointer {
+            setup,
+            // A `*T` constructor already yields a pointer; a `T` one needs its
+            // address so a pointer-receiver method is still callable.
+            callee: if makes_pointer {
                 "recv".to_owned()
             } else {
                 "(&recv)".to_owned()
             },
             forced: None,
+            constructor: (!ctor.params.is_empty()).then(|| ctor.clone()),
         }));
     }
 
@@ -900,13 +1086,14 @@ fn receiver_synthesis(
             setup: format!("\tvar recv tgt.{bare}\n"),
             callee: "(&recv)".to_owned(),
             forced: None,
+            constructor: None,
         }));
     }
 
     if !force {
         return Err(format!(
-            "Go method `{}` needs a receiver value and its type `{bare}` has no no-arg \
-             constructor; pass --force to call it on a zero-valued receiver (skipped cleanly)",
+            "Go method `{}` needs a receiver value and its type `{bare}` has no constructor \
+             that bhf can call; pass --force to call it on a zero-valued receiver (skipped cleanly)",
             func.name
         ));
     }
@@ -914,28 +1101,53 @@ fn receiver_synthesis(
         setup: format!("\tvar recv tgt.{bare}\n"),
         callee: "(&recv)".to_owned(),
         forced: Some(format!("receiver tgt.{bare}")),
+        constructor: None,
     }))
 }
 
-/// A sibling no-arg constructor for `bare` — `func NewT() T` or `func NewT() *T`.
-///
-/// Restricted to the `New…` naming convention on purpose. Any exported no-arg
-/// function returning the type would compile, but only the convention says it is
-/// meant to CONSTRUCT one; `Open…`/`Connect…` shapes touch the world, and calling
-/// those per harness build is not something to do on a guess.
-fn find_go_constructor<'a>(bare: &str, siblings: &'a [GoFunc]) -> Option<&'a GoFunc> {
-    siblings
+/// The sibling constructor of `bare` ([`target_rank::go_rank::is_constructor_of`]) to
+/// make the receiver of `func` with, one that bhf has a value for each parameter of. For
+/// a method that has no data of its own one that takes some goes first, and for a method
+/// that a sibling feeds it is one without parameters. Of several it is the one with the
+/// fewest: what the size in `NewReaderSize(r, size)` can be, `NewReader(r)` knows.
+fn find_go_constructor<'a>(
+    func: &'a GoFunc,
+    bare: &str,
+    siblings: &'a [GoFunc],
+) -> Option<&'a GoFunc> {
+    let is_fed = target_rank::go_rank::find_stateful_byte_feeder(func, siblings).is_some();
+    let drivable = |ctor: &&GoFunc| {
+        (0..ctor.params.len()).all(|i| !is_fed && go_param_reads(ctor, i).is_some())
+    };
+    let parameters = |ctor: &&GoFunc| ctor.params.len();
+    let any = siblings
         .iter()
-        .filter(|f| {
-            !f.is_method && f.is_exported && f.params.is_empty() && f.name.starts_with("New")
-        })
-        .find(|f| {
-            f.returns
-                .as_deref()
-                .map(|r| r.trim().trim_start_matches('*').trim())
-                .is_some_and(|returned| returned == bare)
-        })
+        .filter(|f| target_rank::go_rank::is_constructor_of(f, bare));
+    target_rank::go_rank::data_constructors(func, siblings)
+        .filter(drivable)
+        .min_by_key(parameters)
+        .or_else(|| any.filter(drivable).min_by_key(parameters))
 }
+
+/// The statement that calls the target. One that takes the next piece of the data its
+/// receiver was made of is called until it says that there is none, by its error or
+/// its `bool`, or for a while: the first piece alone is the first line of a file.
+fn call_statement(func: &GoFunc, call: &str, until_the_end: bool) -> String {
+    if !until_the_end {
+        return format!("\t{call}\n");
+    }
+    let results = target_rank::go_rank::result_types(func);
+    let others = "_, ".repeat(results.len().saturating_sub(1));
+    let step = match results.last() {
+        Some(&"error") => format!("if {others}err := {call}; err != nil {{\n\t\t\tbreak\n\t\t}}"),
+        Some(&"bool") => format!("if {others}more := {call}; !more {{\n\t\t\tbreak\n\t\t}}"),
+        _ => call.to_owned(),
+    };
+    format!("\tfor step := 0; step < {MOST_STEPS}; step++ {{\n\t\t{step}\n\t}}\n")
+}
+
+/// How often a target that reads on is called for one input.
+const MOST_STEPS: usize = 256;
 
 /// Build the decode lines + the call statement for the target's params. Returns an
 /// error (clean skip) if a required parameter type can't be synthesized.
@@ -958,13 +1170,69 @@ fn generate_call_with_data_types(
     force: bool,
 ) -> Result<GoCall, String> {
     let n = func.params.len();
+    let constructor = receiver.and_then(|receiver| receiver.constructor.as_ref());
+    let paired_json = !force
+        && constructor.is_none()
+        && n == 2
+        && func.params[0].ty.trim() == "[]byte"
+        && !func.params[1].ty.trim().starts_with('*')
+        && go_param_reads(func, 1).is_none();
+    // All that is decoded: for the receiver's constructor, then for the target.
+    let constructors = constructor.map_or(0, |ctor| ctor.params.len());
+    let params: Vec<(&GoFunc, usize, String)> = constructor
+        .into_iter()
+        .flat_map(|ctor| (0..constructors).map(move |i| (ctor, i, format!("r{i}"))))
+        .chain((0..n).map(|i| (func, i, format!("a{i}"))))
+        .collect();
+    // One data parameter takes all that the others leave, so that a file of the
+    // target's format is an input as it is, or behind the few bytes of the others.
+    // It is decoded after them.
+    let takes_rest = if paired_json {
+        None
+    } else {
+        (0..params.len())
+            .filter(|&at| go_param_reads(params[at].0, params[at].1) == Some(Reads::Data))
+            .max_by_key(|&at| {
+                let rank = document_rank(&params[at].0.params[params[at].1].ty);
+                // What a method takes itself goes before what names its receiver.
+                (at >= constructors && rank > 1, rank, at)
+            })
+    };
+    // One that has a place to write to and else no parameter gets nothing of the input.
+    let reads_nothing =
+        |(of, i, _): &(&GoFunc, usize, String)| go_param_reads(of, *i) == Some(Reads::Nothing);
+    if !force && state_feeder.is_none() && params.iter().all(reads_nothing) {
+        let types = params.iter().map(|(of, i, _)| of.params[*i].ty.trim());
+        if let Some(ty) = types.into_iter().find(|ty| ty.ends_with(".Writer")) {
+            return Err(format!("unsupported Go parameter type `{ty}` (skipped)"));
+        }
+    }
+    if !force && takes_rest.is_none() && target_rank::go_rank::is_read(func) {
+        return Err(format!(
+            "Go method `{}` only fills a buffer, and no constructor of its receiver's type takes \
+             data for it (skipped)",
+            func.name
+        ));
+    }
+    // A document that is JSON comes first, so that a file is an input as it is, and the
+    // numbers are behind it.
+    let has_numbers =
+        (params.iter()).any(|(of, i, _)| matches!(go_param_reads(of, *i), Some(Reads::Number(_))));
+    let mut json_lines = String::new();
+    let mut size_lines = String::new();
+    let mut rest_line = String::new();
+    let mut steps = Vec::new();
+    let mut rest_steps = Vec::new();
+    let mut has_layout = state_feeder.is_none();
     let mut lines = String::new();
     let mut args = Vec::new();
     let mut forced: Vec<String> = Vec::new();
     let mut json_seed_tokens = Vec::new();
     let mut structured_seed_inputs = Vec::new();
     if let Some(receiver) = receiver {
-        lines.push_str(&receiver.setup);
+        if constructor.is_none() {
+            lines.push_str(&receiver.setup);
+        }
         if let Some(detail) = &receiver.forced {
             forced.push(detail.clone());
         }
@@ -988,23 +1256,91 @@ fn generate_call_with_data_types(
             receiver.callee, feeder.name
         ));
     }
-    for (i, p) in func.params.iter().enumerate() {
-        let last = i + 1 == n;
-        let expr = match decode_for_param(func, i, last) {
-            Some(expr) => expr,
+    for (at, (of, i, var)) in params.iter().enumerate() {
+        let (i, p) = (*i, &of.params[*i]);
+        let call = if at < constructors {
+            "constructor"
+        } else {
+            "target"
+        };
+        let last = takes_rest == Some(at);
+        if is_size_of_reader(of, i) {
+            size_lines.push_str(&format!(
+                "\t{var} := {}({}{}.Size())\n",
+                p.ty.trim(),
+                &var[..1],
+                i - 1
+            ));
+            steps.push(layout_step(call, p, i, Some(Reads::Nothing)));
+            if at >= constructors {
+                args.push(var.clone());
+            }
+            continue;
+        }
+        let expr = match decode_for_param(of, i, last) {
+            Some(expr) if last => expr,
+            Some(expr) => {
+                let is_small = at < constructors || target_rank::go_rank::is_read(of);
+                let (expr, reads) = match go_param_reads(of, i) {
+                    Some(Reads::Number(_)) if is_small => {
+                        (of_a_byte(&expr), Some(Reads::Number(1)))
+                    }
+                    reads => (expr, reads),
+                };
+                steps.push(layout_step(call, p, i, reads));
+                expr
+            }
             None if !force
                 && harness_visible_go_type(&p.ty).is_some()
                 && is_plain_json_parameter(&p.ty, data_types, methods, &mut Vec::new()) =>
             {
                 let visible_type = harness_visible_go_type(&p.ty).expect("checked above");
+                if takes_rest.is_some() {
+                    // The document is another one's. This is where the target puts what it
+                    // reads there (`Decode(cfg *Config)`), or options: an empty one.
+                    lines.push_str(&match visible_type.strip_prefix('*') {
+                        Some(pointee) => format!("\ta{i} := new({pointee})\n"),
+                        None if visible_type.starts_with("map[") => {
+                            format!("\ta{i} := {visible_type}{{}}\n")
+                        }
+                        None => format!("\tvar a{i} {visible_type}\n"),
+                    });
+                    steps.push(layout_step(call, p, i, Some(Reads::Nothing)));
+                    args.push(format!("a{i}"));
+                    continue;
+                }
+                has_layout = false;
                 let json_example = go_json_example(&p.ty, data_types, &mut Vec::new())
                     .ok_or_else(|| format!("cannot construct JSON seed for Go type `{}`", p.ty))?;
-                lines.push_str(&format!("\tvar a{i} {visible_type}\n"));
-                let paired_bytes = n == 2 && i == 1 && func.params[0].ty.trim() == "[]byte";
-                let json_source = if paired_bytes { "c.rest()" } else { "data" };
-                lines.push_str(&format!(
-                    "\tif err := json.Unmarshal({json_source}, &a{i}); err != nil {{ return }}\n"
+                let paired_bytes = paired_json && i == 1;
+                let refused = if visible_type.starts_with('*') || visible_type.starts_with("map[") {
+                    // `null`, which is no nil pointer or map of the target's making.
+                    format!("err != nil || a{i} == nil")
+                } else {
+                    "err != nil".to_owned()
+                };
+                let before = json_lines.is_empty();
+                let reads = if paired_bytes {
+                    format!("err := json.Unmarshal(c.rest(), &a{i})")
+                } else if !has_numbers {
+                    format!("err := json.Unmarshal(data, &a{i})")
+                } else if before {
+                    json_lines.push_str("\tdoc := json.NewDecoder(bytes.NewReader(data))\n");
+                    format!("err := doc.Decode(&a{i})")
+                } else {
+                    format!("err := json.Unmarshal(data[:c.p], &a{i})")
+                };
+                let into = if paired_bytes {
+                    &mut lines
+                } else {
+                    &mut json_lines
+                };
+                into.push_str(&format!(
+                    "\tvar a{i} {visible_type}\n\tif {reads}; {refused} {{ return }}\n"
                 ));
+                if has_numbers && before && !paired_bytes {
+                    json_lines.push_str("\tc.p = int(doc.InputOffset())\n");
+                }
                 args.push(format!("a{i}"));
                 let example = json_example.to_string();
                 if paired_bytes {
@@ -1041,6 +1377,7 @@ fn generate_call_with_data_types(
                 })?;
                 lines.push_str(&format!("\tvar z{i} {ty}\n"));
                 forced.push(format!("{} {}", p.name, p.ty));
+                steps.push(layout_step(call, p, i, Some(Reads::Nothing)));
                 format!("z{i}")
             }
             None => {
@@ -1050,22 +1387,225 @@ fn generate_call_with_data_types(
                 ))
             }
         };
-        lines.push_str(&format!("\ta{i} := {expr}\n"));
-        args.push(format!("a{i}"));
+        let line = format!("\t{var} := {expr}\n");
+        if last {
+            rest_line = line;
+            let mut step = empty_layout_param(call, p, i);
+            step.input = "remainder".to_owned();
+            step.decoder = if target_rank::go_rank::is_byte_stream(&p.ty) {
+                "input_stream"
+            } else {
+                "input_buffer"
+            }
+            .to_owned();
+            step.static_decode = true;
+            rest_steps = vec![
+                LayoutStep::Remainder {
+                    call: call.to_owned(),
+                    sized: false,
+                },
+                LayoutStep::Param(step),
+            ];
+        } else {
+            lines.push_str(&line);
+        }
+        if at >= constructors {
+            args.push(var.clone());
+        }
+    }
+    lines.insert_str(0, &json_lines);
+    lines.push_str(&rest_line);
+    lines.push_str(&size_lines);
+    steps.extend(rest_steps);
+    if let (Some(receiver), Some(_)) = (receiver, constructor) {
+        lines.push_str(&receiver.setup);
+    }
+    for (order, step) in steps
+        .iter_mut()
+        .filter_map(|step| match step {
+            LayoutStep::Param(param) => Some(param),
+            _ => None,
+        })
+        .enumerate()
+    {
+        step.order = order;
     }
     let callee = match receiver {
         Some(receiver) => format!("{}.{}", receiver.callee, func.name),
         None => format!("tgt.{}", func.name),
     };
+    let has_its_data_already = takes_rest.is_some_and(|at| at < constructors);
     lines.push_str("\tbhfMarkTargetEntry()\n");
-    lines.push_str(&format!("\t{callee}({})\n", args.join(", ")));
+    lines.push_str(&call_statement(
+        func,
+        &format!("{callee}({})", args.join(", ")),
+        has_its_data_already && target_rank::go_rank::reads_on(func),
+    ));
     Ok(GoCall {
         body: lines,
         forced_detail: (!forced.is_empty())
             .then(|| format!("go: synthesized zero value for {}", forced.join(", "))),
         json_seed_tokens,
         structured_seed_inputs,
+        layout: has_layout.then(|| ArgLayout::new("go", "direct", steps)),
     })
+}
+
+/// How likely a parameter with data is what the function reads, and not a name or an
+/// option: `Parse(src []byte, filename string)`.
+fn document_rank(ty: &str) -> u8 {
+    match ty.trim() {
+        "[]byte" => 4,
+        // As often where the function writes to: `Render(dst *bytes.Buffer, page string)`.
+        "*bytes.Buffer" => 0,
+        stream if target_rank::go_rank::is_byte_stream(stream) => 4,
+        "string" | "[]rune" => 3,
+        "[]string" => 2,
+        _ => 1,
+    }
+}
+
+/// What a parameter's decode reads of the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// Nothing: the harness has a value for it.
+    Nothing,
+    /// A number, of this many bytes.
+    Number(u32),
+    /// Bytes: all that is left, or as many as a length before them says.
+    Data,
+}
+
+/// What the parameter at `index` reads; `None` for a type that has no decoder
+/// ([`decode_for_param`]).
+fn go_param_reads(func: &GoFunc, index: usize) -> Option<Reads> {
+    if is_size_of_reader(func, index) {
+        return Some(Reads::Nothing);
+    }
+    let expr = decode_for_param(func, index, true)?;
+    Some(if expr.contains("c.rest()") {
+        Reads::Data
+    } else if expr.contains("c.u8()") {
+        Reads::Number(1)
+    } else if expr.contains("c.i64()") || expr.contains("c.f64()") {
+        Reads::Number(8)
+    } else {
+        Reads::Nothing
+    })
+}
+
+/// Whether the parameter at `index` says how much there is in the `io.ReaderAt` before
+/// it, which has no end of its own: `zip.NewReader(r io.ReaderAt, size int64)`.
+fn is_size_of_reader(func: &GoFunc, index: usize) -> bool {
+    let of_a_reader = index > 0 && func.params[index - 1].ty.trim() == "io.ReaderAt";
+    let Some(param) = func.params.get(index) else {
+        return false;
+    };
+    let name = param.name.to_ascii_lowercase();
+    of_a_reader
+        && matches!(param.ty.trim(), "int" | "int64")
+        && (matches!(name.as_str(), "" | "_" | "n" | "sz")
+            || name.contains("size")
+            || name.contains("len"))
+}
+
+/// `expr`, which decodes a number, for the constructor of a receiver or for a place to
+/// read at. It is a size, a depth or a version there, that the program chooses: of
+/// eight bytes, nearly all are refused, or have the constructor ask for more memory
+/// than there is.
+fn of_a_byte(expr: &str) -> String {
+    match expr {
+        "c.i64()" => "int64(c.u8())".to_owned(),
+        "c.f64()" => "float64(c.u8())".to_owned(),
+        _ => expr
+            .replace("c.i64()", "c.u8()")
+            .replace("c.f64()", "c.u8()"),
+    }
+}
+
+/// The layout step of a parameter that does not take the rest of the input.
+fn layout_step(call: &str, param: &GoParam, index: usize, reads: Option<Reads>) -> LayoutStep {
+    let mut step = empty_layout_param(call, param, index);
+    let kind = match param.ty.trim() {
+        "bool" => "bool",
+        "byte" | "uint8" => "u8",
+        "int8" => "i8",
+        "int16" => "i16",
+        "rune" | "int32" => "i32",
+        "int" | "int64" => "i64",
+        "uint16" => "u16",
+        "uint32" => "u32",
+        "uint" | "uint64" | "uintptr" => "u64",
+        "float32" => "f32",
+        "float64" => "f64",
+        _ => "",
+    };
+    match reads {
+        Some(Reads::Number(width)) => {
+            let kind = if width == 1 && kind != "bool" {
+                "u8"
+            } else {
+                kind
+            };
+            step.input = "cursor".to_owned();
+            step.decoder = "scalar".to_owned();
+            step.width = Some(width);
+            step.endianness = Some("little".to_owned());
+            step.value_kind = Some(kind.to_owned());
+            if kind.starts_with('f') {
+                // Its bits, which no `bhf_decode.h` function reads so.
+                step.cursor_bytes = Some(u64::from(width));
+                step.note = Some("the bits of the number, as math.Float64frombits".to_owned());
+            } else {
+                step.primitive = Some(if width == 1 { "bhf_u8" } else { "bhf_i64" }.to_owned());
+                step.low_bit = kind == "bool";
+                step.static_decode = true;
+            }
+        }
+        Some(Reads::Data) => {
+            step.input = "cursor".to_owned();
+            step.decoder = "length_prefixed_string".to_owned();
+            step.length_prefix_bytes = Some(1);
+            step.note = Some("its length has one byte, or two from 128 on".to_owned());
+        }
+        Some(Reads::Nothing) | None => {
+            step.input = "none".to_owned();
+            step.decoder = "other".to_owned();
+        }
+    }
+    LayoutStep::Param(step)
+}
+
+fn empty_layout_param(call: &str, param: &GoParam, index: usize) -> ParamLayout {
+    ParamLayout {
+        call: call.to_owned(),
+        role: "param".to_owned(),
+        index,
+        name: param.name.clone(),
+        ty: param.ty.clone(),
+        order: 0,
+        input: String::new(),
+        decoder: String::new(),
+        primitive: None,
+        width: None,
+        endianness: None,
+        value_kind: None,
+        via_uint32: false,
+        low_bit: false,
+        lo: None,
+        hi: None,
+        members: Vec::new(),
+        length_prefix_bytes: None,
+        max_len: None,
+        format_neutralized: false,
+        nul_terminated: false,
+        fixed_value: None,
+        copied: None,
+        paired_with: None,
+        cursor_bytes: None,
+        static_decode: false,
+        note: None,
+    }
 }
 
 fn append_json_seed_dictionary(output_dir: &Path, tokens: &[String]) -> std::io::Result<()> {
@@ -1337,7 +1877,9 @@ const GO_TYPE_KEYWORDS: &[&str] = &["chan", "map", "struct", "interface", "func"
 
 /// The packages the generated harness already imports, so a qualified type naming
 /// one of them resolves without touching the import block.
-const GO_HARNESS_IMPORTS: &[&str] = &["bytes", "fmt", "io", "math", "os", "syscall"];
+const GO_HARNESS_IMPORTS: &[&str] = &[
+    "bufio", "bytes", "fmt", "io", "math", "os", "strings", "syscall",
+];
 
 /// Rewrite a Go type spelling from the TARGET package into one valid in the
 /// harness package, where the target is imported as `tgt`. `None` when the
@@ -1419,27 +1961,30 @@ fn harness_visible_go_type(ty: &str) -> Option<String> {
 /// an unsupported type (struct/map/pointer/interface/slice-of-other).
 fn decode_for_type(ty: &str, last: bool) -> Option<String> {
     let t = ty.trim();
+    // All that is left for the parameter that takes the rest, and else as many bytes
+    // as the length before them says.
+    let data = if last { "c.rest()" } else { "c.bytesField()" };
     Some(match t {
-        "[]byte" => {
-            if last {
-                "c.rest()".to_owned()
-            } else {
-                "c.bytesField()".to_owned()
-            }
-        }
-        "string" => {
-            if last {
-                "string(c.rest())".to_owned()
-            } else {
-                "string(c.bytesField())".to_owned()
-            }
-        }
-        "[]rune" => "[]rune(string(c.rest()))".to_owned(),
+        "[]byte" => data.to_owned(),
+        "string" => format!("string({data})"),
+        "[]rune" => format!("[]rune(string({data}))"),
         // Command/state-machine argument vectors use NUL as an unambiguous
         // separator, matching the expert Cobra harness and preserving arbitrary
         // spaces inside individual arguments.
-        "[]string" => "c.args()".to_owned(),
-        "io.Reader" | "io.ReadCloser" => "bytes.NewReader(c.rest())".to_owned(),
+        "[]string" => format!("bhfArgs({data})"),
+        "io.Reader" => format!("bytes.NewReader({data})"),
+        "io.ReadCloser" => format!("io.NopCloser(bytes.NewReader({data}))"),
+        "*strings.Reader" => format!("strings.NewReader(string({data}))"),
+        "*bytes.Buffer" => format!("bytes.NewBuffer({data})"),
+        "*bufio.Reader" => format!("bufio.NewReader(bytes.NewReader({data}))"),
+        "*bufio.Scanner" => format!("bufio.NewScanner(bytes.NewReader({data}))"),
+        // The interfaces that a reader over bytes is as well.
+        stream if target_rank::go_rank::is_byte_stream(stream) => {
+            format!("bytes.NewReader({data})")
+        }
+        // Where the target writes to is no input.
+        "io.Writer" => "io.Discard".to_owned(),
+        "*bufio.Writer" => "bufio.NewWriter(io.Discard)".to_owned(),
         "bool" => "(c.u8()&1 == 1)".to_owned(),
         "byte" | "uint8" => "c.u8()".to_owned(),
         "rune" | "int32" => "int32(c.i64())".to_owned(),
@@ -1477,6 +2022,9 @@ fn decode_for_type(ty: &str, last: bool) -> Option<String> {
 fn decode_for_param(func: &GoFunc, index: usize, last: bool) -> Option<String> {
     let param = func.params.get(index)?;
     let ty = param.ty.trim();
+    if index == 0 && target_rank::go_rank::is_read(func) {
+        return Some("make([]byte, 512)".to_owned());
+    }
     if ty != "interface{}" && ty != "any" {
         return decode_for_type(ty, last);
     }
@@ -1492,7 +2040,8 @@ fn decode_for_param(func: &GoFunc, index: usize, last: bool) -> Option<String> {
     Some(if parser_output {
         "new(interface{})".to_owned()
     } else {
-        "append([]byte(nil), c.rest()...)".to_owned()
+        let data = if last { "c.rest()" } else { "c.bytesField()" };
+        format!("append([]byte(nil), {data}...)")
     })
 }
 
@@ -1503,9 +2052,30 @@ fn decode_for_param(func: &GoFunc, index: usize, last: bool) -> Option<String> {
 /// `bhfMapShared(path, size) []byte` (nil when the file cannot be mapped) and
 /// `bhfControlPipe() *os.File` (the engine's control pipe, after stdout is
 /// pointed at the null device).
-pub(crate) const GO_OS_FILES: [(&str, &str); 2] = [
+const GO_OS_FILES: [(&str, &str); 4] = [
     ("bhf_os_unix.go", GO_OS_UNIX),
+    ("bhf_dup_linux.go", GO_DUP_LINUX),
+    ("bhf_dup_other.go", GO_DUP_OTHER),
     ("bhf_os_windows.go", GO_OS_WINDOWS),
+];
+
+/// The part of a harness that is the same for each, beside `bhf_harness.go`: the
+/// loop that takes the engine's inputs, and what it reports of each. Of the two
+/// files for the latter a build has one: `bhf_counters.go` with the tag
+/// [`GO_COUNTERS_TAG`], for packages compiled with a fuzzer's counters
+/// ([`go_build_harness`]), else `bhf_blocks.go`, for `go build -cover` and for a
+/// build without coverage.
+pub(crate) const GO_RUNTIME_FILES: [(&str, &str); 7] = [
+    ("bhf_loop.go", include_str!("go_runtime/bhf_loop.go")),
+    (
+        "bhf_counters.go",
+        include_str!("go_runtime/bhf_counters.go"),
+    ),
+    ("bhf_blocks.go", include_str!("go_runtime/bhf_blocks.go")),
+    GO_OS_FILES[0],
+    GO_OS_FILES[1],
+    GO_OS_FILES[2],
+    GO_OS_FILES[3],
 ];
 
 const GO_OS_UNIX: &str = r#"// SPDX-License-Identifier: Apache-2.0
@@ -1542,11 +2112,37 @@ func bhfControlPipe() *os.File {
 	ctlFd, _ := syscall.Dup(1)
 	control := os.NewFile(uintptr(ctlFd), "ctl")
 	if dn, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
-		_ = syscall.Dup2(int(dn.Fd()), 1)
+		_ = bhfDupOnto(int(dn.Fd()), 1)
 		os.Stdout = dn
 	}
 	return control
 }
+"#;
+
+/// Linux has no `dup2` on its newer architectures, arm64 among them.
+const GO_DUP_LINUX: &str = r#"// SPDX-License-Identifier: Apache-2.0
+// Generated by bhf (native Go lane). Do not edit.
+
+package main
+
+import "syscall"
+
+// bhfDupOnto makes the descriptor onto another one of the file fd.
+func bhfDupOnto(fd, onto int) error { return syscall.Dup3(fd, onto, 0) }
+"#;
+
+/// The other systems have `dup2` and most no `dup3`.
+const GO_DUP_OTHER: &str = r#"// SPDX-License-Identifier: Apache-2.0
+// Generated by bhf (native Go lane). Do not edit.
+
+//go:build !windows && !linux
+
+package main
+
+import "syscall"
+
+// bhfDupOnto makes the descriptor onto another one of the file fd.
+func bhfDupOnto(fd, onto int) error { return syscall.Dup2(fd, onto) }
 "#;
 
 const GO_OS_WINDOWS: &str = r#"// SPDX-License-Identifier: Apache-2.0
@@ -1585,7 +2181,7 @@ func bhfMapShared(path string, size int) []byte {
 	if err != nil {
 		return nil
 	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(view)), size)
+	return (*[1 << 30]byte)(unsafe.Pointer(view))[:size:size]
 }
 
 // bhfControlPipe keeps the control pipe (the stdout handle bhf gave the
@@ -1616,6 +2212,7 @@ fn generate_main_go(import_path: &str, body: &str, must_target: bool) -> String 
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1624,7 +2221,6 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"runtime/coverage"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -1632,7 +2228,7 @@ import (
 	tgt "{import_path}"
 )
 
-{coverage}type cur struct {{
+type cur struct {{
 	d []byte
 	p int
 }}
@@ -1655,10 +2251,14 @@ func (c *cur) i64() int64 {{
 	return int64(v)
 }}
 
-// bytesField reads a 1-byte length then that many bytes (bounded by what remains),
-// so multiple []byte/string params each get a chunk.
+// bytesField reads a length, one byte or, from 128 on, two, and then that many bytes
+// (bounded by what remains): what a []byte or string parameter gets that is not the
+// last one.
 func (c *cur) bytesField() []byte {{
 	n := int(c.u8())
+	if n >= 0x80 {{
+		n = (n&0x7f)<<8 | int(c.u8())
+	}}
 	if rem := len(c.d) - c.p; n > rem {{
 		n = rem
 	}}
@@ -1667,9 +2267,9 @@ func (c *cur) bytesField() []byte {{
 	return r
 }}
 
-// args maps one byte stream to a command/state-machine argument vector. NUL is
-// not accepted inside command-line arguments, so it is a lossless field boundary.
-func (c *cur) args() []string {{ return strings.Split(string(c.rest()), "\\x00") }}
+// bhfArgs maps bytes to a command/state-machine argument vector. NUL is not
+// accepted inside command-line arguments, so it is a lossless field boundary.
+func bhfArgs(d []byte) []string {{ return strings.Split(string(d), "\x00") }}
 
 // f64 decodes a float (and keeps the math import referenced even when no float
 // param is decoded by a given target).
@@ -1685,6 +2285,7 @@ func (c *cur) ctx() context.Context {{ return context.Background() }}
 
 // reader keeps the io import referenced even when no io.Reader param is decoded.
 var _ = io.EOF
+var _ = bufio.NewReader
 var _ = json.Unmarshal
 
 // A target parameter's type may name syscall (it is among the imports a type
@@ -1703,6 +2304,7 @@ func runOne(data []byte) {{
 			os.Stderr.WriteString("== bhf go finding: " + fmt.Sprint(r) + "\n")
 			os.Stderr.Write(debug.Stack()) // stack frames so findings cluster by site
 			_ = os.Stderr.Sync()
+			bhfCovRecord() // this process answers no more
 			os.Exit(86)
 		}}
 	}}()
@@ -1711,40 +2313,17 @@ func runOne(data []byte) {{
 	_ = bytes.MinRead
 {body}}}
 
-func readU32(f *os.File) (int, bool) {{
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(f, hdr); err != nil {{
-		return 0, false
-	}}
-	return int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16 | int(hdr[3])<<24, true
-}}
-
 func main() {{
 	// The build's load gate: every package's init has run, stop before an input.
 	if os.Getenv("{load_only}") != "" {{
+		os.Stdout.WriteString("bhf edges: " + fmt.Sprint(bhfEdgeCount()) + "\n")
 		return
 	}}
 	// Keep the control pipe (stdout) and point stdout at the null device, so
 	// the target's prints can't corrupt the sync stream (#427).
 	control := bhfControlPipe()
-	in := os.Stdin
 	if os.Getenv("BHF_FRAMED") != "" {{
-		bhfCovInit()
-		_, _ = control.Write([]byte{{1}}) // ready
-		for {{
-			n, ok := readU32(in)
-			if !ok {{
-				break
-			}}
-			buf := make([]byte, n)
-			if _, err := io.ReadFull(in, buf); err != nil && n > 0 {{
-				break
-			}}
-			bhfCovClear()
-			runOne(buf)
-			bhfCovRecord()
-			_, _ = control.Write([]byte{{1}}) // sync
-		}}
+		bhfServe(control, runOne)
 		return
 	}}
 	// Per-spawn replay: argv[1] file else stdin.
@@ -1754,14 +2333,13 @@ func main() {{
 			data = b
 		}}
 	}} else {{
-		data, _ = io.ReadAll(in)
+		data, _ = io.ReadAll(os.Stdin)
 	}}
 	runOne(data)
 }}
 "#,
         import_path = import_path,
         body = body,
-        coverage = GO_COVERAGE_RUNTIME,
         entry = GO_TARGET_ENTRY_RUNTIME,
         contract = GO_CONTRACT_PANIC_RUNTIME,
         must_target = must_target,
@@ -1786,7 +2364,7 @@ const GO_CONTRACT_PANIC_RUNTIME: &str = r#"// bhfContractPanic reports whether t
 // function's documented contract rather than a fault: one template.Must
 // raised, or, when the fuzz target is a Must function, one a Must function
 // raised. A runtime fault never is.
-func bhfContractPanic(r any) bool {
+func bhfContractPanic(r interface{}) bool {
 	if _, fault := r.(runtime.Error); fault {
 		return false
 	}
@@ -1849,146 +2427,6 @@ func bhfGeneratedName(name string) bool {
 
 "#;
 
-/// The harness runtime's edge coverage: per input, the set of Go `-cover`
-/// blocks the input executed, folded into the engine's `BHF_COV_SHM` map.
-/// Shared by every Go harness `main` bhf generates.
-const GO_COVERAGE_RUNTIME: &str = r#"// --- bhf real edge coverage (Go -cover atomic counters -> shared edge map) ---
-// The builtin engine reads BHF_COV_SHM as a cumulative 64KB AFL edge bitmap.
-// Per input we clear Go's coverage counters, run the target, then fold the SET of
-// executed blocks (counter != 0 — the count VALUE is ignored, so a loop's trip
-// count is never false novelty) into the map. Parsing Go's internal covcounters
-// format is version-guarded: any mismatch folds nothing (black-box fallback), so a
-// future format change degrades gracefully rather than emitting a wrong signal.
-const bhfCovBits = 1 << 16
-
-var bhfCovMap []byte
-var bhfCovBuf bytes.Buffer
-
-func bhfCovInit() {
-	path := os.Getenv("BHF_COV_SHM")
-	if path == "" {
-		return
-	}
-	bhfCovMap = bhfMapShared(path, bhfCovBits)
-	_ = coverage.ClearCounters()
-	// The engine's word (BHF_COV_EXTENT_SHM, two 32-bit words): all ones in the
-	// first, since blocks are hashed over the whole map, and bit 0 of the second,
-	// since no hit-count map is written. The engine then neither clears nor
-	// reads one for every input. Little-endian bytes: on a big-endian host the
-	// bit is not the one the engine reads, and it reads every map as before.
-	if extent := os.Getenv("BHF_COV_EXTENT_SHM"); extent != "" && bhfCovMap != nil {
-		if f, err := os.OpenFile(extent, os.O_WRONLY, 0); err == nil {
-			_, _ = f.WriteAt([]byte{0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0}, 0)
-			_ = f.Close()
-		}
-	}
-}
-
-func bhfCovClear() {
-	if bhfCovMap != nil {
-		_ = coverage.ClearCounters()
-	}
-}
-
-func bhfCovRecord() {
-	if bhfCovMap == nil {
-		return
-	}
-	bhfCovBuf.Reset()
-	if coverage.WriteCounters(&bhfCovBuf) != nil {
-		_ = coverage.ClearCounters()
-		return
-	}
-	b := bhfCovBuf.Bytes()
-	_ = coverage.ClearCounters()
-	if len(b) < 32 || b[1] != 'c' || b[2] != 'w' || b[3] != 'm' {
-		return
-	}
-	flavor := b[24]
-	p := 32 // magic[4] version[4] metaHash[16] flavor[1] bigEndian[1] pad[6]
-	le := func(n int) uint64 {
-		var v uint64
-		for i := 0; i < n; i++ {
-			v |= uint64(b[p+i]) << (8 * uint(i))
-		}
-		p += n
-		return v
-	}
-	uleb := func() (uint64, bool) {
-		var v uint64
-		var s uint
-		for {
-			if p >= len(b) {
-				return 0, false
-			}
-			c := b[p]
-			p++
-			v |= uint64(c&0x7f) << s
-			if c&0x80 == 0 {
-				break
-			}
-			s += 7
-		}
-		return v, true
-	}
-	rd := func() (uint64, bool) {
-		if flavor == 1 { // CtrRaw: fixed uint32
-			if p+4 > len(b) {
-				return 0, false
-			}
-			return le(4), true
-		}
-		return uleb() // CtrULeb128
-	}
-	if p+16 > len(b) {
-		return
-	}
-	fcn := le(8)
-	strtab := le(4)
-	args := le(4)
-	p += int(strtab) + int(args)
-	if p > len(b) {
-		return
-	}
-	for f := uint64(0); f < fcn; f++ {
-		nc, ok := rd()
-		if !ok {
-			return
-		}
-		pkg, ok2 := rd()
-		if !ok2 {
-			return
-		}
-		fnc, ok3 := rd()
-		if !ok3 {
-			return
-		}
-		for c := uint64(0); c < nc; c++ {
-			// Every counter of the program is read for every input, and most
-			// are one byte (a zero): those are read here, not through `rd`.
-			var v uint64
-			if flavor != 1 && p < len(b) && b[p] < 0x80 {
-				v = uint64(b[p])
-				p++
-			} else {
-				var ok4 bool
-				v, ok4 = rd()
-				if !ok4 {
-					return
-				}
-			}
-			if v != 0 {
-				idx := ((uint32(pkg) * 2654435761) ^ (uint32(fnc) * 40503) ^ uint32(c)) & (bhfCovBits - 1)
-				if bhfCovMap[idx] != 0xff {
-					bhfCovMap[idx]++
-				}
-			}
-		}
-	}
-}
-
-"#;
-
 /// The harness runtime's target-entry proof: one byte in `BHF_TARGET_ENTRY_SHM`
 /// once an input reached the target.
 const GO_TARGET_ENTRY_RUNTIME: &str = r#"var bhfTargetEntered bool
@@ -2023,7 +2461,7 @@ const MAX_MODULE_COPY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MODULE_COPY_FILES: usize = 50_000;
 
 /// Most source-literal tokens a fuzz test's package adds to its dictionary.
-const MAX_FUZZ_PACKAGE_TOKENS: usize = 256;
+const MAX_PACKAGE_TOKENS: usize = 256;
 
 /// Build a Go native fuzz test (`func FuzzXxx(f *testing.F)` in a `_test.go`
 /// file) as a harness the builtin engine drives.
@@ -2065,7 +2503,7 @@ struct GoTestFile {
 }
 
 /// `Ok(Some(why))` when the fuzz test built but fails before it reads an
-/// input ([`load_failure`]).
+/// input ([`load_harness`]).
 fn build_go_fuzz_test_inner(
     go: &Path,
     candidate: &Candidate,
@@ -2176,7 +2614,7 @@ fn build_go_fuzz_test_inner(
         return Err(error);
     }
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
-    if let Some(reason) = load_failure(&bin, &auto_dir) {
+    if let Err(reason) = load_harness(&bin, &auto_dir) {
         return Ok(Some(reason));
     }
     probe_fuzz_test(&auto_dir, candidate, &test, &pkg_dir).map(|()| None)
@@ -2339,10 +2777,16 @@ fn stage_and_build_fuzz_test(
     };
     let corpus = pkg_dir.join("testdata").join("fuzz").join(&test.name);
     let main_go = generate_fuzz_test_main_go(&entry_import, &shim, &test.name, pkg_dir, &corpus);
-    for (name, text) in std::iter::once(("bhf_harness.go", main_go.as_str())).chain(GO_OS_FILES) {
+    for (name, text) in
+        std::iter::once(("bhf_harness.go", main_go.as_str())).chain(GO_RUNTIME_FILES)
+    {
         std::fs::write(auto_dir.join(name), text).map_err(|e| io("write the harness", e))?;
     }
-    let tokens = fuzz_package_tokens(pkg_dir);
+    let tokens: Vec<String> = package_dictionary_tokens(&pkg_dir.join("any.go"))
+        .into_iter()
+        .flat_map(|(_, tokens)| tokens)
+        .map(|(token, _)| token)
+        .collect();
     append_json_seed_dictionary(auto_dir, &tokens)
         .map_err(|e| io("write the fuzz test's dictionary", e))?;
     let relative_copy = format!(
@@ -2354,42 +2798,45 @@ fn stage_and_build_fuzz_test(
             .replace('\\', "/")
     );
     let go_mod = format!(
-        "module {harness}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n",
+        "module {harness}\n\ngo 1.21\n\nrequire {module_path} {version}\n\nreplace {module_path} => {root}\n{others}",
         version = placeholder_module_version(&module_path),
         root = serde_json::to_string(&relative_copy).expect("serializing a path string cannot fail"),
+        others = find_go_module(&files[0].path)
+            .map(|(mod_root, module_path)| other_modules(&mod_root, &module_path))
+            .unwrap_or_default(),
     );
+    copy_go_sum(&copy_root, auto_dir);
     std::fs::write(auto_dir.join("go.mod"), go_mod).map_err(|e| io("write go.mod", e))?;
 
     let bin = auto_dir.join(crate::auto::layout::harness_exe_name("main"));
     let _ = std::fs::remove_file(&bin);
-    let mut tidy = Command::new(go);
-    tidy.args(["mod", "tidy"])
-        .current_dir(auto_dir)
-        .env("GOFLAGS", "-mod=mod")
-        .env("GOTOOLCHAIN", "local");
+    let place = GoPlace::of_its_own(auto_dir);
+    let mut tidy = place.go(go);
+    tidy.args(["mod", "tidy"]);
     let _ =
         crate::command_output::output_with_timeout(&mut tidy, std::time::Duration::from_secs(300));
-    let patterns = coverage_package_patterns(&module_path, &import_path);
-    let mut build = go_build_with_coverage(go, auto_dir, &bin, &patterns);
-    let version_gated = build.as_ref().is_ok_and(|out| {
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("requires go >=")
-    });
+    let scope = GoCoverageScope {
+        module_path: &module_path,
+        import_path: &import_path,
+    };
+    let mut build = go_build_harness(go, auto_dir, &bin, &scope, &place);
+    let version_gated = build.as_ref().is_ok_and(is_version_gated);
     if let (true, Some(go_mod), Some(local)) = (version_gated, gated_go_mod, local_go_minor(go)) {
         // The copy is bhf's own, so its `go` directive is lowered in place.
         if let Ok(text) = std::fs::read_to_string(&go_mod) {
             if std::fs::write(&go_mod, lower_go_mod_directive(&text, &local)).is_ok() {
-                build = go_build_with_coverage(go, auto_dir, &bin, &patterns);
+                build = go_build_harness(go, auto_dir, &bin, &scope, &place);
             }
         }
     }
     match build {
-        Ok(out) if out.status.success() && bin.is_file() => Ok(()),
+        Ok(out) if out.status.success() && bin.is_file() => {
+            drop_unneeded_directories(auto_dir);
+            Ok(())
+        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let skip = stderr.contains("cannot find module")
-                || stderr.contains("missing go.sum")
-                || stderr.contains("dial tcp")
-                || stderr.contains("no required module")
+            let skip = is_unresolved(&out)
                 || stderr.contains("toolchain not available")
                 || stderr.contains("requires go >=");
             let first = stderr
@@ -2403,42 +2850,277 @@ fn stage_and_build_fuzz_test(
     }
 }
 
-/// `go build` the harness in `auto_dir` with coverage of the first of
-/// `patterns` that builds, else without coverage.
-fn go_build_with_coverage(
+/// The module under test and the target's package in it: what a harness measures
+/// the coverage of.
+struct GoCoverageScope<'a> {
+    module_path: &'a str,
+    import_path: &'a str,
+}
+
+impl GoCoverageScope<'_> {
+    /// The builds to try, in this order: the first that builds, and has something to
+    /// report, is the harness.
+    ///
+    /// - With the counters and the calls that the compiler adds for a fuzzer, as
+    ///   `go test -fuzz` builds (`-d=libfuzzer`): the harness reads each edge's count
+    ///   from memory, and learns what the target compares
+    ///   (`go_runtime/bhf_counters.go`). The two names of the counters are the
+    ///   linker's, and from Go 1.23 on it lets only the standard library say them,
+    ///   unless it is told not to look. First in the target's module, the modules it
+    ///   uses and the parsers of the standard library ([`GO_STD_PARSERS`]), then, if
+    ///   these are too many, in the target's module only.
+    /// - With `go build -cover`, `atomic` as `WriteCounters` needs it, whose counters
+    ///   are written out and parsed after every input, and say nothing of
+    ///   comparisons (`go_runtime/bhf_blocks.go`).
+    /// - Without coverage.
+    fn builds(&self, go_minor: Option<u32>) -> Vec<GoBuild> {
+        let harness = harness_module_path(self.module_path);
+        let counted = |packages: &str| format!("-gcflags={packages}=-d=libfuzzer");
+        let with_counters = |packages: Vec<String>, most_edges| {
+            let mut args = vec![format!("-tags={GO_COUNTERS_TAG}")];
+            // Of the patterns that a package matches the last one counts.
+            args.extend(packages);
+            // The harness would count itself. No calls inlined into it: a target that
+            // is short enough would be there without its counters.
+            args.push(format!("-gcflags={harness}=-l"));
+            args.push(format!("-gcflags={harness}/{FUZZ_SHIM_DIR}="));
+            GoBuild { args, most_edges }
+        };
+        let everywhere = [counted("all"), "-gcflags=std=".to_owned()]
+            .into_iter()
+            .chain(GO_STD_PARSERS.iter().map(|packages| counted(packages)))
+            .collect();
+        let module = vec![counted(&format!("{}/...", self.module_path))];
+        let blocks = coverage_package_patterns(self.module_path, self.import_path)
+            .into_iter()
+            .map(|pattern| {
+                vec![
+                    format!("-tags={GO_BLOCKS_TAG}"),
+                    "-cover".to_owned(),
+                    "-covermode=atomic".to_owned(),
+                    // `-cover` alone instruments only the packages being BUILT, which
+                    // here is just the generated harness `main` — the target library
+                    // arrives as a dependency through the module `replace` and would be
+                    // left uninstrumented, so the lane's coverage would measure the
+                    // harness fuzzing itself. `-coverpkg` includes both the target scope
+                    // and generated main package; Go's coverage API needs the latter to
+                    // initialize its counter mode.
+                    format!("-coverpkg={pattern}"),
+                ]
+            });
+        [
+            with_counters(everywhere, MOST_EDGES_EVERYWHERE),
+            with_counters(module, usize::MAX),
+        ]
+        .into_iter()
+        .chain(blocks.chain([Vec::new()]).map(|args| GoBuild {
+            args,
+            most_edges: usize::MAX,
+        }))
+        .map(|mut build| {
+            // The target can say such names as well.
+            if go_minor.is_none_or(|minor| minor >= FIRST_TO_CHECK_LINKNAMES) {
+                build.args.push("-ldflags=-checklinkname=0".to_owned());
+            }
+            build
+        })
+        .collect()
+    }
+}
+
+/// The first Go 1 release whose linker refuses the names of the standard library in
+/// other packages, and has a flag for not looking.
+const FIRST_TO_CHECK_LINKNAMES: u32 = 23;
+
+/// A `go build` of a harness.
+struct GoBuild {
+    args: Vec<String>,
+    /// With more edges than these, the next build is the better one.
+    most_edges: usize,
+}
+
+/// What a harness with counters outside the target's module may have: it looks at
+/// all of them after every input.
+const MOST_EDGES_EVERYWHERE: usize = 1 << 18;
+
+/// The packages of the standard library that take a document apart. A target that
+/// leaves that to them (`json.Unmarshal`) is a few edges behind it, and a fuzzer that
+/// sees nothing of them does not find a document they take. The rest of the library
+/// has no counters: what is under every program costs more than it says, and some of
+/// it runs beside the target.
+const GO_STD_PARSERS: [&str; 16] = [
+    "archive/...",
+    "compress/...",
+    "crypto/x509/...",
+    "debug/...",
+    "encoding/...",
+    "go/...",
+    "html/...",
+    "image/...",
+    "mime/...",
+    "net/http/...",
+    "net/mail",
+    "net/netip",
+    "net/textproto",
+    "net/url",
+    "regexp/...",
+    "text/...",
+];
+
+/// Whether `go build` refused the module for its `go` directive: it will however it is
+/// asked.
+fn is_version_gated(build: &std::process::Output) -> bool {
+    !build.status.success() && String::from_utf8_lossy(&build.stderr).contains("requires go >=")
+}
+
+/// Whether `go build` did not find a module that the harness needs, or could not
+/// download it.
+fn is_unresolved(build: &std::process::Output) -> bool {
+    const SAID: [&str; 12] = [
+        "cannot find module",
+        "missing go.sum",
+        "no required module",
+        "dial tcp",
+        "i/o timeout",
+        "module lookup disabled",
+        "unrecognized import path",
+        "unknown revision",
+        "404 Not Found",
+        "410 Gone",
+        "could not read Username",
+        "invalid version",
+    ];
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    !build.status.success() && SAID.iter().any(|said| stderr.contains(said))
+}
+
+/// Where a harness is built, and as which package.
+#[derive(Clone, Copy)]
+struct GoPlace<'a> {
+    dir: &'a Path,
+    package: &'a str,
+    /// A file for `-overlay`.
+    overlay: Option<&'a Path>,
+    /// `dir` is a module that bhf wrote, and not the target's. A workspace (`go.work`)
+    /// that the work directory is in does not have it.
+    own_module: bool,
+}
+
+impl<'a> GoPlace<'a> {
+    fn of_its_own(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            package: ".",
+            overlay: None,
+            own_module: true,
+        }
+    }
+
+    /// The command `go`, in this place.
+    fn go(&self, go: &Path) -> Command {
+        let mut command = Command::new(go);
+        // GOTOOLCHAIN=local: use the INSTALLED Go, never auto-download a newer
+        // toolchain a target's `go 1.x` directive asks for (that needs network + is
+        // an env limit, not a bhf failure). The version-compatible majority then
+        // still builds.
+        command
+            .current_dir(self.dir)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOWORK", "off");
+        if self.own_module {
+            command.env("GOFLAGS", "-mod=mod");
+        } else {
+            command.env("GOFLAGS", "-mod=vendor");
+        }
+        command
+    }
+}
+
+/// `go build` the harness in `auto_dir` as a package of the target's own module at
+/// `mod_root`, where `-overlay` has its files without writing any. Go then finds the
+/// modules that the target needs as for the target's own build, in its `vendor`
+/// directory. `lowered` is the overlay of [`write_lowered_go_overlay`]. `None` when
+/// the module has no such directory, or this could not be asked for.
+fn go_build_inside(
+    go: &Path,
+    auto_dir: &Path,
+    mod_root: &Path,
+    bin: &Path,
+    scope: &GoCoverageScope,
+    lowered: Option<&Path>,
+) -> Option<std::process::Output> {
+    if !mod_root.join("vendor").join("modules.txt").is_file() {
+        return None;
+    }
+    let here = std::path::absolute(auto_dir).ok()?;
+    let there = std::path::absolute(mod_root).ok()?.join(GO_HARNESS_DIR);
+    if there.exists() || here.starts_with(&there) {
+        return None;
+    }
+    let mut overlay: serde_json::Value = match lowered {
+        Some(lowered) => serde_json::from_slice(&std::fs::read(lowered).ok()?).ok()?,
+        None => serde_json::json!({ "Replace": {} }),
+    };
+    let runtime = GO_RUNTIME_FILES.iter().map(|(name, _)| *name);
+    for name in std::iter::once("bhf_harness.go").chain(runtime) {
+        overlay["Replace"][there.join(name).to_str()?] = here.join(name).to_str()?.into();
+    }
+    let file = here.join("bhf_inside_overlay.json");
+    std::fs::write(&file, overlay.to_string()).ok()?;
+    let place = GoPlace {
+        dir: mod_root,
+        package: &format!("./{GO_HARNESS_DIR}"),
+        overlay: Some(&file),
+        own_module: false,
+    };
+    let bin = std::path::absolute(bin).ok()?;
+    go_build_harness(go, auto_dir, &bin, scope, &place).ok()
+}
+
+/// The directory of the harness's package in [`go_build_inside`], and the last element
+/// of its path wherever it is ([`harness_module_path`]).
+const GO_HARNESS_DIR: &str = "bhfharness";
+
+/// `go build` the harness whose files are in `auto_dir`, in `place`, with the best
+/// coverage of [`GoCoverageScope::builds`] that it can have.
+fn go_build_harness(
     go: &Path,
     auto_dir: &Path,
     bin: &Path,
-    patterns: &[String],
+    scope: &GoCoverageScope,
+    place: &GoPlace,
 ) -> std::io::Result<std::process::Output> {
-    let run = |cover: Option<&str>| {
-        let mut cmd = Command::new(go);
-        cmd.args(["build", "-o"]).arg(bin);
-        if let Some(pattern) = cover {
-            cmd.args(["-cover", "-covermode=atomic"])
-                .arg(format!("-coverpkg={pattern}"));
+    let go_minor =
+        local_go_minor(go).and_then(|version| version.split_once('.')?.1.parse::<u32>().ok());
+    let mut last = Err(std::io::Error::other("no build was tried"));
+    for build in scope.builds(go_minor) {
+        let mut cmd = place.go(go);
+        // Flags MUST precede the `.` package argument — `go build` stops parsing
+        // flags at the first non-flag, so an `-overlay` placed after `.` is
+        // silently treated as a package pattern and ignored.
+        cmd.args(["build", "-o"]).arg(bin).args(&build.args);
+        if let Some(overlay) = place.overlay {
+            cmd.arg(format!("-overlay={}", overlay.display()));
         }
-        cmd.arg(".")
-            .current_dir(auto_dir)
-            .env("GOFLAGS", "-mod=mod")
-            .env("GOTOOLCHAIN", "local");
-        crate::command_output::output_with_timeout(
+        cmd.arg(place.package);
+        last = crate::command_output::output_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(30 * 60),
-        )
-    };
-    let built = |build: &std::io::Result<std::process::Output>| {
-        build
-            .as_ref()
-            .is_ok_and(|out| out.status.success() && bin.is_file())
-    };
-    for pattern in patterns {
-        let build = run(Some(pattern));
-        if built(&build) {
-            return build;
+        );
+        let Ok(out) = &last else { continue };
+        // The flags make no difference to either, but that `-coverpkg` names packages
+        // which the harness does not need.
+        let names_more = build.args.iter().any(|arg| arg.starts_with("-coverpkg"));
+        if is_version_gated(out) || (is_unresolved(out) && !names_more) {
+            break;
+        }
+        let built = out.status.success() && bin.is_file();
+        let better_next = |edges| edges == 0 || edges > build.most_edges;
+        if built && !matches!(load_harness(bin, auto_dir), Ok(Some(edges)) if better_next(edges)) {
+            break;
         }
     }
-    run(None)
+    last
 }
 
 /// Copy the package at `pkg_dir` of the module at `mod_root`, and every package
@@ -2648,9 +3330,9 @@ fn external_test_source(original: &Path, text: &str, package: &str) -> String {
     out
 }
 
-/// Source-literal tokens of the fuzz test's package (its ordinary files), for
-/// its dictionary: the magic values its code compares input against.
-fn fuzz_package_tokens(pkg_dir: &Path) -> Vec<String> {
+/// The files of the Go package in `pkg_dir` that are no tests, those of `first`
+/// before the others.
+fn package_sources(pkg_dir: &Path, first: Option<&Path>) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(pkg_dir) else {
         return Vec::new();
     };
@@ -2662,22 +3344,81 @@ fn fuzz_package_tokens(pkg_dir: &Path) -> Vec<String> {
                 && !path.to_string_lossy().ends_with("_test.go")
         })
         .collect();
-    files.sort();
-    let mut tokens = Vec::new();
-    for file in files {
+    let first = first.and_then(Path::file_name);
+    files.sort_by_key(|path| (path.file_name() != first, path.clone()));
+    files
+}
+
+/// The functions of the Go package of the file at `source` that make a value of the
+/// data they are given, for the rank of the methods of this file that read it.
+///
+/// Discovery asks once for each file, so those of the last packages are kept for as
+/// long as their files are the same.
+pub(crate) fn package_constructors(source: &Path) -> Arc<Vec<GoFunc>> {
+    type Stamp = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
+    static LAST: Mutex<Vec<(Stamp, Arc<Vec<GoFunc>>)>> = Mutex::new(Vec::new());
+    const PACKAGES: usize = 16;
+    // More are generated, by the hundred, and looking at each for each takes long.
+    const MOST_FILES: usize = 256;
+
+    let files = package_sources(source.parent().unwrap_or(Path::new(".")), None);
+    if files.len() > MOST_FILES {
+        return Arc::default();
+    }
+    let state = |file: &PathBuf| {
+        let metadata = file.metadata().ok()?;
+        Some((metadata.len(), metadata.modified().ok()?))
+    };
+    let stamp: Stamp = files.iter().map(|f| (f.clone(), state(f))).collect();
+    let last = || LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, known)) = last().iter().find(|(of, _)| *of == stamp) {
+        return known.clone();
+    }
+    let mut found = Vec::new();
+    for file in &files {
+        let text = crate::source_text::read_source_text(file).unwrap_or_default();
+        if text.contains("func New") {
+            let functions = go_parser::parse_go_functions(&text).unwrap_or_default();
+            let given_data = target_rank::go_rank::is_data_constructor;
+            found.extend(functions.into_iter().filter(given_data));
+        }
+    }
+    let found = Arc::new(found);
+    let mut last = last();
+    if last.len() == PACKAGES {
+        last.remove(0);
+    }
+    last.push((stamp, found.clone()));
+    found
+}
+
+/// Dictionary tokens, each with the lines it is on.
+type LocatedTokens = Vec<(String, Vec<u32>)>;
+
+/// What the package of the file at `source` compares its input with and calls the
+/// fields of a document, by file, for a target's dictionary: all of its own file, and
+/// then of the others, where its types often are, until there are
+/// [`MAX_PACKAGE_TOKENS`].
+pub(crate) fn package_dictionary_tokens(source: &Path) -> Vec<(PathBuf, LocatedTokens)> {
+    let mut known = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for file in package_sources(source.parent().unwrap_or(Path::new(".")), Some(source)) {
+        let own = file.file_name() == source.file_name();
         let Ok(text) = crate::source_text::read_source_text(&file) else {
             continue;
         };
-        for token in go_parser::extract_go_dictionary_tokens(&text).unwrap_or_default() {
-            if tokens.len() >= MAX_FUZZ_PACKAGE_TOKENS {
-                return tokens;
-            }
-            if !tokens.contains(&token) {
-                tokens.push(token);
-            }
+        let mut tokens = go_parser::extract_go_dictionary_tokens_located(&text).unwrap_or_default();
+        tokens.retain(|(token, _)| {
+            (own || known.len() < MAX_PACKAGE_TOKENS) && known.insert(token.clone())
+        });
+        if !tokens.is_empty() {
+            found.push((file, tokens));
+        }
+        if known.len() >= MAX_PACKAGE_TOKENS {
+            break;
         }
     }
-    tokens
+    found
 }
 
 /// Run the built fuzz test once with `BHF_GO_FUZZ_SEEDS`: it sets the test up
@@ -2769,24 +3510,23 @@ fn generate_fuzz_test_main_go(
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime/coverage"
 	"runtime/debug"
 
 	testing "{shim_import}"
 	tgt "{entry_import}"
 )
 
-{coverage}{entry}func runOne(run func([]byte), data []byte) {{
+{entry}func runOne(run func([]byte), data []byte) {{
 	defer func() {{
 		if r := recover(); r != nil {{
 			os.Stderr.WriteString("== bhf go finding: " + fmt.Sprint(r) + "\n")
 			os.Stderr.Write(debug.Stack()) // stack frames so findings cluster by site
 			_ = os.Stderr.Sync()
+			bhfCovRecord() // this process answers no more
 			os.Exit(86)
 		}}
 	}}()
@@ -2794,17 +3534,10 @@ import (
 	run(data)
 }}
 
-func readU32(f *os.File) (int, bool) {{
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(f, hdr); err != nil {{
-		return 0, false
-	}}
-	return int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16 | int(hdr[3])<<24, true
-}}
-
 func main() {{
 	// The build's load gate: every package's init has run, stop before an input.
 	if os.Getenv("{load_only}") != "" {{
+		os.Stdout.WriteString("bhf edges: " + fmt.Sprint(bhfEdgeCount()) + "\n")
 		return
 	}}
 	// The fuzz test runs in its package's directory, as under go test, so a
@@ -2818,25 +3551,11 @@ func main() {{
 	// Keep the control pipe (stdout) and point stdout at the null device, so
 	// the fuzz test's prints can't corrupt the sync stream.
 	control := bhfControlPipe()
+	// An input that fails the test leaves its coverage too.
+	testing.OnExit = bhfCovRecord
 	loop := func(run func([]byte)) {{
-		in := os.Stdin
 		if os.Getenv("BHF_FRAMED") != "" {{
-			bhfCovInit()
-			_, _ = control.Write([]byte{{1}}) // ready
-			for {{
-				n, ok := readU32(in)
-				if !ok {{
-					break
-				}}
-				buf := make([]byte, n)
-				if _, err := io.ReadFull(in, buf); err != nil && n > 0 {{
-					break
-				}}
-				bhfCovClear()
-				runOne(run, buf)
-				bhfCovRecord()
-				_, _ = control.Write([]byte{{1}}) // sync
-			}}
+			bhfServe(control, func(data []byte) {{ runOne(run, data) }})
 			return
 		}}
 		// Per-spawn replay: argv[1] file else stdin.
@@ -2846,14 +3565,13 @@ func main() {{
 				data = b
 			}}
 		}} else {{
-			data, _ = io.ReadAll(in)
+			data, _ = io.ReadAll(os.Stdin)
 		}}
 		runOne(run, data)
 	}}
 	testing.BhfMain("{name}", tgt.{name}, {dir}, {corpus}, os.Getenv("BHF_GO_FUZZ_SEEDS"), loop)
 }}
 "#,
-        coverage = GO_COVERAGE_RUNTIME,
         entry = GO_TARGET_ENTRY_RUNTIME,
         load_only = GO_LOAD_ONLY_ENV,
         dir = quote(package_dir),
@@ -3189,15 +3907,20 @@ func callerStack() []byte {
 	return []byte(strings.Join(out, "\n") + "\n")
 }
 
+// OnExit is called before an input that failed ends the process.
+var OnExit = func() {}
+
 // runInput decodes one input into the fuzz target's arguments and calls it.
 // A failure the target reports through its *T (t.Error, t.Fatal) is a
 // finding, as it is to go test.
 func (f *F) runInput(data []byte) {
 	t := &T{common{name: f.name}}
-	in := []reflect.Value{reflect.ValueOf(t)}
+	in := make([]reflect.Value, 1+len(f.args))
+	in[0] = reflect.ValueOf(t)
 	c := &cursor{d: data}
-	for i, ty := range f.args {
-		in = append(in, c.decode(ty, i == len(f.args)-1))
+	order, rest := layout(f.args)
+	for _, i := range order {
+		in[1+i] = c.decode(f.args[i], i == rest)
 	}
 	runGuarded(&t.common, func() { f.target.Call(in) })
 	if t.Failed() {
@@ -3205,6 +3928,7 @@ func (f *F) runInput(data []byte) {
 			strings.TrimSpace(strings.Join(t.messages, " ")) + "\n")
 		os.Stderr.Write(t.stack)
 		_ = os.Stderr.Sync()
+		OnExit()
 		os.Exit(86)
 	}
 }
@@ -3253,11 +3977,37 @@ func setupFailed(name, why string) {
 	os.Exit(3)
 }
 
-// The input layout, the same as bhf's generated Go harnesses decode: a
-// []byte or string takes the rest of the input when it is the last argument,
-// else one length byte and that many bytes; a bool or byte one byte; every
-// other integer 8 bytes and a float the 8 bytes of a float64, little-endian;
-// zero when the input runs out.
+// layout is where the arguments are in an input, the same as in one of bhf's
+// generated Go harnesses: the last []byte, or without one the last string,
+// takes the rest of the input, behind all others, which are in their order; any
+// other one has its
+// length before it, in one byte or, from 128 on, two; a bool or byte is one
+// byte, every other integer 8 bytes and a float the 8 bytes of a float64,
+// little-endian; zero when the input runs out. It gives the order and the
+// argument that takes the rest, or -1.
+func layout(args []reflect.Type) (order []int, rest int) {
+	rest = -1
+	for i, ty := range args {
+		kind := ty.Kind()
+		bytes := kind == reflect.Slice
+		if bytes || kind == reflect.String && (rest < 0 || args[rest].Kind() == reflect.String) {
+			rest = i
+		}
+	}
+	for i := range args {
+		if i != rest {
+			order = append(order, i)
+		}
+	}
+	if rest >= 0 {
+		order = append(order, rest)
+	}
+	return order, rest
+}
+
+// The most bytes of an argument that does not take the rest.
+const longestField = 1<<15 - 1
+
 type cursor struct {
 	d []byte
 	p int
@@ -3281,10 +4031,13 @@ func (c *cursor) u64() uint64 {
 	return v
 }
 
-func (c *cursor) bytes(last bool) []byte {
+func (c *cursor) bytes(rest bool) []byte {
 	n := len(c.d) - c.p
-	if !last {
+	if !rest {
 		n = int(c.u8())
+		if n >= 0x80 {
+			n = (n&0x7f)<<8 | int(c.u8())
+		}
 		if rem := len(c.d) - c.p; n > rem {
 			n = rem
 		}
@@ -3294,13 +4047,13 @@ func (c *cursor) bytes(last bool) []byte {
 	return r
 }
 
-func (c *cursor) decode(ty reflect.Type, last bool) reflect.Value {
+func (c *cursor) decode(ty reflect.Type, rest bool) reflect.Value {
 	v := reflect.New(ty).Elem()
 	switch ty.Kind() {
 	case reflect.Slice:
-		v.SetBytes(c.bytes(last))
+		v.SetBytes(c.bytes(rest))
 	case reflect.String:
-		v.SetString(string(c.bytes(last)))
+		v.SetString(string(c.bytes(rest)))
 	case reflect.Bool:
 		v.SetBool(c.u8()&1 == 1)
 	case reflect.Uint8:
@@ -3325,13 +4078,14 @@ func encode(args []reflect.Type, values []any) ([]byte, bool) {
 			out = append(out, byte(v>>(8*uint(i))))
 		}
 	}
-	for i, ty := range args {
+	order, rest := layout(args)
+	for _, i := range order {
+		ty := args[i]
 		rv := reflect.ValueOf(values[i])
 		if !rv.IsValid() || rv.Type() != ty && !rv.Type().ConvertibleTo(ty) {
 			return nil, false
 		}
 		rv = rv.Convert(ty)
-		last := i == len(args)-1
 		switch ty.Kind() {
 		case reflect.Slice, reflect.String:
 			var b []byte
@@ -3340,9 +4094,12 @@ func encode(args []reflect.Type, values []any) ([]byte, bool) {
 			} else {
 				b = rv.Bytes()
 			}
-			if !last {
-				if len(b) > 255 {
-					b = b[:255]
+			if i != rest {
+				if len(b) > longestField {
+					b = b[:longestField]
+				}
+				if len(b) >= 0x80 {
+					out = append(out, 0x80|byte(len(b)>>8))
 				}
 				out = append(out, byte(len(b)))
 			}
@@ -3593,7 +4350,7 @@ mod tests {
             receiver_type: None,
             params: params
                 .iter()
-                .map(|(n, t)| go_parser::GoParam {
+                .map(|(n, t)| GoParam {
                     name: (*n).to_owned(),
                     ty: (*t).to_owned(),
                 })
@@ -3617,18 +4374,309 @@ mod tests {
         assert!(call.forced_detail.is_none(), "nothing synthesized");
     }
 
+    /// The last parameter with data takes all that the others leave, wherever it
+    /// stands, so that a file of the target's format is an input as it is.
     #[test]
-    fn typed_params_decode_by_type() {
+    fn the_last_data_parameter_takes_the_rest_behind_all_others() {
         let call = plain(&func("Decode", &[("s", "string"), ("n", "int")], false)).unwrap();
-        assert!(call.body.contains("a0 := string(c.bytesField())"));
-        assert!(call.body.contains("a1 := int(c.i64())"));
+        assert!(
+            call.body
+                .contains("a1 := int(c.i64())\n\ta0 := string(c.rest())\n"),
+            "{}",
+            call.body
+        );
         assert!(call.body.contains("tgt.Decode(a0, a1)"));
+
+        let call = plain(&func(
+            "Merge",
+            &[
+                ("name", "string"),
+                ("r", "io.Reader"),
+                ("doc", "[]byte"),
+                ("strict", "bool"),
+            ],
+            false,
+        ))
+        .unwrap();
+        assert!(
+            call.body.contains(
+                "a0 := string(c.bytesField())\n\ta1 := bytes.NewReader(c.bytesField())\n\t\
+                 a3 := (c.u8()&1 == 1)\n\ta2 := c.rest()\n"
+            ),
+            "{}",
+            call.body
+        );
+        assert!(call.body.contains("tgt.Merge(a0, a1, a2, a3)"));
+        // Bytes and streams come before a string, and that before a value of any type.
+        for (params, rest) in [
+            (
+                [("src", "[]byte"), ("filename", "string")],
+                "a0 := c.rest()",
+            ),
+            (
+                [("r", "io.Reader"), ("v", "any")],
+                "a0 := bytes.NewReader(c.rest())",
+            ),
+            ([("text", "string"), ("v", "any")], "a0 := string(c.rest())"),
+            (
+                [("v", "any"), ("to", "*bytes.Buffer")],
+                "a0 := append([]byte(nil), c.rest()...)",
+            ),
+        ] {
+            let call = plain(&func("Load", &params, false)).unwrap();
+            assert!(
+                call.body.contains("c.bytesField()") && call.body.contains(rest),
+                "{}",
+                call.body
+            );
+        }
+        for (ty, expr) in [
+            ("[]string", "bhfArgs(c.rest())"),
+            ("io.ReadCloser", "io.NopCloser(bytes.NewReader(c.rest()))"),
+            ("[]rune", "[]rune(string(c.rest()))"),
+        ] {
+            let call = plain(&func("F", &[("v", ty)], false)).unwrap();
+            assert!(call.body.contains(&format!("a0 := {expr}\n")), "{ty}");
+        }
+    }
+
+    /// A receiver is made by its type's constructor, from the input where it takes
+    /// one, and then the method reads on until there is no more.
+    #[test]
+    fn a_method_is_called_on_what_the_constructor_makes_of_the_input() {
+        let source = "package p\n\
+             func NewDecoderSize(r io.Reader, size int) *Decoder { return nil }\n\
+             func NewDecoder(r io.Reader) *Decoder { return nil }\n\
+             func (d *Decoder) Decode(v any) error { return nil }\n\
+             func (d *Decoder) ReadAt(p []byte, off int64) (int, error) { return 0, nil }\n\
+             func (d *Decoder) Load() error { return nil }\n\
+             func NewScanner(depth uint16, src string) (s Scanner, err error) { return }\n\
+             func (s *Scanner) Next() (Token, bool) { return 0, false }\n\
+             func (s *Scanner) Read(p []byte) (n int, err error) { return 0, nil }\n\
+             func (s *Scanner) Peek() Token { return 0 }\n\
+             func (s *Scanner) NextToken() Token { return 0 }\n\
+             func NewChecker(depth int) *Checker { return nil }\n\
+             func (c *Checker) Check(doc []byte) error { return nil }\n\
+             func NewDialer(d net.Dialer) *Dialer { return nil }\n\
+             func (d *Dialer) Next() error { return nil }\n\
+             func NewApp(name, help string) *App { return nil }\n\
+             func (a *App) Run(args []string) error { return nil }\n";
+        let functions = go_parser::parse_go_functions(source).unwrap();
+        let call = |name: &str| {
+            let target = functions
+                .iter()
+                .find(|f| f.name == name && f.is_method)
+                .unwrap();
+            let receiver = receiver_synthesis(target, &functions, false).unwrap();
+            generate_call(target, receiver.as_ref(), None, false).unwrap()
+        };
+        let own = "\tr0 := string(c.bytesField())\n\tr1 := string(c.bytesField())\n\
+                   \ta0 := bhfArgs(c.rest())\n";
+        assert!(call("Run").body.contains(own), "{}", call("Run").body);
+        let decode = call("Decode");
+        assert_eq!(
+            decode.body,
+            "\ta0 := new(interface{})\n\
+             \tr0 := bytes.NewReader(c.rest())\n\
+             \trecv := tgt.NewDecoder(r0)\n\
+             \tif recv == nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\
+             \tfor step := 0; step < 256; step++ {\n\
+             \t\tif err := recv.Decode(a0); err != nil {\n\t\t\tbreak\n\t\t}\n\
+             \t}\n"
+        );
+        assert_eq!(decode.layout.unwrap().seed_prefix_len(), None);
+        let next = call("Next");
+        assert_eq!(
+            next.body,
+            "\tr0 := uint16(c.u8())\n\
+             \tr1 := string(c.rest())\n\
+             \trecv, err := tgt.NewScanner(r0, r1)\n\
+             \tif err != nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\
+             \tfor step := 0; step < 256; step++ {\n\
+             \t\tif _, more := (&recv).Next(); !more {\n\t\t\tbreak\n\t\t}\n\
+             \t}\n"
+        );
+        assert_eq!(next.layout.unwrap().seed_prefix_len(), Some(1));
+        // The bytes of `Read` are where the data goes to.
+        let read = call("Read").body;
+        assert!(
+            read.contains("a0 := make([]byte, 512)\n")
+                && read.contains("if _, err := (&recv).Read(a0); err != nil {"),
+            "{read}"
+        );
+        assert!(call("NextToken")
+            .body
+            .contains("{\n\t\t(&recv).NextToken()\n\t}\n"));
+        // One that does not read on is called once, and so is one with its own data.
+        assert!(call("Peek").body.ends_with("()\n\t(&recv).Peek()\n"));
+        assert!(call("Load").body.ends_with("()\n\trecv.Load()\n"));
+        let read_at = call("ReadAt").body;
+        assert!(
+            read_at.starts_with("\ta0 := make([]byte, 512)\n\ta1 := int64(c.u8())\n")
+                && read_at.ends_with("()\n\trecv.ReadAt(a0, a1)\n"),
+            "{read_at}"
+        );
+        let check = call("Check").body;
+        assert_eq!(
+            check,
+            "\tr0 := int(c.u8())\n\ta0 := c.rest()\n\trecv := tgt.NewChecker(r0)\n\
+             \tif recv == nil {\n\t\treturn\n\t}\n\
+             \tbhfMarkTargetEntry()\n\trecv.Check(a0)\n"
+        );
+        let dialer = functions
+            .iter()
+            .find(|f| f.receiver_type.as_deref() == Some("*Dialer"))
+            .unwrap();
+        assert!(receiver_synthesis(dialer, &functions, false).is_err());
+    }
+
+    /// A method that fills a buffer has nothing to put there when nothing gives its
+    /// receiver data.
+    #[test]
+    fn a_read_from_what_has_no_data_is_refused() {
+        let source = "package p\n\
+             func NewClock(step int) *Clock { return nil }\n\
+             func (c *Clock) Read(p []byte) (int, error) { return 0, nil }\n\
+             func (c *Clock) Write(p []byte) (int, error) { return 0, nil }\n";
+        let functions = go_parser::parse_go_functions(source).unwrap();
+        let call = |name: &str, force| {
+            let target = functions.iter().find(|f| f.name == name).unwrap();
+            let receiver = receiver_synthesis(target, &functions, force).unwrap();
+            generate_call(target, receiver.as_ref(), None, force)
+        };
+        let refused = call("Read", false).err().unwrap();
+        assert!(refused.contains("only fills a buffer"), "{refused}");
+        assert!(call("Read", true).is_ok());
+        assert!(call("Write", false).is_ok());
+    }
+
+    /// An `io.ReaderAt` has no end of its own: a wrong size is no file.
+    #[test]
+    fn the_size_of_a_reader_is_its_size() {
+        let params = [("r", "io.ReaderAt"), ("size", "int64"), ("strict", "bool")];
+        let call = plain(&func("Open", &params, false)).unwrap();
+        assert_eq!(
+            call.body,
+            "\ta2 := (c.u8()&1 == 1)\n\
+             \ta0 := bytes.NewReader(c.rest())\n\
+             \ta1 := int64(a0.Size())\n\
+             \tbhfMarkTargetEntry()\n\ttgt.Open(a0, a1, a2)\n"
+        );
+        assert_eq!(call.layout.unwrap().seed_prefix_len(), Some(1));
+        for (name, ty) in [("depth", "int"), ("size", "uint8")] {
+            let call = plain(&func("Open", &[("r", "io.ReaderAt"), (name, ty)], false)).unwrap();
+            assert!(!call.body.contains(".Size()"), "{name} {ty}: {}", call.body);
+        }
+    }
+
+    /// What a sibling feeds has its input from there, so its constructor is the one
+    /// that takes none, and a function that only writes has no input at all.
+    #[test]
+    fn a_method_that_is_fed_has_no_data_from_its_constructor() {
+        let source = "package p\n\
+             func NewParser(src string) *Parser { return nil }\n\
+             func NewEmptyParser() *Parser { return nil }\n\
+             func (p *Parser) SetInput(src []byte) {}\n\
+             func (p *Parser) Parse() error { return nil }\n\
+             func Dump(w io.Writer, on context.Context) {}\n\
+             func Render(w io.Writer, page []byte) {}\n";
+        let functions = go_parser::parse_go_functions(source).unwrap();
+        let named = |name: &str| functions.iter().find(|f| f.name == name).unwrap();
+        let parse = named("Parse");
+        let feeder = target_rank::go_rank::find_stateful_byte_feeder(parse, &functions);
+        let receiver = receiver_synthesis(parse, &functions, false).unwrap();
+        let body = generate_call(parse, receiver.as_ref(), feeder, false)
+            .unwrap()
+            .body;
+        assert_eq!(
+            body,
+            "\trecv := tgt.NewEmptyParser()\n\tstateInput := c.rest()\n\
+             \trecv.SetInput(stateInput)\n\tbhfMarkTargetEntry()\n\trecv.Parse()\n"
+        );
+        let refused = generate_call(named("Dump"), None, None, false)
+            .err()
+            .unwrap();
+        assert!(refused.contains("`io.Writer`"), "{refused}");
+        let render = generate_call(named("Render"), None, None, false)
+            .unwrap()
+            .body;
+        assert!(
+            render.contains("a0 := io.Discard\n\ta1 := c.rest()\n"),
+            "{render}"
+        );
+    }
+
+    /// The layout says where the arguments are, so that a seed gets the bytes of
+    /// the others in front of it, and the engine numbers to try in them.
+    #[test]
+    fn the_layout_of_an_input_is_described() {
+        let layout = |params: &[(&str, &str)]| {
+            plain(&func("Unmarshal", params, false))
+                .unwrap()
+                .layout
+                .expect("a layout")
+        };
+        let mixed = layout(&[
+            ("doc", "[]byte"),
+            ("depth", "uint16"),
+            ("strict", "bool"),
+            ("out", "any"),
+            ("scale", "float64"),
+        ]);
+        assert_eq!(mixed.seed_prefix_len(), Some(8 + 1 + 8));
+        let described: Vec<_> = mixed
+            .steps
+            .iter()
+            .map(|step| match step {
+                LayoutStep::Param(p) => (
+                    p.name.as_str(),
+                    p.input.as_str(),
+                    p.decoder.as_str(),
+                    p.width,
+                    p.static_decode,
+                ),
+                _ => ("", "", "", None, false),
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                ("depth", "cursor", "scalar", Some(8), true),
+                ("strict", "cursor", "scalar", Some(1), true),
+                ("out", "none", "other", None, false),
+                ("scale", "cursor", "scalar", Some(8), false),
+                ("", "", "", None, false),
+                ("doc", "remainder", "input_buffer", None, true),
+            ]
+        );
+        // Nothing before the data: a seed is an input as it is.
+        assert_eq!(
+            layout(&[("in", "[]byte"), ("out", "interface{}")]).seed_prefix_len(),
+            None
+        );
+        // A string before it is left empty.
+        assert_eq!(
+            layout(&[("name", "string"), ("r", "io.Reader")]).seed_prefix_len(),
+            Some(1)
+        );
+        // Not all there is to the decoding: a document for the one, all of the input
+        // for the other.
+        for params in [
+            &[("m", "map[string]int")][..],
+            &[("data", "[]byte"), ("opts", "map[string]int")],
+        ] {
+            assert!(plain(&func("F", params, false)).unwrap().layout.is_none());
+        }
     }
 
     #[test]
     fn plain_map_parameter_is_json_driven() {
         let call = plain(&func("F", &[("m", "map[string]int")], false)).unwrap();
-        assert!(call.body.contains("json.Unmarshal(data, &a0)"));
+        // `null` is no map that the target made.
+        let read = "json.Unmarshal(data, &a0); err != nil || a0 == nil { return }";
+        assert!(call.body.contains(read), "{}", call.body);
         assert_eq!(call.json_seed_tokens, vec![r#"{"k":1}"#]);
         assert_eq!(call.structured_seed_inputs, vec![r#"{"k":1}"#]);
     }
@@ -3683,7 +4731,7 @@ func ParseRequest(req *Request) {}
         assert!(call.body.contains("var a0 *tgt.Request"), "{}", call.body);
         assert!(
             call.body
-                .contains("json.Unmarshal(data, &a0); err != nil { return }"),
+                .contains("json.Unmarshal(data, &a0); err != nil || a0 == nil { return }"),
             "malformed JSON must return before calling the target: {}",
             call.body
         );
@@ -3698,6 +4746,57 @@ func ParseRequest(req *Request) {}
             })
         );
         assert!(call.forced_detail.is_none());
+    }
+
+    /// A document is an input as it is, whatever is beside it: numbers follow it, and
+    /// where another parameter has the data a struct is what the target fills.
+    #[test]
+    fn a_struct_beside_other_parameters_leaves_the_document_whole() {
+        let source = "package parser\n\
+             type Request struct { Name string }\n\
+             func Build(req *Request, depth int, on bool) {}\n\
+             func Apply(req Request, names map[string]string, n uint8) {}\n\
+             func Decode(into *Request, doc string) error { return nil }\n\
+             func Unmarshal(doc []byte, into *Request) error { return nil }\n\
+             func ReadInto(all map[string]Request, one Request, r io.Reader) {}\n";
+        let types = parse_go_data_types(source).unwrap();
+        let functions = parse_go_functions(source).unwrap();
+        for (name, body) in [
+            (
+                "Build",
+                "\tdoc := json.NewDecoder(bytes.NewReader(data))\n\
+                 \tvar a0 *tgt.Request\n\
+                 \tif err := doc.Decode(&a0); err != nil || a0 == nil { return }\n\
+                 \tc.p = int(doc.InputOffset())\n\
+                 \ta1 := int(c.i64())\n\ta2 := (c.u8()&1 == 1)\n",
+            ),
+            (
+                "Apply",
+                "\tdoc := json.NewDecoder(bytes.NewReader(data))\n\
+                 \tvar a0 tgt.Request\n\
+                 \tif err := doc.Decode(&a0); err != nil { return }\n\
+                 \tc.p = int(doc.InputOffset())\n\
+                 \tvar a1 map[string]string\n\
+                 \tif err := json.Unmarshal(data[:c.p], &a1); err != nil || a1 == nil { return }\n\
+                 \ta2 := c.u8()\n",
+            ),
+            (
+                "Decode",
+                "\ta0 := new(tgt.Request)\n\ta1 := string(c.rest())\n",
+            ),
+            ("Unmarshal", "\ta1 := new(tgt.Request)\n\ta0 := c.rest()\n"),
+            (
+                "ReadInto",
+                "\ta0 := map[string]tgt.Request{}\n\tvar a1 tgt.Request\n\
+                 \ta2 := bytes.NewReader(c.rest())\n",
+            ),
+        ] {
+            let target = functions.iter().find(|f| f.name == name).unwrap();
+            let call = generate_call_with_data_types(target, None, None, &types, &functions, false)
+                .unwrap();
+            let (decoded, _) = call.body.split_once("\tbhfMarkTargetEntry()\n").unwrap();
+            assert_eq!(decoded, body, "{name}");
+        }
     }
 
     #[test]
@@ -3793,7 +4892,7 @@ func ParseRequest(req *Request) {}
             false,
         ))
         .unwrap();
-        assert!(call.body.contains("a0 := c.bytesField()"));
+        assert!(call.body.contains("a0 := c.rest()"));
         assert!(call.body.contains("a1 := new(interface{})"));
         assert!(call.body.contains("tgt.Unmarshal(a0, a1)"));
         // `any` (the Go 1.18 alias) works too.
@@ -3908,7 +5007,7 @@ func ParseRequest(req *Request) {}
         let call = generate_call(&execute, Some(&receiver), Some(&set_args), false).unwrap();
         assert!(call.body.contains("var recv tgt.Command"), "{}", call.body);
         assert!(
-            call.body.contains("stateInput := c.args()"),
+            call.body.contains("stateInput := bhfArgs(c.rest())"),
             "{}",
             call.body
         );
@@ -4058,7 +5157,7 @@ func ParseRequest(req *Request) {}
         let contract = main_go.find("if bhfContractPanic(r) {").unwrap();
         let finding = main_go.find("== bhf go finding: ").unwrap();
         assert!(recover < contract && contract < finding, "{main_go}");
-        assert!(main_go.contains("func bhfContractPanic(r any) bool {"));
+        assert!(main_go.contains("func bhfContractPanic(r interface{}) bool {"));
         assert!(
             main_go.contains("\t\"runtime\"\n"),
             "imports runtime: {main_go}"
@@ -4224,7 +5323,11 @@ func main() {{
         for main_go in [generate_main_go("x/y", "\ttgt.F()\n", false), fuzz_test] {
             let main = &main_go[main_go.find("func main() {").expect("a main")..];
             let gate = main
-                .find("if os.Getenv(\"BHF_GO_LOAD_ONLY\") != \"\" {\n\t\treturn\n\t}")
+                .find(
+                    "if os.Getenv(\"BHF_GO_LOAD_ONLY\") != \"\" {\n\t\t\
+                     os.Stdout.WriteString(\"bhf edges: \" + fmt.Sprint(bhfEdgeCount()) + \"\\n\")\n\t\t\
+                     return\n\t}",
+                )
                 .unwrap_or_else(|| panic!("no load-only return in main: {main}"));
             let control = main.find("bhfControlPipe()").expect("a control pipe");
             assert!(gate < control, "{main}");
@@ -4298,27 +5401,683 @@ func main() {{
     #[test]
     fn main_go_carries_framed_marker() {
         let m = generate_main_go("x/y", "\ttgt.F()\n", false);
-        assert!(m.contains("BHF_FRAMED"));
+        assert!(
+            m.contains("if os.Getenv(\"BHF_FRAMED\") != \"\" {\n\t\tbhfServe(control, runOne)\n")
+        );
         assert!(m.contains("tgt \"x/y\""));
     }
 
     #[test]
-    fn main_go_carries_real_edge_coverage() {
-        // The Go lane is no longer black-box: the harness reads Go's -cover atomic
-        // counters and folds executed blocks into the shared BHF_COV_SHM map,
-        // clearing+recording around each framed input.
-        let m = generate_main_go("x/y", "\ttgt.F()\n", false);
-        assert!(m.contains("runtime/coverage"), "imports runtime/coverage");
-        assert!(m.contains("BHF_COV_SHM"), "maps the shared edge map");
-        assert!(m.contains("WriteCounters"), "reads per-input counters");
-        // The framed loop hooks coverage around runOne: clear before, record after.
-        // Match the call SEQUENCE directly (whitespace-normalized) so the function
-        // DEFINITIONS earlier in the file can't satisfy an index-ordering check.
-        let calls: String = m.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            calls.contains("bhfCovClear() runOne(buf) bhfCovRecord()"),
-            "framed loop must clear -> runOne -> record in order"
+    fn an_edge_count_is_read_from_what_a_harness_prints() {
+        assert_eq!(
+            edges_reported("codec: tables ready\nbhf edges: 812\n"),
+            Some(812)
         );
+        assert_eq!(edges_reported("bhf edges: 0\r\n"), Some(0));
+        for unknown in ["", "bhf edges: -1\n", "edges: 3\n"] {
+            assert_eq!(edges_reported(unknown), None, "{unknown:?}");
+        }
+    }
+
+    fn have_go() -> bool {
+        which::which("go").is_ok()
+    }
+
+    /// Build the harness of `Parse(data []byte)` of a module with `source` in
+    /// `dir`, with `go`. Its binary.
+    fn build_parse_harness(dir: &Path, go: &Path, source: &str) -> PathBuf {
+        build_harness_of_parse(dir, go, source, "[]byte")
+    }
+
+    /// The same with another type for its parameter.
+    fn build_harness_of_parse(dir: &Path, go: &Path, source: &str, takes: &str) -> PathBuf {
+        let project = dir.join("project");
+        let harness = dir.join("harness");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&harness).unwrap();
+        if !project.join("go.mod").exists() {
+            std::fs::write(project.join("go.mod"), "module example.com/m\n\ngo 1.18\n").unwrap();
+        }
+        std::fs::write(project.join("parse.go"), source).unwrap();
+        write_harness_go_mod(&harness, &project, "example.com/m").unwrap();
+        let call = plain(&func("Parse", &[("data", takes)], false)).unwrap();
+        let main_go = generate_main_go("example.com/m", &call.body, false);
+        for (name, text) in
+            std::iter::once(("bhf_harness.go", main_go.as_str())).chain(GO_RUNTIME_FILES)
+        {
+            std::fs::write(harness.join(name), text).unwrap();
+        }
+        let bin = harness.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+        let scope = GoCoverageScope {
+            module_path: "example.com/m",
+            import_path: "example.com/m",
+        };
+        let build = resolve_and_build(go, &harness, &project, &bin, &scope).unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        bin
+    }
+
+    const PARSE: &str = "package m\n\nimport \"encoding/binary\"\n\n\
+        func Parse(data []byte) int {\n\
+        \tn := 0\n\
+        \tfor _, b := range data {\n\
+        \t\tif b == 'x' {\n\t\t\tn++\n\t\t}\n\
+        \t}\n\
+        \tif len(data) >= 8 && string(data[:4]) == \"MAGI\" {\n\
+        \t\tif binary.LittleEndian.Uint32(data[4:]) == 0xfeedbeef {\n\t\t\tn += 1000\n\t\t}\n\
+        \t}\n\
+        \treturn n\n}\n";
+
+    /// The engine's side of a harness: its pipes, and its maps, which are files.
+    struct Served {
+        child: std::process::Child,
+        dir: PathBuf,
+    }
+
+    impl Served {
+        const MAPS: [(&'static str, usize); 6] = [
+            ("BHF_COV_SHM", 1 << 16),
+            ("BHF_COV_CNT_SHM", 1 << 16),
+            ("BHF_COV_SEEN_SHM", 4096 + (1 << 16) + (256 << 10)),
+            ("BHF_COV_EXTENT_SHM", 8),
+            ("BHF_CMP_SHM", 1 << 18),
+            ("BHF_VP_SHM", 1 << 16),
+        ];
+
+        fn start(bin: &Path, dir: &Path) -> Self {
+            for (name, size) in Self::MAPS {
+                std::fs::write(dir.join(name), vec![0u8; size]).unwrap();
+            }
+            Self::start_again(bin, dir)
+        }
+
+        /// Start with the maps as another process of the harness left them.
+        fn start_again(bin: &Path, dir: &Path) -> Self {
+            let mut command = Command::new(bin);
+            command
+                .env("BHF_FRAMED", "1")
+                .env("BHF_RUNTRACE_LOG", dir.join("events"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            for (name, _) in Self::MAPS {
+                command.env(name, dir.join(name));
+            }
+            let mut served = Self {
+                child: command.spawn().unwrap(),
+                dir: dir.to_owned(),
+            };
+            served.answer();
+            served
+        }
+
+        fn answer(&mut self) {
+            let mut answer = [0u8; 1];
+            let pipe = self.child.stdout.as_mut().unwrap();
+            pipe.read_exact(&mut answer).unwrap();
+            assert_eq!(answer, [1]);
+        }
+
+        fn send(&mut self, frame: &[u8]) {
+            use std::io::Write;
+            let pipe = self.child.stdin.as_mut().unwrap();
+            pipe.write_all(frame).unwrap();
+            pipe.flush().unwrap();
+        }
+
+        fn run(&mut self, input: &[u8]) {
+            self.send(&[&(input.len() as u32).to_le_bytes(), input].concat());
+            self.answer();
+        }
+
+        fn map(&self, name: &str) -> Vec<u8> {
+            std::fs::read(self.dir.join(name)).unwrap()
+        }
+
+        fn write(&self, name: &str, at: u64, bytes: &[u8]) {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.dir.join(name))
+                .unwrap();
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(bytes).unwrap();
+        }
+
+        fn word(&self, name: &str, word: usize) -> u32 {
+            u32::from_ne_bytes(self.map(name)[4 * word..4 * word + 4].try_into().unwrap())
+        }
+
+        fn set_word(&self, name: &str, word: u64, value: u32) {
+            self.write(name, 4 * word, &value.to_ne_bytes());
+        }
+
+        /// Clear the maps, as the engine does before an input it has to look at.
+        fn clear(&self) {
+            for name in ["BHF_COV_SHM", "BHF_COV_CNT_SHM"] {
+                self.write(name, 0, &vec![0u8; 1 << 16]);
+            }
+            self.set_word("BHF_COV_SEEN_SHM", 0, 0);
+        }
+
+        /// Have it run `inputs`, made ahead. The index of the one it stopped at.
+        fn run_ahead(&mut self, inputs: &[&[u8]]) -> u32 {
+            self.clear();
+            self.set_word("BHF_COV_SEEN_SHM", 4, 0);
+            self.set_word("BHF_COV_SEEN_SHM", 5, inputs.len() as u32);
+            self.set_word("BHF_COV_SEEN_SHM", 6, 10_000);
+            let mut end = 0;
+            for (index, input) in inputs.iter().enumerate() {
+                self.write("BHF_COV_SEEN_SHM", 4096 + (1 << 16) + end, input);
+                end += input.len() as u64;
+                self.set_word("BHF_COV_SEEN_SHM", 8 + index as u64, end as u32);
+            }
+            self.send(&0xffff_fffeu32.to_le_bytes());
+            self.answer();
+            self.word("BHF_COV_SEEN_SHM", 4)
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The harness speaks what `c_runtime/bhf_driver.c` does: edges with their hit
+    /// counts, a word for an input that shows nothing new, inputs made ahead, and
+    /// the operands of comparisons when it is asked for them.
+    #[test]
+    fn a_harness_with_a_fuzzers_counters_speaks_the_drivers_protocol() {
+        if cfg!(windows) || !have_go() {
+            eprintln!("skip: needs go, and maps that are files");
+            return;
+        }
+        const WRITTEN: u32 = 1;
+        const NOTHING_NEW: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = build_parse_harness(dir.path(), &which::which("go").unwrap(), PARSE);
+        assert_eq!(
+            crate::coverage_kind::of_binary(&bin).map(|kind| kind.label()),
+            Some("go-counters")
+        );
+        let mut served = Served::start(&bin, dir.path());
+        let edges = served.word("BHF_COV_EXTENT_SHM", 0);
+        assert_eq!(
+            Some(u64::from(edges)),
+            crate::coverage_kind::edge_count(&bin)
+        );
+
+        // Edges and hits: one more edge with an `x` in the input, and more hits of it
+        // with more of them.
+        let mut seen = |input: &[u8]| {
+            served.clear();
+            served.run(input);
+            assert_eq!(served.word("BHF_COV_SEEN_SHM", 0), WRITTEN);
+            (served.map("BHF_COV_SHM"), served.map("BHF_COV_CNT_SHM"))
+        };
+        let (plain_edges, _) = seen(b"abcdefghij");
+        let (x_edges, x_hits) = seen(b"abxxxxxhij");
+        let x: Vec<usize> = (0..x_edges.len())
+            .filter(|&edge| x_edges[edge] != 0 && plain_edges[edge] == 0)
+            .collect();
+        assert_eq!(x.len(), 1);
+        assert!(x[0] >= 1 && x[0] <= edges as usize, "numbered from one on");
+        assert_eq!(x_hits[x[0]], 5);
+        assert_eq!(seen(b"abxxxxxhij").1, x_hits, "each input starts at zero");
+
+        // The engine has seen all of it, up to seven hits: nothing is written.
+        let classes: Vec<u8> = x_hits
+            .iter()
+            .map(|&h| if h == 0 { 0 } else { 0x0f })
+            .collect();
+        let slow = seen(b"abcdefghijklmnopqrstuvwxyz").1; // a loop of 26
+        let classes: Vec<u8> = classes
+            .iter()
+            .zip(&slow)
+            .map(|(&class, &hits)| if hits == 0 { class } else { 0x3f })
+            .collect();
+        served.write("BHF_COV_SEEN_SHM", 4096, &classes);
+        served.clear();
+        served.run(b"abxxxxxhij");
+        assert_eq!(served.word("BHF_COV_SEEN_SHM", 0), NOTHING_NEW);
+        assert!(served.map("BHF_COV_SHM").iter().all(|&byte| byte == 0));
+
+        // Three inputs made ahead: it stops at the second, which has a new edge.
+        assert_eq!(served.run_ahead(&[b"abxxxxxhij", b"MAGI0000", b"abc"]), 1);
+        assert_eq!(served.word("BHF_COV_SEEN_SHM", 0), WRITTEN);
+
+        // Comparisons, only when asked for them.
+        assert_eq!(served.word("BHF_CMP_SHM", 1), 0);
+        served.set_word("BHF_CMP_SHM", 0, 1);
+        let mut operands = Vec::new();
+        for input in [b"ABCD1234", b"MAGI1234"] {
+            served.run(input);
+            let ring = served.map("BHF_CMP_SHM");
+            let used = served.word("BHF_CMP_SHM", 1);
+            assert_ne!(used & 0x8000_0000, 0);
+            let used = (used & 0x7fff_ffff) as usize;
+            let mut at = 8;
+            while at < 8 + used {
+                let (flags, a, b) = (ring[at + 4], ring[at + 5] as usize, ring[at + 6] as usize);
+                let bytes = &ring[at + 8..at + 8 + a + b];
+                operands.push((flags, bytes[..a].to_vec(), bytes[a..].to_vec()));
+                at += (8 + a + b).next_multiple_of(4);
+            }
+        }
+        let pair = |a: &[u8], b: &[u8]| {
+            operands
+                .iter()
+                .any(|(_, x, y)| (x == a && y == b) || (x == b && y == a))
+        };
+        assert!(pair(b"ABCD", b"MAGI"), "{operands:?}");
+        assert!(pair(b"1234", &0xfeed_beefu32.to_le_bytes()), "{operands:?}");
+        // What it compares with is for the dictionary, too.
+        let log = served.map("BHF_VP_SHM");
+        assert!(memchr::memmem::find(&log, &0xfeed_beefu32.to_le_bytes()).is_some());
+
+        // No more inputs.
+        served.send(&u32::MAX.to_le_bytes());
+        assert!(served.child.wait().unwrap().success());
+    }
+
+    /// A target can do to its process what it likes: take its standard input away,
+    /// leave goroutines behind, and write to the log that the engine reads.
+    #[test]
+    fn what_a_target_leaves_behind_is_not_the_next_inputs() {
+        if cfg!(windows) || !have_go() {
+            eprintln!("skip: needs go, and maps that are files");
+            return;
+        }
+        const SOURCE: &str = r#"package m
+
+import (
+	"encoding/binary"
+	"os"
+	"time"
+)
+
+var Rounds int
+
+func Parse(args []string) int {
+	if len(args[0]) >= 4 && binary.LittleEndian.Uint32([]byte(args[0])) == 0xfeedbeef {
+		return 4
+	}
+	switch args[0] {
+	case "two":
+		if len(args) == 2 && args[1] == "words" {
+			return 2
+		}
+	case "input":
+		os.Stdin = nil
+	case "later":
+		go func() {
+			for i := 0; i < 20; i++ {
+				time.Sleep(time.Millisecond)
+				Rounds++
+			}
+		}()
+	case "log":
+		log, err := os.OpenFile(os.Getenv("BHF_RUNTRACE_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			panic(err)
+		}
+		_, _ = log.WriteString("an event\n")
+		_ = log.Close()
+	}
+	return 0
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let go = which::which("go").unwrap();
+        let bin = build_harness_of_parse(dir.path(), &go, SOURCE, "[]string");
+        let mut served = Served::start(&bin, dir.path());
+        let mut hits = |input: &[u8]| {
+            served.clear();
+            served.run(input);
+            served.map("BHF_COV_CNT_SHM")
+        };
+        // Arguments end at a zero byte, and not at the four characters for one.
+        assert_ne!(hits(b"two\0words"), hits(b"two\0sword"));
+        assert_eq!(hits(b"two\\x00words"), hits(b"two\\x00sword"));
+        let plain = hits(b"none");
+        hits(b"input");
+        assert_eq!(hits(b"none"), plain);
+        hits(b"later");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(hits(b"none"), plain);
+
+        // With all counts seen, only the log can say that there is something to see.
+        assert_eq!(served.word("BHF_COV_SEEN_SHM", 7), 1, "it looks at the log");
+        served.write("BHF_COV_SEEN_SHM", 4096, &[0xff; 1 << 16]);
+        assert_eq!(served.run_ahead(&[b"none", b"two", b"none"]), 2);
+        assert_eq!(served.run_ahead(&[b"none", b"log", b"none"]), 1);
+
+        // The dictionary's log is one for all processes, with each token once.
+        served.set_word("BHF_CMP_SHM", 0, 1);
+        served.run(b"four");
+        let log = served.map("BHF_VP_SHM");
+        assert!(memchr::memmem::find(&log, &0xfeed_beefu32.to_le_bytes()).is_some());
+        drop(served);
+        let mut served = Served::start_again(&bin, dir.path());
+        served.run(b"four");
+        assert_eq!(served.map("BHF_VP_SHM"), log);
+    }
+
+    /// The target's module and those it uses have counters, of the standard library
+    /// what takes a document apart, and the harness has none.
+    #[test]
+    fn what_takes_a_document_apart_has_counters() {
+        let scope = GoCoverageScope {
+            module_path: "example.com/m",
+            import_path: "example.com/m/codec",
+        };
+        let builds = scope.builds(Some(22));
+        let first = builds[0].args.join(" ");
+        assert!(
+            first.starts_with(
+                "-tags=bhf_counters -gcflags=all=-d=libfuzzer -gcflags=std= \
+                 -gcflags=archive/...=-d=libfuzzer "
+            ) && first.contains(" -gcflags=encoding/...=-d=libfuzzer ")
+                && first.ends_with(
+                    " -gcflags=example.com/m/bhfharness=-l \
+                     -gcflags=example.com/m/bhfharness/bhftesting="
+                ),
+            "{first}"
+        );
+        assert_eq!(
+            builds[1].args.join(" "),
+            "-tags=bhf_counters -gcflags=example.com/m/...=-d=libfuzzer \
+             -gcflags=example.com/m/bhfharness=-l -gcflags=example.com/m/bhfharness/bhftesting="
+        );
+        assert!(builds[0].most_edges < builds[1].most_edges);
+        let covers: Vec<_> = builds[2..]
+            .iter()
+            .map(|build| build.args.join(" "))
+            .collect();
+        assert_eq!(
+            covers,
+            [
+                "-tags=bhf_blocks -cover -covermode=atomic \
+                 -coverpkg=example.com/m/...,example.com/m/bhfharness",
+                "-tags=bhf_blocks -cover -covermode=atomic \
+                 -coverpkg=example.com/m/codec,example.com/m/bhfharness",
+                "",
+            ]
+        );
+        // From Go 1.23 on, and for one that does not say, the linker is told.
+        for minor in [Some(23), None] {
+            for build in scope.builds(minor) {
+                assert_eq!(build.args.last().unwrap(), "-ldflags=-checklinkname=0");
+            }
+        }
+    }
+
+    /// The compiler would put a function this short into the harness, which has no
+    /// counters.
+    #[test]
+    fn a_target_of_one_line_has_its_edge() {
+        if cfg!(windows) || !have_go() {
+            eprintln!("skip: needs go, and maps that are files");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = "package m\n\nfunc Parse(data []byte) int { return len(data) }\n";
+        let bin = build_parse_harness(dir.path(), &which::which("go").unwrap(), source);
+        let mut served = Served::start(&bin, dir.path());
+        served.run(b"a");
+        let edges = served
+            .map("BHF_COV_SHM")
+            .iter()
+            .filter(|&&b| b != 0)
+            .count();
+        assert_eq!(edges, 1);
+    }
+
+    /// Go takes the modules that a target needs from the main module, which is the
+    /// harness: a target finds them as in its own build, whether its go.mod names a
+    /// directory for one, a workspace has it, or its `vendor` directory does. The work
+    /// directory can be in the workspace. The harness names no directory that it does
+    /// not need, and it is written in the Go of a module that vendors for an old one.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_has_the_modules_of_its_own_build() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_go() {
+            eprintln!("skip: needs go");
+            return;
+        }
+        const USES: &str = "package m\n\nimport \"example.com/common/count\"\n\n\
+            func Parse(data []byte) int { return count.Of(data) }\n";
+        const COUNT: &str = "package count\n\nfunc Of(data []byte) int {\n\
+            \tif len(data) > 3 {\n\t\treturn 1\n\t}\n\treturn 0\n}\n";
+        const NEEDS: &str = "module example.com/m\n\ngo 1.18\n\nrequire example.com/common v1.2.3";
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for from in ["replace", "workspace", "vendor"] {
+            let dir = tempfile::tempdir().unwrap();
+            let go = dir.path().join("offline").join("go");
+            write(
+                go.clone(),
+                &format!(
+                    "#!/bin/sh\nGOPROXY=off exec {} \"$@\"\n",
+                    which::which("go").unwrap().display()
+                ),
+            );
+            std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let project = dir.path().join("project");
+            let common = dir.path().join("a common one");
+            if from == "vendor" {
+                write(
+                    project.join("go.mod"),
+                    &format!("{}\n", NEEDS.replace("1.18", "1.16")),
+                );
+                write(
+                    project.join("vendor/modules.txt"),
+                    "# example.com/common v1.2.3\n## explicit\nexample.com/common/count\n",
+                );
+                write(
+                    project.join("vendor/example.com/common/count/count.go"),
+                    COUNT,
+                );
+            } else {
+                write(
+                    common.join("go.mod"),
+                    "module example.com/common\n\ngo 1.18\n",
+                );
+                write(common.join("count/count.go"), COUNT);
+            }
+            if from == "replace" {
+                write(
+                    project.join("go.mod"),
+                    &format!("{NEEDS}\n\nreplace (\n\texample.com/common => \"../a common one\" // near\n)\n"),
+                );
+            } else if from == "workspace" {
+                write(project.join("go.mod"), &format!("{NEEDS}\n"));
+                write(
+                    dir.path().join("go.work"),
+                    "go 1.18\n\nuse (\n\t./project\n\t\"./a common one\"\n\t./another\n)\n",
+                );
+                write(
+                    dir.path().join("another/go.mod"),
+                    "module example.com/another\n\ngo 1.18\n",
+                );
+            }
+            let sums = project.join("go.sum");
+            write(sums.clone(), "");
+            std::fs::set_permissions(&sums, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let bin = build_parse_harness(dir.path(), &go, USES);
+            let own = dir.path().join("harness");
+            let go_mod = std::fs::read_to_string(own.join("go.mod")).unwrap();
+            assert!(!go_mod.contains("example.com/another"), "{go_mod}");
+            let sums = std::fs::metadata(own.join("go.sum")).unwrap();
+            assert!(!sums.permissions().readonly(), "{from}");
+            assert!(!project.join(GO_HARNESS_DIR).exists());
+            let mut served = Served::start(&bin, dir.path());
+            served.run(b"abcdef");
+            let edges = served.map("BHF_COV_SHM");
+            assert!(edges.iter().any(|&edge| edge != 0), "{from}");
+        }
+    }
+
+    /// Only what is used is needed, but Go reads the go.mod of every module that one
+    /// for an old Go requires, and of what those require.
+    #[test]
+    fn a_harness_names_the_directories_that_go_looks_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let dir = dir.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), text).unwrap();
+        };
+        let all = ["target", "used", "old", "older", "unused", "new"];
+        let replace = |name: &&str| format!("\nreplace \"m/{name}\" => \"{name}\"\n");
+        let fork = "\nreplace m/fork v1.0.0 => example.com/fork v1.0.1\n";
+        write(
+            "",
+            &format!(
+                "module h\n\ngo 1.21\n\nrequire m/target v0.0.0\n\n\
+                 require (\n\tm/used v0.0.0 // indirect\n\tm/old v0.0.0 // indirect\n)\n{}{fork}",
+                all.iter().map(replace).collect::<String>(),
+            ),
+        );
+        write(
+            "target",
+            "module m/target\n\ngo 1.17\n\nrequire m/unused v0.0.0\n",
+        );
+        write("used", "module m/used\n\ngo 1.21.0\n");
+        write("old", "module m/old\n\ngo 1.16\n\nrequire m/older v0.0.0\n");
+        write("older", "module m/older\n\nrequire (\n\tm/new v0.0.0\n)\n");
+        write(
+            "new",
+            "module m/new\n\ngo 1.20\n\nrequire m/unused v0.0.0\n",
+        );
+        drop_unneeded_directories(dir.path());
+        let left = std::fs::read_to_string(dir.path().join("go.mod")).unwrap();
+        for name in all {
+            assert_eq!(
+                left.contains(&replace(&name)),
+                name != "unused",
+                "{name}: {left}"
+            );
+        }
+        assert!(left.starts_with("module h\n\ngo 1.21\n") && left.ends_with(fork));
+    }
+
+    /// The directives of the target's go.mod that a harness needs, however they are
+    /// written. A directory is named from the root, and the target is where it is.
+    #[test]
+    fn the_replacements_of_a_module_are_those_of_its_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("m");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(dir.path().join("one")).unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/m // replace a => b\n\n\
+             replace example.com/one => ../one\n\
+             replace (\n\t\"example.com/two\" v1.0.0 => example.com/three v1.2.0 // a fork\n\
+             \n\texample.com/m => ../elsewhere\n)\n\
+             exclude example.com/four v1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            other_modules(&root, "example.com/m"),
+            format!(
+                "\nreplace \"example.com/one\" => {}\n\
+                 \nreplace \"example.com/two\" \"v1.0.0\" => \"example.com/three\" \"v1.2.0\"\n",
+                serde_json::json!(crate::workdir::plain_canonical(&dir.path().join("one")))
+            )
+        );
+        // A workspace that does not have the module says nothing of it.
+        std::fs::write(
+            dir.path().join("go.work"),
+            "use ./other\nreplace a => ./b\n",
+        )
+        .unwrap();
+        assert!(!other_modules(&root, "example.com/m").contains("\"a\""));
+    }
+
+    /// Without a module that it needs a target does not build however it is asked:
+    /// one that waits for a silent network waits once.
+    #[cfg(unix)]
+    #[test]
+    fn a_module_that_is_not_found_is_looked_for_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let asked = dir.path().join("asked");
+        std::fs::write(
+            &go,
+            format!(
+                "#!/bin/sh\ncase $1 in env) echo go1.22.2; exit;; esac\n\
+                 echo \"$1\" >> {}\n\
+                 echo 'go: example.com/a@v1.0.0: dial tcp 10.0.0.1:443: i/o timeout' >&2\nexit 1\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scope = GoCoverageScope {
+            module_path: "example.com/m",
+            import_path: "example.com/m",
+        };
+        let bin = dir.path().join("main");
+        let build = resolve_and_build(&go, dir.path(), dir.path(), &bin, &scope).unwrap();
+        assert!(is_unresolved(&build));
+        assert_eq!(std::fs::read_to_string(&asked).unwrap(), "mod\nbuild\n");
+    }
+
+    /// A module that does not build with a fuzzer's counters has the blocks of
+    /// `-cover`, and one that does not build so either has none, and is run.
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_has_the_best_coverage_that_builds() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_go() {
+            eprintln!("skip: needs go");
+            return;
+        }
+        for (refused, label) in [
+            ("libfuzzer", Some("go-cover")),
+            ("libfuzzer* | *cover", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let go = dir.path().join("go");
+            std::fs::write(
+                &go,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in *{refused}*) echo refused >&2; exit 1;; esac\n\
+                     exec {} \"$@\"\n",
+                    which::which("go").unwrap().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bin = build_parse_harness(dir.path(), &go, PARSE);
+            assert_eq!(
+                crate::coverage_kind::of_binary(&bin).map(|kind| kind.label()),
+                label
+            );
+            let mut served = Served::start(&bin, dir.path());
+            served.run(b"abxxxxxhij");
+            let edges = served
+                .map("BHF_COV_SHM")
+                .iter()
+                .filter(|&&b| b != 0)
+                .count();
+            assert_eq!(edges > 0, refused == "libfuzzer", "{refused}: {edges}");
+            // It takes no inputs made ahead, and says nothing of them.
+            served.send(&0xffff_fffeu32.to_le_bytes());
+            served.answer();
+            served.run(b"abc");
+        }
     }
 
     /// `context.Context` is call context, not fuzz input, and refusing it made
@@ -4374,6 +6133,25 @@ func main() {{
         assert_eq!(harness_module_path(""), "bhfharness");
     }
 
+    #[test]
+    fn a_module_path_is_read_from_its_line_as_go_reads_it() {
+        for (line, path) in [
+            ("module example.com/m", "example.com/m"),
+            ("module \"gopkg.in/yaml.v3\"", "gopkg.in/yaml.v3"),
+            ("module\t`example.com/m`  ", "example.com/m"),
+            (
+                "module example.com/old // Deprecated: use new",
+                "example.com/old",
+            ),
+        ] {
+            let go_mod = format!("// a module\n{line}\n\ngo 1.21\n");
+            assert_eq!(module_path_of(&go_mod).as_deref(), Some(path), "{line}");
+        }
+        for none in ["", "go 1.21\n", "module\n", "modules x\n"] {
+            assert_eq!(module_path_of(none), None, "{none:?}");
+        }
+    }
+
     /// Semantic import versioning: a `/vN` module path may only be required at a
     /// version starting `vN`. The hardcoded `v0.0.0-incompatible` made the
     /// harness `go.mod` fail to PARSE, which failed every target in the project —
@@ -4389,6 +6167,16 @@ func main() {{
             "v3.0.0"
         );
         assert_eq!(placeholder_module_version("example.com/x/v10"), "v10.0.0");
+        // gopkg.in has it after a dot, as `.v0` and `.v1`, too.
+        for (path, version) in [
+            ("gopkg.in/yaml.v3", "v3.0.0"),
+            ("gopkg.in/go-playground/validator.v9", "v9.0.0"),
+            ("gopkg.in/check.v1", "v0.0.0-incompatible"),
+            ("gopkg.in/fatih/pool.v2-unstable", "v2.0.0"),
+            ("example.com/yaml.v3", "v0.0.0-incompatible"),
+        ] {
+            assert_eq!(placeholder_module_version(path), version, "{path}");
+        }
         // No suffix, `/v1`, and a path whose last segment merely STARTS with `v`
         // keep the v0 spelling — Go wants exactly that for an unsuffixed module,
         // and `v2beta`/`vendor` are not major-version suffixes.
@@ -4644,8 +6432,8 @@ func main() {{
             "testing.BhfMain(\"FuzzParse\", tgt.FuzzParse, \"/src/parser\", \
              \"/src/parser/testdata/fuzz/FuzzParse\", os.Getenv(\"BHF_GO_FUZZ_SEEDS\"), loop)"
         ));
-        // The same coverage and target-entry runtime as every Go harness.
-        assert!(main.contains(GO_COVERAGE_RUNTIME));
+        // The same loop and target-entry runtime as every Go harness.
+        assert!(main.contains("bhfServe(control, func(data []byte) { runOne(run, data) })"));
         assert!(main.contains(GO_TARGET_ENTRY_RUNTIME));
         assert!(main.contains("bhfMarkTargetEntry()\n\trun(data)"));
         // The stand-in is the package `testing`, and names its own entry point

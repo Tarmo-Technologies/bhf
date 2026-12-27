@@ -186,9 +186,16 @@ impl Lane for GoLane {
         );
         script.push_str(&relocate::resolve_tool("TOOL_GO", &GO_TOOLS[0]));
         script.push_str(&relocator.render_script(&relocated));
+        // The harness was linked with this flag, which Go knows from 1.23 on: the target
+        // can use names that the linker leaves to the standard library. Asked for its
+        // version below a go.mod for a newer Go, one would answer for that.
         script.push_str(&format!(
-            "(cd build/harness && GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOFLAGS=-mod={module_mode} \
-             \"$TOOL_GO\" build -o main{overlay} .)\n\
+            "case $(GOTOOLCHAIN=local \"$TOOL_GO\" env GOVERSION) in\n\
+             go1.?|go1.?.*|go1.1*|go1.2[0-2]*) LDFLAGS= ;;\n\
+             *) LDFLAGS=-checklinkname=0 ;;\n\
+             esac\n\
+             (cd build/harness && GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOFLAGS=-mod={module_mode} \
+             \"$TOOL_GO\" build -ldflags=\"$LDFLAGS\" -o main{overlay} .)\n\
              cp build/harness/main poc\n\
              chmod +x poc\n"
         ));

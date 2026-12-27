@@ -21,7 +21,7 @@ pub use c_rank::{
     rank_cpp_targets_with_types, CScoreBreakdown, CTarget, EntryPointProvenance, InputReachability,
     ReachabilityBasis,
 };
-pub use go_rank::{rank_go_targets, GoScoreBreakdown, GoTarget};
+pub use go_rank::{rank_go_targets, rank_go_targets_beside, GoScoreBreakdown, GoTarget};
 pub use java_rank::{
     java_target_has_byte_channel, rank_java_targets, JavaScoreBreakdown, JavaTarget,
 };

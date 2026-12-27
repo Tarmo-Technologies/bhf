@@ -43,11 +43,10 @@
 use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-/// Max fuzz-driven messages delivered per receive channel before it reports
-/// "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
+/// Max fuzz-driven messages delivered per receive channel for one input before
+/// it reports "empty". Matches the POSIX `mq_receive` cap: generous for multi-message
 /// protocols, bounded so a receive loop cannot spin forever on the wrapping
 /// fuzz-input cursor.
 const DELIVERY_CAP: usize = 256;
@@ -61,6 +60,13 @@ const MSG_FILL_CAP: usize = 64 * 1024;
 static MSGQ_DELIVERED: AtomicUsize = AtomicUsize::new(0);
 static XQUEUE_DELIVERED: AtomicUsize = AtomicUsize::new(0);
 static CFE_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+/// The harness published another input: its messages are all still to come.
+pub fn reset_for_input() {
+    for delivered in [&MSGQ_DELIVERED, &XQUEUE_DELIVERED, &CFE_DELIVERED] {
+        delivered.store(0, Ordering::Relaxed);
+    }
+}
 
 // VxWorks return conventions.
 const VX_OK: libc::c_int = 0;
@@ -100,9 +106,10 @@ fn opaque_handle() -> *mut libc::c_void {
 }
 
 /// Deliver a fuzz-controlled message body into `buf`, honouring the current pass
-/// mode and the per-channel delivery cap. Returns the number of bytes written, or
-/// `None` when the channel is empty / exhausted (the caller maps that to its own
-/// error convention).
+/// mode and the per-channel delivery cap, and log the first one of an input: the
+/// others are the same. Returns the number of bytes written, or `None` when the
+/// channel is empty / exhausted (the caller maps that to its own error
+/// convention).
 unsafe fn deliver_body(
     channel: &[u8],
     buf_ptr: *mut u8,
@@ -114,7 +121,9 @@ unsafe fn deliver_body(
         return None;
     }
     // Bound the number of delivered messages so a receive loop terminates.
-    if counter.fetch_add(1, Ordering::Relaxed) >= DELIVERY_CAP {
+    crate::fakes::input_file::follow();
+    let delivered = counter.fetch_add(1, Ordering::Relaxed);
+    if delivered >= DELIVERY_CAP {
         return None;
     }
     if buf_ptr.is_null() || max_len == 0 {
@@ -122,7 +131,11 @@ unsafe fn deliver_body(
     }
     let len = max_len.min(MSG_FILL_CAP);
     let out = std::slice::from_raw_parts_mut(buf_ptr, len);
-    Some(crate::fakes::data::fill_bytes(channel, out))
+    let written = crate::fakes::data::fill_bytes(channel, out);
+    if delivered == 0 {
+        log_rtos(channel, written as i64);
+    }
+    Some(written)
 }
 
 // ---------------------------------------------------------------------------
@@ -167,10 +180,7 @@ pub unsafe extern "C" fn msgQReceive(
             max_nbytes as usize,
             &MSGQ_DELIVERED,
         ) {
-            Some(n) => {
-                log_rtos(b"msgQReceive", n as i64);
-                return n as libc::c_int;
-            }
+            Some(n) => return n as libc::c_int,
             None => {
                 // S_objLib_OBJ_TIMEOUT is the VxWorks convention; the caller only
                 // ever tests the ERROR return, so a plain errno is enough.
@@ -337,44 +347,68 @@ pub unsafe extern "C" fn semDelete(sem_id: *mut libc::c_void) -> libc::c_int {
 // A handle the shim did not create (item size unknown) delivers no data rather
 // than guessing a size and risking an overflow.
 
-struct QueueMeta {
-    handle: usize,
-    item_size: usize,
-}
-
 /// Synthetic queue-handle base — high enough not to collide with a real pointer
 /// the fast path might return, and used only as an opaque token our own hooks
 /// resolve back to an item size.
 const XQUEUE_HANDLE_BASE: usize = 0x0B0F_0000;
 const XQUEUE_CAP: usize = 256;
 
-/// Item sizes of queues this shim created. `try_lock` throughout: a queue hook
-/// can be reentered from a signal handler; on contention the receive falls back
-/// to "empty" (safe) rather than deadlocking.
-static XQUEUES: Mutex<Vec<QueueMeta>> = Mutex::new(Vec::new());
+static XQUEUES: XQueues = XQueues::new();
+
+/// The queues this shim created. The handle of one is its place.
+struct XQueues {
+    item_sizes: [AtomicUsize; XQUEUE_CAP],
+    created: AtomicUsize,
+    /// Where the search goes on for a queue that shares its handle.
+    next: AtomicUsize,
+}
+
+impl XQueues {
+    const fn new() -> Self {
+        Self {
+            item_sizes: [const { AtomicUsize::new(0) }; XQUEUE_CAP],
+            created: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// A handle whose receives deliver `item_size` bytes. The target may keep
+    /// one for the whole run, so none is ever taken back. In a full table a new
+    /// queue shares the handle of one with the same item size, each time the
+    /// next.
+    fn create(&self, item_size: usize) -> Option<usize> {
+        let before = self.created.fetch_add(1, Ordering::Relaxed);
+        if let Some(place) = self.item_sizes.get(before) {
+            place.store(item_size, Ordering::Relaxed);
+            return Some(XQUEUE_HANDLE_BASE + before);
+        }
+        let from = self.next.load(Ordering::Relaxed);
+        let mut places = (from..from + XQUEUE_CAP).map(|place| place % XQUEUE_CAP);
+        let same = |place: &usize| self.item_sizes[*place].load(Ordering::Relaxed) == item_size;
+        let place = places.find(same)?;
+        self.next.store(place + 1, Ordering::Relaxed);
+        Some(XQUEUE_HANDLE_BASE + place)
+    }
+
+    /// `None` for a handle this shim did not make.
+    fn item_size(&self, handle: *mut libc::c_void) -> Option<usize> {
+        let place = (handle as usize).checked_sub(XQUEUE_HANDLE_BASE)?;
+        let created = self.created.load(Ordering::Relaxed).min(XQUEUE_CAP);
+        let sizes = &self.item_sizes[..created];
+        sizes.get(place).map(|size| size.load(Ordering::Relaxed))
+    }
+}
 
 unsafe fn xqueue_create(item_size: usize) -> *mut libc::c_void {
     if crate::fakes::mode::current().is_faking() {
-        if let Ok(mut table) = XQUEUES.try_lock() {
-            if table.len() < XQUEUE_CAP {
-                let handle = XQUEUE_HANDLE_BASE + table.len();
-                table.push(QueueMeta { handle, item_size });
-                drop(table);
-                log_rtos(b"xQueueCreate", item_size as i64);
-                return handle as *mut libc::c_void;
-            }
+        if let Some(handle) = XQUEUES.create(item_size) {
+            log_rtos(b"xQueueCreate", item_size as i64);
+            return handle as *mut libc::c_void;
         }
-        // Table full / contended: a non-null handle with no tracked size still
-        // lets the caller's NULL check pass; its receives deliver no data.
-        return opaque_handle();
+        // No handle: a non-null one with no tracked size still lets the
+        // caller's NULL check pass; its receives deliver no data.
     }
     opaque_handle()
-}
-
-fn xqueue_item_size(handle: *mut libc::c_void) -> Option<usize> {
-    let addr = handle as usize;
-    let table = XQUEUES.try_lock().ok()?;
-    table.iter().find(|q| q.handle == addr).map(|q| q.item_size)
 }
 
 /// `QueueHandle_t xQueueGenericCreate(UBaseType_t uxQueueLength,
@@ -401,7 +435,7 @@ pub unsafe extern "C" fn xQueueCreate(
 
 unsafe fn xqueue_receive(x_queue: *mut libc::c_void, pv_buffer: *mut libc::c_void) -> libc::c_int {
     if crate::fakes::mode::current().is_faking() {
-        let Some(item_size) = xqueue_item_size(x_queue) else {
+        let Some(item_size) = XQUEUES.item_size(x_queue) else {
             // Unknown queue (created outside the shim) — cannot size the copy
             // safely, so report empty rather than risk overrunning pvBuffer.
             return PD_FALSE;
@@ -412,10 +446,7 @@ unsafe fn xqueue_receive(x_queue: *mut libc::c_void, pv_buffer: *mut libc::c_voi
             item_size,
             &XQUEUE_DELIVERED,
         ) {
-            Some(n) => {
-                log_rtos(b"xQueueReceive", n as i64);
-                PD_TRUE
-            }
+            Some(_) => PD_TRUE,
             None => PD_FALSE,
         }
     } else {
@@ -474,16 +505,28 @@ pub unsafe extern "C" fn xQueueGenericSend(
 // the id is only ever passed back to RcvMsg, which ignores it.
 
 const CFE_MSG_BUF_LEN: usize = 4096;
-/// Address of the process-lifetime, fuzz-filled cFE message buffer, allocated
-/// once. Stored as an address so the `static` is `Sync` without wrapping the raw
-/// pointer.
-static CFE_MSG_BUF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// The process-lifetime, fuzz-filled cFE message buffer, made for the first
+/// receive.
+static CFE_MSG_BUF: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Two threads that receive their first message at the same time each make a
+/// buffer, and one is kept. Neither waits for the other: a child forked
+/// meanwhile has only one of them.
 fn cfe_msg_buf() -> *mut u8 {
-    *CFE_MSG_BUF.get_or_init(|| {
-        let boxed = vec![0u8; CFE_MSG_BUF_LEN].into_boxed_slice();
-        Box::leak(boxed).as_mut_ptr() as usize
-    }) as *mut u8
+    let kept = CFE_MSG_BUF.load(Ordering::Acquire);
+    if !kept.is_null() {
+        return kept;
+    }
+    let made = Box::into_raw(Box::new([0u8; CFE_MSG_BUF_LEN]));
+    let none = std::ptr::null_mut();
+    match CFE_MSG_BUF.compare_exchange(none, made.cast(), Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => made.cast(),
+        Err(first) => {
+            // SAFETY: made above, and nothing else refers to it.
+            drop(unsafe { Box::from_raw(made) });
+            first
+        }
+    }
 }
 
 unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {
@@ -491,11 +534,16 @@ unsafe fn cfe_rcv(buf_ptr: *mut *mut libc::c_void) -> i32 {
         if buf_ptr.is_null() {
             return CFE_SB_NO_MESSAGE;
         }
-        let buf = cfe_msg_buf();
-        match deliver_body(b"CFE_SB_RcvMsg", buf, CFE_MSG_BUF_LEN, &CFE_DELIVERED) {
-            Some(_) => {
+        // On the real bus the messages of two pipes are apart from each other.
+        // Here a thread may be reading what another one's receive writes again.
+        let delivered = crate::tsan::unseen(|| {
+            let buf = cfe_msg_buf();
+            deliver_body(b"CFE_SB_RcvMsg", buf, CFE_MSG_BUF_LEN, &CFE_DELIVERED).map(|_| buf)
+        });
+        match delivered {
+            Some(buf) => {
                 *buf_ptr = buf as *mut libc::c_void;
-                log_rtos(b"CFE_SB_RcvMsg", CFE_MSG_BUF_LEN as i64);
+                crate::msan::is_set(&*buf_ptr);
                 CFE_SUCCESS
             }
             None => CFE_SB_NO_MESSAGE,
@@ -659,5 +707,37 @@ impl crate::sdk::FakeResource for Rtos {
     }
     fn describe(&self) -> &'static str {
         "deliver fuzz input through vendor-RTOS receive channels (VxWorks msgQReceive/semTake, FreeRTOS xQueueReceive, cFS CFE_SB_RcvMsg) and map fuzz-controlled fixed-address MMIO"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Threads that create queues at the same time get a handle each, and each
+    /// handle has the item size it was asked for.
+    #[test]
+    fn queues_created_at_the_same_time_are_all_known() {
+        static QUEUES: XQueues = XQueues::new();
+        const EACH: usize = XQUEUE_CAP / 4;
+        let mut created: Vec<(usize, usize)> = std::thread::scope(|scope| {
+            let create = |size: usize| (QUEUES.create(size).unwrap(), size);
+            let threads = [0, 1, 2, 3].map(|part| {
+                scope.spawn(move || (part * EACH..(part + 1) * EACH).map(create).collect())
+            });
+            let created: [Vec<_>; 4] = threads.map(|thread| thread.join().unwrap());
+            created.concat()
+        });
+        created.sort_unstable();
+        let handles: Vec<usize> = created.iter().map(|(handle, _)| *handle).collect();
+        let all: Vec<usize> = (0..XQUEUE_CAP).map(|n| XQUEUE_HANDLE_BASE + n).collect();
+        assert_eq!(handles, all);
+        for (handle, size) in created {
+            assert_eq!(QUEUES.item_size(handle as *mut libc::c_void), Some(size));
+        }
+        let unknown = [0, XQUEUE_HANDLE_BASE - 1, XQUEUE_HANDLE_BASE + XQUEUE_CAP];
+        for handle in unknown {
+            assert_eq!(QUEUES.item_size(handle as *mut libc::c_void), None);
+        }
     }
 }

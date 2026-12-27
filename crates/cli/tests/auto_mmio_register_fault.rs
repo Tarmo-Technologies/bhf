@@ -10,9 +10,10 @@
 //! Since #341 the harness maps the device pages a target reads, except one
 //! whose register a loop condition polls: a register holds one value for the
 //! whole run, so the driver's `while (!(UART_SR & 0x80)) {}` would spin on
-//! every input. This runs the default (emulation on) and checks the poll
-//! keeps its throughput, its coverage and this environment result, and that
-//! the register-free target beside it claims no emulated peripheral.
+//! every input. This runs the default (emulation on) and checks that no input
+//! hangs on the poll, that the target keeps its coverage and this environment
+//! result, and that the register-free target beside it claims no emulated
+//! peripheral.
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
@@ -94,9 +95,12 @@ fn a_segv_on_a_device_register_is_an_environment_result() {
             .contains("0x40011000"));
     }
 
-    // The polling target ran at its usual rate: a mapped status register
-    // would have spun every input to the per-input timeout (6 executions
-    // and 15 edges in a 10 s budget, against about a thousand and 68).
+    // No input hung on the poll: a mapped status register would have spun each
+    // one to the per-input timeout. The number of executions is no measure of
+    // that. Every input crashes, and where the debug symbols of libc are
+    // installed, the report of one crash takes 0.1 s or more: on a busy host a
+    // pass gets to one or two inputs. The edges, the harness's and the target's,
+    // say that they ran.
     let run: serde_json::Value =
         serde_json::from_slice(&std::fs::read(work.join("auto/run.json")).unwrap()).unwrap();
     let send = run["targets"]
@@ -106,21 +110,15 @@ fn a_segv_on_a_device_register_is_an_environment_result() {
         .find(|target| target["name"] == "uart_send")
         .unwrap_or_else(|| panic!("uart_send ran: {run:#}"));
     let passes = send["outcome"]["passes"].as_array().unwrap();
-    let executions: u64 = passes
-        .iter()
-        .filter_map(|pass| pass["executions"].as_u64())
-        .sum();
+    for pass in passes {
+        assert!(pass["hangs"].is_null(), "{pass:#}");
+    }
     let edges = passes
         .iter()
         .filter_map(|pass| pass["coverage_edges"].as_u64())
         .max()
         .unwrap_or(0);
-    assert!(executions >= 50, "{executions} executions: {send:#}");
-    assert!(edges >= 30, "{edges} edges: {send:#}");
-    assert!(
-        !stderr.contains("hung beyond"),
-        "no input hung on the status poll:\n{stderr}"
-    );
+    assert!(edges >= 6, "{edges} edges: {send:#}");
 
     // The genuine out-of-bounds read is still a high finding, and its
     // target, which reads no register, claims no emulated peripheral.

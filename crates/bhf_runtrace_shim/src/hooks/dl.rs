@@ -13,6 +13,7 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
@@ -20,10 +21,6 @@ use std::ffi::CStr;
 static REAL_DLOPEN: ResolvedFn = ResolvedFn::new(b"dlopen\0");
 static REAL_DLMOPEN: ResolvedFn = ResolvedFn::new(b"dlmopen\0");
 static REAL_DLCLOSE: ResolvedFn = ResolvedFn::new(b"dlclose\0");
-
-/// Minimum run of fuzz-input-derived bytes a library path must contain before it
-/// is treated as taint (#422). Matches the floor the other sink hooks use.
-const TAINT_MIN_LEN: usize = 4;
 
 /// Emit a `lib_load` sink event for a dynamic-library path reached during a fuzz
 /// execution, tagged with byte-origin taint when a contiguous run of the path
@@ -40,12 +37,11 @@ unsafe fn emit_lib_load(api: &[u8], filename: *const libc::c_char) {
         return;
     }
     let mut b = Builder::new(b"lib_load");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"l", name);
-    if let Some((offset, _len)) = crate::fakes::fuzz_input::input_derived_run(name, TAINT_MIN_LEN) {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(SinkClass::LibraryLoad, || {
+        crate::fakes::fuzz_input::input_derived_run(name)
+    });
     b.emit();
 }
 
@@ -75,6 +71,8 @@ pub unsafe extern "C" fn dlopen(
         }
         if crate::fakes::mode::current().is_faking()
             && std::env::var_os("BHF_DISABLE_DLOPEN_FAKE").is_none()
+            // Its `dlopen` goes from the handle to the library's segments.
+            && !crate::msan::is_present()
         {
             return crate::fakes::dl_handle::alloc_handle();
         }

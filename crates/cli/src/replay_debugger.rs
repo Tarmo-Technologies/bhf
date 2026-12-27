@@ -335,9 +335,11 @@ pub(crate) fn session_env(replay_env: &[(String, String)]) -> SessionEnv {
         let extra = match key.as_str() {
             "ASAN_OPTIONS" => {
                 ":handle_segv=0:handle_sigbus=0:handle_sigfpe=0:handle_sigill=0:\
-                 abort_on_error=1:detect_leaks=0"
+                 handle_abort=0:abort_on_error=1:detect_leaks=0"
             }
-            "UBSAN_OPTIONS" => ":halt_on_error=1:abort_on_error=1:print_stacktrace=1",
+            "UBSAN_OPTIONS" => {
+                ":halt_on_error=1:handle_abort=0:abort_on_error=1:print_stacktrace=1"
+            }
             _ => "",
         };
         let list = if INFERIOR_ONLY.contains(&key.as_str()) {
@@ -778,6 +780,7 @@ mod tests {
         assert!(asan.starts_with("symbolize=1:"), "{asan}");
         assert!(asan.ends_with("detect_leaks=0"), "{asan}");
         assert!(asan.contains("handle_segv=0") && asan.contains("abort_on_error=1"));
+        assert!(asan.contains("handle_abort=0"), "{asan}");
         let ubsan = value("UBSAN_OPTIONS");
         assert!(ubsan.contains("abort_on_error=1") && ubsan.contains("halt_on_error=1"));
         assert_eq!(value("BHF_RUNTRACE_MODE"), "rng");

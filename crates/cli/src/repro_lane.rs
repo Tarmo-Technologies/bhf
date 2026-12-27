@@ -36,7 +36,7 @@ mod rust;
 mod script;
 pub(crate) mod windows;
 
-use harness_gen::compiler_family::CompilerFamily;
+use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -1524,8 +1524,12 @@ pub(crate) fn sanitizer_signature(stderr: &str, status: &ExitStatus) -> Option<S
 /// capsule, names the class `now` names. Earlier releases took the first word
 /// after `AddressSanitizer: ` anywhere in the output: a leak's byte count from
 /// its summary line, a class with its trailing colon, or the first word of a
-/// class ASan names with a phrase (`attempting`, `out`, `calloc`).
+/// class ASan names with a phrase (`attempting`, `out`, `calloc`). An `abort()`
+/// that ASan reported had its report's kind, `ABRT`.
 pub(crate) fn is_earlier_signature(earlier: &str, now: &str) -> bool {
+    if earlier == "BHF-210:ABRT" {
+        return matches!(now, "BHF-210:fatal-signal" | "AddressSanitizer:ABRT");
+    }
     let Some(old) = earlier.strip_prefix("AddressSanitizer:") else {
         return false;
     };
@@ -1552,21 +1556,6 @@ pub(crate) fn is_earlier_signature(earlier: &str, now: &str) -> bool {
 /// else the sanitizer class, else a fatal signal.
 pub(crate) fn report_signature(stderr: &str, status: &ExitStatus) -> Option<String> {
     if let Some(report) = corpus::sanitizer::parse_sanitizer_report(stderr) {
-        // A runtime that reports its own failure and then aborts (a Rust
-        // panic) also trips ASan's deadly-signal report, which the replay arms
-        // (`handle_abort=1`) and the fuzz loop does not: the runtime's report
-        // is the finding.
-        if matches!(report.kind.as_str(), "ABRT" | "SIGABRT") {
-            let before_signal = stderr
-                .find("ERROR: AddressSanitizer: ABRT")
-                .map(|at| &stderr[..at])
-                .unwrap_or(stderr);
-            if let Some(runtime) = corpus::sanitizer::parse_sanitizer_report(before_signal)
-                .filter(|runtime| runtime.kind != report.kind)
-            {
-                return Some(format!("{}:{}", runtime.rule_id, runtime.kind));
-            }
-        }
         return Some(format!("{}:{}", report.rule_id, report.kind));
     }
     sanitizer_signature(stderr, status)
@@ -1799,7 +1788,7 @@ pub(crate) fn recorded_sanitizers(harness_dir: &Path) -> RecordedSanitizers {
 /// armed, as the harness Makefile spells them: gcc has no `function` UBSan
 /// check and links its sanitizer runtimes statically, as clang does; it drops
 /// its `object-size` check next to ASan only to replay another family's
-/// build.
+/// build. An ASan build keeps the frames its allocation stacks are walked by.
 pub(crate) fn family_sanitizer_flags(
     family: CompilerFamily,
     sanitizers: RecordedSanitizers,
@@ -1833,6 +1822,9 @@ pub(crate) fn family_sanitizer_flags(
         if ubsan {
             flags.push("-static-libubsan".to_owned());
         }
+    }
+    if asan {
+        flags.extend(crate::build::sanitized_frame_flags(family));
     }
     flags
 }
@@ -3455,7 +3447,8 @@ impl CFamilyLane {
                 commands
             };
         let mut clang_sanitize = self.sanitize_flags(CompilerFamily::Clang, model.sanitizers);
-        clang_sanitize.push(CompilerFamily::Clang.coverage_flag().to_owned());
+        let coverage = CompilerFamily::Clang.coverage_flag_on(HarnessSystem::Windows);
+        clang_sanitize.push(coverage.to_owned());
         let msvc_sanitize = vec![
             "-fsanitize=address".to_owned(),
             CompilerFamily::Msvc.coverage_flag().to_owned(),
@@ -3999,7 +3992,7 @@ fn follow_includes(
 
 /// The `#include` / `#import` names in `text`, each with whether it is quoted
 /// (`"x.h"`) rather than angled (`<x.h>`).
-fn include_directives(text: &str) -> Vec<(&str, bool)> {
+pub(crate) fn include_directives(text: &str) -> Vec<(&str, bool)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.trim_start().strip_prefix('#')?.trim_start();
@@ -5526,7 +5519,7 @@ mod tests {
         for expected in [
             "'-fsanitize=address,undefined'",
             "'-fno-sanitize=function,vptr,alignment'",
-            "'-fsanitize-coverage=trace-pc-guard,trace-cmp'",
+            "'-fsanitize-coverage=inline-8bit-counters,trace-cmp'",
             "'-DBHF_EXTERNAL_DRIVER'",
             "'-o', 'poc.exe'",
             "'stubs/stub.c'",
@@ -6195,11 +6188,13 @@ mod tests {
         };
         assert_eq!(
             selected(&gcc),
-            "gcc|-fsanitize=address,undefined -fno-sanitize=alignment -static-libasan -static-libubsan"
+            "gcc|-fsanitize=address,undefined -fno-sanitize=alignment -static-libasan \
+             -static-libubsan -fno-omit-frame-pointer -fno-optimize-sibling-calls"
         );
         assert_eq!(
             selected(&clang),
-            "clang|-fsanitize=address,undefined -fno-sanitize=function,vptr,alignment"
+            "clang|-fsanitize=address,undefined -fno-sanitize=function,vptr,alignment \
+             -fno-omit-frame-pointer -fno-optimize-sibling-calls"
         );
         // The C++ lane's clang-only switch stays out of a gcc build.
         let cpp_gcc = CPP_LANE.sanitize_flags(CompilerFamily::Gcc, RecordedSanitizers::default());
@@ -6224,8 +6219,16 @@ mod tests {
             }
             recorded_sanitizers(&dir)
         };
+        // An ASan build ends with the flags that keep its stacks whole.
+        const FRAMES: &str = " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
         let flags = |recorded: RecordedSanitizers, family: CompilerFamily| {
-            family_sanitizer_flags(family, recorded).join(" ")
+            let flags = family_sanitizer_flags(family, recorded).join(" ");
+            assert_eq!(
+                flags.ends_with(FRAMES),
+                flags.contains("-fsanitize=address"),
+                "{flags}"
+            );
+            flags.trim_end_matches(FRAMES).to_owned()
         };
         let ubsan = stamped(
             "ubsan",

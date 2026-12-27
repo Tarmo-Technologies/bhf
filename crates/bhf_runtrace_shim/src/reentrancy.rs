@@ -6,6 +6,7 @@
 //! short-circuit and call the real syscall without logging — else
 //! we'd recurse forever.
 
+use crate::msan::ChecksOff;
 use std::cell::Cell;
 
 thread_local! {
@@ -30,6 +31,12 @@ pub fn entering_hook() -> bool {
 
 pub fn leaving_hook() {
     IN_HOOK.with(|f| f.set(false));
+}
+
+/// What tells the calling thread from all others there are: the address of
+/// something of its own, never 0.
+pub fn this_thread() -> usize {
+    IN_HOOK.with(|flag| std::ptr::from_ref(flag) as usize)
 }
 
 /// Whether the calling thread is running the shim's own code: inside one of
@@ -61,6 +68,7 @@ pub extern "C" fn bhf_shim_in_hook() -> libc::c_int {
 /// run outside a hook guard holds one.
 pub struct OwnWork {
     entered: bool,
+    _checks: ChecksOff,
 }
 
 impl OwnWork {
@@ -68,7 +76,10 @@ impl OwnWork {
         let entered = OWN_WORK
             .try_with(|depth| depth.set(depth.get().saturating_add(1)))
             .is_ok();
-        OwnWork { entered }
+        OwnWork {
+            entered,
+            _checks: ChecksOff::new(),
+        }
     }
 }
 
@@ -103,14 +114,18 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 /// RAII guard for the in_hook flag. Constructing this returns Err
 /// when we're already inside a hook; the caller short-circuits in
 /// that case. Drop clears the flag.
-pub struct HookGuard;
+pub struct HookGuard {
+    _checks: ChecksOff,
+}
 
 impl HookGuard {
     pub fn acquire() -> Option<Self> {
         if entering_hook() {
             None
         } else {
-            Some(HookGuard)
+            Some(HookGuard {
+                _checks: ChecksOff::new(),
+            })
         }
     }
 }

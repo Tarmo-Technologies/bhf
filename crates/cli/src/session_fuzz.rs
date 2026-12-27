@@ -132,6 +132,7 @@ const UNSUPPORTED_FLAGS: &[&str] = &[
     "--sandbox-strict",
     "--structured-inputs",
     "--print-final-stats",
+    "--no-saved-corpus",
     "--collector",
     "--collector-window-ms",
     "--seed-input",
@@ -2539,7 +2540,7 @@ fn run_inner(args: FuzzArgs) -> Result<SessionFuzzSummary, i32> {
         seeds,
         iterations: args.effective_iterations(),
         time_budget: args.time,
-        rng_seed: args.rng_seed,
+        rng_seed: args.rng_seed.unwrap_or(crate::fuzz::FIRST_RNG_SEED),
         stop_after_findings: args.stop_after_findings,
         mode: args.mode,
     };

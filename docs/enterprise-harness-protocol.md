@@ -7,11 +7,11 @@ The builtin fuzz engine has to know how a harness binary takes its input before 
 
 | Protocol | `harness_protocol` value | How the harness runs |
 |---|---|---|
-| bhf framed | `bhf_framed` | bhf's C/C++ (or Go, Rust, launcher) driver: a framed fork-server loop, plus one input by file name (`argv[1]`) outside the loop. |
+| bhf framed | `bhf_framed` | bhf's C/C++ (or Go, Rust, launcher) driver: a framed fork-server loop, plus one input by file name (`argv[1]`) outside the loop. The C/C++ driver takes more file names and runs those inputs after it, in the same process. |
 | libFuzzer single input | `libfuzzer_single_input` | A libFuzzer-style binary run on one input file per process. |
 | stdin event log | `stdin_event_log` | The Ada runtime: input on stdin, results in an event log. |
 
-The run summary `<work-dir>/fuzz_runs/<harness-id>-latest.json` records the chosen protocol as `execution.harness_protocol`, and whether the fork server started as `execution.forkserver`.
+The run summary `<work-dir>/fuzz_runs/<harness-id>-latest.json` records the chosen protocol as `execution.harness_protocol`, and whether the fork server started as `execution.forkserver`. With a fork server, `execution.process_ends` counts the inputs that ended its process, each of which took another one: `crashed`, `exited` (the target called `exit()`, or failed an assertion that the run had seen fail before), `timed_out`, and `died` for one that outgrew `--rss-limit-mb` or whose end was not told apart. `execution.stateful_crashes` is there when some of the crashes [took more than one input](./site/sanitizers.md#crashes-that-take-more-than-one-input).
 
 ## Resolution order
 

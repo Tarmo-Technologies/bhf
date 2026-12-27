@@ -13,13 +13,14 @@
 //! the record cap; an entry by its bytes, whatever its file is named), or
 //! else a start input no seed list names. A worker of a
 //! multi-worker campaign starts from the campaign's `lineage.jsonl` and
-//! `auto/seeds.json`, and the copies the campaign hands it (the shared
-//! queue's entries, the seeds it wrote behind the layout prefix) are not
-//! seeds given to it, so they are named like the rest.
+//! `auto/seeds.json`, and the files the campaign hands it (the seeds it wrote
+//! behind the layout prefix) are not seeds given to it, so they are named like
+//! the rest.
 //!
 //! A mutated input records the pool entry it was mutated from and, for a
 //! splice, the entry it took bytes from; an input a generator built records
-//! none.
+//! none. One that an earlier run saved in the queue keeps the record that run
+//! made of it.
 
 use corpus::lineage::{
     digest, Digest, Entry, FindingLineage, LineageIndex, Origin, SeedOrigin, SeedSource,
@@ -41,19 +42,22 @@ pub(crate) enum InputParents {
     Mutated { base: usize, donor: Option<usize> },
     /// Built without reading any pool entry.
     Generated,
+    /// Saved in the harness's queue by an earlier run, whose record of it, if
+    /// there is one, stands.
+    Saved,
 }
 
 impl InputParents {
-    /// The parents of an input mutated from `base` with `peer` as the peer,
-    /// by the kind of mutation that made it (`None`: no mutation applied, and
-    /// the loop made a random byte instead).
-    pub(crate) fn from_mutation(base: usize, peer: usize, kind: Option<MutationKind>) -> Self {
-        match kind {
-            Some(kind) if kind.derives_from_base() => Self::Mutated {
+    /// The parents of an input a mutation of this kind made from `base`, with
+    /// what it took from `donor`.
+    pub(crate) fn from_mutation(base: usize, donor: Option<usize>, kind: MutationKind) -> Self {
+        if kind.derives_from_base() {
+            Self::Mutated {
                 base,
-                donor: kind.uses_peer().then_some(peer),
-            },
-            _ => Self::Generated,
+                donor: donor.filter(|donor| *donor != base),
+            }
+        } else {
+            Self::Generated
         }
     }
 }
@@ -214,16 +218,22 @@ impl QueueLineage {
                 donor: donor.and_then(|donor| self.ids.get(donor).copied()),
             }),
             InputParents::Generated => Some(Entry::Root(Origin::Generated)),
+            InputParents::Saved => Some(Entry::Root(Origin::Corpus)),
         }
     }
 
-    /// Record the input about to be appended to the pool.
-    pub(crate) fn retain(&mut self, input: &[u8], parents: InputParents) {
+    /// Record the input the pool has just taken in at `index`: a new one, or
+    /// that of an entry that made room for it.
+    pub(crate) fn retain(&mut self, index: usize, input: &[u8], parents: InputParents) {
         let id = digest(input);
+        // Its parent may be the entry it took the place of.
         if let Some(entry) = self.entry_for(parents) {
             self.index.insert(id, entry);
         }
-        self.ids.push(id);
+        match self.ids.get_mut(index) {
+            Some(place) => *place = id,
+            None => self.ids.push(id),
+        }
     }
 
     /// The lineage of this iteration's input.
@@ -710,6 +720,7 @@ mod tests {
         write_manifest(work.path(), b"seed", "/tree/seed.bin", "mined");
         let mut lineage = start(work.path(), &[], &[b"other", b"seed"]);
         lineage.retain(
+            2,
             b"seed1",
             InputParents::Mutated {
                 base: 1,
@@ -717,6 +728,7 @@ mod tests {
             },
         );
         lineage.retain(
+            3,
             b"seed12",
             InputParents::Mutated {
                 base: 2,
@@ -735,6 +747,30 @@ mod tests {
         let spliced = lineage.of(b"seed12", InputParents::Queued(3));
         assert_eq!(spliced.donor_sha256, Some(hex(&digest(b"other"))));
         assert_eq!(spliced.parent_sha256, Some(hex(&digest(b"seed1"))));
+        // In a full pool a child takes the place of another entry, here of its
+        // own parent, which stays the parent of both of its children.
+        lineage.retain(
+            2,
+            b"seed1-in-place",
+            InputParents::Mutated {
+                base: 2,
+                donor: None,
+            },
+        );
+        let replaced = lineage.of(
+            b"child",
+            InputParents::Mutated {
+                base: 2,
+                donor: None,
+            },
+        );
+        assert_eq!(replaced.depth, Some(3));
+        assert_eq!(
+            replaced.parent_sha256,
+            Some(hex(&digest(b"seed1-in-place")))
+        );
+        let sibling = lineage.of(b"seed12", InputParents::Queued(3));
+        assert_eq!(sibling.parent_sha256, Some(hex(&digest(b"seed1"))));
         // A generated input descends from no entry.
         let generated = lineage.of(b"{\"k\":1}", InputParents::Generated);
         assert_eq!(
@@ -754,6 +790,7 @@ mod tests {
         write_manifest(work.path(), b"seed", "/tree/seed.bin", "mined");
         let mut first = start(work.path(), &[], &[b"seed"]);
         first.retain(
+            1,
             b"seed1",
             InputParents::Mutated {
                 base: 0,
@@ -840,28 +877,17 @@ mod tests {
 
     #[test]
     fn the_mutation_kind_decides_the_parents() {
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::BitFlip)),
-            InputParents::Mutated {
-                base: 2,
-                donor: None
-            }
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::Splice)),
-            InputParents::Mutated {
-                base: 2,
-                donor: Some(3)
-            }
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, Some(MutationKind::StructuredJson)),
-            InputParents::Generated
-        );
-        assert_eq!(
-            InputParents::from_mutation(2, 3, None),
-            InputParents::Generated
-        );
+        let mutated = |donor| InputParents::Mutated { base: 2, donor };
+        for (kind, donor, parents) in [
+            (MutationKind::BitFlip, None, mutated(None)),
+            (MutationKind::Splice, Some(3), mutated(Some(3))),
+            (MutationKind::Havoc, Some(3), mutated(Some(3))),
+            // The only entry there was is its own donor.
+            (MutationKind::Splice, Some(2), mutated(None)),
+            (MutationKind::StructuredJson, None, InputParents::Generated),
+        ] {
+            assert_eq!(InputParents::from_mutation(2, donor, kind), parents);
+        }
     }
 
     /// A libFuzzer-style shell harness (one input per process, like a
@@ -921,11 +947,11 @@ mod tests {
 
     /// The in-process loop records what each finding's input was mutated
     /// from. Pass 1 keeps the listed seed in the queue and its record beside
-    /// it; pass 2 is reseeded from that queue with the seed list gone, and
-    /// its finding, a mutation of the reseeded entry, still names the seed.
+    /// it; pass 2 starts from that queue with the seed list gone, and its
+    /// finding, a mutation of the saved entry, still names the seed.
     #[test]
     #[cfg(unix)]
-    fn a_finding_mutated_from_a_reseeded_seed_names_the_seed_after_a_rerun() {
+    fn a_finding_mutated_from_a_saved_seed_names_the_seed_after_a_rerun() {
         let work = tempfile::tempdir().unwrap();
         let work = work.path();
         let seed = b"LINEAGE-SEED".to_vec();
@@ -946,10 +972,7 @@ mod tests {
                 seed_file.display()
             ),
         );
-        let mut reseeded = Vec::new();
-        crate::auto::attempt::reseed_from_corpus_queue(work, "H-LIN", &mut reseeded, 16);
-        assert_eq!(reseeded, std::slice::from_ref(&seed));
-        let second = fuzz(work, "H-LIN", reseeded);
+        let second = fuzz(work, "H-LIN", vec![b"0".to_vec()]);
         assert_eq!(second.findings.len(), 1, "{second:?}");
         let lineage = finding_lineage(work, &second.findings[0]);
         assert_eq!(lineage["origin"], "mined_seed", "{lineage}");

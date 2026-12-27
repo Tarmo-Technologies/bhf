@@ -26,7 +26,7 @@ This page records the defects found in `crates/daemon`, `crates/continuous_daemo
 
 ## Open item
 
-VS Code process tasks have unit tests for the argument vector and API shape; they have not been run in a Windows extension host.
+VS Code process tasks have unit tests for the argument vector and API shape, and `npm run test:editor` runs them in a real VS Code. That test has been run on Linux, in VS Code 1.90 and 1.151; it has not been run in a Windows extension host.
 
 ## Tests
 

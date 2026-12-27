@@ -29,7 +29,7 @@ The `clock` plugin (`Clock` in `hooks/determinism.rs`, gated by `BHF_FAKE_CLOCK`
 Every line of hook code runs inside an arbitrary target process on an arbitrary call path. Do not:
 
 - allocate (`malloc`, `Box::new`, `String`, `Vec::new`, `format!`);
-- acquire locks other than the shim's own `HookGuard`;
+- take a lock other than `OwnLock`, which a signal handler, a nested call and a forked child get past;
 - recurse into the symbol being intercepted (use `HookGuard` to detect re-entry);
 - read configuration from disk.
 
@@ -37,6 +37,7 @@ Do:
 
 - read configuration from environment variables, cached in an `AtomicU8` on first access;
 - emit audit events through `jsonl::Builder`, which writes to a fixed-size stack buffer and calls `libc::write` directly;
+- start what belongs to one input over in `fuzz_input::begin_input`, and call `input_file::follow` before you use it: an interpreter's input begins at the first hook that sees it;
 - forward to the real libc symbol through the `dlsym::ResolvedFn` helper.
 
 ## Diagnostics

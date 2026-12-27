@@ -126,7 +126,7 @@ bhf ci . \
 | `--changed-since <ref>` | Scope the run to the diff `<merge-base>..HEAD`. |
 | `--changed-paths-from <file>` | Read a newline-separated changed-file list from a file instead of asking git. Overrides `--changed-since`. |
 | `--sarif <path>` | Write the run's SARIF 2.1.0 report to `<path>`. Every result carries a location, because code scanning drops one without: a finding with no crash frame (a format-string, memory-limit or deadline oracle) points at the fuzzed function's line, or at the source root when that is unknown. |
-| `--ci-json <path>` | Write a compact JSON result: counts by severity and verdict, the confirmed count, the scoped file count, the exit code, the [regression replay](#regression-replay) ids and each gate's result (`gates`). |
+| `--ci-json <path>` | Write a compact JSON result: counts by severity and verdict, the confirmed count, the scoped file count, the exit code, the [regression replay](#regression-replay) ids, each gate's result (`gates`) and the corpora that were [not replayed after the sweep](auto.md#corpus-replays-after-the-sweep) (`corpora_not_replayed`, `null` when none was left out). |
 | `--regressions <DIR>` | Replay the stored findings in `<DIR>` as well as the work dir's own. Repeatable. |
 | `--gitlab-sast <path>` | Write a [GitLab SAST report](#gitlab-ci) of the run's findings. |
 | `--pr-gate <policy>` | `confirmed`, `all` or `never`, as for the action. The CLI default is `off`, which gates on `--fail-on` (severity threshold, default `any`) or `--fail-on-actionability`. |

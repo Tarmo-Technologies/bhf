@@ -2,6 +2,9 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
+/** How long the daemon may take for an answer. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
 interface PendingRequest<T = unknown> {
   resolve: (value: T) => void;
   reject: (error: Error) => void;
@@ -89,6 +92,7 @@ export class StdioJsonRpcClient {
     this.child = spawn(command, args, {
       cwd,
       stdio: "pipe",
+      windowsHide: true,
     });
     this.child.stdout.on("data", (chunk: Buffer) => {
       try {
@@ -97,6 +101,7 @@ export class StdioJsonRpcClient {
         this.fail(error instanceof Error ? error : new Error(String(error)));
       }
     });
+    this.child.stdin.on("error", (error) => this.fail(error));
     this.child.stderr.resume();
     this.child.on("error", (error) => this.fail(error));
     this.child.on("exit", (code, signal) => {
@@ -108,6 +113,7 @@ export class StdioJsonRpcClient {
     });
   }
 
+  /** The answer of the daemon. One that takes too long is given up, and the daemon ended. */
   request<T>(method: string, params?: unknown): Promise<T> {
     if (this.disposed) {
       return Promise.reject(new Error("BHF daemon client is disposed"));
@@ -121,7 +127,12 @@ export class StdioJsonRpcClient {
       ...(params === undefined ? {} : { params }),
     };
 
-    return new Promise<T>((resolve, reject) => {
+    const deadline = setTimeout(
+      () =>
+        this.fail(new Error(`BHF daemon did not answer in ${REQUEST_TIMEOUT_MS / 1000} seconds`)),
+      REQUEST_TIMEOUT_MS,
+    );
+    const answer = new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -133,6 +144,7 @@ export class StdioJsonRpcClient {
         }
       });
     });
+    return answer.finally(() => clearTimeout(deadline));
   }
 
   dispose(): void {

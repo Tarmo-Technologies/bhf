@@ -5,15 +5,24 @@
 //!
 //! Every lane that feeds bhf's shared edge map (`BHF_COV_SHM`) fills the same
 //! bitmap, but not with the same instrumentation: clang's
-//! `-fsanitize-coverage=trace-pc-guard` numbers each edge through a guard
-//! array, GCC's `trace-pc` has no guards and calls the driver's guard-less
-//! `__sanitizer_cov_trace_pc` hook, and the Go lane folds its `-cover` counters
-//! into the map. The kind is told from what the linked binary was compiled
-//! with, so a label never names an instrumentation the build did not use:
+//! `-fsanitize-coverage=inline-8bit-counters` counts each edge in a byte of the
+//! target's own memory, which the driver folds into the map after every input,
+//! and its `trace-pc-guard` numbers each edge through a guard array; GCC's
+//! `trace-pc` has no guards and calls the driver's guard-less
+//! `__sanitizer_cov_trace_pc` hook, and the Go lane folds the counters into the
+//! map that the Go compiler adds for a fuzzer, or those of `-cover`. The kind is
+//! told from what the linked binary was compiled with, so a label never names an
+//! instrumentation the build did not use:
 //!
+//! * a `__sancov_cntrs` section (ELF, Mach-O) holds clang's counters:
+//!   `inline-8bit-counters`;
 //! * a `__sancov_guards` section (ELF, Mach-O) or a `.SCOVP` section (COFF)
 //!   holds clang's guards: `trace-pc-guard`;
-//! * a Go binary (`.gopclntab` / `.go.buildinfo`) uses Go's counters;
+//! * a `.go.fuzzcntrs` (ELF) or `__go_fuzzcntrs` (Mach-O) section holds the
+//!   counters of `go build -gcflags=-d=libfuzzer`, and in a COFF binary two symbols
+//!   have their bounds;
+//! * any other Go binary (`.gopclntab` / `.go.buildinfo`) uses those of
+//!   `go build -cover`;
 //! * otherwise a translation unit whose recorded compiler command line (GCC's
 //!   `DW_AT_producer`, `GNU C17 13.3.0 ... -fsanitize-coverage=trace-pc,...`,
 //!   in `.debug_str` or inline in `.debug_info`) selects `trace-pc` was built
@@ -22,6 +31,9 @@
 //!
 //! Anything else (a launcher script, a stripped binary, compressed debug
 //! sections, a build without coverage) is not identified.
+//!
+//! The sections with an entry for each edge also say how many the binary has
+//! ([`edge_count`]), which the edge map must have room for.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -30,10 +42,14 @@ use std::path::Path;
 /// The instrumentation that fills a harness's edge map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoverageInstrumentation {
+    /// clang's `-fsanitize-coverage=inline-8bit-counters`.
+    Inline8BitCounters,
     /// clang's `-fsanitize-coverage=trace-pc-guard`.
     TracePcGuard,
     /// GCC's (or clang's) guard-less `-fsanitize-coverage=trace-pc`.
     TracePc,
+    /// Go's counters for a fuzzer (`-d=libfuzzer`), a byte for each edge.
+    GoCounters,
     /// Go's `-cover` counters, folded into the map by the Go harness.
     GoCover,
 }
@@ -42,8 +58,10 @@ impl CoverageInstrumentation {
     /// The label `run.json`, `finding.json` and the reports use.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Inline8BitCounters => "sancov-inline-8bit-counters",
             Self::TracePcGuard => "sancov-trace-pc-guard",
             Self::TracePc => "sancov-trace-pc",
+            Self::GoCounters => "go-counters",
             Self::GoCover => "go-cover",
         }
     }
@@ -70,10 +88,111 @@ pub(crate) fn of_binary(path: &Path) -> Option<CoverageInstrumentation> {
     match &magic {
         b"\x7fELF" => elf(&mut file),
         [b'M', b'Z', _, _] => pe(&mut file),
-        [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] => macho(&mut file, false),
-        [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] => macho(&mut file, true),
-        _ => None,
+        _ => macho_edges(&mut file, magic)?.kind(),
     }
+}
+
+/// How many edges the instrumentation of the binary at `path` numbers: one for
+/// each guard and each inline counter it holds. `None` for a file that is neither
+/// an ELF or Mach-O binary nor one for Windows with Go's counters. The libraries it
+/// loads have edges of their own, which are not in the count.
+pub(crate) fn edge_count(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    let edges = match &magic {
+        b"\x7fELF" => EdgeTables::of_elf(&elf_sections(&mut file)?),
+        [b'M', b'Z', _, _] => EdgeTables {
+            go_counters: pe_go_counters(&mut file)?,
+            ..EdgeTables::default()
+        },
+        _ => macho_edges(&mut file, magic)?,
+    };
+    Some(
+        edges
+            .guards
+            .saturating_add(edges.counters)
+            .saturating_add(edges.go_counters),
+    )
+}
+
+/// The edges a binary's own tables hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EdgeTables {
+    /// `__sancov_guards`: `trace-pc-guard`'s four bytes for an edge.
+    guards: u64,
+    /// `__sancov_cntrs`: an inline counter's byte for an edge.
+    counters: u64,
+    /// `.go.fuzzcntrs`: the Go compiler's byte for an edge.
+    go_counters: u64,
+}
+
+impl EdgeTables {
+    fn add(&mut self, section: &[u8], size: u64) {
+        match section {
+            b"__sancov_guards" => self.guards = self.guards.saturating_add(size / 4),
+            b"__sancov_cntrs" => self.counters = self.counters.saturating_add(size),
+            b".go.fuzzcntrs" | b"__go_fuzzcntrs" => {
+                self.go_counters = self.go_counters.saturating_add(size);
+            }
+            _ => {}
+        }
+    }
+
+    fn of_elf(sections: &[ElfSection]) -> Self {
+        let mut edges = Self::default();
+        for section in sections {
+            edges.add(&section.name, section.size);
+        }
+        edges
+    }
+
+    /// The instrumentation of most of the edges: a harness can be linked with
+    /// a project's archive that was built with the other.
+    fn kind(self) -> Option<CoverageInstrumentation> {
+        match (self.guards, self.counters) {
+            (0, 0) if self.go_counters > 0 => Some(CoverageInstrumentation::GoCounters),
+            (0, 0) => None,
+            (guards, counters) if counters >= guards => {
+                Some(CoverageInstrumentation::Inline8BitCounters)
+            }
+            _ => Some(CoverageInstrumentation::TracePcGuard),
+        }
+    }
+}
+
+/// The bytes between the two symbols that Go's linker puts around the counters. A
+/// program for Windows has these in no section of their own, but is not stripped.
+fn pe_go_counters(file: &mut File) -> Option<u64> {
+    const SYMBOL: usize = 18;
+    let endian = Endian { big: false };
+    let dos = read_at(file, 0, 64)?;
+    let header = read_at(file, u64::from(endian.u32(&dos, 0x3c)?), 24)?;
+    let symbols_at = u64::from(endian.u32(&header, 12)?);
+    if &header[..4] != b"PE\0\0" || symbols_at == 0 {
+        return None;
+    }
+    let len = u64::from(endian.u32(&header, 16)?) * SYMBOL as u64;
+    let bounded = |len: u64| usize::try_from(len.min(MAX_SECTION)).ok();
+    let symbols = read_at(file, symbols_at, bounded(len)?)?;
+    // The names that are longer than eight bytes, behind the size of them all.
+    let names_at = symbols_at + len;
+    let size = u64::from(endian.u32(&read_at(file, names_at, 4)?, 0)?);
+    let names = read_at(file, names_at, bounded(size)?)?;
+    let value_of = |name: &[u8]| {
+        let (symbols, _) = symbols.as_chunks::<SYMBOL>();
+        let mut symbols = symbols.iter().map(<[u8; SYMBOL]>::as_slice);
+        let symbol = symbols.find(|symbol| {
+            let long = endian.u32(symbol, 0) == Some(0);
+            let at = endian.u32(symbol, 4).filter(|_| long);
+            at.and_then(|at| names.get(at as usize..))
+                .is_some_and(|rest| rest.starts_with(name))
+        })?;
+        endian.u32(symbol, 8)
+    };
+    let begin = value_of(b"internal/fuzz._counters\0")?;
+    let end = value_of(b"internal/fuzz._ecounters\0")?;
+    Some(u64::from(end.checked_sub(begin)?))
 }
 
 fn read_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -122,9 +241,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Whether `section` (a debug-information section's bytes) holds a recorded
@@ -160,7 +277,16 @@ fn records_trace_pc(section: &[u8]) -> bool {
     false
 }
 
-fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
+/// A section of an ELF file.
+struct ElfSection {
+    name: Vec<u8>,
+    /// Whether the file holds its bytes as they are.
+    readable: bool,
+    offset: u64,
+    size: u64,
+}
+
+fn elf_sections(file: &mut File) -> Option<Vec<ElfSection>> {
     let header = read_at(file, 0, 64)?;
     let wide = match header[4] {
         1 => false,
@@ -196,7 +322,7 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
     }
     let table = read_at(file, shoff, count.checked_mul(entry)?)?;
     // (name offset, type, flags, file offset, size) of each section.
-    let sections: Vec<(u32, u32, u64, u64, u64)> = (0..count)
+    let headers: Vec<(u32, u32, u64, u64, u64)> = (0..count)
         .filter_map(|index| {
             let at = index * entry;
             let name = endian.u32(&table, at)?;
@@ -217,7 +343,7 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
             Some((name, kind, flags, offset, size))
         })
         .collect();
-    let (_, _, _, names_offset, names_size) = *sections.get(usize::from(shstrndx))?;
+    let (_, _, _, names_offset, names_size) = *headers.get(usize::from(shstrndx))?;
     let names = read_at(
         file,
         names_offset,
@@ -228,24 +354,57 @@ fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
         let rest = names.get(start..).unwrap_or_default();
         &rest[..rest.iter().position(|b| *b == 0).unwrap_or(rest.len())]
     };
-    let mut go = false;
+    Some(
+        headers
+            .iter()
+            .map(|(name, kind, flags, offset, size)| ElfSection {
+                name: name_of(*name).to_vec(),
+                readable: *kind != SHT_NOBITS && flags & SHF_COMPRESSED == 0,
+                offset: *offset,
+                size: *size,
+            })
+            .collect(),
+    )
+}
+
+fn elf(file: &mut File) -> Option<CoverageInstrumentation> {
+    let sections = elf_sections(file)?;
+    if let Some(kind) = EdgeTables::of_elf(&sections).kind() {
+        return Some(kind);
+    }
     let (mut strings, mut info) = (Vec::new(), Vec::new());
-    for (name, kind, flags, offset, size) in &sections {
-        let readable = *kind != SHT_NOBITS && flags & SHF_COMPRESSED == 0;
-        match name_of(*name) {
-            b"__sancov_guards" => return Some(CoverageInstrumentation::TracePcGuard),
-            b".gopclntab" | b".go.buildinfo" => go = true,
-            b".debug_str" if readable => strings.push((*offset, *size)),
-            b".debug_info" if readable => info.push((*offset, *size)),
+    for section in &sections {
+        match section.name.as_slice() {
+            b".go.buildinfo" => return go_build(file, section.offset, section.size),
+            b".debug_str" if section.readable => strings.push((section.offset, section.size)),
+            b".debug_info" if section.readable => info.push((section.offset, section.size)),
             _ => {}
         }
-    }
-    if go {
-        return Some(CoverageInstrumentation::GoCover);
     }
     // GCC keeps an ELF producer in the merged string section; only without
     // one is it inline in `.debug_info`, the larger section.
     traced_debug_sections(file, if strings.is_empty() { &info } else { &strings })
+}
+
+/// The tag that a Go harness is built with when it has the counters of a fuzzer, and
+/// the one when it has the blocks of `-cover`. Go writes the tags of a build into the
+/// binary, and nothing of `-cover` or of the flags of its compiler for a dependency.
+pub(crate) const GO_COUNTERS_TAG: &str = "bhf_counters";
+pub(crate) const GO_BLOCKS_TAG: &str = "bhf_blocks";
+
+/// The coverage of a harness that Go built, by the tag in what Go says of the build
+/// at `offset`.
+fn go_build(file: &mut File, offset: u64, size: u64) -> Option<CoverageInstrumentation> {
+    /// Where the linker puts it when it has no section of its own: Go looks no further.
+    const START_OF_DATA: u64 = 1024 * 1024;
+    let bytes = read_at(file, offset, size.min(START_OF_DATA) as usize)?;
+    let info = &bytes[find(&bytes, b"\xff Go buildinf:")?..];
+    let with = |tag: &str| contains(info, format!("-tags={tag}\n").as_bytes());
+    if with(GO_COUNTERS_TAG) {
+        Some(CoverageInstrumentation::GoCounters)
+    } else {
+        with(GO_BLOCKS_TAG).then_some(CoverageInstrumentation::GoCover)
+    }
 }
 
 /// `TracePc` when one of the debug sections at (file offset, size) records a
@@ -289,6 +448,7 @@ fn pe(file: &mut File) -> Option<CoverageInstrumentation> {
         .flatten()
         .unwrap_or_default();
     let mut debug = Vec::new();
+    let mut data = None;
     for index in 0..sections {
         let header = &table[index * 40..index * 40 + 40];
         let short = &header[..8];
@@ -306,16 +466,28 @@ fn pe(file: &mut File) -> Option<CoverageInstrumentation> {
         }
         // A PE has no mergeable strings, so GCC writes a producer inline in
         // `.debug_info`: both sections are read.
+        let size = u64::from(endian.u32(header, 16)?);
+        let offset = u64::from(endian.u32(header, 20)?);
         if matches!(name, b".debug_str" | b".debug_info") {
-            let size = u64::from(endian.u32(header, 16)?);
-            let offset = u64::from(endian.u32(header, 20)?);
             debug.push((offset, size));
+        } else if name == b".data" {
+            data = Some((offset, size));
         }
+    }
+    if let Some(kind) = data.and_then(|(offset, size)| go_build(file, offset, size)) {
+        return Some(kind);
     }
     traced_debug_sections(file, &debug)
 }
 
-fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
+/// The edge tables of the Mach-O file that starts with `magic`; `None` for any
+/// other file.
+fn macho_edges(file: &mut File, magic: [u8; 4]) -> Option<EdgeTables> {
+    let big = match magic {
+        [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] => false,
+        [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] => true,
+        _ => return None,
+    };
     let endian = Endian { big };
     let header = read_at(file, 0, 32)?;
     let wide = matches!(endian.u32(&header, 0)?, 0xfeed_facf | 0xcffa_edfe);
@@ -323,6 +495,7 @@ fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
     let commands_size = endian.u32(&header, 20)? as usize;
     let start = if wide { 32 } else { 28 };
     let bytes = read_at(file, start, commands_size.min(16 * 1024 * 1024))?;
+    let mut edges = EdgeTables::default();
     let mut at = 0usize;
     for _ in 0..commands.min(4096) {
         let command = endian.u32(&bytes, at)?;
@@ -344,13 +517,17 @@ fn macho(file: &mut File, big: bool) -> Option<CoverageInstrumentation> {
             let section = at + first + index * section_size;
             let name = bytes.get(section..section + 16)?;
             let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(16)];
-            if name == b"__sancov_guards" {
-                return Some(CoverageInstrumentation::TracePcGuard);
-            }
+            // The names of the section and its segment, its address, its size.
+            let size = if section_size == 80 {
+                endian.u64(&bytes, section + 40)?
+            } else {
+                u64::from(endian.u32(&bytes, section + 36)?)
+            };
+            edges.add(name, size);
         }
         at += size;
     }
-    None
+    Some(edges)
 }
 
 #[cfg(test)]
@@ -422,6 +599,181 @@ mod tests {
             );
         } else {
             eprintln!("skip: clang unavailable");
+        }
+    }
+
+    const COUNTER_PROGRAM: &str = "#include <stdint.h>\n\
+         void __sanitizer_cov_8bit_counters_init(uint8_t *a, uint8_t *b) { (void)a; (void)b; }\n\
+         void __sanitizer_cov_trace_pc_guard_init(uint32_t *a, uint32_t *b) { (void)a; (void)b; }\n\
+         void __sanitizer_cov_trace_pc_guard(uint32_t *g) { (void)g; }\n\
+         int parse_record(int v) { return v > 3 ? v * 2 : v; }\n\
+         int main(int argc, char **argv) { (void)argv; return parse_record(argc); }\n";
+
+    /// A harness whose target counts its own edges is told from one that calls
+    /// the driver for each, and either says how many edges it has: both number
+    /// the same edges of one program.
+    #[test]
+    fn an_inline_counter_binary_is_recognised_and_its_edges_are_counted() {
+        if cfg!(windows) || !have("clang") {
+            eprintln!("skip: needs clang and an ELF or Mach-O binary");
+            return;
+        }
+        let count = |coverage: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = build(
+                dir.path(),
+                "clang",
+                &["-O1", &format!("-fsanitize-coverage={coverage}")],
+                COUNTER_PROGRAM,
+            );
+            (of_binary(&binary), edge_count(&binary))
+        };
+        let (kind, counters) = count("inline-8bit-counters,trace-cmp");
+        assert_eq!(kind, Some(CoverageInstrumentation::Inline8BitCounters));
+        assert_eq!(kind.unwrap().label(), "sancov-inline-8bit-counters");
+        let (kind, guards) = count("trace-pc-guard");
+        assert_eq!(kind, Some(CoverageInstrumentation::TracePcGuard));
+        assert_eq!(counters, guards);
+        assert!(counters >= Some(2), "one for each function: {counters:?}");
+        // A project's archive with guards beside a harness with counters.
+        let (_, both) = count("trace-pc-guard,inline-8bit-counters");
+        assert_eq!(both, counters.map(|edges| edges * 2));
+        let (_, none) = count("trace-cmp");
+        assert_eq!(none, Some(0));
+        let script = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(script.path(), "#!/bin/sh\n").unwrap();
+        assert_eq!(edge_count(script.path()), None);
+    }
+
+    /// The Mach-O sections are read by their place in the load commands.
+    #[test]
+    fn a_macho_binary_gives_its_edge_tables() {
+        let mut image = Vec::new();
+        for word in [0xfeed_facfu32, 0x0100_000c, 0, 2, 1, 72 + 160, 0, 0] {
+            image.extend_from_slice(&word.to_le_bytes());
+        }
+        image.extend_from_slice(&0x19u32.to_le_bytes());
+        image.extend_from_slice(&(72u32 + 160).to_le_bytes());
+        image.extend_from_slice(&[0u8; 56]);
+        image.extend_from_slice(&2u32.to_le_bytes());
+        image.extend_from_slice(&[0u8; 4]);
+        for (name, size) in [("__sancov_guards", 40u64), ("__sancov_cntrs", 300)] {
+            let mut section = [0u8; 80];
+            section[..name.len()].copy_from_slice(name.as_bytes());
+            section[16..22].copy_from_slice(b"__DATA");
+            section[32..40].copy_from_slice(&0x1000u64.to_le_bytes());
+            section[40..48].copy_from_slice(&size.to_le_bytes());
+            image.extend_from_slice(&section);
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &image).unwrap();
+        assert_eq!(edge_count(file.path()), Some(310));
+        assert_eq!(
+            of_binary(file.path()),
+            Some(CoverageInstrumentation::Inline8BitCounters)
+        );
+    }
+
+    /// A Go harness has a counter for each edge of the packages that were compiled
+    /// for a fuzzer. No section counts the blocks of `-cover`, or says that there are
+    /// none: the tag that bhf builds with does, on every system.
+    #[test]
+    fn a_go_binary_built_for_a_fuzzer_is_told_from_any_other() {
+        if cfg!(windows) || !have("go") {
+            eprintln!("skip: needs go and an ELF or Mach-O binary");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/m\n").unwrap();
+        // No comparison, or it would call the fuzzer that is not there.
+        std::fs::write(
+            dir.path().join("main.go"),
+            "package main\n\nimport \"os\"\n\nfunc main() {\n\tif _, set := os.LookupEnv(\"A\"); set {\n\t\tos.Exit(1)\n\t}\n}\n",
+        )
+        .unwrap();
+        let build = |flags: &[&str]| {
+            let binary = dir.path().join("main");
+            let status = Command::new("go")
+                .arg("build")
+                .args(flags)
+                .args(["-o", "main", "."])
+                .current_dir(dir.path())
+                .env("GOTOOLCHAIN", "local")
+                .env("GOFLAGS", "")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{flags:?}");
+            (of_binary(&binary), edge_count(&binary))
+        };
+        let (kind, edges) = build(&["-gcflags=-d=libfuzzer"]);
+        assert_eq!(kind, Some(CoverageInstrumentation::GoCounters));
+        assert!((2..100).contains(&edges.unwrap()), "{edges:?}");
+        assert_eq!(
+            build(&["-cover", "-tags=bhf_blocks"]),
+            (Some(CoverageInstrumentation::GoCover), Some(0))
+        );
+        assert_eq!(build(&[]), (None, Some(0)));
+
+        let counters = "-gcflags=-d=libfuzzer";
+        for (tag, flag, kind, counted) in [
+            (
+                GO_COUNTERS_TAG,
+                counters,
+                Some(CoverageInstrumentation::GoCounters),
+                edges,
+            ),
+            (
+                GO_BLOCKS_TAG,
+                "-cover",
+                Some(CoverageInstrumentation::GoCover),
+                None,
+            ),
+            ("other", "-trimpath", None, None),
+        ] {
+            let status = Command::new("go")
+                .args(["build", "-o", "main.exe", flag, &format!("-tags={tag}")])
+                .arg(".")
+                .current_dir(dir.path())
+                .env("GOTOOLCHAIN", "local")
+                .env("GOFLAGS", "")
+                .env("GOOS", "windows")
+                .env("CGO_ENABLED", "0")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{tag}");
+            let binary = dir.path().join("main.exe");
+            assert_eq!(of_binary(&binary), kind, "{tag}");
+            // `os` has more branches for one system than for another.
+            assert_eq!(edge_count(&binary).is_some(), counted.is_some(), "{tag}");
+            assert!(edge_count(&binary).is_none_or(|edges| edges >= 2), "{tag}");
+        }
+    }
+
+    /// What a finding says of its harness is a value of the published schema.
+    #[test]
+    fn every_label_is_in_the_schema_of_a_finding() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../schemas/bhf.finding.v1.schema.json"))
+                .unwrap();
+        fn labels(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .get("coverage_instrumentation")
+                    .and_then(|field| field.get("enum")?.as_array())
+                    .or_else(|| map.values().find_map(labels)),
+                serde_json::Value::Array(items) => items.iter().find_map(labels),
+                _ => None,
+            }
+        }
+        let known = labels(&schema).expect("the schema lists the labels");
+        for kind in [
+            CoverageInstrumentation::Inline8BitCounters,
+            CoverageInstrumentation::TracePcGuard,
+            CoverageInstrumentation::TracePc,
+            CoverageInstrumentation::GoCounters,
+            CoverageInstrumentation::GoCover,
+        ] {
+            assert!(known.iter().any(|label| label == kind.label()), "{kind:?}");
         }
     }
 

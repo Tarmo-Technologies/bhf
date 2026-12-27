@@ -5,6 +5,7 @@ pub mod coverage;
 pub mod dictionary;
 pub mod engine_feedback;
 pub mod grammar;
+mod havoc;
 pub mod mutator;
 pub mod persistent;
 pub mod rng;
@@ -30,7 +31,7 @@ pub use engine_feedback::{
 pub use grammar::Grammar;
 pub use mutator::{
     MutationInput, MutationKind, MutationResult, MutatorConfig, MutatorSuite,
-    OperationSequenceLayout, OperationSequenceLayoutError, OperationStepSpan, SpliceSiteCounts,
+    OperationSequenceLayout, OperationSequenceLayoutError, OperationStepSpan,
 };
 pub use persistent::{
     read_queue_file, run_persistent_queue, write_queue_file, PersistentChildError,

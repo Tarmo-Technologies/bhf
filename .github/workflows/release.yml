@@ -442,10 +442,13 @@ jobs:
             bhf-bug-report.sh \
             csharp_runtime/Driver.cs \
             java_runtime/build-agent.sh \
+            js_runtime/bhf_cmp.js \
+            js_runtime/bhf_cov.js \
             js_runtime/bhf_driver.js \
             lua_runtime/bhf_driver.lua \
             perl_runtime/Devel/BhfCov.pm \
             php_runtime/bhf_driver.php \
+            python_runtime/bhf_cmp.py \
             python_runtime/bhf_driver.py \
             ruby_runtime/bhf_driver.rb \
             rust_runtime/Cargo.toml
@@ -512,10 +515,13 @@ jobs:
               "bhf-bug-report.sh",
               "csharp_runtime/Driver.cs",
               "java_runtime/build-agent.sh",
+              "js_runtime/bhf_cmp.js",
+              "js_runtime/bhf_cov.js",
               "js_runtime/bhf_driver.js",
               "lua_runtime/bhf_driver.lua",
               "perl_runtime/Devel/BhfCov.pm",
               "php_runtime/bhf_driver.php",
+              "python_runtime/bhf_cmp.py",
               "python_runtime/bhf_driver.py",
               "ruby_runtime/bhf_driver.rb",
               "rust_runtime/Cargo.toml"

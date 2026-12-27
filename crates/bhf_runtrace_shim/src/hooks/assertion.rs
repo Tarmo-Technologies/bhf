@@ -34,7 +34,7 @@ fn log_assertion(api: &[u8], expression: &[u8], file: &[u8], line: libc::c_uint,
         return;
     };
     let mut builder = Builder::new(b"assertion_failed");
-    builder.field_str(b"a", api);
+    builder.field_api(api);
     field_str_if_present(&mut builder, b"x", expression);
     field_str_if_present(&mut builder, b"f", file);
     builder.field_i64(b"n", line as i64);
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn __assert_perror_fail(
     };
 
     let mut builder = Builder::new(b"assertion_failed");
-    builder.field_str(b"a", b"__assert_perror_fail");
+    builder.field_api(b"__assert_perror_fail");
     builder.field_str(b"x", b"perror");
     builder.field_i64(b"r", errnum as i64);
     field_str_if_present(&mut builder, b"f", bytes_from_ptr(file));

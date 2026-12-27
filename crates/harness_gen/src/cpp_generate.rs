@@ -1566,22 +1566,10 @@ fn build_cpp_context_common(
     // C++11/14/17 translation units, so it's the safer floor. `uses_span` is kept
     // for the <span> include but no longer gates the standard.
     let _ = uses_span;
-    // The baked default is gnu++20; `--cxx-std` (published by `auto` as
-    // BHF_CXX_STD) overrides it, and even without an override the Makefile's
-    // CXX_STD is overridable at build time by the dialect ladder.
-    // SECURITY: `cxx_standard` is spliced into `CXX_STD ?= <value>` and expanded into
-    // the `-std=$(CXX_STD)` recipe that make runs through /bin/sh. BOTH sources here are
-    // attacker-reachable from a scanned tree — `BHF_CXX_STD` carries the auto-loaded
-    // `.bhf.toml`'s `cxx-std`, and `build_context.cxx_standard` carries a `-std=` recovered
-    // from the tree's own `compile_commands.json`. A value that is not a bare dialect name
-    // is dropped for the built-in default rather than trusted.
-    let cxx_standard = std::env::var("BHF_CXX_STD")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| build_context.cxx_standard.clone())
-        .filter(|s| crate::build_safety::is_cxx_standard_token(s))
-        .unwrap_or_else(|| "gnu++20".to_owned());
+    // Even without an override the Makefile's CXX_STD is overridable at build time
+    // by the dialect ladder.
+    let cxx_standard =
+        crate::build_safety::harness_cxx_standard(build_context.cxx_standard.as_deref());
 
     // Qualify unqualified std names in the result type too (the harness lacks
     // the target's `using std::map;` etc.): `R = obj.foo()` declared as
@@ -2131,7 +2119,8 @@ fn split_cpp_build_context_flags(flags: &[String]) -> CppBuildContextRender {
             cxx_standard =
                 Some(value.to_owned()).filter(|v| crate::build_safety::is_cxx_standard_token(v));
         } else if let Some(value) = flag.strip_prefix(BUILD_CONTEXT_COMPILER_PREFIX) {
-            compiler = Some(value.to_owned()).filter(|v| crate::build_safety::is_compiler_token(v));
+            let named = Some(value).filter(|v| crate::build_safety::is_compiler_token(v));
+            compiler = named.map(linking_driver);
         } else {
             // Quoted whole when it needs quoting, a quoted string-macro define
             // (`-DREVISION_ID="lib-1.2.3"`) included: the compiler receives its
@@ -2151,6 +2140,16 @@ fn split_cpp_build_context_flags(flags: &[String]) -> CppBuildContextRender {
         dropped: crate::build_safety::make_metadata_value(&dropped),
         cxx_standard,
         compiler,
+    }
+}
+
+/// The compiler that links a C++ harness when a compile database names
+/// `compiler` for its source: the C driver compiles C++ too, by the name of the
+/// file, and links it without the C++ library.
+fn linking_driver(compiler: &str) -> String {
+    match crate::compiler_family::driver_from_name(compiler) {
+        Some(driver) if !driver.cxx => crate::compiler_family::cxx_driver_for(compiler),
+        _ => compiler.to_owned(),
     }
 }
 
@@ -2784,13 +2783,10 @@ mod tests {
         assert!(mk.contains("CXX = clang++"));
         assert!(mk.contains("CXX_STD ?= gnu++20"));
         assert!(mk.contains("-Wno-reserved-user-defined-literal"));
-        // #408: instrument with trace-pc-guard,trace-cmp (like the C makefile) and
-        // do NOT link libFuzzer's own main on the default recipe — mixing it in
-        // mis-drove the binary and fabricated empty-testcase findings.
-        assert!(
-            mk.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-            "C++ default recipe missing coverage instrumentation:\n{mk}"
-        );
+        // #408: instrument like the C makefile and do NOT link libFuzzer's own
+        // main on the default recipe — mixing it in mis-drove the binary and
+        // fabricated empty-testcase findings.
+        crate::compiler_family::assert_default_clang_coverage(&mk, "BHF_CXXFLAGS ?=");
         // The default recipe carries no libFuzzer; it is a separate opt-in target
         // (`make libfuzzer`) for external drivers, so `-fsanitize=fuzzer` appears
         // only in the dedicated LIBFUZZER_CXXFLAGS/main_libfuzzer target.
@@ -2876,7 +2872,7 @@ mod tests {
         );
         assert!(line(".PHONY: all").contains(" symcc "), "{mk}");
         assert!(line("BHF_BINARIES =").ends_with(" main_symcc"), "{mk}");
-        let clean = line("\trm -f main$(EXEEXT)");
+        let clean = line("BHF_OUTPUTS = main$(EXEEXT)");
         for file in [
             "main_symcc$(EXEEXT)",
             " main_symcc ",
@@ -3997,6 +3993,10 @@ mod tests {
                 "{goal}: {text}"
             );
         }
+        // The compiler was asked for its family by a POSIX shell, as Git's and MSYS2's
+        // are on Windows. To those cmd's NUL is a file like any other, which hardly
+        // anything there can delete.
+        assert!(!out.join("NUL").exists());
         for (goal, binary) in [("main", "main"), ("cov", "main_cov")] {
             let text = link(goal, false);
             assert!(
@@ -4005,6 +4005,25 @@ mod tests {
             );
         }
         fs::remove_dir_all(&out).ok();
+    }
+
+    /// A compile database may name the C driver for a C++ source. That compiles
+    /// it, by the name of the file, and links no C++ library.
+    #[test]
+    fn a_cpp_harness_is_linked_by_a_cpp_driver() {
+        for (recovered, cxx) in [
+            ("clang", "clang++"),
+            (
+                "/opt/bin/aarch64-linux-gnu-gcc-12",
+                "/opt/bin/aarch64-linux-gnu-g++-12",
+            ),
+            ("g++", "g++"),
+            ("/usr/bin/c++", "/usr/bin/c++"),
+        ] {
+            let flag = format!("{BUILD_CONTEXT_COMPILER_PREFIX}{recovered}");
+            let context = split_cpp_build_context_flags(&[flag]);
+            assert_eq!(context.compiler.as_deref(), Some(cxx));
+        }
     }
 
     #[test]
@@ -6358,6 +6377,66 @@ mod tests {
         fs::remove_dir_all(&out).ok();
     }
 
+    /// The C++ Makefile picks clang's coverage as the C one does: counters in
+    /// the target on Linux, a call for each edge anywhere else.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_harness_counts_its_own_edges() {
+        if !Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("cpp-clang-coverage");
+        let args = GenerateCppDirectArgs {
+            decoder_limits: Default::default(),
+            force: false,
+            harness_id: "H-CPP-CLANG-COVERAGE".to_owned(),
+            output_dir: out.clone(),
+            source_path: PathBuf::from("/tmp/x.cpp"),
+            target: cppfunction("parse_record"),
+            params: vec![CppParameter {
+                name: "size".to_owned(),
+                cpp_type: "int".to_owned(),
+            }],
+            return_type: "int".to_owned(),
+            target_includes: Vec::new(),
+            target_includes_dirs: Vec::new(),
+            target_sources: Vec::new(),
+            compile_flags: Vec::new(),
+            c_runtime_include: runtime_dir(),
+            using_namespaces: Vec::new(),
+            result_cleanup: None,
+            constructor_params: Vec::new(),
+            type_defs: Vec::new(),
+            default_constructible_classes: Vec::new(),
+            parameter_constructions: Vec::new(),
+            receiver_class_override: None,
+            factory_plan: None,
+        };
+        generate_cpp_direct_harness(args).unwrap();
+        crate::compiler_family::assert_clang_coverage_of_links(|goal, binary, vars| {
+            let mut command = Command::new("make");
+            command.arg("-C").arg(&out).args(["-n", goal]);
+            for key in ["OS", "SECTION_LDFLAGS", "CXX", "CXXFLAGS"] {
+                command.env_remove(key);
+            }
+            command.env("BHF_CXX_FAMILY", "clang");
+            command.envs(vars.iter().copied());
+            let output = command.output().expect("run make -n");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find(|line| line.contains(&format!(" -o {binary} main.cpp")))
+                .unwrap_or_else(|| panic!("no link of {binary} in {output:?}"))
+                .to_owned()
+        });
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// A stand-in compiler, written as `dir/name`, that creates the file it is
     /// asked to write (`-o <file>`) and appends a line to `$BHF_OUTPUT_LOG`:
     /// that file's name, then each driver object it was given to link, so a
@@ -6516,7 +6595,7 @@ mod tests {
 
         // New driver flags rebuild every driver object.
         for goal in goals {
-            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O2 -g"]);
+            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O3 -g"]);
         }
         assert_eq!(built("bhf_driver.o"), 3, "{}", lines());
         for (_, own) in lane_drivers {
@@ -9270,10 +9349,7 @@ mod tests {
         );
         // Makefile: coverage on, libFuzzer's main off (so the bhf main is
         // the only entrypoint).
-        assert!(
-            makefile.contains("-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-            "passthrough makefile must instrument coverage: {makefile}"
-        );
+        crate::compiler_family::assert_default_clang_coverage(&makefile, "BHF_CXXFLAGS ?=");
         // The default build drops libFuzzer's main; libFuzzer is a separate opt-in
         // target for external drivers, so `-fsanitize=fuzzer` is only in it.
         let cxxflags_line = makefile

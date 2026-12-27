@@ -122,6 +122,9 @@ fn replay_subcommand_qemu_user_wraps_harness() {
         qemu_path.to_str().unwrap(),
         "--qemu-arg=-L",
         "--qemu-arg=/opt/aarch64-sysroot",
+        // The stand-in writes its log outside of the sandbox.
+        "--sandbox",
+        "none",
     ]);
 
     assert_eq!(exit, 0);
@@ -533,6 +536,9 @@ fn minimize_subcommand_qemu_user_wraps_harness() {
         qemu_path.to_str().unwrap(),
         "--qemu-arg=--sysroot",
         "--qemu-arg=/opt/aarch64-sysroot",
+        // The stand-in writes its log outside of the sandbox.
+        "--sandbox",
+        "none",
     ]);
 
     assert_eq!(exit, 0);
@@ -1128,6 +1134,32 @@ fn replay_reports_a_hang_as_a_timeout() {
     assert!(stderr.contains("timed out after 10s"), "{stderr}");
 }
 
+/// A sandbox can keep `ptrace` from the harness, and LeakSanitizer then aborts each
+/// run that went well.
+#[cfg(unix)]
+#[test]
+fn a_replay_whose_leak_check_is_refused_shows_no_crash() {
+    let root = temp_dir("leak-check");
+    let work = root.join("work");
+    let harness = work.join("harnesses/H-1/main");
+    let report = asan_report("Widget::copy_at", 12);
+    write_crashing_harness(&harness, &report);
+    let finding = emit_finding(&work, &harness, &report);
+    let refused = "#!/bin/sh\n# BHF_FRAMED\n\
+                   echo '==7==LeakSanitizer has encountered a fatal error.' >&2\n\
+                   kill -ABRT $$\n";
+    fs::write(&harness, refused).unwrap();
+
+    let output = replay_output(&[finding.to_str().unwrap()]);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("actual=<none>"), "{stderr}");
+    assert!(
+        stderr.contains("LeakSanitizer could not look for leaks"),
+        "{stderr}"
+    );
+}
+
 /// A stdin harness that never reads a testcase larger than the pipe buffer
 /// still times out instead of blocking replay on the write.
 #[cfg(unix)]
@@ -1613,7 +1645,11 @@ fn an_inherited_symbolize_0_is_not_named_as_the_cause() {
     let stderr = text(&output.stderr);
     assert_eq!(output.status.code(), Some(4), "{stderr}");
     let options = fs::read_to_string(harness.parent().unwrap().join("asan-options.txt")).unwrap();
-    assert!(options.ends_with("symbolize=1"), "{options}");
+    let last = options
+        .split(':')
+        .rev()
+        .find(|item| item.starts_with("symbolize="));
+    assert_eq!(last, Some("symbolize=1"), "{options}");
     assert!(stderr.contains("ASAN_SYMBOLIZER_PATH"), "{stderr}");
     assert!(!stderr.contains("sets symbolize=0"), "{stderr}");
 }
@@ -2858,7 +2894,12 @@ fn the_recorded_runner_runs_the_harness_everywhere() {
     assert!(text(&out.stderr).contains(&note), "{}", text(&out.stderr));
     assert_eq!(runs(), 1, "replay ran under the runner");
 
-    let out = bhf(&["minimize".as_ref(), finding.as_os_str()]);
+    let out = bhf(&[
+        "minimize".as_ref(),
+        finding.as_os_str(),
+        "--sandbox".as_ref(),
+        "none".as_ref(),
+    ]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let after_minimize = runs();
     assert!(after_minimize > 1, "minimize ran under the runner");
@@ -3709,6 +3750,8 @@ fn a_timed_out_replay_leaves_no_child_behind() {
     let out = Command::new(env!("CARGO_BIN_EXE_bhf"))
         .args(["replay", "--finding"])
         .arg(&finding)
+        // The child has another pid in a sandbox.
+        .args(["--sandbox", "none"])
         .output()
         .expect("run bhf replay");
     let stdout = String::from_utf8_lossy(&out.stdout);

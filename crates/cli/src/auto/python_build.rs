@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Native Python fuzzing lane (M3.1): generate a bhf harness module, copy the
-//! `python_runtime` (decode/cov/driver), and emit a `harnesses/<id>/main` launcher that
+//! `python_runtime` (decode/cov/cmp/driver), and emit a `harnesses/<id>/main` launcher that
 //! runs the target under a persistent CPython speaking the `BHF_FRAMED`
 //! fork-server protocol with `sys.monitoring`/`sys.settrace` edge coverage into the
 //! shared map — the SAME builtin-engine execution path as C/C++/Rust/Java, no
@@ -22,6 +22,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// The modules of `python_runtime` that stand beside a harness.
+const RUNTIME_FILES: [&str; 4] = ["bhf_decode.py", "bhf_cov.py", "bhf_cmp.py", "bhf_driver.py"];
 
 /// Outcome of the native Python build lane (parallels `JavaBuildResult`).
 pub enum PythonBuildResult {
@@ -155,7 +158,7 @@ pub fn build_python_harness(
     }
 
     // Copy the runtime modules next to the harness so they are importable.
-    for f in ["bhf_decode.py", "bhf_cov.py", "bhf_driver.py"] {
+    for f in RUNTIME_FILES {
         if let Err(e) = std::fs::copy(runtime.join(f), auto_dir.join(f)) {
             return PythonBuildResult::Failed {
                 reason: format!("copy runtime {f}: {e}", f = f),
@@ -306,7 +309,7 @@ fn build_atheris_harness(
     }
     provided::clear(&auto_dir)
         .map_err(|e| (format!("clear {}: {e}", auto_dir.display()), false))?;
-    for f in ["bhf_decode.py", "bhf_cov.py", "bhf_driver.py"] {
+    for f in RUNTIME_FILES {
         std::fs::copy(runtime.join(f), auto_dir.join(f))
             .map_err(|e| (format!("copy runtime {f}: {e}"), false))?;
     }

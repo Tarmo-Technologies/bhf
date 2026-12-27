@@ -59,6 +59,9 @@ pub struct AutoConfig {
     pub rust_private: Option<bool>,
     /// `false` turns off seeding from the tree's own test data (`--no-seed-mining`).
     pub seed_mining: Option<bool>,
+    pub vscode_config: Option<String>,
+    /// `false` turns off reading the settings of VS Code (`--no-vscode-import`).
+    pub vscode_import: Option<bool>,
 
     // Execute-y knobs: honored ONLY from an explicit --config (they run the tree's build
     // or a program the file names).
@@ -113,6 +116,8 @@ pub(crate) const FLAG_CONFIG_KEYS: &[(&str, &str)] = &[
     ("force", "force"),
     ("rust-private", "rust-private"),
     ("no-seed-mining", "seed-mining"),
+    ("vscode-config", "vscode-config"),
+    ("no-vscode-import", "vscode-import"),
     ("build-command", "build-command"),
     ("run-untrusted", "run-untrusted"),
     (
@@ -454,6 +459,14 @@ pub fn apply(args: &mut AutoArgs, tree_root: &Path) -> Result<Vec<String>, Strin
         // off only narrows what the run reads, so the tree's own config may too.
         args.no_seed_mining = true;
     }
+    if let Some(v) = config.vscode_config {
+        if args.vscode_config.is_none() {
+            args.vscode_config = Some(v);
+        }
+    }
+    if let Some(false) = config.vscode_import {
+        args.no_vscode_import = true;
+    }
 
     // --- Execute-y knobs: only from an EXPLICIT --config. ---
     let execute_y_requested = config.build_command.is_some()
@@ -554,6 +567,7 @@ mod tests {
             "force"
             | "rust-private"
             | "seed-mining"
+            | "vscode-import"
             | "run-untrusted"
             | "unsafe-search-and-run-build-commands"
             | "probe-build"
@@ -1108,5 +1122,25 @@ mod tests {
         let mut args = parse_auto_args(&["bhf", "tree"]);
         apply(&mut args, tree.path()).unwrap();
         assert!(!args.no_seed_mining);
+    }
+
+    /// The tree's own config may choose among its VS Code settings, or do
+    /// without them; the command line goes first.
+    #[test]
+    fn the_vscode_import_is_chosen_in_the_config() {
+        let tree = tempfile::tempdir().unwrap();
+        let config = "vscode-config = \"arm\"\nvscode-import = false\n";
+        std::fs::write(tree.path().join(CONFIG_FILE_NAME), config).unwrap();
+        let applied = |args: &[&str]| {
+            let mut args = parse_auto_args(args);
+            apply(&mut args, tree.path()).unwrap();
+            (args.vscode_config, args.no_vscode_import)
+        };
+        assert_eq!(applied(&["bhf", "tree"]), (Some("arm".to_owned()), true));
+        let given = applied(&["bhf", "tree", "--vscode-config", "x64"]);
+        assert_eq!(given.0.as_deref(), Some("x64"));
+        std::fs::write(tree.path().join(CONFIG_FILE_NAME), "vscode-import = true\n").unwrap();
+        assert_eq!(applied(&["bhf", "tree"]), (None, false));
+        assert!(applied(&["bhf", "tree", "--no-vscode-import"]).1);
     }
 }

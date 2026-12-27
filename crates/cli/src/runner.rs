@@ -70,7 +70,8 @@ pub(crate) fn harness_runner_for(
     if qemu_user.is_none() {
         if let Some(launch) = crate::launch_spec::launch_for(&harness) {
             let sandbox = sandbox_config(sandbox, sandbox_tool, sandbox_strict);
-            return Ok(HarnessRunner::launched(harness, launch).with_sandbox(sandbox));
+            let runner = HarnessRunner::launched(harness, launch).with_sandbox(sandbox);
+            return with_its_sandbox(runner);
         }
     }
     let wrapper = match qemu_user {
@@ -99,7 +100,7 @@ pub(crate) fn harness_runner_for(
     if let Some(wrapper) = &wrapper {
         prepare_wrapper(wrapper)?;
     }
-    Ok(harness_runner_with_wrapper(
+    with_its_sandbox(harness_runner_with_wrapper(
         harness,
         wrapper,
         sandbox,
@@ -194,6 +195,26 @@ pub(crate) fn refuse_foreign_harness(harness: &Path) -> Result<(), String> {
     ))
 }
 
+/// `runner` when its sandbox is one that works, or when it may go without; else
+/// why not.
+fn with_its_sandbox(runner: HarnessRunner) -> Result<HarnessRunner, String> {
+    match runner.without_sandbox() {
+        Ok(None) => {}
+        Ok(Some(why)) => say_there_is_no_sandbox(&why),
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(runner)
+}
+
+/// Say, once, that harnesses run without a sandbox, and why. Only on Linux is
+/// there one to miss.
+pub(crate) fn say_there_is_no_sandbox(why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if cfg!(target_os = "linux") {
+        SAID.call_once(|| bhfeprintln!("bhf: harnesses run without a sandbox: {why}"));
+    }
+}
+
 /// Build a `HarnessRunner` for a harness launched directly, under qemu-user, or
 /// under wine. `wrapper == None` is byte-identical to the historical
 /// `HarnessRunner::direct` path; the wine variant is just a qemu-user prefix
@@ -210,16 +231,25 @@ pub(crate) fn harness_runner_with_wrapper(
             HarnessRunner::qemu_user(exe, args, harness)
         }
         Some(HarnessWrapper::Wine { exe }) => HarnessRunner::qemu_user(exe, Vec::new(), harness),
-        None => HarnessRunner::direct(harness),
+        // An interpreted lane's harness where its launcher cannot run (#305).
+        None => match crate::launch_spec::launch_for(&harness) {
+            Some(launch) => HarnessRunner::launched(harness, launch),
+            None => HarnessRunner::direct(harness),
+        },
     };
-    let runner = runner.with_sandbox(sandbox_config(sandbox, sandbox_tool, sandbox_strict));
-    // Read-only-bind the runtrace shim's directory into the sandbox so the
-    // LD_PRELOAD shim still loads (and the executable oracles still fire) when
-    // the harness runs sandboxed. No effect when not sandboxed or shim absent.
-    match crate::auto::shim_path::locate().and_then(|shim| shim.parent().map(Path::to_path_buf)) {
-        Some(shim_dir) => runner.with_ro_binds([shim_dir]),
-        None => runner,
+    // The runtrace shim, for the executable oracles to fire in a sandbox too,
+    // what an interpreted lane's launcher runs, and the tree that the target is
+    // of, for the files it reads there.
+    let shim = crate::auto::shim_path::locate();
+    let launched = crate::launch_spec::named_paths(runner.harness_path());
+    let scanned = std::env::var_os("BHF_SCAN_ROOT").map(PathBuf::from);
+    let runner = runner
+        .with_sandbox(sandbox_config(sandbox, sandbox_tool, sandbox_strict))
+        .with_ro_binds(shim.into_iter().chain(launched).chain(scanned));
+    if let Ok(Some(why)) = runner.without_sandbox() {
+        say_there_is_no_sandbox(&why);
     }
+    runner
 }
 
 /// Classify a built harness binary by the engine its main() expects.
@@ -433,24 +463,18 @@ fn sandbox_config(
     sandbox_tool: Option<PathBuf>,
     sandbox_strict: bool,
 ) -> SandboxConfig {
-    match sandbox {
-        SandboxModeArg::None => SandboxConfig::none(),
-        SandboxModeArg::Auto => {
-            if sandbox_strict {
-                SandboxConfig::strict_auto()
-            } else {
-                SandboxConfig::auto()
-            }
+    match (sandbox, sandbox_tool) {
+        (SandboxModeArg::None, _) => SandboxConfig::none(),
+        (SandboxModeArg::Auto, None) => SandboxConfig::auto(),
+        (SandboxModeArg::Auto, Some(tool)) => SandboxConfig::auto_with(tool),
+        (SandboxModeArg::Firejail, tool) => {
+            SandboxConfig::firejail(tool.unwrap_or_else(|| PathBuf::from("firejail")))
         }
-        SandboxModeArg::Firejail => {
-            SandboxConfig::firejail(sandbox_tool.unwrap_or_else(|| PathBuf::from("firejail")))
-                .with_strict(sandbox_strict)
-        }
-        SandboxModeArg::Bubblewrap => {
-            SandboxConfig::bubblewrap(sandbox_tool.unwrap_or_else(|| PathBuf::from("bwrap")))
-                .with_strict(sandbox_strict)
+        (SandboxModeArg::Bubblewrap, tool) => {
+            SandboxConfig::bubblewrap(tool.unwrap_or_else(|| PathBuf::from("bwrap")))
         }
     }
+    .with_strict(sandbox_strict)
 }
 
 #[cfg(test)]

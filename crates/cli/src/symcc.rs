@@ -678,10 +678,12 @@ impl SymccStage {
             ));
             return;
         }
-        // Under the harness's sandbox, which binds the scratch dir (the
-        // input's, and SymCC's output dir and coverage map under it)
-        // read-write: a strict sandbox that cannot run stops the stage.
-        let mut command = match self.config.runner.command_wrapped(&input) {
+        // Under the harness's sandbox, in which SymCC writes its inputs and its
+        // coverage map to the scratch dir: a strict sandbox that cannot run
+        // stops the stage.
+        let runner = self.config.runner.clone();
+        let runner = runner.with_rw_binds([self.scratch.clone()]);
+        let mut command = match runner.command_wrapped(&input) {
             Ok(command) => command,
             Err(error) => {
                 self.summary.stopped = Some(format!(
@@ -807,6 +809,9 @@ const DRIVER_CHANNELS: &[&str] = &[
     "BHF_FRAMED",
     "BHF_COV_SHM",
     "BHF_COV_CNT_SHM",
+    "BHF_COV_MAP_BYTES",
+    "BHF_COV_EXTENT_SHM",
+    "BHF_COV_SEEN_SHM",
     "BHF_CMP_SHM",
     "BHF_CMP_PROGRESS_SHM",
     "BHF_VP_SHM",
@@ -1326,9 +1331,15 @@ mod tests {
         // The wrapper is first asked whether it takes the option that keeps
         // the solver's exit status (it runs `true` with it), then runs the
         // solver, once, with it.
-        let solver_runs: Vec<&str> = calls
+        // What bhf's own environment has for the loader goes in as options.
+        let options = |call: &str| -> Vec<String> {
+            let words = call.split(' ').map(str::to_owned);
+            words.filter(|word| !word.starts_with("--env=")).collect()
+        };
+        let solver_runs: Vec<String> = calls
             .lines()
             .filter(|call| !call.ends_with("/true"))
+            .map(|call| options(call).join(" "))
             .collect();
         assert_eq!(
             solver_runs,

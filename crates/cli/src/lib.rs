@@ -33,6 +33,74 @@ macro_rules! bhfeprint {
     ($($arg:tt)*) => { $crate::auto::dashboard::emit(&format!($($arg)*)) };
 }
 
+/// How bhf prints: the macros below, which have the names of the standard library's and
+/// come before them in every module of this crate. Those panic when nobody reads what
+/// is printed any more, as after Ctrl-C in `bhf fuzz … | tee log`, which ends `tee`
+/// too, or in a terminal that was closed. bhf has what it found to save then.
+#[cfg_attr(test, allow(dead_code))]
+mod printing {
+    use std::fmt::Arguments;
+    use std::io::{stderr, stdout, ErrorKind, Result, Write};
+    use std::sync::OnceLock;
+
+    /// Why something that was for stdout did not get there. That its reader is gone is
+    /// no reason: `head` has seen enough.
+    static LOST: OnceLock<String> = OnceLock::new();
+
+    fn note_loss(written: Result<()>) {
+        if let Some(error) = written
+            .err()
+            .filter(|error| error.kind() != ErrorKind::BrokenPipe)
+        {
+            let _ = LOST.set(error.to_string());
+        }
+    }
+
+    /// Each in one piece, so that what several processes print is not mixed up.
+    pub(crate) fn out(text: Arguments<'_>, end: &str) {
+        note_loss(stdout().write_all(format!("{text}{end}").as_bytes()));
+    }
+
+    pub(crate) fn err(text: Arguments<'_>, end: &str) {
+        let _ = stderr().write_all(format!("{text}{end}").as_bytes());
+    }
+
+    /// What bhf exits with, for the `code` it has: a report that is cut short, as on a
+    /// full disk, is no success.
+    pub(crate) fn exit_code(code: i32) -> i32 {
+        note_loss(stdout().flush());
+        match (LOST.get(), code) {
+            (Some(error), 0) => {
+                err(format_args!("bhf: not all output was written: {error}"), "\n");
+                1
+            }
+            (_, code) => code,
+        }
+    }
+}
+
+#[cfg(not(test))]
+macro_rules! println {
+    () => { $crate::printing::out(format_args!(""), "\n") };
+    ($($arg:tt)*) => { $crate::printing::out(format_args!($($arg)*), "\n") };
+}
+
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::printing::out(format_args!($($arg)*), "") };
+}
+
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { $crate::printing::err(format_args!(""), "\n") };
+    ($($arg:tt)*) => { $crate::printing::err(format_args!($($arg)*), "\n") };
+}
+
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::printing::err(format_args!($($arg)*), "") };
+}
+
 mod ada_bridge;
 mod audit;
 pub mod auto;
@@ -47,9 +115,6 @@ mod capsule;
 mod cartography;
 pub mod ci;
 pub(crate) mod ci_regression;
-pub(crate) mod launch_spec;
-pub mod export_regression;
-pub(crate) mod export_regression_ada;
 mod clean;
 mod cmplog_cli;
 mod collector_run;
@@ -63,6 +128,8 @@ mod differential;
 mod env_capsule;
 mod explain;
 mod export_bundle;
+pub mod export_regression;
+pub(crate) mod export_regression_ada;
 mod extension;
 mod extract_state_machines;
 mod fake_corba;
@@ -78,6 +145,8 @@ mod instrument;
 mod introspect;
 mod kernel;
 mod kernel_guest;
+pub(crate) mod launch_spec;
+mod leak_check;
 mod license_audit;
 pub mod list_fakes;
 pub mod list_oracles;
@@ -87,6 +156,7 @@ mod llm;
 mod minimize;
 mod model;
 mod msvc_cc;
+mod object_cache;
 mod offline_symbolize;
 mod ossfuzz_import;
 mod pack;
@@ -548,8 +618,15 @@ enum ListCommand {
 
 /// The `bhf` executable answers to other names: `bhf-cl` is the MSVC front
 /// end of the cl harness lane, and a compiler's name (`cl.exe`, `clang.exe`)
-/// inside a Windows build-capture shim directory is that capture shim.
+/// inside a Windows build-capture shim directory is that capture shim. And bhf
+/// starts itself in a harness's sandbox to run it there.
 fn run_multicall(argv: &[std::ffi::OsString]) -> Option<i32> {
+    #[cfg(unix)]
+    match argv.get(1).and_then(|arg| arg.to_str()) {
+        Some(fuzz::sandboxed::SERVE) => return Some(fuzz::sandboxed::serve()),
+        Some(fuzz::sandbox_keeper::KEEP) => return Some(fuzz::sandbox_keeper::keep()),
+        _ => {}
+    }
     let stem = std::path::Path::new(argv.first()?)
         .file_stem()?
         .to_str()?
@@ -619,6 +696,8 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    #[cfg(unix)]
+    fuzz::sandboxed::remember_bhf(&argv);
     if let Some(code) = run_multicall(&argv) {
         return code;
     }
@@ -785,7 +864,13 @@ where
                 &work,
                 "fuzz",
                 None,
-                |_| results::model::ProducerStatus::Complete,
+                |_| {
+                    if replay_min::interrupt::requested() {
+                        results::model::ProducerStatus::Partial
+                    } else {
+                        results::model::ProducerStatus::Complete
+                    }
+                },
                 || fuzz::run(fuzz_args),
             )
         }
@@ -932,6 +1017,33 @@ where
     }
 }
 
+/// The process: run the command it was given and end with its exit code, or by
+/// the signal that told it to stop, where the command saved what it had first.
+/// A child that an orchestrator spawned ends with its exit code then too: it
+/// did all it was asked to.
+pub fn main() -> ! {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = object_cache::run_as_compiler(&argv) {
+        std::process::exit(code);
+    }
+    object_cache::set_program();
+    #[cfg(windows)]
+    {
+        replay_min::interrupt::end_with_all_that_was_started();
+        replay_min::process::die_unreported();
+    }
+    let code = printing::exit_code(run_from(std::env::args()));
+    if !results_are_deferred() {
+        replay_min::interrupt::end_if_requested();
+    }
+    std::process::exit(code)
+}
+
+/// Whether an orchestrator spawned this bhf, and records what it did itself.
+fn results_are_deferred() -> bool {
+    std::env::var_os(::corpus::layout::RESULTS_DEFER_ENV).is_some_and(|v| v == "1")
+}
+
 /// Run a findings-producing command inside a results bracket: migrate a legacy
 /// work dir, run, then append to results/manifest.json and rebuild results/.
 /// `prepare` is idempotent, so commands that also call it themselves are fine.
@@ -943,7 +1055,7 @@ fn with_results(
     status: impl FnOnce(&std::path::Path) -> results::model::ProducerStatus,
     run: impl FnOnce() -> i32,
 ) -> i32 {
-    let defer = std::env::var_os(::corpus::layout::RESULTS_DEFER_ENV).is_some_and(|v| v == "1");
+    let defer = results_are_deferred();
     with_results_in(work_dir, command, source_root, defer, status, run)
 }
 

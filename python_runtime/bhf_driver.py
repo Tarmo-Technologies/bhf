@@ -24,9 +24,11 @@ and the exceptions Python 2 lacks or splits (StopAsyncIteration, IOError
 beside OSError) are named through what it has.
 """
 import importlib
+import mmap
 import os
 import struct
 import sys
+import time
 import traceback
 
 import bhf_cov
@@ -139,18 +141,34 @@ def _load_run_one():
     return getattr(mod, "bhf_run_one")
 
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#300): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
-_SHIM_INPUT_FILE = (
-    "{0}.{1}".format(os.environ["BHF_SHIM_INPUT_FILE"], os.getpid())
-    if os.environ.get("BHF_SHIM_INPUT_FILE")
-    else None
-)
+# When bhf preloads the runtrace shim (#300), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+_SHIM_INPUT_ROOM = 16 << 20
 
 
-def _remove_published_input():
+def _map_shim_input():
+    try:
+        return mmap.mmap(int(os.environ["BHF_SHIM_INPUT_FD"]), 3 * _SHIM_INPUT_ROOM)
+    except (KeyError, ValueError, EnvironmentError):
+        return None
+
+
+_SHIM_INPUT = _map_shim_input()
+_shim_inputs = 0
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
+_SHIM_INPUT_FILE = None
+if _SHIM_INPUT is None and os.environ.get("BHF_SHIM_INPUT_FILE"):
+    _SHIM_INPUT_FILE = "{0}.{1}".format(os.environ["BHF_SHIM_INPUT_FILE"], os.getpid())
+
+
+def _remove_input_file():
     try:
         os.unlink(_SHIM_INPUT_FILE)
     except OSError:
@@ -160,12 +178,22 @@ def _remove_published_input():
 if _SHIM_INPUT_FILE is not None:
     import atexit
 
-    atexit.register(_remove_published_input)
+    atexit.register(_remove_input_file)
 
 
 def _publish_input(data):
-    if _SHIM_INPUT_FILE is None:
-        return
+    global _shim_inputs
+    if _SHIM_INPUT is not None:
+        _shim_inputs += 1
+        data = data[: _SHIM_INPUT_ROOM - 8]
+        place = (1 + _shim_inputs % 2) * _SHIM_INPUT_ROOM
+        _SHIM_INPUT[place : place + 8 + len(data)] = struct.pack("Q", len(data)) + data
+        _SHIM_INPUT[:8] = struct.pack("Q", _shim_inputs)
+    elif _SHIM_INPUT_FILE is not None:
+        _write_input_file(data)
+
+
+def _write_input_file(data):
     try:
         fd = os.open(_SHIM_INPUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     except OSError:
@@ -180,7 +208,7 @@ def _publish_input(data):
 
 
 def _run_input(run_one, data):
-    bhf_cov.reset_prev()
+    bhf_cov.begin_input()
     _publish_input(data)
     try:
         run_one(data)
@@ -259,7 +287,23 @@ def _read_exact(fd, n):
     return buf
 
 
+# The seconds an input takes at most to have its comparisons recorded: it runs
+# again for that, and some ten times as long.
+_LONGEST_RECORDED = 0.02
+
+
+def _comparisons():
+    """The module that records what the target compares, where the engine asks
+    for it and the interpreter is new enough."""
+    if sys.version_info < (3, 8) or not os.environ.get("BHF_CMP_SHM"):
+        return None
+    import bhf_cmp
+
+    return bhf_cmp if bhf_cmp.open_ring() else None
+
+
 def _framed_loop(run_one):
+    comparisons = _comparisons()
     # Save control pipe (fd 1) then redirect stdout to /dev/null so target prints
     # can't corrupt the sync stream (#427).
     control_fd = os.dup(1)
@@ -272,7 +316,13 @@ def _framed_loop(run_one):
         if n < 0:
             break
         data = _read_exact(0, n)
-        _run_input(run_one, data)
+        if comparisons is None or not comparisons.armed():
+            _run_input(run_one, data)
+        else:
+            began = time.time()
+            _run_input(run_one, data)
+            if time.time() - began < _LONGEST_RECORDED:
+                comparisons.record(run_one, data)
         os.write(control_fd, b"\x01")  # sync byte
         # Periodically persist covered lines for negative fuzz-confirmation; the
         # dump no-ops unless the covered set grew (coverage plateaus, so writes are

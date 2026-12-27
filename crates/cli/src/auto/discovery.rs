@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::auto::candidate::{Candidate, Lang};
+use crate::auto::source_macros::SourceMacros;
 use ada_parser::ast::Visibility;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -85,33 +86,6 @@ fn should_preprocess(mode: PreprocessMode, source: &str, has_project_context: bo
     }
 }
 
-fn compile_database_preprocessor_defines(path: &Path) -> Vec<(String, String)> {
-    let flags = crate::generate_harness::compile_database_flags_for_source(path);
-    let mut defines = Vec::new();
-    let mut index = 0usize;
-    while index < flags.len() {
-        let flag = &flags[index];
-        let value = if flag == "-D" {
-            index += 1;
-            flags.get(index).map(String::as_str)
-        } else {
-            flag.strip_prefix("-D")
-        };
-        if let Some(value) = value.filter(|value| !value.is_empty()) {
-            let (name, replacement) = value
-                .split_once('=')
-                .map_or((value, "1"), |(name, replacement)| (name, replacement));
-            if !name.is_empty() {
-                defines.push((name.to_owned(), replacement.to_owned()));
-            }
-        }
-        index += 1;
-    }
-    defines.sort();
-    defines.dedup();
-    defines
-}
-
 /// Tell the operator about every `#if`/`#elif` in `origin` that CPP-lite could
 /// not evaluate (a function-like macro, say): discovery kept every branch of
 /// it, so functions from a branch the compiler drops may be listed.
@@ -140,10 +114,10 @@ fn parse_c_functions_preprocessed(
     origin: &Path,
     source: &str,
     mode: PreprocessMode,
-    defines: &[(String, String)],
+    macros: &SourceMacros,
 ) -> Result<Vec<c_parser::CFunction>, c_parser::CParseError> {
-    if should_preprocess(mode, source, !defines.is_empty()) {
-        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, defines);
+    if should_preprocess(mode, source, macros.has_project_context()) {
+        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, &macros.all());
         note_unevaluated_conditionals(origin, &pp);
         let mut fns = c_parser::parse_c_functions(&pp)?;
         for f in &mut fns {
@@ -180,10 +154,10 @@ fn parse_cpp_functions_preprocessed(
     origin: &Path,
     source: &str,
     mode: PreprocessMode,
-    defines: &[(String, String)],
+    macros: &SourceMacros,
 ) -> Result<Vec<cpp_parser::CppFunction>, cpp_parser::CppParseError> {
-    if should_preprocess(mode, source, !defines.is_empty()) {
-        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, defines);
+    if should_preprocess(mode, source, macros.has_project_context()) {
+        let (pp, line_map) = idl_parser::preprocess_c_like_with_line_map(source, &macros.all());
         note_unevaluated_conditionals(origin, &pp);
         let mut fns = cpp_parser::parse_cpp_functions(&pp)?;
         for f in &mut fns {
@@ -469,12 +443,14 @@ impl DirFilter {
         self
     }
 
-    /// Whether `path` is the run's work directory (compared by canonical path).
+    /// Whether `path` is the run's work directory (compared by canonical path), or one
+    /// that an earlier run left in the tree under another name.
     fn is_work_dir(&self, path: &Path) -> bool {
-        match &self.work_dir {
+        let is_the_runs = match &self.work_dir {
             Some(wd) => path.canonicalize().ok().as_deref() == Some(wd.as_path()),
             None => false,
-        }
+        };
+        is_the_runs || super::work_state::is_work_dir(path)
     }
 
     /// Whether a directory named `name` should be skipped (non-library code).
@@ -1335,7 +1311,8 @@ pub fn existing_harness_sources(root: &Path) -> Vec<PathBuf> {
                     .and_then(|n| n.to_str())
                     .map(|n| n.starts_with('.') || n == "target" || n == "node_modules")
                     .unwrap_or(false);
-                if !skip {
+                // What an earlier run made is none of the project's.
+                if !skip && !super::work_state::is_work_dir(&path) {
                     stack.push(path);
                 }
                 continue;
@@ -1836,7 +1813,7 @@ fn walk_guarded(
                     return Ok(Vec::new());
                 }
                 let mut local = Vec::new();
-                discover_file_guarded(path, &mut local, preprocess)?;
+                discover_file_guarded(path, dir, &mut local, preprocess)?;
                 Ok(local)
             })
             .collect()
@@ -1935,6 +1912,7 @@ fn discovery_lang_hint(path: &Path) -> &'static str {
 
 fn discover_file_guarded(
     path: &Path,
+    root: &Path,
     out: &mut Vec<Candidate>,
     preprocess: PreprocessMode,
 ) -> Result<()> {
@@ -1943,7 +1921,7 @@ fn discover_file_guarded(
         file: Some(path.display().to_string()),
         ..Default::default()
     };
-    match crate::auto::bug_report::catch(ctx, || discover_file(path, out, preprocess)) {
+    match crate::auto::bug_report::catch(ctx, || discover_file(path, root, out, preprocess)) {
         Ok(inner) => inner,
         Err(_reason) => Ok(()),
     }
@@ -1964,7 +1942,12 @@ pub(crate) fn bhfprof(label: &str, start: std::time::Instant) {
     }
 }
 
-fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMode) -> Result<()> {
+fn discover_file(
+    path: &Path,
+    root: &Path,
+    out: &mut Vec<Candidate>,
+    preprocess: PreprocessMode,
+) -> Result<()> {
     if !has_targetable_extension(path) {
         return Ok(());
     };
@@ -2005,10 +1988,10 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
     let dialect = file_dialect(lang, &source);
     bhfprof("pre:file_dialect", _tfd);
     let _tcd = std::time::Instant::now();
-    let preprocessor_defines = if matches!(lang, Lang::C | Lang::Cpp) {
-        compile_database_preprocessor_defines(path)
+    let macros = if matches!(lang, Lang::C | Lang::Cpp) {
+        SourceMacros::of(path, lang)
     } else {
-        Vec::new()
+        SourceMacros::default()
     };
     bhfprof("pre:compile_db_defines", _tcd);
     bhfprof("pre:lang+dialect+defines", _tpre);
@@ -2030,8 +2013,8 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // ISA — but both are real attack surface on their own target, so they
             // are DISCOVERED and ranked, tagged with the platform so the build
             // cross-compiles + runs them under qemu-user instead of dropping them.
-            let foreign_guard =
-                foreign_platform_ada_guard(path).or_else(|| foreign_platform_path_guard(path));
+            let foreign_guard = foreign_platform_ada_guard(path)
+                .or_else(|| foreign_platform_path_guard(path, root));
             let is_spec_file = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -2144,7 +2127,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
                 // while the actual old-style helper stays in the report-only lane.
                 let mut merged = knr;
                 if let Ok(modern) =
-                    parse_c_functions_preprocessed(path, &source, preprocess, &preprocessor_defines)
+                    parse_c_functions_preprocessed(path, &source, preprocess, &macros)
                 {
                     for function in modern {
                         if !knr_names.contains(&function.name) {
@@ -2154,18 +2137,14 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
                 }
                 merged
             } else {
-                let modern = match parse_c_functions_preprocessed(
-                    path,
-                    &source,
-                    preprocess,
-                    &preprocessor_defines,
-                ) {
-                    Ok(modern) => modern,
-                    // #102: record a malformed C translation unit instead of dropping it.
-                    Err(error) => {
-                        return record_discovery_drop(path, "c", "parse", &format!("{error:?}"))
-                    }
-                };
+                let modern =
+                    match parse_c_functions_preprocessed(path, &source, preprocess, &macros) {
+                        Ok(modern) => modern,
+                        // #102: record a malformed C translation unit instead of dropping it.
+                        Err(error) => {
+                            return record_discovery_drop(path, "c", "parse", &format!("{error:?}"))
+                        }
+                    };
                 modern
             };
             let fns = dedup_c_functions(fns);
@@ -2184,7 +2163,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             let meta: HashMap<(&str, u32), &c_parser::CFunction> =
                 fns.iter().map(|f| ((f.name.as_str(), f.line), f)).collect();
             // Loop-invariant: depends only on the path. Same hoist as the C++ arm.
-            let path_guard = foreign_platform_path_guard(path);
+            let path_guard = foreign_platform_path_guard(path, root);
             // HDF-5: recognise non-buffer RTOS/radar entry points over the TU's
             // call graph — an ISR/task registered via intConnect/taskSpawn, or a
             // function whose body drains a message queue / pub-sub / MMIO channel.
@@ -2250,12 +2229,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // §27.6: parse the preprocessed text under `preprocess`, translating
             // each surviving function's line back to the ORIGINAL source.
             let _t0 = std::time::Instant::now();
-            let fns = match parse_cpp_functions_preprocessed(
-                path,
-                &source,
-                preprocess,
-                &preprocessor_defines,
-            ) {
+            let fns = match parse_cpp_functions_preprocessed(path, &source, preprocess, &macros) {
                 Ok(fns) => fns,
                 // #102: record a malformed C++ translation unit instead of dropping it.
                 Err(error) => {
@@ -2316,7 +2290,7 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
             // was 83 of the 99 seconds discovery spent walking that one file.
             // `.or_else` is lazy, so it only fired for targets with no parsed
             // guard of their own — which is nearly all of them.
-            let path_guard = foreign_platform_path_guard(path);
+            let path_guard = foreign_platform_path_guard(path, root);
             let windows_guard = cpp_windows_framework_guard(&source);
             let _t5 = std::time::Instant::now();
             for tgt in _ranked {
@@ -2512,7 +2486,12 @@ fn discover_file(path: &Path, out: &mut Vec<Candidate>, preprocess: PreprocessMo
                     return record_discovery_drop(path, "go", "parse", &format!("{error:?}"))
                 }
             };
-            for tgt in target_rank::rank_go_targets(&functions) {
+            let others = if target_rank::go_rank::lacks_a_constructor(&functions) {
+                crate::auto::go_build::package_constructors(path)
+            } else {
+                std::sync::Arc::default()
+            };
+            for tgt in target_rank::rank_go_targets_beside(&functions, &others) {
                 out.push(Candidate {
                     harness_id: stable_harness_id("H-G", path, tgt.line, &tgt.name),
                     lang: Lang::Go,
@@ -3766,9 +3745,15 @@ fn foreign_platform_ada_guard(path: &Path) -> Option<String> {
 /// on x86, a `neon`/`altivec` backend). Like the Ada platform unit, this is real
 /// attack surface on its own target, so it is DISCOVERED and ranked, then carried
 /// as a `foreign_guard` so the build cross-compiles + runs it under qemu-user
-/// rather than dropping it. Returns the foreign-arch path component, if any.
-fn foreign_platform_path_guard(path: &Path) -> Option<String> {
-    path.components().find_map(|comp| {
+/// rather than dropping it. Returns the foreign-arch path component, if any, of the
+/// scanned `root` and the directories in it: what is above it (`~/arm/project`) says
+/// nothing about the sources.
+fn foreign_platform_path_guard(path: &Path, root: &Path) -> Option<String> {
+    // Of a file that is scanned alone, the directory it is in.
+    let directory = if root == path { root.parent()? } else { root };
+    let above = directory.parent().unwrap_or(Path::new(""));
+    let from_root = path.strip_prefix(above).unwrap_or(path);
+    from_root.components().find_map(|comp| {
         let c = comp.as_os_str().to_str()?;
         is_foreign_arch_backend_dir(c).then(|| c.to_ascii_lowercase())
     })
@@ -4138,6 +4123,18 @@ mod tests {
         assert!(names.contains(&"rust_target.rs".to_owned()), "{names:?}");
         // Ordinary library source is not a harness.
         assert!(!names.contains(&"lib.c".to_owned()), "{names:?}");
+        // Nor are those that a run with the tree as its sources made there.
+        let mine = root.join("old_run/harnesses/H-C0001-0A0B0C0D");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(root.join("old_run/auto")).unwrap();
+        fs::copy(
+            root.join("fuzz/xml_parse_fuzzer.c"),
+            mine.join("bhf_libfuzzer.c"),
+        )
+        .unwrap();
+        assert_eq!(existing_harness_sources(&root).len(), found.len() + 1);
+        fs::write(root.join("old_run/auto/work-state.json"), "{}").unwrap();
+        assert_eq!(existing_harness_sources(&root), found);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5854,6 +5851,72 @@ mod tests {
         }
     }
 
+    /// The compiler defines macros by itself, for its language, its system, its
+    /// processor and its options, and no compile command names them: what is
+    /// compiled only with them is a target, and what is compiled only without
+    /// them is none.
+    #[test]
+    fn the_macros_of_the_compiler_count_under_project_macros() {
+        if which::which("clang").is_err() || which::which("clang++").is_err() {
+            eprintln!("skipping: clang not on PATH");
+            return;
+        }
+        let functions: String = [
+            ("c", "!defined(__cplusplus)"),
+            ("cxx", "defined(__cplusplus)"),
+            ("cxx20", "__cplusplus >= 202002L"),
+            ("openmp", "defined(_OPENMP)"),
+            ("windows", "defined(_WIN32)"),
+            ("linux", "defined(__linux__)"),
+            ("mac", "defined(__APPLE__)"),
+            ("processor", "defined(__x86_64__) || defined(__aarch64__)"),
+            ("elsewhere", "defined(__AVR__)"),
+            ("project", "HAVE_X"),
+        ]
+        .iter()
+        .map(|(name, gate)| {
+            format!(
+                "#if {gate}\nint {name}_parse(const char *p, int n){{return p[0]+n;}}\n#endif\n"
+            )
+        })
+        .collect();
+        let targets = |file: &str, command: &str| {
+            let root = tmpdir();
+            fs::write(root.join(file), &functions).unwrap();
+            let row = serde_json::json!({
+                "directory": root.path(),
+                "file": file,
+                "command": format!("{command} -DHAVE_X -c {file}"),
+            });
+            let database = serde_json::json!([row]).to_string();
+            fs::write(root.join("compile_commands.json"), database).unwrap();
+            let found = discover(&root).unwrap().into_iter();
+            let mut names: Vec<String> = found.map(|target| target.name).collect();
+            names.sort();
+            names
+        };
+        let here = if cfg!(windows) {
+            "windows_parse"
+        } else if cfg!(target_os = "macos") {
+            "mac_parse"
+        } else {
+            "linux_parse"
+        };
+        let expected = |others: &[&'static str]| {
+            let mut names = [others, &[here, "processor_parse", "project_parse"]].concat();
+            names.sort();
+            names
+        };
+        assert_eq!(targets("port.c", "clang"), expected(&["c_parse"]));
+        let cxx17 = targets("port.cpp", "clang++ -std=c++17");
+        assert_eq!(cxx17, expected(&["cxx_parse"]));
+        let cxx20 = targets("port.cpp", "clang++ -std=gnu++20 -fopenmp");
+        assert_eq!(
+            cxx20,
+            expected(&["cxx_parse", "cxx20_parse", "openmp_parse"])
+        );
+    }
+
     #[test]
     fn dedupes_same_name_same_signature_definitions() {
         // #ifdef ladder: two identical-signature definitions of one
@@ -6190,6 +6253,55 @@ mod tests {
         );
     }
 
+    /// What `bhf auto` wrote in an earlier run, scripts that replay a finding among it,
+    /// is no code of the project, whatever that work directory is called.
+    #[test]
+    fn an_earlier_work_directory_in_the_tree_is_left_out() {
+        let root = tmpdir();
+        let script = "def replay(data):\n    return data.decode()\n";
+        for file in ["lib.py", "out-1/results/findings/F-1/replay.py"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, script).unwrap();
+        }
+        assert_eq!(discover(&root).unwrap().len(), 2, "an ordinary directory");
+        fs::create_dir_all(root.join("out-1/auto")).unwrap();
+        fs::write(root.join("out-1/auto/work-state.json"), "{}").unwrap();
+        let found = discover(&root).unwrap();
+        let files: Vec<_> = found.iter().map(|c| c.source_path.clone()).collect();
+        assert_eq!(files, [root.join("lib.py")]);
+    }
+
+    /// Where a project is checked out says nothing about it, and what is scanned does,
+    /// down to a single file.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    fn a_directory_above_the_scanned_one_is_no_foreign_backend() {
+        let project = tmpdir().join("arm/checkout");
+        for (file, name) in [("src/parse.c", "parse_it"), ("src/neon/scan.c", "scan_it")] {
+            let path = project.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("int {name}(const unsigned char *d, unsigned long n) {{ return n ? d[0] : 0; }}\n"),
+            )
+            .unwrap();
+        }
+        let guards = |scanned: &str| -> Vec<(String, Option<String>)> {
+            let found = discover(&project.join(scanned)).unwrap();
+            let guard = |c: Candidate| (c.name, c.foreign_guard);
+            found.into_iter().map(guard).collect()
+        };
+        let neon = Some("neon".to_owned());
+        let mut whole = guards("");
+        whole.sort();
+        let scan = ("scan_it".to_owned(), neon);
+        assert_eq!(whole, [("parse_it".to_owned(), None), scan.clone()]);
+        assert_eq!(guards("src/neon"), std::slice::from_ref(&scan));
+        assert_eq!(guards("src/neon/scan.c"), [scan]);
+        assert_eq!(guards("src/parse.c"), [("parse_it".to_owned(), None)]);
+    }
+
     #[test]
     fn skips_body_local_ada_subprograms() {
         // Body-local helpers (and nested subprograms) have no exported symbol,
@@ -6509,12 +6621,12 @@ mod tests {
                       #else\nint parse_legacy(const char *s) { return s[0]; }\n#endif\n\
                       #if API_LEVEL != 0\nint checksum(const char *s) { return s[1]; }\n#endif\n\
                       int always(const char *s) { return s[2]; }\n";
-        let defines = [("BUILD_FLAVOR".to_owned(), "1".to_owned())];
+        let macros = SourceMacros::from_flags(false, &["-DBUILD_FLAVOR".to_owned()]);
         let names: Vec<String> = parse_c_functions_preprocessed(
             Path::new("src/lib.c"),
             source,
             PreprocessMode::Auto,
-            &defines,
+            &macros,
         )
         .unwrap()
         .into_iter()
@@ -6539,7 +6651,7 @@ mod tests {
             Path::new("src/lib.c"),
             source,
             PreprocessMode::Always,
-            &[],
+            &SourceMacros::default(),
         )
         .unwrap()
         .into_iter()
@@ -6567,9 +6679,13 @@ mod tests {
                       int mpack_reader_init(int x) { return x; }\n\
                       int mpack_read_u8(int x) { return x + 1; }\n\
                       #endif\n";
-        let fns =
-            parse_c_functions_preprocessed(Path::new("t.c"), source, PreprocessMode::Always, &[])
-                .unwrap();
+        let fns = parse_c_functions_preprocessed(
+            Path::new("t.c"),
+            source,
+            PreprocessMode::Always,
+            &SourceMacros::default(),
+        )
+        .unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert!(
             names.contains(&"mpack_reader_init") && names.contains(&"mpack_read_u8"),
@@ -6584,12 +6700,45 @@ mod tests {
             Path::new("t.cpp"),
             source,
             PreprocessMode::Always,
-            &[],
+            &SourceMacros::default(),
         )
         .unwrap();
         assert!(
             fns.iter().any(|function| function.name == "parse"),
             "{fns:?}"
         );
+    }
+
+    /// The constructor that gives a Go type its data is often in another file than
+    /// its methods, which rank as readers of that data all the same.
+    #[test]
+    fn a_go_method_ranks_by_the_constructors_of_its_whole_package() {
+        const METHODS: &str = "package p\n\ntype Decoder struct{}\n\n\
+             func (d *Decoder) Decode(v any) error { return nil }\n";
+        const CONSTRUCTOR: &str = "func NewDecoder(r io.Reader) *Decoder { return nil }\n";
+        let root = tempfile::tempdir().unwrap();
+        let decode = || {
+            let found = discover(root.path()).unwrap();
+            let decode = found.into_iter().find(|c| c.name == "Decode").unwrap();
+            (decode.score, decode.input_reachability)
+        };
+        let write = |name: &str, text: &str| std::fs::write(root.path().join(name), text).unwrap();
+        write("go.mod", "module example.com/p\n\ngo 1.21\n");
+        write("decode.go", &format!("{METHODS}\n{CONSTRUCTOR}"));
+        let in_its_file = decode();
+        write("decode.go", METHODS);
+        let without = decode();
+        assert!(without.0 < in_its_file.0, "{without:?} {in_its_file:?}");
+        write(
+            "stream.go",
+            &format!("package p\n\nimport \"io\"\n\n{CONSTRUCTOR}"),
+        );
+        assert_eq!(decode(), in_its_file);
+        // It is read again when it changes.
+        write(
+            "stream.go",
+            "package p\n\nfunc NewDecoder(depth int) *Decoder { return nil }\n",
+        );
+        assert_eq!(decode(), without);
     }
 }

@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use super::{
     confirm_external_hang, coverage_from_env, ensure_harness_scratch, find_generated_dictionary,
-    find_learned_dictionary, kill_process_group, load_cmplog_for_run, reset_target_entry,
-    sanitizer_summary, target_entry_from_env, write_run_summary, ExecutionRunSummary,
-    ExternalIngest, FuzzRunSummary, HangConfirmation, HangRunSummary, PreparedFuzzRun, TraceInput,
+    find_learned_dictionary, kill_process_group, load_cmplog_for_run, read_bounded_file_head_tail,
+    reset_target_entry, sanitizer_summary, target_entry_from_env, write_run_summary,
+    ExecutionRunSummary, ExternalIngest, FuzzRunSummary, HangConfirmation, HangRunSummary,
+    PreparedFuzzRun, TraceInput,
 };
 
 /// The libFuzzer build's file name (`.exe` added on Windows).
@@ -55,13 +56,8 @@ pub(super) fn ensure_binary(work_dir: &Path, harness_id: &str) -> Result<PathBuf
         "bhf fuzz: building {LIBFUZZER_BINARY} with `make libfuzzer` in {}",
         harness_dir.display()
     );
-    let mut make = Command::new("make");
-    make.current_dir(harness_dir).arg("libfuzzer");
-    let force_includes = crate::build::repair_force_includes(harness_dir);
-    crate::build::apply_c_family_make_env(&mut make, &[], &[], &force_includes, None);
-    let output =
-        crate::command_output::output_with_timeout(&mut make, Duration::from_secs(30 * 60))
-            .map_err(|error| format!("run `make libfuzzer`: {error}"))?;
+    let output = make_for_engine(harness_dir, &["libfuzzer".to_owned()])
+        .map_err(|error| format!("run `make libfuzzer`: {error}"))?;
     let exe = crate::auto::layout::harness_exe(harness_dir, LIBFUZZER_BINARY);
     if !output.status.success() || !exe.is_file() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -73,6 +69,24 @@ pub(super) fn ensure_binary(work_dir: &Path, harness_id: &str) -> Result<PathBuf
         ));
     }
     Ok(exe)
+}
+
+/// `make <args>` in `harness_dir`: a build of the harness for another engine. It links
+/// what the repairs of the fuzzed build found, which the Makefile does not name.
+pub(super) fn make_for_engine(
+    harness_dir: &Path,
+    args: &[String],
+) -> std::io::Result<std::process::Output> {
+    let limit = Duration::from_secs(30 * 60);
+    let recorded = crate::auto::coverage_replay::recorded_build(harness_dir);
+    if recorded.is_some() {
+        return crate::build::make_lane(harness_dir, recorded.as_ref(), args, limit);
+    }
+    let mut make = Command::new("make");
+    make.current_dir(harness_dir).args(args);
+    let force_includes = crate::build::repair_force_includes(harness_dir);
+    crate::build::apply_c_family_make_env(&mut make, &[], &[], &force_includes, None);
+    crate::command_output::output_with_timeout(&mut make, limit)
 }
 
 /// The run's directories under `<work>/libfuzzer/<harness>/`: libFuzzer's
@@ -101,6 +115,10 @@ impl CampaignDirs {
         Ok(dirs)
     }
 }
+
+/// How much of the campaign's log is read: what libFuzzer says last is at its
+/// end.
+const MAX_LOG_BYTES: usize = 1024 * 1024;
 
 /// What libFuzzer's `-print_final_stats=1` reports: the inputs it ran and
 /// their rate.
@@ -254,7 +272,12 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         ))
         // In process, libFuzzer stops at its first crash, as it does on its
         // own; the artifact it saved is recorded afterwards.
-        .arg("-print_final_stats=1");
+        .arg("-print_final_stats=1")
+        // What the target prints would fill the log, and printing it takes a
+        // good part of the time. libFuzzer's lines and the sanitizers' reports
+        // are printed all the same, and what an assertion says is read when the
+        // artifact is run again.
+        .arg("-close_fd_mask=3");
     if prepared.time.is_none() && prepared.iterations != usize::MAX {
         command.arg(format!("-runs={}", prepared.iterations));
     }
@@ -284,6 +307,7 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn '{}': {error}", prepared.harness_path.display()))?;
+    let _tree = replay_min::process::tree_of(&child);
     // libFuzzer stops itself at -max_total_time; this is the backstop for a
     // wedged run.
     let hard_deadline = start + time_budget.saturating_mul(2) + Duration::from_secs(30);
@@ -304,8 +328,8 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         }
     }
     let elapsed = start.elapsed();
-    let log = fs::read_to_string(&log_path).unwrap_or_default();
-    let (executions, per_sec) = final_stats(&log);
+    let log = read_bounded_file_head_tail(&log_path, MAX_LOG_BYTES).unwrap_or_default();
+    let (executions, per_sec) = final_stats(&String::from_utf8_lossy(&log));
 
     let mut ingest = ExternalIngest::new(
         &prepared,
@@ -399,11 +423,16 @@ pub(super) fn run(mut prepared: PreparedFuzzRun) -> Result<FuzzRunSummary, Strin
         corpus_persisted: fs::read_dir(&dirs.corpus)
             .map(|entries| entries.count())
             .unwrap_or(0),
+        saved_corpus: None,
+        rng_seed: Some(prepared.rng_seed),
         execution: ExecutionRunSummary {
             harness_protocol: "libfuzzer_in_process".to_owned(),
             forkserver: false,
             persistent: true,
             persistent_iterations: None,
+            persistent_runs: None,
+            process_ends: None,
+            stateful_crashes: None,
         },
         cmplog: cmplog_summary,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),

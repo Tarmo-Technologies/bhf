@@ -6,6 +6,7 @@
 //! exits non-zero based on a configurable severity threshold.
 
 use crate::auto::cli::{run as run_auto, AutoArgs};
+use crate::auto::replays::NotReplayed;
 use anyhow::Context;
 use clap::ValueEnum;
 use finding_rules::Severity;
@@ -306,6 +307,8 @@ fn auto_args_from_ci(args: &CiArgs, scoped_files: &[PathBuf]) -> AutoArgs {
         msbuild_config: None,
         no_msbuild_import: false,
         msbuild_evaluate: false,
+        vscode_config: None,
+        no_vscode_import: false,
         deps_only: false,
         list_targets: false,
         exclude_dir: Vec::new(),
@@ -469,6 +472,7 @@ pub fn run(args: CiArgs) -> i32 {
             scoped_files.len(),
             sarif_path.as_deref(),
             exit_code,
+            not_replayed(&work_dir).as_ref(),
         );
         ci["regressions"] = regression_outcome.to_json();
         ci["gates"] = gates_json(&gates);
@@ -852,6 +856,7 @@ fn build_ci_json(
     scoped_files: usize,
     sarif_path: Option<&str>,
     exit_code: i32,
+    not_replayed: Option<&NotReplayed>,
 ) -> serde_json::Value {
     serde_json::json!({
         "total_findings": total,
@@ -861,7 +866,16 @@ fn build_ci_json(
         "scoped_files": scoped_files,
         "sarif_path": sarif_path,
         "exit_code": exit_code,
+        "corpora_not_replayed": not_replayed,
     })
+}
+
+/// The corpora the run left out of its replays, as its `run.json` has them.
+fn not_replayed(work_dir: &Path) -> Option<NotReplayed> {
+    let run = fs::read(work_dir.join("auto/run.json")).ok()?;
+    let mut run: serde_json::Value = serde_json::from_slice(&run).ok()?;
+    let left_out = run.pointer_mut("/summary/corpora_not_replayed")?.take();
+    serde_json::from_value(left_out).ok()
 }
 
 /// Emit a SARIF 2.1.0 report to `--sarif` when requested, reusing the report
@@ -1038,6 +1052,9 @@ fn render_summary(work_dir: &Path, total: usize, buckets: &BTreeMap<String, usiz
             "- Actionability: {}\n",
             format_actionability_buckets(&actionability.by_verdict)
         ));
+    }
+    if let Some(not_replayed) = not_replayed(work_dir) {
+        out.push_str(&format!("- Not replayed: {not_replayed}\n"));
     }
     out.push_str(&format!("- Work dir: `{}`\n", work_dir.display()));
     out.push_str(&format!(
@@ -1539,13 +1556,54 @@ mod tests {
         let mut a = ActionabilityBuckets::default();
         a.by_verdict.insert("real_reachable".to_owned(), 1);
         a.by_verdict.insert("lab_only".to_owned(), 4);
-        let json = build_ci_json(5, &sev, &a, 7, Some("/tmp/x.sarif"), 1);
+        let json = build_ci_json(5, &sev, &a, 7, Some("/tmp/x.sarif"), 1, None);
         assert_eq!(json["total_findings"], 5);
         assert_eq!(json["confirmed_findings"], 1);
         assert_eq!(json["scoped_files"], 7);
         assert_eq!(json["sarif_path"], "/tmp/x.sarif");
         assert_eq!(json["exit_code"], 1);
         assert_eq!(json["by_severity"]["high"], 1);
+        assert_eq!(json["corpora_not_replayed"], serde_json::Value::Null);
+    }
+
+    /// The summary and the CI JSON say which corpora the run left out of its
+    /// replays.
+    #[test]
+    fn corpora_that_were_not_replayed_are_in_the_outputs() {
+        let work = tempdir("not-replayed");
+        let write_run = |summary: serde_json::Value| {
+            fs::create_dir_all(work.join("auto")).unwrap();
+            let run = serde_json::json!({ "summary": summary }).to_string();
+            fs::write(work.join("auto/run.json"), run).unwrap();
+        };
+        let outputs = || {
+            let left_out = not_replayed(&work);
+            let none = ActionabilityBuckets::default();
+            let json = build_ci_json(0, &BTreeMap::new(), &none, 0, None, 0, left_out.as_ref());
+            let summary = render_summary(&work, 0, &BTreeMap::new());
+            (json["corpora_not_replayed"].clone(), summary)
+        };
+        let left_out = serde_json::json!({
+            "harness_ids": ["H-C0001"],
+            "because": "the --campaign-time is spent",
+            "unmeasured_for": ["data races", "source coverage"],
+        });
+        write_run(serde_json::json!({ "corpora_not_replayed": left_out }));
+        let (json, summary) = outputs();
+        assert_eq!(json, left_out);
+        assert!(
+            summary.contains(
+                "- Not replayed: the corpora of 1 target(s) were not replayed after the sweep, \
+                 because the --campaign-time is spent; they are UNMEASURED for: data races, \
+                 source coverage\n"
+            ),
+            "{summary}"
+        );
+
+        write_run(serde_json::json!({}));
+        let (json, summary) = outputs();
+        assert_eq!(json, serde_json::Value::Null);
+        assert!(!summary.contains("Not replayed"), "{summary}");
     }
 
     #[test]

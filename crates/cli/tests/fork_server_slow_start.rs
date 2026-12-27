@@ -34,15 +34,17 @@ fn clang_runs() -> bool {
     support::require_tool(present, "clang")
 }
 
-/// A target whose fork-server process (the one bhf starts with
-/// `BHF_FRAMED` set) runs `startup` before `main`, so before the driver
-/// sends its ready byte. A fresh process for one input skips it.
+/// A target whose fork-server process (the one bhf starts with `BHF_FRAMED`
+/// set, or with `BHF_ZYGOTE=1` to fork it from) runs `startup` before `main`,
+/// so before the driver sends its ready byte. A fresh process for one input
+/// skips it.
 fn target(startup: &str) -> String {
     format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\
          #ifdef _WIN32\n#include <windows.h>\n#else\n#include <time.h>\n#endif\n\
          __attribute__((constructor)) static void fork_server_start(void) {{\n\
-             if (!getenv(\"BHF_FRAMED\")) return;\n\
+             const char *forks = getenv(\"BHF_ZYGOTE\");\n\
+             if (!getenv(\"BHF_FRAMED\") && (!forks || strcmp(forks, \"1\"))) return;\n\
              {startup}\n\
          }}\n\
          int bhf_run_one(const uint8_t *data, size_t size) {{\n\
@@ -90,17 +92,21 @@ fn build_harness(work: &Path, id: &str, target: &str) {
 
 /// `bhf fuzz` of the harness for `--time` `pass`, with `extra` arguments.
 fn run_fuzz(work: &Path, id: &str, pass: &str, extra: &[&std::ffi::OsStr]) -> Output {
+    fuzz_command(work, id, pass, extra).output().unwrap()
+}
+
+fn fuzz_command(work: &Path, id: &str, pass: &str, extra: &[&std::ffi::OsStr]) -> Command {
     let seed = work.join("seed.bin");
     fs::write(&seed, b"AAAA").unwrap();
-    Command::new(env!("CARGO_BIN_EXE_bhf"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bhf"));
+    command
         .arg("fuzz")
         .arg(work)
         .args(["--harness", id, "--engine", "builtin", "--time", pass])
         .arg("--seed-file")
         .arg(&seed)
-        .args(extra)
-        .output()
-        .unwrap()
+        .args(extra);
+    command
 }
 
 /// The JSON summary a successful `bhf fuzz` printed, and its stderr.
@@ -215,6 +221,32 @@ fn a_second_build_slow_to_start_does_not_hold_the_pass_past_its_end() {
         "a 1 s pass took {elapsed:.1} s waiting for the second build: {summary:#}\n{stderr}"
     );
     assert_eq!(summary["execution"]["forkserver"], true, "{summary:#}");
+}
+
+/// The empty input runs in a process of its own. Where that is a start of the
+/// harness, it is no more the pass's time than the fork-server's start is, nor
+/// the input's.
+#[cfg(unix)]
+#[test]
+fn a_pass_shorter_than_the_start_of_the_empty_inputs_process_still_fuzzes() {
+    if !clang_runs() {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let work = TestDir::new("fork-server-slow-empty-input");
+    let always = target(&sleep_for(STARTUP_MS)).replace("getenv(\"BHF_FRAMED\")", "1");
+    build_harness(&work, "H-SLOWEMPTY", &always);
+    let nothing = work.join("nothing");
+    fs::write(&nothing, b"").unwrap();
+    let seeds = ["--seed-file".as_ref(), nothing.as_os_str()];
+    // One that forks no process, as the harnesses of most languages.
+    let output = fuzz_command(&work, "H-SLOWEMPTY", PASS, &seeds)
+        .env("BHF_ZYGOTE", "0")
+        .output()
+        .unwrap();
+    let (summary, stderr) = summary_of(&output);
+    assert_ran_over_the_fork_server(&summary, &stderr);
+    assert!(summary["hangs"].is_null(), "{summary:#}\n{stderr}");
 }
 
 /// `bhf: N input(s) ran in a fresh process each, without the fork-server, in

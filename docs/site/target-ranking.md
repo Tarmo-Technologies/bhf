@@ -192,7 +192,7 @@ Implementation: `crates/target_rank/src/java_rank.rs`.
 
 ### Go
 
-Byte/string/reader channel `+30`; parser name `+25`; arity 1–3 `+10`; free function `+8`; receiver `−10`; getter/writer `−20`; registry/callback/opaque surface `−25`; and no byte channel `−25`. A zero-argument terminal method with a same-receiver public byte feeder receives `+105`, allowing the lifecycle pair to surface. A `MustX` function beside its `X` in the same file (`MustParseHash` and `ParseHash`) loses at least `30`, and always ranks below `X`: by contract it panics on whatever `X` rejects, so fuzzing `X` reaches the same code. A `Must` function with no such counterpart keeps its score. Unexported functions are gated out.
+Byte/string/reader channel `+30`; parser name `+25`; arity 1–3 `+10`; free function `+8`; receiver `−10`; getter/writer `−20`; registry/callback/opaque surface `−25`; and no byte channel `−25`. A zero-argument terminal method with a same-receiver public byte feeder receives `+105`, allowing the lifecycle pair to surface. So does a method without a byte channel that reads what its receiver was made of: its name is a parser name or says that it takes the next piece (`Next…`, `Token`, `Scan…`, `Read…`), and a `New…` constructor of its type, in any file of the package, has a byte channel (`NewDecoder(r).Decode(&v)`). A `MustX` function beside its `X` in the same file (`MustParseHash` and `ParseHash`) loses at least `30`, and always ranks below `X`: by contract it panics on whatever `X` rejects, so fuzzing `X` reaches the same code. A `Must` function with no such counterpart keeps its score. Unexported functions are gated out.
 
 Implementation: `crates/target_rank/src/go_rank.rs`.
 

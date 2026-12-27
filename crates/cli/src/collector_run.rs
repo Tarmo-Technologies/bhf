@@ -638,23 +638,15 @@ pub(crate) fn wait_child_until(
     child: &mut std::process::Child,
     deadline: Instant,
 ) -> Option<std::process::ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let left = deadline.saturating_duration_since(Instant::now());
+    let status = replay_min::process::wait_exit_within(child, left)
+        .ok()
+        .flatten();
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    status
 }
 
 impl ResolvedCollector {
@@ -1443,6 +1435,21 @@ mod tests {
     use super::*;
     use runtime_collector::mock::MockCollector;
     use runtime_collector::{Collector, CollectorContext};
+
+    /// The wait for a replayed target or the collector ends when it exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bounded_wait_blocks_until_the_child_exits() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 0.4; exit 3"])
+            .spawn()
+            .unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let status = wait_child_until(&mut child, Instant::now() + Duration::from_secs(20));
+            assert_eq!(status.and_then(|status| status.code()), Some(3));
+        });
+        assert!(waits <= 4, "a 400 ms child took {waits} waits");
+    }
 
     /// #247: replays are deduplicated by content and bounded, with the count
     /// left out recorded.

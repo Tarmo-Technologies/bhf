@@ -2,7 +2,8 @@
 
 //! Reader for fuzz-input bytes published by the harness or auto loop.
 //!
-//! Two channels feed this module:
+//! Two channels feed this module, besides the one of the interpreters
+//! ([`super::input_file`]), whose inputs begin here as well:
 //!
 //! 1. **Live buffer** — the generated harness calls
 //!    [`bhf_shim_set_fuzz_input`] at the top of
@@ -15,7 +16,7 @@
 //! 2. **Shared memfd fallback** — `BHF_FUZZ_INPUT_FD` +
 //!    `BHF_FUZZ_INPUT_LEN` env vars point at a parent-owned
 //!    memfd the auto loop populates before exec. The shim mmaps it
-//!    once at first use. Used when the harness hasn't published a
+//!    as it is loaded. Used when the harness hasn't published a
 //!    live buffer yet (e.g. before the first iteration runs, or for
 //!    a harness built without the publish call).
 //!
@@ -24,21 +25,29 @@
 //! length so even a buffer larger than the source gets fully
 //! populated.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
-struct Shared {
+use crate::fakes::data::repeat_into;
+use crate::own_lock::OwnLock;
+use crate::search;
+
+pub(crate) struct Shared {
     ptr: *const u8,
     len: usize,
 }
 
-// The pointer is only ever dereferenced inside an unsafe block via
-// `std::ptr::copy_nonoverlapping`, and the mmap'd region is read-only
-// and lives for the full process lifetime. Concurrent reads from
-// multiple threads are fine — each gets a unique cursor base via
-// `fetch_add`.
+// The mmap'd region is read-only and lives for the full process lifetime, so
+// any thread may read it.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: as above, and `len` is the mapping's length, not 0.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
 
 static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
 static CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -55,11 +64,10 @@ static CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// Mapped memory is not part of the sanitizer's heap, so the target's heap
 /// looks the same with and without the shim.
 ///
-/// The mapping is reused while the input fits and replaced (`munmap`, then
-/// `mmap`) by a larger one when it does not, so a persistent run maps
-/// about as much as its largest input and makes no system call for most
-/// publications.
-struct InputCopy {
+/// The mapping is reused while the input fits, and replaced by one at least
+/// twice as large when it does not, so a persistent run makes no system call
+/// for most publications.
+pub(super) struct InputCopy {
     /// Whether the harness has published an input (an empty one counts).
     published: bool,
     /// The mapping's start, or null before the first non-empty input.
@@ -71,7 +79,7 @@ struct InputCopy {
 }
 
 // The mapping is private to this process and owned by the copy, which only
-// the `LIVE_INPUT` mutex hands out.
+// the `LIVE_INPUT` lock hands out.
 unsafe impl Send for InputCopy {}
 
 impl InputCopy {
@@ -99,7 +107,7 @@ impl InputCopy {
     /// Make `input` the current input. When no mapping can hold it the
     /// current input is empty, as for an empty publication: no fake resource
     /// gets bytes of an earlier input.
-    fn store(&mut self, input: &[u8]) {
+    pub(super) fn store(&mut self, input: &[u8]) {
         self.published = true;
         self.len = 0;
         if input.is_empty() {
@@ -114,14 +122,16 @@ impl InputCopy {
         self.len = input.len();
     }
 
-    /// Replace the mapping with one of at least `needed` bytes.
+    /// Replace the mapping with one of at least `needed` bytes. The old one
+    /// gives back its memory but not its addresses: a thread that needed it
+    /// for longer than others wait for the lock may still read there.
     fn grow(&mut self, needed: usize) -> bool {
-        let page = page_size();
-        let Some(capacity) = needed.checked_next_multiple_of(page) else {
+        let wanted = needed.max(self.capacity.saturating_mul(2));
+        let Some(capacity) = wanted.checked_next_multiple_of(page_size()) else {
             return false;
         };
-        // SAFETY: a fresh private anonymous mapping; nothing else refers to
-        // the old one, which only this copy owns.
+        // SAFETY: a fresh private anonymous mapping; the old one is this
+        // copy's, and what it held is not needed any more.
         unsafe {
             let mapped = libc::mmap(
                 std::ptr::null_mut(),
@@ -135,7 +145,7 @@ impl InputCopy {
                 return false;
             }
             if !self.ptr.is_null() {
-                libc::munmap(self.ptr.cast(), self.capacity);
+                libc::madvise(self.ptr.cast(), self.capacity, libc::MADV_DONTNEED);
             }
             self.ptr = mapped.cast();
         }
@@ -153,9 +163,15 @@ fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
-static LIVE_INPUT: Mutex<InputCopy> = Mutex::new(InputCopy::NONE);
+static LIVE_INPUT: OwnLock<InputCopy> = OwnLock::new(InputCopy::NONE);
 
-fn load() -> Option<&'static Shared> {
+/// A forked child may use the input although a thread of its parent did.
+pub(crate) fn start_child() {
+    LIVE_INPUT.free_in_child();
+}
+
+/// The memfd that a parent shares, if one does.
+pub(crate) fn shared() -> Option<&'static Shared> {
     SHARED
         .get_or_init(|| {
             let fd: i32 = std::env::var_os("BHF_FUZZ_INPUT_FD")
@@ -207,201 +223,78 @@ fn load() -> Option<&'static Shared> {
 #[no_mangle]
 pub unsafe extern "C" fn bhf_shim_set_fuzz_input(data: *const u8, size: libc::size_t) {
     if size == 0 {
-        // Empty corpus entries are real libFuzzer iterations too. Without this
-        // reset, an empty reproducer inherits the RNG stream left by the previous
-        // testcase in a persistent process but starts from the seed in standalone
-        // replay, violating the determinism contract.
-        crate::hooks::determinism::reset_for_input(&[]);
-        crate::hooks::net::reset_for_input();
-        // HDF-8: a fresh input begins a fresh schedule — clear the cooperative
-        // scheduler's per-input registry/decision counter so a persistent-harness
-        // iteration explores (and replays) the schedule of THIS input, not one left
-        // by the previous testcase. No-op unless BHF_SCHED is active.
-        crate::hooks::sched::reset_for_input();
-        if let Ok(mut guard) = LIVE_INPUT.lock() {
-            guard.store(&[]);
-        }
-        CURSOR.store(0, Ordering::Relaxed);
-        return;
+        // An empty input is one too: without what follows a replay of it in a
+        // new process differs from its run in this one.
+        begin_input(&[]);
+    } else if !data.is_null() {
+        begin_input(std::slice::from_raw_parts(data, size));
     }
-    if data.is_null() {
-        return;
-    }
-    let slice = std::slice::from_raw_parts(data, size);
-    // The harness runs many testcases in one persistent process. Reset fake RNG
-    // state from THIS input before target execution so a saved testcase replays
-    // independently of the corpus prefix that happened to precede it.
-    crate::hooks::determinism::reset_for_input(slice);
+}
+
+/// How many inputs have begun.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// The current input by number, 0 before the first one.
+pub fn input_number() -> u64 {
+    BEGUN.load(Ordering::Relaxed)
+}
+
+/// Make `input` the current one, and start over what belongs to one input, so
+/// that a target in a persistent process finds what it would find in a new
+/// one: the random stream, the virtual clock, the desocketed connection, the
+/// messages of its queues, its shared memory. The scheduler starts over by
+/// itself when it sees another [`input_number`].
+pub(super) fn begin_input(input: &[u8]) {
+    BEGUN.fetch_add(1, Ordering::Relaxed);
+    crate::execution_log::next_execution();
+    crate::hooks::determinism::reset_for_input(input);
     crate::hooks::net::reset_for_input();
-    crate::hooks::sched::reset_for_input();
-    let mut guard = match LIVE_INPUT.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    guard.store(slice);
+    crate::hooks::mqueue::reset_for_input();
+    crate::hooks::rtos::reset_for_input();
+    replace_current(|current| current.store(input));
     CURSOR.store(0, Ordering::Relaxed);
+    crate::hooks::sysv_shm::reset_for_input();
 }
 
-/// The file an interpreter driver writes each input to before it runs it
-/// (#300): a driver that cannot call [`bhf_shim_set_fuzz_input`] (Python,
-/// Perl) publishes its input in `<BHF_SHIM_INPUT_FILE>.<pid>`. One file per
-/// process: bhf runs fresh processes beside the persistent one, and a shared
-/// file would be rewritten under another process's read, and give it the
-/// other's input. Resolved in the driver's process, before it forks a
-/// command it runs, whose exec the shim matches against the same input.
-///
-/// With `BHF_SHIM_INPUT_FILE_SHARED=1` the file is the one named, for every
-/// process (#364): a service the session lane drives handles one session at
-/// a time, whichever of its processes runs the command, and bhf writes the
-/// session in flight there.
-pub fn input_file() -> Option<&'static std::ffi::CStr> {
-    static PATH: OnceLock<Option<std::ffi::CString>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        use std::os::unix::ffi::OsStrExt;
-        let base = std::env::var_os("BHF_SHIM_INPUT_FILE").filter(|path| !path.is_empty())?;
-        let mut path = base.as_bytes().to_vec();
-        if std::env::var_os("BHF_SHIM_INPUT_FILE_SHARED").is_none_or(|shared| shared != "1") {
-            path.push(b'.');
-            path.extend_from_slice(std::process::id().to_string().as_bytes());
-        }
-        std::ffi::CString::new(path).ok()
-    })
-    .as_deref()
+/// Let `replace` change the current input. `None`, without a call, in a signal
+/// handler that interrupted a use of it.
+pub(super) fn replace_current<R>(replace: impl FnOnce(&mut InputCopy) -> R) -> Option<R> {
+    LIVE_INPUT.with(replace)
 }
 
-/// The largest input the shim reads back from [`input_file`].
-const MAX_INPUT_FILE_BYTES: usize = 16 << 20;
-
-/// Make the input in [`input_file`] the current one, when the driver uses
-/// that channel: a sink check calls this right before it needs the input,
-/// since the driver rewrites the file for each input. The file is read again
-/// only when its inode, size or modification time changed, so a sink check
-/// on an input already read costs one `newfstatat`. Raw system calls, so no
-/// hook of the shim's own sees them. The format-string check does not call
-/// it: an interpreter's own `snprintf` calls are not the target's formats.
-pub(crate) fn refresh_from_input_file() {
-    let Some(path) = input_file() else {
-        return;
-    };
-    static LAST: Mutex<Option<(u64, i64, i64, i64)>> = Mutex::new(None);
-    // SAFETY: plain system calls on a path and an fd this function owns; the
-    // mapping is read only while it is mapped.
-    unsafe {
-        let mut current: libc::stat = std::mem::zeroed();
-        if libc::syscall(
-            libc::SYS_newfstatat,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            &mut current,
-            0,
-        ) != 0
-        {
-            return;
-        }
-        let identity = (
-            current.st_ino as u64,
-            current.st_size as i64,
-            current.st_mtime as i64,
-            current.st_mtime_nsec as i64,
-        );
-        let Ok(mut last) = LAST.try_lock() else {
-            return;
-        };
-        if *last == Some(identity) {
-            return;
-        }
-        *last = Some(identity);
-        let fd = libc::syscall(
-            libc::SYS_openat,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
-        ) as libc::c_int;
-        if fd < 0 {
-            return;
-        }
-        let mut stat: libc::stat = std::mem::zeroed();
-        if libc::syscall(libc::SYS_fstat, fd, &mut stat) == 0 {
-            let len = stat.st_size.max(0) as usize;
-            if let Ok(mut guard) = LIVE_INPUT.try_lock() {
-                if len == 0 {
-                    guard.store(&[]);
-                } else if len <= MAX_INPUT_FILE_BYTES {
-                    let mapped = libc::syscall(
-                        libc::SYS_mmap,
-                        std::ptr::null_mut::<libc::c_void>(),
-                        len,
-                        libc::PROT_READ,
-                        libc::MAP_PRIVATE,
-                        fd,
-                        0,
-                    ) as *mut libc::c_void;
-                    if mapped != libc::MAP_FAILED {
-                        guard.store(std::slice::from_raw_parts(mapped as *const u8, len));
-                        libc::syscall(libc::SYS_munmap, mapped, len);
-                    }
-                }
-            }
-        }
-        libc::syscall(libc::SYS_close, fd);
-    }
+/// Run `f` on the input the harness published last, which may be empty. `None`
+/// where it has published none, and in a signal handler that interrupted
+/// another use of the input.
+fn with_published<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    super::input_file::follow();
+    LIVE_INPUT.read(|copy| copy.current().map(f)).flatten()
 }
 
 /// Run `f` on the whole current input, the one the harness published else
 /// the shared memfd, without moving the read cursor; `None` when there is
 /// none. The desocket mode serves it as a connection's bytes (#312).
-pub fn with_current<R>(f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            return Some(f(live));
-        }
-    }
-    let shared = load()?;
-    // SAFETY: the shared mapping is read-only and lives for the process.
-    Some(f(unsafe {
-        std::slice::from_raw_parts(shared.ptr, shared.len)
-    }))
+pub fn with_current<R>(mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
+    with_published(&mut f).or_else(|| Some(f(shared()?.bytes())))
 }
 
 pub fn read_into(out: &mut [u8]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    // Prefer the live buffer when present. `try_lock`, not `lock`: this can be
-    // reached from a hook firing in a signal handler that interrupted the input
-    // setter (or another reader) mid-critical-section; a blocking lock would
-    // self-deadlock. On contention, fall through to the mmap'd shared buffer.
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            if live.is_empty() {
-                // Some(empty) is an explicit current testcase, not "no live
-                // publication". Never fall through to a stale shared buffer.
-                return 0;
-            }
-            let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed);
-            let len = live.len();
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = live[(cursor + i) % len];
-            }
-            return out.len();
+    fill(out, |input, wanted| {
+        CURSOR.fetch_add(wanted, Ordering::Relaxed) % input.len()
+    })
+}
+
+/// Fill `out` with the current input over and over, from the byte on that
+/// `start` returns for it and the size of `out`. Returns how many bytes were
+/// written: none without an input, or for an empty one.
+fn fill(out: &mut [u8], start: impl Fn(&[u8], usize) -> usize) -> usize {
+    let filled = with_current(|input| {
+        if input.is_empty() || out.is_empty() {
+            return 0;
         }
-    }
-    // Fallback: mmap'd shared memfd.
-    let Some(shared) = load() else {
-        return 0;
-    };
-    let cursor = CURSOR.fetch_add(out.len(), Ordering::Relaxed) % shared.len;
-    let mut written = 0;
-    while written < out.len() {
-        let remaining = shared.len - ((cursor + written) % shared.len);
-        let chunk = (out.len() - written).min(remaining);
-        unsafe {
-            let src = shared.ptr.add((cursor + written) % shared.len);
-            std::ptr::copy_nonoverlapping(src, out[written..].as_mut_ptr(), chunk);
-        }
-        written += chunk;
-    }
-    out.len()
+        repeat_into(out, input, start(input, out.len()));
+        out.len()
+    });
+    filled.unwrap_or(0)
 }
 
 /// Fill `out` with fuzz-input bytes for an INDEPENDENT environment channel keyed
@@ -416,36 +309,7 @@ pub fn read_into(out: &mut [u8]) -> usize {
 /// so coverage feedback still learns a stable input-byte → resource mapping. Falls
 /// back to [`read_into`] semantics when there is no source.
 pub fn read_keyed(key: u64, out: &mut [u8]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    // try_lock, not lock: reachable from a signal handler; fall through to the
-    // mmap on contention rather than deadlocking (see read_into).
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            if live.is_empty() {
-                return 0;
-            }
-            let len = live.len();
-            let base = (key as usize) % len;
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = live[(base + i) % len];
-            }
-            return out.len();
-        }
-    }
-    let Some(shared) = load() else {
-        return 0;
-    };
-    let base = (key as usize) % shared.len;
-    for (i, slot) in out.iter_mut().enumerate() {
-        // SAFETY: base+i is taken modulo shared.len, so the index is in-bounds of
-        // the read-only mmap that lives for the whole process.
-        unsafe {
-            *slot = *shared.ptr.add((base + i) % shared.len);
-        }
-    }
-    out.len()
+    fill(out, |input, _| key as usize % input.len())
 }
 
 /// HDF-6 deliverable 1: fuzz-driven stub return value.
@@ -488,11 +352,8 @@ pub unsafe extern "C" fn bhf_shim_fuzz_stub_value(symbol: *const libc::c_char) -
     u64::from_le_bytes(buf)
 }
 
-/// The shortest format string that can count as fuzz-controlled.
-pub const FORMAT_TAINT_MIN_LEN: usize = 4;
-
 /// Whether a printf-family `format` came from the fuzz input: the whole
-/// format, at least [`FORMAT_TAINT_MIN_LEN`] bytes long, occurs verbatim in
+/// format, at least [`search::MIN_RUN`] bytes long, occurs verbatim in
 /// the current input ([`taint_span`]), and it does not lie in a loaded
 /// object's read-only data. A format only part of which matches the input is
 /// not controlled. `format` must be the program's own format bytes (not a
@@ -505,8 +366,7 @@ pub const FORMAT_TAINT_MIN_LEN: usize = 4;
 /// runs first, so the program-header walk runs only for a format that
 /// matched.
 pub fn format_is_input_controlled(format: &[u8]) -> bool {
-    taint_span(format, FORMAT_TAINT_MIN_LEN).is_some()
-        && !points_into_read_only_image(format.as_ptr())
+    taint_span(format).is_some() && !points_into_read_only_image(format.as_ptr())
 }
 
 /// Whether `addr` lies in read-only memory of an object the process has
@@ -561,10 +421,10 @@ pub fn points_into_read_only_image(addr: *const u8) -> bool {
     probe.found
 }
 
-/// Byte-origin taint check (#422): does the whole of `needle`, at least
-/// `min_len` bytes long, occur verbatim in the current fuzz input? Returns the
-/// `(offset, len)` of the first such occurrence, which is the *source*
-/// end of a fuzz-input→sink taint path the oracles confirm.
+/// Byte-origin taint check (#422): does the whole of `text`, at least
+/// [`search::MIN_RUN`] bytes long, occur verbatim in the current fuzz input?
+/// Returns the `(offset, len)` of the first such occurrence, which is the
+/// *source* end of a fuzz-input→sink taint path the oracles confirm.
 ///
 /// Used by the sink hooks (printf-family format strings, open/openat
 /// path arguments) to decide whether the value reaching the sink was
@@ -572,33 +432,19 @@ pub fn points_into_read_only_image(addr: *const u8) -> bool {
 /// consulted — the same buffer the harness publishes via
 /// [`bhf_shim_set_fuzz_input`] — so the answer reflects the exact
 /// bytes libFuzzer fed this iteration, never a stale or wrapped view.
-///
-/// `min_len` guards against coincidental short matches: a 1–3 byte run
-/// appears in almost any input by chance, so callers pass a floor (the
-/// shim uses 4) below which a match is not treated as taint. A
-/// `needle` shorter than `min_len`, an empty needle, or a needle longer
-/// than the input all return `None`. A format string is checked through
-/// [`format_is_input_controlled`], which also excludes literals in the
-/// program's read-only data.
-pub fn taint_span(needle: &[u8], min_len: usize) -> Option<(usize, usize)> {
+/// A format string is checked through [`format_is_input_controlled`], which
+/// also excludes literals in the program's read-only data.
+pub fn taint_span(text: &[u8]) -> Option<(usize, usize)> {
     let _own = crate::reentrancy::OwnWork::enter();
-    if needle.is_empty() || needle.len() < min_len {
+    if text.len() < search::MIN_RUN {
         return None;
     }
-    // try_lock, not lock: sink hooks call this and may fire from a signal
-    // handler; on contention skip the taint tag (None) rather than deadlock.
-    let guard = LIVE_INPUT.try_lock().ok()?;
-    let live = guard.current()?;
-    if needle.len() > live.len() {
-        return None;
-    }
-    live.windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| (offset, needle.len()))
+    let offset = with_published(|input| memchr::memmem::find(input, text));
+    Some((offset.flatten()?, text.len()))
 }
 
-/// Does `haystack` contain a contiguous run of at least `min_len` bytes that
-/// also appears contiguously in the current fuzz input? Returns the
+/// Does `text` contain a contiguous run of at least [`search::MIN_RUN`] bytes
+/// that also appears contiguously in the current fuzz input? Returns the
 /// `(input_offset, run_len)` of the first such run, extended as far forward
 /// as the two byte sequences agree — the *source* end of a fuzz-input→sink
 /// taint path.
@@ -606,75 +452,32 @@ pub fn taint_span(needle: &[u8], min_len: usize) -> Option<(usize, usize)> {
 /// Unlike [`taint_span`], which requires the *whole* value to be copied from
 /// the input, this finds a fuzz-derived *span embedded in a larger value* —
 /// the common command-injection shape `system("tool " + input)`, where only
-/// part of the executed command comes from the attacker. `min_len` guards
-/// against coincidental short runs the same way (the shim uses 4); an
-/// occasional coincidental run on one input is harmless because the CLI-side
-/// correlator suppresses any command also executed *without* taint.
-pub fn input_derived_run(haystack: &[u8], min_len: usize) -> Option<(usize, usize)> {
+/// part of the executed command comes from the attacker. An occasional
+/// coincidental run on one input is harmless because the CLI-side correlator
+/// suppresses any command also executed *without* taint.
+pub fn input_derived_run(text: &[u8]) -> Option<(usize, usize)> {
     let _own = crate::reentrancy::OwnWork::enter();
-    if min_len == 0 || haystack.len() < min_len {
+    if text.len() < search::MIN_RUN {
         return None;
     }
-    refresh_from_input_file();
-    // Prefer the live buffer (`bhf_shim_set_fuzz_input`, the per-iteration channel
-    // a cooperating harness publishes). try_lock, not lock: reachable from sink
-    // hooks in a signal handler; skip rather than deadlock (see taint_span).
-    if let Ok(guard) = LIVE_INPUT.try_lock() {
-        if let Some(live) = guard.current() {
-            // Some(empty) is an explicit empty current input, not "no publication":
-            // never fall through to a stale shared buffer (mirrors `read_into`).
-            if live.is_empty() {
-                return None;
-            }
-            return input_run_in(haystack, live, min_len);
-        }
-    }
-    // Fallback: the mmap'd shared memfd (`BHF_FUZZ_INPUT_FD`). A black-box target
-    // that never calls `bhf_shim_set_fuzz_input` — e.g. one driven by
-    // `bhf binary fuzz` — still gets byte-origin taint from the parent-published
-    // input, exactly as `read_into` already serves it to faked resources.
-    let shared = load()?;
-    let input = unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) };
-    input_run_in(haystack, input, min_len)
-}
-
-/// Find the first `>= min_len` contiguous run of `haystack` that also appears in
-/// `input`, extended forward while the two agree; `(input_offset, run_len)`.
-fn input_run_in(haystack: &[u8], input: &[u8], min_len: usize) -> Option<(usize, usize)> {
-    if input.len() < min_len {
-        return None;
-    }
-    let mut i = 0usize;
-    while i + min_len <= haystack.len() {
-        let probe = &haystack[i..i + min_len];
-        if let Some(pos) = input.windows(min_len).position(|w| w == probe) {
-            // Extend the match forward while both sequences agree.
-            let mut len = min_len;
-            while i + len < haystack.len()
-                && pos + len < input.len()
-                && haystack[i + len] == input[pos + len]
-            {
-                len += 1;
-            }
-            return Some((pos, len));
-        }
-        i += 1;
-    }
-    None
+    super::input_file::refresh_from_disk();
+    // The shared memfd counts too: a black-box target that never calls
+    // `bhf_shim_set_fuzz_input` (`bhf binary fuzz`) has its input only there.
+    with_current(|input| search::first_run(text, input)).flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Reset module state so tests are independent of each other.
     fn reset() {
-        if let Ok(mut g) = LIVE_INPUT.lock() {
-            g.published = false;
-            g.len = 0;
-        }
+        replace_current(|current| {
+            current.published = false;
+            current.len = 0;
+        });
         CURSOR.store(0, Ordering::Relaxed);
     }
 
@@ -709,7 +512,7 @@ mod tests {
         let mut out = vec![0u8; long.len()];
         assert_eq!(read_into(&mut out), long.len());
         assert_eq!(out, long);
-        assert_eq!(taint_span(b"OLDTOKENOLDTOKEN", 4), Some((0, 16)));
+        assert_eq!(taint_span(b"OLDTOKENOLDTOKEN"), Some((0, 16)));
 
         // The caller's buffer can go away once the call returns.
         let mut short = b"new-record".to_vec();
@@ -725,10 +528,10 @@ mod tests {
         read_keyed(4, &mut keyed);
         assert_eq!(&keyed, b"recordnew-re");
         // Nothing of the earlier, longer input is visible.
-        assert_eq!(taint_span(b"OLDTOKEN", 4), None);
-        assert_eq!(taint_span(b"TAIL", 4), None);
-        assert_eq!(input_derived_run(b"cat OLDTOKEN", 4), None);
-        assert_eq!(input_derived_run(b"cat new-record;", 4), Some((0, 10)));
+        assert_eq!(taint_span(b"OLDTOKEN"), None);
+        assert_eq!(taint_span(b"TAIL"), None);
+        assert_eq!(input_derived_run(b"cat OLDTOKEN"), None);
+        assert_eq!(input_derived_run(b"cat new-record;"), Some((0, 10)));
 
         // A larger input than the mapping holds gets a larger mapping.
         let large: Vec<u8> = (0..3 * 4096 + 7).map(|i| (i % 251) as u8).collect();
@@ -789,7 +592,7 @@ mod tests {
         let mut keyed = [0u8; 8];
         assert_eq!(read_into(&mut sequential), 0);
         assert_eq!(read_keyed(7, &mut keyed), 0);
-        assert!(taint_span(b"previous", 4).is_none());
+        assert!(taint_span(b"previous").is_none());
         reset();
     }
 
@@ -874,7 +677,7 @@ mod tests {
         }
         // The path substring is derived from the input at a known offset.
         let needle = b"/../../etc/passwd";
-        let (offset, len) = taint_span(needle, 4).expect("path is tainted");
+        let (offset, len) = taint_span(needle).expect("path is tainted");
         assert_eq!(len, needle.len());
         assert_eq!(&payload[offset..offset + len], needle);
         reset();
@@ -889,9 +692,9 @@ mod tests {
             bhf_shim_set_fuzz_input(payload.as_ptr(), payload.len());
         }
         // "fox" is present but only 3 bytes — below the floor, so not taint.
-        assert!(taint_span(b"fox", 4).is_none());
+        assert!(taint_span(b"fox").is_none());
         // A 4-byte run that is present is taint.
-        assert!(taint_span(b"quick", 4).is_some());
+        assert!(taint_span(b"quick").is_some());
         reset();
     }
 
@@ -900,12 +703,12 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         reset();
         // No live input published yet.
-        assert!(taint_span(b"anything", 4).is_none());
+        assert!(taint_span(b"anything").is_none());
         let payload = b"hello world";
         unsafe {
             bhf_shim_set_fuzz_input(payload.as_ptr(), payload.len());
         }
-        assert!(taint_span(b"absent-token", 4).is_none());
+        assert!(taint_span(b"absent-token").is_none());
         reset();
     }
 
@@ -921,8 +724,8 @@ mod tests {
         // The executed command embeds that run inside a larger string that is
         // NOT wholly present in the input — taint_span misses it, the run does.
         let command = b"cat /etc/shadow > /tmp/x";
-        assert!(taint_span(command, 4).is_none());
-        let (offset, len) = input_derived_run(command, 4).expect("embedded run is taint");
+        assert!(taint_span(command).is_none());
+        let (offset, len) = input_derived_run(command).expect("embedded run is taint");
         assert_eq!(&payload[offset..offset + len], b"/etc/shadow");
         reset();
     }
@@ -937,11 +740,11 @@ mod tests {
         }
         // "cat" is shared but flanked differently in the command (spaces vs
         // dashes), so only 3 contiguous bytes overlap — below the floor.
-        assert!(input_derived_run(b"the cat sat", 4).is_none());
+        assert!(input_derived_run(b"the cat sat").is_none());
         // No shared run at all.
-        assert!(input_derived_run(b"echo hello", 4).is_none());
+        assert!(input_derived_run(b"echo hello").is_none());
         // A >=4-byte embedded run ("prefix-cat") is taint.
-        assert!(input_derived_run(b"run prefix-cat now", 4).is_some());
+        assert!(input_derived_run(b"run prefix-cat now").is_some());
         reset();
     }
 }

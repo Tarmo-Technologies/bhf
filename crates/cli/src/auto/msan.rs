@@ -11,20 +11,20 @@
 //!
 //! Best-effort and FP-gated: only a report whose FAULTING frame lands in a target
 //! source (not the bhf driver, the C runtime, or a system library) is emitted,
-//! so noise from uninstrumented libc paths is dropped. Missing `make`/corpus, a
-//! failed MSan build all skip cleanly. A C++ harness builds only with an
-//! MSan-instrumented libc++ (`BHF_MSAN_LIBCXX`, its install prefix, which the
-//! full image sets, #323): without one its `make msan` fails and it is
-//! skipped.
+//! so noise from uninstrumented libc paths is dropped. A harness that has no
+//! corpus or whose MSan build fails is skipped, and the run names the latter.
+//! A C++ harness builds only with an MSan-instrumented libc++
+//! (`BHF_MSAN_LIBCXX`, its install prefix, which the full image sets, #323).
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::auto::sanitizer_replay::{ReplayBounds, RunOutcome};
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::{self, LaneReplay, ReplayBounds, RunOutcome, Sites};
+use crate::command_output::CutOff;
 
 /// Cap the number of corpus inputs replayed per harness so a huge queue can't
 /// stall the run; the coverage-diverse queue front is what matters for MSan.
@@ -35,13 +35,15 @@ pub(crate) const MSAN_START_ATTEMPTS: usize = 8;
 
 /// Whether `stderr` is an MSan runtime that stopped before the program ran:
 /// its address-space layout clashed with the shadow (a kernel with 32 bits of
-/// mmap randomization), and the re-exec with randomization off was refused
-/// (a container's seccomp profile refuses `personality(2)`). The layout is
-/// random, so another run usually starts.
+/// mmap randomization), and it did not run itself again with randomization
+/// off. A container's seccomp profile refuses `personality(2)` to turn it
+/// off; firejail's also refuses to say whether it is on, and MSan then takes
+/// it for off. The layout is random, so another run usually starts.
 pub(crate) fn msan_could_not_start(stderr: &[u8]) -> bool {
     let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("MemorySanitizer: CHECK failed: msan_linux.cpp")
-        && stderr.contains("ADDR_NO_RANDOMIZE")
+    let could_not_turn_off = stderr.contains("MemorySanitizer: CHECK failed: msan_linux.cpp")
+        && stderr.contains("ADDR_NO_RANDOMIZE");
+    could_not_turn_off || stderr.contains("MemorySanitizer can not mmap the shadow memory")
 }
 
 /// Whether C++ harnesses have an MSan build here: `BHF_MSAN_LIBCXX` names
@@ -52,74 +54,38 @@ pub(crate) fn msan_libcxx_available() -> bool {
         .is_some_and(|prefix| prefix.join("include/c++/v1").is_dir() && prefix.join("lib").is_dir())
 }
 
-/// Replay every C and C++ harness's corpus through its MSan build, writing a BHF-212 finding
-/// per distinct uninitialized-read site, within `bounds`. Returns the number of
-/// findings written.
-pub fn run_msan_replay(work_dir: &Path, bounds: &ReplayBounds) -> usize {
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return 0;
-    };
-    let mut written = 0usize;
-    let mut index = 0usize;
-    for entry in harnesses.flatten() {
-        let hdir = entry.path();
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        written += replay_one(work_dir, &hdir, &harness_id, &mut index, bounds);
-    }
-    written
+/// What an MSan replay of a run found and could not do.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MsanReplay {
+    /// Findings written.
+    pub findings: usize,
+    /// Harnesses whose MSan build failed: their corpus was not replayed.
+    pub unbuilt: Vec<String>,
 }
 
-fn replay_one(
-    work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
-    index: &mut usize,
-    bounds: &ReplayBounds,
-) -> usize {
-    if !hdir.join("Makefile").is_file() {
-        return 0;
-    }
-    // Build the MSan variant. A C++ harness needs BHF_MSAN_LIBCXX, which make
-    // takes from the environment: without it, or on a genuine MSan build error
-    // (a missing instrumented dependency), the harness is skipped.
-    let built = crate::command_output::output_with_timeout(
-        Command::new("make").arg("msan").current_dir(hdir),
-        Duration::from_secs(600),
-    )
-    .map(|o| o.status.success())
-    .unwrap_or(false);
-    let bin = crate::auto::layout::harness_exe(hdir, "main_msan");
-    if !built || !bin.is_file() {
-        return 0;
-    }
-
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
-    let Ok(inputs) = std::fs::read_dir(&queue) else {
-        return 0;
+/// Replay a C or C++ target's corpus through its MSan build, within `bounds`,
+/// for the sites that read uninitialized memory.
+pub(crate) fn replay(target: &Target, bounds: &ReplayBounds) -> LaneReplay {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
+    let (inputs, bin) = match sanitizer_replay::build(target, crate::auto::lanes::MSAN, &[]) {
+        Ok(ready) => ready,
+        Err(replay) => return replay,
     };
-    // Each site, with the first queue entry that showed it.
-    let mut sites: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
-    let mut replayed = 0usize;
+
+    let mut reports: BTreeMap<(String, u64), (PathBuf, String)> = BTreeMap::new();
     let started = Instant::now();
-    for input in inputs.flatten() {
-        if replayed >= MAX_INPUTS || started.elapsed() >= bounds.per_harness {
+    for path in inputs.into_iter().take(MAX_INPUTS) {
+        if started.elapsed() >= bounds.per_harness {
             break;
-        }
-        let path = input.path();
-        if !path.is_file() {
-            continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        replayed += 1;
-        if bounds.is_known_hang(&bytes) {
+        if bounds.is_known_hang(harness_id, &bytes) {
             bounds.log_run(
                 "msan",
                 harness_id,
@@ -135,25 +101,28 @@ fn replay_one(
         let run_started = Instant::now();
         let mut run = Err(std::io::Error::other("not run"));
         for _ in 0..MSAN_START_ATTEMPTS {
-            run = crate::command_output::output_with_timeout_flagged(
-                crate::auto::sanitizer_replay::replay_command(&bin)
+            run = crate::command_output::replay_output(
+                sanitizer_replay::replay_command(&bin)
                     .arg(&path)
                     .env("MSAN_OPTIONS", "halt_on_error=1:exitcode=86:print_stats=0"),
                 bounds.run_timeout,
             );
-            if !matches!(&run, Ok((out, false)) if msan_could_not_start(&out.stderr)) {
+            if !matches!(&run, Ok((out, None)) if msan_could_not_start(&out.stderr)) {
                 break;
             }
         }
         let elapsed = run_started.elapsed();
         let out = match run {
-            Ok((out, false)) => {
+            Ok((out, None)) => {
                 bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::Completed);
                 out
             }
-            Ok((_, true)) => {
-                bounds.log_run("msan", harness_id, &path, elapsed, RunOutcome::TimedOut);
-                bounds.note_hang(&bytes);
+            Ok((_, Some(cut_off))) => {
+                bounds.log_run("msan", harness_id, &path, elapsed, cut_off.into());
+                bounds.note_cut_off("uninitialized reads", harness_id, cut_off);
+                if cut_off == CutOff::Time {
+                    bounds.note_hang(harness_id, &bytes);
+                }
                 continue;
             }
             Err(_) => {
@@ -162,35 +131,53 @@ fn replay_one(
             }
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.contains("MemorySanitizer") {
+        // Its runtime also reports a fatal signal, as an `ERROR:`.
+        if !stderr.contains("WARNING: MemorySanitizer:") {
             continue;
         }
         if let Some(site) = first_target_frame(&stderr, hdir) {
-            sites
+            reports
                 .entry(site)
                 .or_insert_with(|| (path, stderr.into_owned()));
         }
     }
+    LaneReplay::Ran(Sites {
+        binary: bin,
+        reports,
+    })
+}
 
-    let mut written = 0usize;
-    if sites.is_empty() {
-        return written;
-    }
-    let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, harness_id);
-    for ((file, line), (input, stderr)) in sites {
-        let id = format!("F-MSAN-{:04}", *index);
-        *index += 1;
-        let shown_by = queue.entry(&input);
-        let evidence = MsanEvidence {
-            input: Some(input),
-            report: stderr,
-            binary: Some(bin.clone()),
+/// Write a BHF-212 finding per target and site that read uninitialized memory.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> MsanReplay {
+    let mut numbers = replayed.numbers(work_dir, "F-MSAN-");
+    let mut total = MsanReplay::default();
+    for (target, seen) in replayed.targets() {
+        if seen.msan.is_unbuilt() {
+            total.unbuilt.push(target.harness_id.clone());
+        }
+        let Some(sites) = seen.msan.reported() else {
+            continue;
         };
-        if write_msan_finding(work_dir, &id, harness_id, &file, line, &shown_by, &evidence) {
-            written += 1;
+        let queue = crate::fuzz_lineage::ReplayedQueue::open(work_dir, &target.harness_id);
+        for ((file, line), (input, report)) in &sites.reports {
+            let shown_by = queue.entry(input);
+            let evidence = MsanEvidence {
+                input: Some(input.clone()),
+                report: report.clone(),
+                binary: Some(sites.binary.clone()),
+            };
+            total.findings += usize::from(write_msan_finding(
+                work_dir,
+                &numbers.next_id(),
+                &target.harness_id,
+                file,
+                *line,
+                &shown_by,
+                &evidence,
+            ));
         }
     }
-    written
+    total
 }
 
 /// The first stack frame in an MSan report that lands in a TARGET source — not the
@@ -359,16 +346,32 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::auto::replays::{replay_all, Lanes};
 
     #[test]
     fn an_msan_runtime_refused_its_aslr_reexec_could_not_start() {
         let refused = b"MemorySanitizer: CHECK failed: msan_linux.cpp:192 \"((personality(old_personality | ADDR_NO_RANDOMIZE))) != ((-1))\" (0xffffffffffffffff, 0xffffffffffffffff) (tid=301)\n    <empty stack>\n";
         assert!(msan_could_not_start(refused));
+        let not_tried = b"FATAL: MemorySanitizer can not mmap the shadow memory.\nFATAL: Make sure to compile with -fPIE and to link with -pie.\n";
+        assert!(msan_could_not_start(not_tried));
         // A report of the program's own read is a result, not a failed start.
         assert!(!msan_could_not_start(
             b"==7==WARNING: MemorySanitizer: use-of-uninitialized-value\n    #0 0x5 in main m.c:1\n"
         ));
         assert!(!msan_could_not_start(b""));
+    }
+
+    /// What it prints where a seccomp profile, such as firejail's own, does
+    /// not even let it ask whether randomization is on.
+    #[test]
+    fn an_msan_runtime_that_may_not_ask_about_aslr_could_not_start() {
+        assert!(msan_could_not_start(
+            b"FATAL: MemorySanitizer can not mmap the shadow memory.\n\
+              FATAL: Make sure to compile with -fPIE and to link with -pie.\n\
+              FATAL: Disabling ASLR is known to cause this error.\n\
+              ==6==Process memory map follows:\n\t0x56e725095000-0x56e7250c7000\t/w/main_msan\n"
+        ));
     }
 
     #[test]
@@ -398,7 +401,8 @@ mod tests {
 
     /// An MSan finding carries the lineage of the queue entry that showed the
     /// read, from that entry's record beside the queue, names the entry, and
-    /// saves it as its testcase with MSan's report and the MSan build.
+    /// saves it as its testcase with MSan's report and the MSan build. An entry that
+    /// crashes that build has shown no read.
     #[test]
     #[cfg(unix)]
     fn an_msan_finding_carries_the_lineage_of_the_queue_entry_that_showed_it() {
@@ -418,6 +422,7 @@ mod tests {
             b"CHILD",
             "/seeds/seed.bin",
         );
+        std::fs::write(hdir.join("main"), "").unwrap();
         std::fs::write(hdir.join("Makefile"), "msan:\n\tchmod +x main_msan\n").unwrap();
         let bin = hdir.join("main_msan");
         std::fs::write(
@@ -428,15 +433,20 @@ mod tests {
                  '    #0 0x55 in classify /proj/src/uninit.c:8:5' >&2\n\
                exit 86\n\
              fi\n\
-             exit 0\n",
+             printf '%s\\n' '==1==ERROR: MemorySanitizer: SEGV on unknown address 0x2' \
+               '    #0 0x55 in advance /proj/src/uninit.c:20:5' >&2\n\
+             exit 86\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert_eq!(
-            run_msan_replay(work, &ReplayBounds::unbounded(Duration::from_secs(30))),
-            1
-        );
+        let lanes = Lanes {
+            msan: true,
+            ..Lanes::default()
+        };
+        let bounds = ReplayBounds::unbounded(Duration::from_secs(30));
+        let replayed = replay_all(work, lanes, &bounds);
+        assert_eq!(write_findings(work, &replayed).findings, 1);
         let record: serde_json::Value = serde_json::from_slice(
             &std::fs::read(work.join("results/findings/F-MSAN-0000/finding.json")).unwrap(),
         )

@@ -418,7 +418,13 @@ class IntegrationNightlyBinaryAnalyzerTests(unittest.TestCase):
 class IntegrationNightlyOssfuzzSandboxTests(unittest.TestCase):
     """The OSS-Fuzz import's sandbox tests run nightly under a bubblewrap
     allowed its namespaces on that job's runner only (#334), and under
-    firejail (#443)."""
+    firejail (#443); those of `bhf fuzz --sandbox` run with them, and those of
+    the runner that it shares with `bhf replay`."""
+
+    TESTS = (
+        "-E 'binary_id(=bhf::ossfuzz_import) + binary_id(=bhf::sandbox)"
+        " + binary_id(=replay_min::sandbox)'"
+    )
 
     def setUp(self) -> None:
         self.job = job_block("ossfuzz-sandbox")
@@ -434,7 +440,7 @@ class IntegrationNightlyOssfuzzSandboxTests(unittest.TestCase):
         install = self.job.index("sudo apt-get install -y -q --no-install-recommends bubblewrap")
         sysctl = self.job.index("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
         probe = self.job.index("bwrap --die-with-parent --unshare-all --ro-bind / / -- true")
-        tests = self.job.index("-E 'binary(=ossfuzz_import)'")
+        tests = self.job.index(self.TESTS)
         self.assertLess(install, sysctl)
         self.assertLess(sysctl, probe)
         self.assertLess(probe, tests)
@@ -450,7 +456,7 @@ class IntegrationNightlyOssfuzzSandboxTests(unittest.TestCase):
             "sudo apt-get install -y -q --no-install-recommends bubblewrap firejail"
         )
         probe = self.job.index("firejail --quiet --noprofile --net=none -- true")
-        tests = self.job.index("-E 'binary(=ossfuzz_import)'")
+        tests = self.job.index(self.TESTS)
         self.assertLess(install, probe)
         self.assertLess(probe, tests)
         # BHF_OSSFUZZ_SANDBOX=1 requires both, so neither one's tests skip.
@@ -479,6 +485,11 @@ class IntegrationNightlyOssfuzzSandboxTests(unittest.TestCase):
         self.assertIn(
             '"skip {test}: {} does not work here (set {SANDBOX_REQUIRED}=1 to require it)"', tests
         )
+        for sandbox in ("bubblewrap", "firejail"):
+            self.assertIn(f"bhf::sandbox::*  skipping: {sandbox} does not work here", allowed)
+        tests = (ROOT / "crates/cli/tests/sandbox.rs").read_text()
+        self.assertIn('const SANDBOXES_REQUIRED: &str = "BHF_OSSFUZZ_SANDBOX";', tests)
+        self.assertIn('"skipping: {sandbox} does not work here"', tests)
 
 
 class RenodeLaneTests(unittest.TestCase):

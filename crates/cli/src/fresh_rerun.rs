@@ -10,9 +10,11 @@
 //! host but seconds on a loaded one (Windows especially), so the re-runs go
 //! to a background worker while the loop keeps fuzzing.
 //!
-//! The queue is bounded by input count and bytes. When it is full, `submit`
-//! waits for the oldest re-runs to finish and returns their results, so
-//! nothing is dropped and memory stays bounded. At the end of a pass `finish`
+//! The queue is bounded by input count and bytes: as many inputs as re-runs
+//! that short take a second or two to check, and a number whatever they take.
+//! When it is full, `submit` waits for the oldest re-runs to finish and
+//! returns their results, so nothing is dropped and memory stays bounded. At
+//! the end of a pass `finish`
 //! waits as long as the caller allows, then stops the re-run still going;
 //! whatever it could not check is handed back as unchecked, never dropped.
 //! With no worker (the caller asks for none: one usable CPU and a response
@@ -25,9 +27,33 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many re-runs may be outstanding (queued or running) at once.
-pub(crate) const MAX_OUTSTANDING_INPUTS: usize = 32;
-/// How many input bytes may be outstanding at once.
-pub(crate) const MAX_OUTSTANDING_BYTES: usize = 64 * 1024 * 1024;
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bounds {
+    /// Whatever they take.
+    pub(crate) inputs: usize,
+    /// More of them while the typical re-run is so quick that all of them take
+    /// no longer than this. A fuzz loop finds hundreds of inputs in its first
+    /// second, and one that waits for their re-runs finds the rest later.
+    pub(crate) backlog: Duration,
+    /// How many input bytes.
+    pub(crate) bytes: usize,
+}
+
+/// Whether re-runs are forks of one harness process that has done its start-up,
+/// which only the Linux driver has. Elsewhere each is a process start: with
+/// AddressSanitizer on Windows, a tenth of a second.
+pub(crate) const FORKED: bool = cfg!(target_os = "linux");
+
+/// The [`Bounds`] of a fuzz pass. A loop that waited for process starts would
+/// come to a few hundred inputs in a pass of ten seconds, so there it goes on
+/// with many to check. A pass hands on what it did not check, up to twice as many.
+pub(crate) const PASS_BOUNDS: Bounds = Bounds {
+    inputs: if FORKED { 32 } else { 512 },
+    backlog: Duration::from_secs(2),
+    bytes: 64 * 1024 * 1024,
+};
+/// The most re-runs outstanding however quick they are.
+const MAX_OUTSTANDING_INPUTS: usize = 2048;
 /// How long `finish` waits, after cancelling, for a worker to stop the
 /// re-run it was in.
 const WORKER_EXIT_GRACE: Duration = Duration::from_secs(2);
@@ -47,9 +73,11 @@ pub(crate) struct RerunContext<'a> {
     /// Set once the pass has given up on this re-run: the job should stop
     /// its process and return.
     pub(crate) cancelled: &'a AtomicBool,
-    /// Set once the fuzz loop has stopped and only re-runs are left: a job
-    /// that lowered its process's priority can raise it back.
+    /// Set once the fuzz loop waits for re-runs, late in a pass or at its end: a
+    /// job that lowered its process's priority can raise it back.
     pub(crate) draining: &'a AtomicBool,
+    /// How many inputs were waiting for a worker when this one's turn came.
+    pub(crate) waiting: usize,
 }
 
 /// One input and what its fresh-process run returned.
@@ -82,7 +110,8 @@ struct Shared {
     work: Condvar,
     /// The final wait ran out: workers stop what they run and exit.
     cancelled: AtomicBool,
-    /// The final wait began: the loop no longer competes with the re-runs.
+    /// The loop waits for the re-runs, and does not compete with them. It may go
+    /// on after a wait late in a pass, but only with what time they leave.
     draining: AtomicBool,
 }
 
@@ -92,8 +121,7 @@ pub(crate) struct FreshReruns<R: Send + 'static> {
     shared: Arc<Shared>,
     results: Receiver<(u64, Vec<u8>, R, Duration)>,
     run: Job<R>,
-    max_inputs: usize,
-    max_bytes: usize,
+    bounds: Bounds,
     next_seq: u64,
     outstanding: HashMap<u64, usize>,
     outstanding_bytes: usize,
@@ -110,8 +138,7 @@ impl<R: Send + 'static> FreshReruns<R> {
     pub(crate) fn start(
         run: impl Fn(&[u8], &RerunContext<'_>) -> R + Send + Sync + 'static,
         workers: usize,
-        max_inputs: usize,
-        max_bytes: usize,
+        bounds: Bounds,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
@@ -140,8 +167,7 @@ impl<R: Send + 'static> FreshReruns<R> {
             shared,
             results,
             run,
-            max_inputs: max_inputs.max(1),
-            max_bytes: max_bytes.max(1),
+            bounds,
             next_seq: 0,
             outstanding: HashMap::new(),
             outstanding_bytes: 0,
@@ -166,6 +192,7 @@ impl<R: Send + 'static> FreshReruns<R> {
                 placement: Placement::Inline,
                 cancelled: &never,
                 draining: &never,
+                waiting: 0,
             },
         )
     }
@@ -183,10 +210,7 @@ impl<R: Send + 'static> FreshReruns<R> {
             }];
         }
         let mut done = self.take_checked();
-        while !self.outstanding.is_empty()
-            && (self.outstanding.len() >= self.max_inputs
-                || self.outstanding_bytes.saturating_add(input.len()) > self.max_bytes)
-        {
+        while !self.has_room_for(input.len()) {
             match self.results.recv() {
                 Ok(result) => done.push(self.account(result)),
                 // Every worker is gone (a panicking re-run): check inline.
@@ -213,6 +237,25 @@ impl<R: Send + 'static> FreshReruns<R> {
         done
     }
 
+    /// Whether an input of `len` bytes can be submitted without waiting for
+    /// another's re-run.
+    pub(crate) fn has_room_for(&self, len: usize) -> bool {
+        self.outstanding.is_empty()
+            || (self.outstanding.len() < self.most_outstanding()
+                && self.outstanding_bytes.saturating_add(len) <= self.bounds.bytes)
+    }
+
+    fn most_outstanding(&self) -> usize {
+        let quick = self.typical.map_or(0, |typical| {
+            self.bounds.backlog.as_nanos() * self.workers as u128 / typical.as_nanos().max(1)
+        });
+        usize::try_from(quick)
+            .unwrap_or(usize::MAX)
+            .min(MAX_OUTSTANDING_INPUTS)
+            .max(self.bounds.inputs)
+            .max(1)
+    }
+
     /// Re-runs that have finished, without waiting.
     pub(crate) fn take_checked(&mut self) -> Vec<Checked<R>> {
         let mut done = Vec::new();
@@ -222,9 +265,27 @@ impl<R: Send + 'static> FreshReruns<R> {
         done
     }
 
-    /// About how long the outstanding re-runs still need: each one counted
-    /// at the typical re-run time so far, or at least as long as the one
-    /// running has already taken, and never more than `cap` each.
+    /// Wait at most `within` for a re-run to finish: those that have.
+    pub(crate) fn wait_for_one(&mut self, within: Duration) -> Vec<Checked<R>> {
+        self.shared.draining.store(true, Ordering::SeqCst);
+        match self.results.recv_timeout(within) {
+            Ok(result) => {
+                let mut done = vec![self.account(result)];
+                done.extend(self.take_checked());
+                done
+            }
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
+            // No worker is left that would answer.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(within);
+                Vec::new()
+            }
+        }
+    }
+
+    /// About how long the outstanding re-runs still need, shared by the workers:
+    /// each one counted at the typical re-run time so far, or at least as long as
+    /// the one running has already taken, and never more than `cap` each.
     pub(crate) fn drain_estimate(&self, cap: Duration) -> Duration {
         if self.outstanding.is_empty() {
             return Duration::ZERO;
@@ -240,7 +301,8 @@ impl<R: Send + 'static> FreshReruns<R> {
             .unwrap_or_default()
             .max(oldest_running)
             .min(cap);
-        each.saturating_mul(u32::try_from(self.outstanding.len()).unwrap_or(u32::MAX))
+        let turns = self.outstanding.len().div_ceil(self.workers.max(1));
+        each.saturating_mul(u32::try_from(turns).unwrap_or(u32::MAX))
     }
 
     /// End of pass: wait at most `within` (`None`: until every re-run is
@@ -343,13 +405,8 @@ fn worker<R>(
         }
     }
     let _alive = Alive(shared);
-    let context = RerunContext {
-        placement: Placement::Background,
-        cancelled: &shared.cancelled,
-        draining: &shared.draining,
-    };
     loop {
-        let (seq, input) = {
+        let (seq, input, waiting) = {
             let mut state = lock(&shared.state);
             loop {
                 if shared.cancelled.load(Ordering::SeqCst) {
@@ -357,7 +414,7 @@ fn worker<R>(
                 }
                 if let Some((seq, input)) = state.queue.pop_front() {
                     state.running.insert(seq, (input.clone(), Instant::now()));
-                    break (seq, input);
+                    break (seq, input, state.queue.len());
                 }
                 if state.closed {
                     return;
@@ -367,6 +424,12 @@ fn worker<R>(
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+        };
+        let context = RerunContext {
+            placement: Placement::Background,
+            cancelled: &shared.cancelled,
+            draining: &shared.draining,
+            waiting,
         };
         let started = Instant::now();
         let result = run(&input, &context);
@@ -389,6 +452,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// Bounds that hold however quick the re-runs are.
+    fn bounds(inputs: usize, bytes: usize) -> Bounds {
+        Bounds {
+            inputs,
+            backlog: Duration::ZERO,
+            bytes,
+        }
+    }
+
     fn inputs(checked: &[Checked<usize>]) -> Vec<Vec<u8>> {
         let mut inputs: Vec<Vec<u8>> = checked.iter().map(|c| c.input.clone()).collect();
         inputs.sort();
@@ -406,8 +478,7 @@ mod tests {
                 input.len()
             },
             1,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
         let started = Instant::now();
         assert!(reruns.submit(b"abc".to_vec()).is_empty());
@@ -435,8 +506,7 @@ mod tests {
                 input.len()
             },
             2,
-            4,
-            1 << 20,
+            bounds(4, 1 << 20),
         );
         let mut checked = Vec::new();
         for n in 0..20u8 {
@@ -467,8 +537,7 @@ mod tests {
                 input.len()
             },
             1,
-            2,
-            1 << 20,
+            bounds(2, 1 << 20),
         );
         let mut early = 0;
         for n in 0..6u8 {
@@ -483,6 +552,73 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 
+    /// Quick re-runs leave room for more of them than the bound that holds for
+    /// any: as many as take the backlog's time, one after the other. A job is
+    /// told how many wait behind it.
+    #[test]
+    fn quick_reruns_may_wait_in_greater_number() {
+        let release = Arc::new(AtomicBool::new(false));
+        let held = release.clone();
+        let holding = Arc::new(AtomicBool::new(false));
+        let holds = holding.clone();
+        let most_waiting = Arc::new(AtomicUsize::new(0));
+        let seen = most_waiting.clone();
+        let mut reruns = FreshReruns::start(
+            move |input: &[u8], context: &RerunContext<'_>| {
+                std::thread::sleep(Duration::from_millis(20));
+                let give_up = Instant::now() + Duration::from_secs(30);
+                holds.fetch_or(input == b"holds", Ordering::SeqCst);
+                while input == b"holds" && !held.load(Ordering::SeqCst) && Instant::now() < give_up
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                seen.fetch_max(context.waiting, Ordering::SeqCst);
+                input.len()
+            },
+            1,
+            Bounds {
+                inputs: 2,
+                backlog: Duration::from_millis(500),
+                bytes: 1 << 20,
+            },
+        );
+        // Nothing is known of how long one takes: the bound for any holds.
+        assert!(reruns.has_room_for(1));
+        assert!(reruns.submit(b"first".to_vec()).is_empty());
+        assert!(reruns.submit(b"second".to_vec()).is_empty());
+        assert!(!reruns.has_room_for(1));
+        let mut done = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done < 2 && Instant::now() < deadline {
+            done += reruns.take_checked().len();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(done, 2);
+        // At 20 ms each, or some more on a busy machine, half a second is worth
+        // up to 25.
+        assert!(reruns.submit(b"holds".to_vec()).is_empty());
+        // Until its turn has come it would count the others behind it too.
+        while !holding.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(holding.load(Ordering::SeqCst));
+        let mut waiting = 0;
+        while reruns.has_room_for(1) {
+            assert!(reruns.submit(vec![waiting]).is_empty(), "no wait");
+            waiting += 1;
+        }
+        assert!((5..=25).contains(&waiting), "{waiting} waiting");
+        assert!(!reruns.has_room_for(1 << 20), "the byte bound holds");
+        release.store(true, Ordering::SeqCst);
+        let finished = reruns.finish(Some(Duration::from_secs(30)));
+        assert_eq!(finished.checked.len(), usize::from(waiting) + 1);
+        assert_eq!(
+            most_waiting.load(Ordering::SeqCst) + 1,
+            usize::from(waiting),
+            "the first of them had the rest behind it"
+        );
+    }
+
     /// The byte bound applies too: a second large input waits for the first.
     #[test]
     fn the_byte_bound_holds_back_a_large_input() {
@@ -492,8 +628,7 @@ mod tests {
                 input.len()
             },
             1,
-            100,
-            1000,
+            bounds(100, 1000),
         );
         assert!(reruns.submit(vec![0; 800]).is_empty());
         let waited = reruns.submit(vec![1; 800]);
@@ -523,8 +658,7 @@ mod tests {
                 input.len()
             },
             1,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
         let mut checked = reruns.submit(b"quick".to_vec());
         for input in [&b"stuck"[..], b"after-1", b"after-2"] {
@@ -547,31 +681,67 @@ mod tests {
         );
     }
 
-    /// Once the pass starts its final wait, a running job is told the loop
-    /// has stopped.
+    /// Once the loop waits for it, at the end of a pass or before that, a
+    /// running job is told so.
     #[test]
-    fn a_running_rerun_learns_when_the_final_wait_begins() {
-        let told = Arc::new(AtomicBool::new(false));
-        let seen = told.clone();
+    fn a_running_rerun_learns_when_the_loop_waits_for_it() {
+        type Wait = fn(&mut FreshReruns<usize>) -> Vec<Checked<usize>>;
+        let at_the_end: Wait = |reruns| reruns.finish(Some(Duration::from_secs(10))).checked;
+        let before: Wait = |reruns| reruns.wait_for_one(Duration::from_secs(10));
+        for wait in [at_the_end, before] {
+            let told = Arc::new(AtomicBool::new(false));
+            let seen = told.clone();
+            let mut reruns = FreshReruns::start(
+                move |input: &[u8], context: &RerunContext<'_>| {
+                    let give_up = Instant::now() + Duration::from_secs(5);
+                    while !context.draining.load(Ordering::SeqCst) && Instant::now() < give_up {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    seen.store(context.draining.load(Ordering::SeqCst), Ordering::SeqCst);
+                    input.len()
+                },
+                1,
+                bounds(8, 1 << 20),
+            );
+            assert!(reruns.submit(b"waits".to_vec()).is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!told.load(Ordering::SeqCst), "not before the wait");
+            assert_eq!(inputs(&wait(&mut reruns)), [b"waits".to_vec()]);
+            assert!(told.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A wait for one that is still running ends when its time is up, and those
+    /// that are done are there at once.
+    #[test]
+    fn a_wait_for_one_takes_what_is_done_and_no_longer_than_it_may() {
         let mut reruns = FreshReruns::start(
-            move |input: &[u8], context: &RerunContext<'_>| {
-                let give_up = Instant::now() + Duration::from_secs(30);
-                while !context.draining.load(Ordering::SeqCst) && Instant::now() < give_up {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                seen.store(context.draining.load(Ordering::SeqCst), Ordering::SeqCst);
+            |input: &[u8], _: &RerunContext<'_>| {
+                std::thread::sleep(Duration::from_millis(if input == b"slow" {
+                    1500
+                } else {
+                    1
+                }));
                 input.len()
             },
             1,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
-        assert!(reruns.submit(b"waits".to_vec()).is_empty());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!told.load(Ordering::SeqCst), "not before the final wait");
-        let finished = reruns.finish(Some(Duration::from_secs(10)));
-        assert_eq!(finished.checked.len(), 1);
-        assert!(told.load(Ordering::SeqCst));
+        for input in [&b"a"[..], b"b", b"slow"] {
+            assert!(reruns.submit(input.to_vec()).is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        let done = reruns.wait_for_one(Duration::from_secs(10));
+        assert_eq!(inputs(&done), [b"a".to_vec(), b"b".to_vec()]);
+        assert!(began.elapsed() < Duration::from_millis(500));
+        let began = Instant::now();
+        assert!(reruns.wait_for_one(Duration::from_millis(50)).is_empty());
+        assert!(began.elapsed() < Duration::from_millis(1000));
+        assert_eq!(
+            inputs(&reruns.wait_for_one(Duration::from_secs(10))),
+            [b"slow".to_vec()]
+        );
     }
 
     /// With no bound, the end of a pass waits for every re-run.
@@ -583,8 +753,7 @@ mod tests {
                 input.len()
             },
             1,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
         let mut checked = Vec::new();
         for n in 1..=4u8 {
@@ -606,8 +775,7 @@ mod tests {
                 input.len()
             },
             1,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
         assert_eq!(
             reruns.drain_estimate(Duration::from_secs(10)),
@@ -657,8 +825,7 @@ mod tests {
                 input.len()
             },
             1,
-            16,
-            1 << 20,
+            bounds(16, 1 << 20),
         );
         assert!(reruns.submit(b"first".to_vec()).is_empty());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -683,6 +850,44 @@ mod tests {
         assert!(finished.unchecked.is_empty());
     }
 
+    /// Several workers share what is outstanding: more of it fits in the backlog,
+    /// and it takes less long.
+    #[test]
+    fn several_workers_share_what_is_outstanding() {
+        let of = |workers| {
+            let release = Arc::new(AtomicBool::new(false));
+            let held = release.clone();
+            let mut reruns = FreshReruns::start(
+                move |input: &[u8], _: &RerunContext<'_>| {
+                    while !held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    input.len()
+                },
+                workers,
+                Bounds {
+                    inputs: 2,
+                    backlog: Duration::from_secs(300),
+                    bytes: 1 << 20,
+                },
+            );
+            // Far longer than any has been running here.
+            reruns.typical = Some(Duration::from_secs(100));
+            let mut out = 0u8;
+            while reruns.has_room_for(1) {
+                assert!(reruns.submit(vec![out]).is_empty(), "no wait");
+                out += 1;
+            }
+            let needs = reruns.drain_estimate(Duration::from_secs(1000));
+            release.store(true, Ordering::SeqCst);
+            let finished = reruns.finish(Some(Duration::from_secs(30)));
+            assert_eq!(finished.checked.len(), usize::from(out));
+            (out, needs.as_secs())
+        };
+        assert_eq!(of(1), (3, 300));
+        assert_eq!(of(4), (12, 300));
+    }
+
     /// With no worker thread at all, re-runs still happen, inline.
     #[test]
     fn without_a_worker_reruns_run_inline() {
@@ -692,8 +897,7 @@ mod tests {
                 input.len()
             },
             0,
-            8,
-            1 << 20,
+            bounds(8, 1 << 20),
         );
         let checked = reruns.submit(b"inline".to_vec());
         assert_eq!(checked.len(), 1);

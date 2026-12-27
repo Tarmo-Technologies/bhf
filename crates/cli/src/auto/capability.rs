@@ -24,68 +24,88 @@
 use crate::auto::runtrace::{self, RuntraceEvent};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::auto::replays::{Replayed, Target};
+use crate::auto::sanitizer_replay::ReplayBounds;
+use crate::auto::shim_path;
+use crate::command_output::CutOff;
+
 /// Cap corpus replays per harness so a huge queue can't stall the run.
 const MAX_CORPUS: usize = 400;
 const PROFILE_BUDGET: Duration = Duration::from_secs(30);
 
-/// Profile every native harness's capabilities and emit BHF-668 findings for the
-/// input-triggered ones. Returns the number of findings written.
-pub fn run_capability_profile(work_dir: &Path) -> usize {
-    let Some(shim) = crate::auto::shim_path::locate() else {
-        return 0; // no shim -> no runtrace -> nothing to profile.
-    };
-    let ld_preload = crate::auto::shim_path::ld_preload_value_with(
+/// The `LD_PRELOAD` that loads the runtrace shim into a replay. `None` without a
+/// shim: there is no runtrace then, and nothing to profile.
+pub(crate) fn shim_preload() -> Option<String> {
+    let shim = shim_path::locate()?;
+    let inherited = std::env::var("LD_PRELOAD").ok();
+    Some(shim_path::ld_preload_value_with(
         &shim,
-        std::env::var("LD_PRELOAD").ok().as_deref(),
-    );
-    let Ok(harnesses) = std::fs::read_dir(work_dir.join("harnesses")) else {
-        return 0;
-    };
+        inherited.as_deref(),
+    ))
+}
+
+/// Write `auto/capabilities.json` and a BHF-668 finding per target and kind of
+/// input-triggered capability. Returns the number of findings written.
+pub fn write_findings(work_dir: &Path, replayed: &Replayed) -> usize {
     // #22: the runtrace event carries no call-site location, so a capability
     // finding would take the fuzz target's DECLARATION line (from result.json).
     // Run bhf's own static analyzer over the candidate sources once so each finding
     // can adopt the real call line the analyzer resolves for the same function +
     // sink class (the sink surfaces at runtime only as a line-less oracle hit).
-    let static_sinks = scan_candidate_sinks(work_dir);
+    let static_sinks = LazyCell::new(|| scan_candidate_sinks(work_dir));
+    let mut numbers = replayed.numbers(work_dir, "F-CAP-");
     let mut profiles = Vec::new();
-    let mut written = 0usize;
-    let mut index = 0usize;
-    for entry in harnesses.flatten() {
-        let hdir = entry.path();
-        let Some(harness_id) = hdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
+    let mut written = 0;
+    for (target, seen) in replayed.targets() {
+        let Some(profile) = &seen.capabilities else {
             continue;
         };
-        if let Some(profile) = profile_one(
-            work_dir,
-            &hdir,
-            &harness_id,
-            &ld_preload,
-            &static_sinks,
-            &mut index,
-        ) {
-            written += profile.findings_written;
-            profiles.push(profile.json);
+        profiles.push(&profile.json);
+        let site = FindingSite {
+            hdir: &target.dir,
+            harness_id: &target.harness_id,
+            bin: &profile.bin,
+        };
+        for triggered in &profile.triggered {
+            let id = numbers.next_id();
+            written += usize::from(write_capability_finding(
+                work_dir,
+                &id,
+                &site,
+                triggered,
+                &static_sinks,
+            ));
         }
     }
     if !profiles.is_empty() {
-        let out = json!({ "schema": "bhf.capabilities/v1", "harnesses": profiles });
-        let dir = work_dir.join("auto");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(
-            dir.join("capabilities.json"),
-            serde_json::to_vec_pretty(&out).unwrap_or_default(),
-        );
+        write_profiles(work_dir, replayed, &profiles);
     }
     written
+}
+
+/// Write `profiles` to `auto/capabilities.json`, beside those an earlier run
+/// made of the harnesses that this one did not replay.
+fn write_profiles(work_dir: &Path, replayed: &Replayed, profiles: &[&Value]) {
+    let path = work_dir.join("auto/capabilities.json");
+    let earlier: Value = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let kept = earlier["harnesses"].as_array().into_iter().flatten();
+    let kept = kept.filter(|profile| {
+        let harness_id = profile["harness_id"].as_str();
+        harness_id.is_some_and(|harness_id| replayed.keeps_records_of(work_dir, harness_id))
+    });
+    let harnesses: Vec<&Value> = profiles.iter().copied().chain(kept).collect();
+    let out = json!({ "schema": "bhf.capabilities/v1", "harnesses": harnesses });
+    let bytes = serde_json::to_vec_pretty(&out).unwrap_or_default();
+    let _ = crate::auto::report::atomic_write(&path, &bytes);
 }
 
 /// A capability: an OS action keyed by kind + normalized operand.
@@ -98,24 +118,46 @@ struct Capability {
     tainted: bool,
 }
 
-struct HarnessProfile {
-    json: serde_json::Value,
-    findings_written: usize,
+/// What a target's corpus made it do.
+pub(crate) struct Profile {
+    /// The target's entry of `auto/capabilities.json`.
+    json: Value,
+    /// The `main` that ran the corpus, which `bhf replay` runs.
+    bin: PathBuf,
+    triggered: Vec<Triggered>,
 }
 
-fn profile_one(
-    work_dir: &Path,
-    hdir: &Path,
-    harness_id: &str,
-    ld_preload: &str,
-    static_sinks: &[StaticSink],
-    index: &mut usize,
-) -> Option<HarnessProfile> {
+/// The capabilities of one kind that the corpus reached and no baseline input
+/// did.
+struct Triggered {
+    kind: &'static str,
+    capabilities: Vec<Capability>,
+    /// The queue entry that reached the most of them, with the operands it
+    /// reached.
+    testcase: Option<(PathBuf, Vec<String>)>,
+}
+
+/// Profile what a native target's corpus makes it do, with the runtrace shim
+/// that `ld_preload` names. An input whose run is cut off is left out, and `bounds`
+/// told.
+pub(crate) fn profile(target: &Target, ld_preload: &str, bounds: &ReplayBounds) -> Option<Profile> {
+    let Target {
+        harness_id,
+        dir: hdir,
+        ..
+    } = target;
     let bin = crate::auto::layout::harness_exe(hdir, "main");
     if !bin.is_file() || !is_native_harness(hdir, harness_id) {
         return None;
     }
     let deadline = Instant::now() + PROFILE_BUDGET;
+    let capabilities_of = |input: &Path| {
+        let (caps, cut_off) = replay(&bin, input, ld_preload, hdir)?;
+        if let Some(cut_off) = cut_off {
+            bounds.note_cut_off("capabilities", harness_id, cut_off);
+        }
+        Some((caps, cut_off.is_none()))
+    };
     // Baseline: empty + deterministic unstructured buffers (no magic-gate structure).
     let baseline = baseline_inputs();
     let mut baseline_caps: BTreeSet<Capability> = BTreeSet::new();
@@ -127,37 +169,32 @@ fn profile_one(
             return None;
         }
         let path = scratch.join(format!("base_{i}.bin"));
-        if std::fs::write(&path, input).is_ok()
-            && !replay_into(&bin, &path, ld_preload, hdir, &mut baseline_caps)
-        {
+        if std::fs::write(&path, input).is_err() {
+            continue;
+        }
+        // Without all of it, what any input does would be put down to the corpus.
+        let Some((caps, true)) = capabilities_of(&path) else {
             let _ = std::fs::remove_dir_all(&scratch);
             return None;
-        }
+        };
+        baseline_caps.extend(caps);
     }
 
     // Fuzz population: the coverage-guided corpus queue, with what each
     // entry reached, so a finding can ship one that reaches its capability.
-    let queue = work_dir.join("corpus").join(harness_id).join("queue");
     let mut fuzz_caps: BTreeSet<Capability> = BTreeSet::new();
     let mut reached: Vec<(PathBuf, BTreeSet<Capability>)> = Vec::new();
-    let mut replayed = 0usize;
-    if let Ok(inputs) = std::fs::read_dir(&queue) {
-        let mut inputs: Vec<PathBuf> = inputs.flatten().map(|entry| entry.path()).collect();
-        inputs.sort();
-        for p in inputs {
-            if replayed >= MAX_CORPUS || Instant::now() >= deadline {
-                break;
-            }
-            if p.is_file() {
-                replayed += 1;
-                let mut caps = BTreeSet::new();
-                if !replay_into(&bin, &p, ld_preload, hdir, &mut caps) {
-                    let _ = std::fs::remove_dir_all(&scratch);
-                    return None;
-                }
-                fuzz_caps.extend(caps.iter().cloned());
-                reached.push((p, caps));
-            }
+    for input in target.inputs().into_iter().take(MAX_CORPUS) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some((caps, completed)) = capabilities_of(&input) else {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return None;
+        };
+        if completed {
+            fuzz_caps.extend(caps.iter().cloned());
+            reached.push((input, caps));
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -172,48 +209,41 @@ fn profile_one(
         .filter(|c| !baseline_keys.contains(&(c.kind, c.operand.as_str())))
         .collect();
 
-    // Group the input-triggered capabilities by kind and emit one finding per kind.
-    let mut by_kind: BTreeMap<&'static str, Vec<&Capability>> = BTreeMap::new();
-    for cap in &input_triggered {
-        by_kind.entry(cap.kind).or_default().push(cap);
-    }
-    let mut findings_written = 0usize;
-    for (kind, caps) in &by_kind {
-        if !kind_is_reportable(kind) {
-            continue;
-        }
-        let id = format!("F-CAP-{:04}", *index);
-        *index += 1;
-        let testcase = representative_input(&reached, caps);
-        let site = FindingSite {
-            hdir,
-            harness_id,
-            bin: &bin,
-        };
-        if write_capability_finding(work_dir, &id, &site, kind, caps, testcase, static_sinks) {
-            findings_written += 1;
-        }
-    }
-
-    let profile = json!({
+    let json = json!({
         "harness_id": harness_id,
         "baseline_inputs": baseline.len(),
-        "corpus_inputs": replayed,
+        "corpus_inputs": reached.len(),
         "baseline_capabilities": baseline_caps.iter().map(cap_json).collect::<Vec<_>>(),
         "input_triggered_capabilities": input_triggered.iter().map(|c| cap_json(c)).collect::<Vec<_>>(),
     });
-    Some(HarnessProfile {
-        json: profile,
-        findings_written,
+
+    // Group the input-triggered capabilities by kind: one finding per kind.
+    let mut by_kind: BTreeMap<&'static str, Vec<Capability>> = BTreeMap::new();
+    for cap in input_triggered {
+        by_kind.entry(cap.kind).or_default().push(cap.clone());
+    }
+    let triggered = by_kind
+        .into_iter()
+        .filter(|(kind, _)| kind_is_reportable(kind))
+        .map(|(kind, capabilities)| Triggered {
+            kind,
+            testcase: representative_input(&reached, &capabilities),
+            capabilities,
+        })
+        .collect();
+    Some(Profile {
+        json,
+        bin,
+        triggered,
     })
 }
 
 /// The corpus entry that reached the most of `caps` (the first, on a tie), with
 /// the operands of `caps` it reached: the testcase a capability finding ships.
-fn representative_input<'a>(
-    reached: &'a [(PathBuf, BTreeSet<Capability>)],
-    caps: &[&Capability],
-) -> Option<(&'a Path, Vec<String>)> {
+fn representative_input(
+    reached: &[(PathBuf, BTreeSet<Capability>)],
+    caps: &[Capability],
+) -> Option<(PathBuf, Vec<String>)> {
     let mut best: Option<(&Path, Vec<String>)> = None;
     for (input, input_caps) in reached {
         let operands: Vec<String> = caps
@@ -225,7 +255,7 @@ fn representative_input<'a>(
             best = Some((input, operands));
         }
     }
-    best
+    best.map(|(input, operands)| (input.to_path_buf(), operands))
 }
 
 /// The operands of capability `kind` that a run of the harness on `input`
@@ -244,15 +274,14 @@ pub(crate) fn operands_reached(
         .collect()
 }
 
-/// Replay one input through the harness under the shim, folding its runtrace into
-/// the capability set.
-fn replay_into(
+/// What the harness does on `input` under the shim, by its runtrace, and what cut
+/// the run off, if anything did. `None` when it did not run.
+fn replay(
     bin: &Path,
     input: &Path,
     ld_preload: &str,
     hdir: &Path,
-    caps: &mut BTreeSet<Capability>,
-) -> bool {
+) -> Option<(BTreeSet<Capability>, Option<CutOff>)> {
     let log = hdir.join("cap_runtrace.jsonl");
     let _ = std::fs::write(&log, "");
     let mut command = replay_command(bin);
@@ -267,18 +296,16 @@ fn replay_into(
         // (run without the shim's symbolizer scoping in this post-hoc replay), which
         // would wedge the whole capability pass on the first crashing input.
         .env("ASAN_OPTIONS", "abort_on_error=0:exitcode=0:symbolize=0");
-    // A replay cut off at its bound (by the `timeout` wrapper, or by bhf where
-    // none runs) is not a completed profile of the input.
-    let completed = crate::command_output::bounded_replay_output(
+    let ran = crate::command_output::bounded_replay_output(
         &mut command,
         std::time::Duration::from_secs(15),
-    )
-    .is_ok_and(|(_, cut_off)| !cut_off);
+    );
     let mut events = runtrace::parse_log(&log).unwrap_or_default();
     runtrace::dedupe_in_place(&mut events);
     let _ = std::fs::remove_file(&log);
-    fold_capabilities(&events, input, caps);
-    completed
+    let mut caps = BTreeSet::new();
+    fold_capabilities(&events, input, &mut caps);
+    ran.ok().map(|(_, cut_off)| (caps, cut_off))
 }
 
 /// Add the capabilities `events` show for a replay of `input` to `caps`. The
@@ -448,17 +475,14 @@ struct FindingSite<'a> {
 
 /// Write one clustered BHF-668 finding for a `(harness, kind)` with a non-empty
 /// input-triggered operand set. Deliberately carries NO `actionability.sink` so the
-/// fuzz-confirmation join does not index it as a crash site. `testcase` is a
-/// corpus entry that reached the capability, with the operands it reached: it
-/// is saved as the finding's `testcase.bin`, so `bhf replay` can show the
+/// fuzz-confirmation join does not index it as a crash site. The testcase is
+/// saved as the finding's `testcase.bin`, so `bhf replay` can show the
 /// capability again.
 fn write_capability_finding(
     work: &Path,
     id: &str,
     site: &FindingSite<'_>,
-    kind: &str,
-    caps: &[&Capability],
-    testcase: Option<(&Path, Vec<String>)>,
+    triggered: &Triggered,
     static_sinks: &[StaticSink],
 ) -> bool {
     let FindingSite {
@@ -466,6 +490,11 @@ fn write_capability_finding(
         harness_id,
         bin,
     } = *site;
+    let Triggered {
+        kind,
+        capabilities: caps,
+        testcase,
+    } = triggered;
     let dir = corpus::layout::finding_dir(work, id);
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
@@ -532,7 +561,7 @@ fn write_capability_finding(
     });
     // The finding folds what the whole corpus reached; its testcase is one
     // queue entry, whose descent it carries.
-    let lineage = match &testcase {
+    let lineage = match testcase {
         Some((input, _)) => {
             crate::fuzz_lineage::ReplayedQueue::open(work, harness_id)
                 .entry(input)
@@ -797,6 +826,34 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
 
+    /// The profile of a harness that this run did not replay is still the last
+    /// there is of it. Nothing is known of one that is no longer there.
+    #[test]
+    fn the_profiles_of_harnesses_that_were_left_out_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        for id in ["H-1", "H-2"] {
+            std::fs::create_dir_all(Target::new(work, id).dir).unwrap();
+        }
+        let profile = |id: &str, run: usize| json!({ "harness_id": id, "corpus_inputs": run });
+        let write = |replayed: &[&str], run: usize| {
+            let profiles: Vec<Value> = replayed.iter().map(|id| profile(id, run)).collect();
+            let targets = replayed.iter().map(|id| Target::new(work, id)).collect();
+            let profiles: Vec<&Value> = profiles.iter().collect();
+            write_profiles(work, &Replayed::of(targets), &profiles);
+            let path = work.join("auto/capabilities.json");
+            let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(written["schema"], "bhf.capabilities/v1");
+            written["harnesses"].clone()
+        };
+        let first = write(&["H-1", "H-2", "H-gone"], 1);
+        assert_eq!(first.as_array().unwrap().len(), 3);
+        assert_eq!(
+            write(&["H-2"], 2),
+            json!([profile("H-2", 2), profile("H-1", 1)])
+        );
+    }
+
     #[test]
     fn classify_maps_exec_and_taints_path() {
         let exec = classify(&RuntraceEvent::CommandExecuted {
@@ -926,9 +983,7 @@ mod tests {
             &work,
             "F-CAP-0000",
             &site(&hdir),
-            "process-exec",
-            &[&cap],
-            None,
+            &triggered(cap),
             &[],
         ));
         let raw = read_json(&work.join("results/findings/F-CAP-0000/finding.json")).unwrap();
@@ -1049,9 +1104,7 @@ mod tests {
             &work,
             "F-CAP-0000",
             &site(&hdir),
-            "process-exec",
-            &[&cap],
-            None,
+            &triggered(cap),
             &static_sinks,
         ));
         let raw = read_json(&work.join("results/findings/F-CAP-0000/finding.json")).unwrap();
@@ -1072,6 +1125,14 @@ mod tests {
             hdir,
             harness_id: "H-C0001",
             bin: Path::new("main"),
+        }
+    }
+
+    fn triggered(capability: Capability) -> Triggered {
+        Triggered {
+            kind: capability.kind,
+            capabilities: vec![capability],
+            testcase: None,
         }
     }
 
@@ -1098,11 +1159,11 @@ mod tests {
             (queue.join("a"), BTreeSet::from([id.clone()])),
             (queue.join("b"), BTreeSet::from([id.clone(), ls.clone()])),
         ];
-        let caps = [&id, &ls];
-        let testcase = representative_input(&reached, &caps);
+        let capabilities = vec![id, ls];
+        let testcase = representative_input(&reached, &capabilities);
         assert_eq!(
-            testcase.as_ref().map(|(path, _)| *path),
-            Some(&*queue.join("b"))
+            testcase.as_ref().map(|(path, _)| path.clone()),
+            Some(queue.join("b"))
         );
         let bin = hdir.join("main");
         let site = FindingSite {
@@ -1114,9 +1175,11 @@ mod tests {
             &work,
             "F-CAP-0000",
             &site,
-            "process-exec",
-            &caps,
-            testcase,
+            &Triggered {
+                kind: "process-exec",
+                capabilities,
+                testcase,
+            },
             &[],
         ));
         let finding = work.join("results/findings/F-CAP-0000");
@@ -1148,9 +1211,7 @@ mod tests {
             &work,
             "F-CAP-0000",
             &site(&hdir),
-            "process-exec",
-            &[&cap],
-            None,
+            &triggered(cap),
             &[],
         ));
         let raw = read_json(&work.join("results/findings/F-CAP-0000/finding.json")).unwrap();

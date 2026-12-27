@@ -83,11 +83,12 @@ BHF_SVC_NOCOV void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
 }
 
 /* GCC's -fsanitize-coverage=trace-pc: no guards, so hash the return address
- * into the same map, as bhf_driver.c does. */
+ * into the same map, as bhf_driver.c does. It is taken from where the program is
+ * loaded, which is somewhere else each time the service starts. */
 BHF_SVC_NOCOV void __sanitizer_cov_trace_pc(void) {
     uintptr_t pc;
     if (!bhf_svc_tried) bhf_svc_open();
     if (!bhf_svc_map) return;
-    pc = (uintptr_t)__builtin_return_address(0);
+    pc = (uintptr_t)__builtin_return_address(0) - (uintptr_t)&bhf_svc_open;
     bhf_svc_map[((uint32_t)(pc * 2654435761u) >> 4) & (BHF_SVC_COV_BYTES - 1)] = 1;
 }

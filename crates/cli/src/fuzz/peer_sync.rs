@@ -6,7 +6,8 @@
 //!
 //! The orchestrator gives each worker [`SYNC_DIR_ENV`], the campaign's sync
 //! directory, and [`SYNC_INTERVAL_ENV`]. Every interval a worker writes the
-//! entries its pool kept since the last sync to `<sync>/<worker>/<sha256>.bin`
+//! inputs it saved in its queue since the last sync, which are checked
+//! ([`super::saved_queue`]), to `<sync>/<worker>/<sha256>.bin`
 //! and reads the entries its peers wrote that it has not seen, by content
 //! hash, as AFL++'s `-M`/`-S` instances sync: each imported entry is run
 //! next, and kept if it adds coverage here. A worker reads its peers'
@@ -47,8 +48,8 @@ pub(crate) struct PeerSync {
     interval: Duration,
     started: Instant,
     last: Instant,
-    /// Pool entries below this index were exported, or were the pool's seeds.
-    exported_to: usize,
+    /// What the next sync writes for the peers, by content hash.
+    outbox: Vec<(String, Vec<u8>)>,
     /// Content hashes this worker has: exported, imported or seeded.
     known: HashSet<String>,
     /// Content hashes a peer has written: never exported.
@@ -121,7 +122,7 @@ impl PeerSync {
             interval,
             started: now,
             last: now,
-            exported_to: 0,
+            outbox: Vec::new(),
             known,
             at_peers: HashSet::new(),
             seen: HashSet::new(),
@@ -131,41 +132,38 @@ impl PeerSync {
         }
     }
 
-    /// Skip the first `count` pool entries when exporting: the seeds.
-    pub(crate) fn skip_seeds(&mut self, count: usize) {
-        self.exported_to = self.exported_to.max(count);
+    /// Have the next sync write `input` for the peers, unless they have it: it
+    /// was one of the seeds, or came from one of them.
+    pub(crate) fn share(&mut self, input: &[u8]) {
+        let digest = hash(input);
+        if self.known.insert(digest.clone()) {
+            self.outbox.push((digest, input.to_vec()));
+        }
+    }
+
+    /// The peers have `input` from elsewhere: it is neither written for them
+    /// nor taken from one of them.
+    pub(crate) fn knows(&mut self, input: &[u8]) {
+        self.known.insert(hash(input));
     }
 
     /// When the interval has passed: queue the peers' entries not seen yet,
-    /// and export the pool entries kept since the last sync (`pool`, in the
-    /// order the pool kept them) that no peer has.
-    pub(crate) fn tick<'a>(&mut self, pool: impl ExactSizeIterator<Item = (&'a [u8], bool)>) {
-        if Instant::now() < self.last + self.interval {
-            return;
+    /// and export what was [shared](Self::share) that no peer has.
+    pub(crate) fn tick(&mut self) {
+        if Instant::now() >= self.last + self.interval {
+            self.sync();
         }
-        self.sync(pool);
     }
 
     /// Import and export now.
-    pub(crate) fn sync<'a>(&mut self, pool: impl ExactSizeIterator<Item = (&'a [u8], bool)>) {
+    pub(crate) fn sync(&mut self) {
         self.last = Instant::now();
-        let len = pool.len();
-        let fresh: Vec<(String, &[u8])> = pool
-            .skip(self.exported_to)
-            .filter(|(bytes, retired)| !retired && !bytes.is_empty())
-            .map(|(bytes, _)| (hash(bytes), bytes))
-            .collect();
-        // What this worker has is not run again when a peer has it too.
-        for (digest, _) in &fresh {
-            self.known.insert(digest.clone());
-        }
         self.import();
-        for (digest, bytes) in fresh {
+        for (digest, bytes) in std::mem::take(&mut self.outbox) {
             if !self.at_peers.contains(&digest) {
-                self.export(&digest, bytes);
+                self.export(&digest, &bytes);
             }
         }
-        self.exported_to = len;
     }
 
     fn export(&self, digest: &str, bytes: &[u8]) {
@@ -244,16 +242,12 @@ impl PeerSync {
 mod tests {
     use super::*;
 
-    fn pool(entries: &[&[u8]]) -> Vec<(Vec<u8>, bool)> {
-        entries
-            .iter()
-            .map(|bytes| (bytes.to_vec(), false))
-            .collect()
-    }
-
-    fn iter(pool: &[(Vec<u8>, bool)]) -> impl ExactSizeIterator<Item = (&[u8], bool)> {
-        pool.iter()
-            .map(|(bytes, retired)| (bytes.as_slice(), *retired))
+    /// A sync after `worker` saved `inputs`.
+    fn sync(worker: &mut PeerSync, inputs: &[&[u8]]) {
+        for input in inputs {
+            worker.share(input);
+        }
+        worker.sync();
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -267,7 +261,8 @@ mod tests {
     }
 
     /// A new pool entry of one worker reaches the other at its next sync,
-    /// and is logged there; the seeds both started from are not exported.
+    /// and is logged there; the seeds and the saved inputs both started from
+    /// are not exported.
     #[test]
     fn a_new_entry_of_one_worker_is_imported_by_the_other() {
         let dir = crate::test_support::TestDir::new("peer-sync");
@@ -292,16 +287,13 @@ mod tests {
             seeds.iter().copied(),
             64,
         );
-        a.skip_seeds(1);
-        b.skip_seeds(1);
-        let pool_a = pool(&[b"seed", b"found-by-a"]);
-        a.sync(iter(&pool_a));
+        a.knows(b"saved");
+        sync(&mut a, &[b"seed", b"saved", b"found-by-a"]);
         assert_eq!(
             names(&root.join("worker-0")),
             [format!("{}.bin", hash(b"found-by-a"))]
         );
-        let pool_b = pool(&[b"seed"]);
-        b.sync(iter(&pool_b));
+        sync(&mut b, &[b"seed"]);
         assert_eq!(b.next_import(), Some(b"found-by-a".to_vec()));
         assert_eq!(b.next_import(), None);
         let log = fs::read_to_string(work_b.join(IMPORT_LOG)).unwrap();
@@ -322,13 +314,12 @@ mod tests {
         fs::create_dir_all(&work_b).unwrap();
         let mut a = PeerSync::new(root.clone(), "worker-0", Duration::ZERO, &work_a, [], 64);
         let mut b = PeerSync::new(root.clone(), "worker-1", Duration::ZERO, &work_b, [], 64);
-        a.sync(iter(&pool(&[b"shared"])));
-        b.sync(iter(&pool(&[])));
+        sync(&mut a, &[b"shared"]);
+        sync(&mut b, &[]);
         let imported = b.next_import().unwrap();
         // B keeps it, and finds one of its own.
-        let pool_b = pool(&[&imported, b"b-only"]);
-        b.sync(iter(&pool_b));
-        a.sync(iter(&pool(&[b"shared"])));
+        sync(&mut b, &[&imported, b"b-only"]);
+        sync(&mut a, &[]);
         let mut all: Vec<String> = ["worker-0", "worker-1"]
             .iter()
             .flat_map(|worker| names(&root.join(worker)))
@@ -369,8 +360,8 @@ mod tests {
             [],
             64,
         );
-        a.sync(iter(&pool(&[b"both"])));
-        b.sync(iter(&pool(&[b"both", b"b-only"])));
+        sync(&mut a, &[b"both"]);
+        sync(&mut b, &[b"both", b"b-only"]);
         assert_eq!(b.next_import(), None, "B has it already");
         assert_eq!(
             names(&root.join("worker-0")),
@@ -406,13 +397,14 @@ mod tests {
             [],
             4,
         );
-        a.tick(iter(&pool(&[b"long-entry"])));
+        a.share(b"long-entry");
+        a.tick();
         assert!(!root
             .join("worker-0")
             .join(format!("{}.bin", hash(b"long-entry")))
             .exists());
-        a.sync(iter(&pool(&[b"long-entry", b"ok"])));
-        b.sync(iter(&pool(&[])));
+        sync(&mut a, &[b"ok"]);
+        sync(&mut b, &[]);
         assert_eq!(b.next_import(), Some(b"ok".to_vec()));
         assert_eq!(b.next_import(), None);
         let log = fs::read_to_string(dir.join("b").join(IMPORT_LOG)).unwrap();

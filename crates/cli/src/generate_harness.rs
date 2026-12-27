@@ -10,6 +10,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod compile_db;
+mod editor_flags;
+mod source_tree;
+
+use crate::auto::vscode::cmake::{configuration_of, Configuration};
+pub(crate) use compile_db::has_compile_command;
+use compile_db::CompileDatabase;
+use editor_flags::{add_missing_flags, all_flags, EDITOR_SETTINGS};
+pub(crate) use editor_flags::{
+    are_flags_supposed, defined_macro, watching_settings, without_settings, EDITOR_COMPILE_DB_ENV,
+};
+use harness_gen::build_safety::{is_build_path_usable, is_compile_flag_usable};
+
 const BUILD_CONTEXT_PROVENANCE_PREFIX: &str = "@bhf-build-context-provenance=";
 const BUILD_CONTEXT_DROPPED_PREFIX: &str = "@bhf-build-context-dropped=";
 const BUILD_CONTEXT_CONFIDENCE_PREFIX: &str = "@bhf-build-context-confidence=";
@@ -2607,7 +2620,7 @@ fn header_looks_like_cpp(source: &str) -> bool {
     .any(|marker| source.contains(marker))
 }
 
-fn is_c_family_header(path: &Path) -> bool {
+pub(crate) fn is_c_family_header(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -8118,6 +8131,18 @@ pub(crate) fn compile_database_flags_for_source(source_path: &Path) -> Vec<Strin
     }
 }
 
+/// Where the flags come from that [`compile_database_flags_for_source`] has for
+/// a source.
+fn compile_database_provenance(source_path: &Path) -> &'static str {
+    if are_flags_supposed(source_path) {
+        EDITOR_SETTINGS
+    } else if is_c_family_header(source_path) {
+        "associated_header_compile_database"
+    } else {
+        "exact_tu_compile_database"
+    }
+}
+
 /// Recover C compile flags from the strongest available project evidence.
 /// A checked-in/probe compile database remains authoritative. Without one, the
 /// `-D`/`-U` defines a non-executing scan of the project's CMakeLists.txt or
@@ -8125,20 +8150,26 @@ pub(crate) fn compile_database_flags_for_source(source_path: &Path) -> Vec<Strin
 /// turns on (`add_compile_definitions(ENABLE_TLV=1)`, `CFLAGS += -DENABLE_TLV`)
 /// is compiled in, not fabricated or left out. CMake target-scoped defines
 /// apply only when the target owning the source is known, so mutually
-/// exclusive targets' defines are never combined.
+/// exclusive targets' defines are never combined. What such a scan leaves out,
+/// the settings of an editor may add.
 fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
     let mut flags = compile_database_flags_for_source(source_path);
     if !flags.is_empty() {
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{}",
-            if is_c_family_header(source_path) {
-                "associated_header_compile_database"
-            } else {
-                "exact_tu_compile_database"
-            }
-        ));
+        let provenance = compile_database_provenance(source_path);
+        flags.push(format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{provenance}"));
         return flags;
     }
+    let (mut flags, mut provenance) = statically_recovered_c_flags(source_path);
+    if add_missing_flags(source_path, &mut flags) && provenance == "none" {
+        provenance = EDITOR_SETTINGS;
+    }
+    flags.push(format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{provenance}"));
+    flags
+}
+
+/// What a scan of the nearest `CMakeLists.txt`, else Makefile, gives a C
+/// source, and the provenance of that.
+fn statically_recovered_c_flags(source_path: &Path) -> (Vec<String>, &'static str) {
     if let Some(cmake) = find_upward_build_file(source_path, &["CMakeLists.txt"]) {
         let mut flags = infer_cmake_c_build_context(source_path, &cmake).compile_flags;
         flags.retain(|flag| is_define_flag(flag));
@@ -8148,21 +8179,12 @@ fn c_build_flags_for_source(source_path: &Path) -> Vec<String> {
         for flag in cmake_config_template_host_capability_flags(source_path) {
             push_unique_string(&mut flags, flag);
         }
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_CMAKE}"
-        ));
-        return flags;
+        return (flags, STATICALLY_RECOVERED_CMAKE);
     }
-    if let Some(makefile) =
-        find_upward_build_file(source_path, &["GNUmakefile", "makefile", "Makefile"])
-    {
-        let mut flags = make_c_defines(&makefile);
-        flags.push(format!(
-            "{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_MAKEFILE}"
-        ));
-        return flags;
+    match find_upward_build_file(source_path, &["GNUmakefile", "makefile", "Makefile"]) {
+        Some(makefile) => (make_c_defines(&makefile), STATICALLY_RECOVERED_MAKEFILE),
+        None => (Vec::new(), "none"),
     }
-    vec![format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}none")]
 }
 
 /// The build-context provenance of defines a C harness took from a static
@@ -8431,79 +8453,27 @@ fn cmake_config_template_host_capability_flags(source_path: &Path) -> Vec<String
 }
 
 fn try_compile_database_flags_for_source(source_path: &Path) -> Result<Vec<String>> {
-    let import_db = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
-    for db_path in compile_database_candidates(source_path) {
-        if !db_path.is_file() {
-            continue;
-        }
-        let from_import = import_db.as_deref() == Some(db_path.as_path());
+    let project_db = project_compile_database();
+    for db_path in compile_databases_for(source_path) {
+        let from_import = project_db.as_ref() == Some(&db_path);
         if let Some(flags) = compile_database_flags_in(&db_path, source_path, from_import)? {
             return Ok(flags);
         }
     }
-    Ok(Vec::new())
-}
-
-/// The `bhf_link_libraries` of a row in the database `bhf auto`'s Visual
-/// Studio import writes: the import libraries the row's project links.
-#[derive(Debug, Default, serde::Deserialize)]
-struct ImportLinkRow {
-    #[serde(default)]
-    bhf_link_libraries: Vec<String>,
+    all_flags(source_path)
 }
 
 /// The flags the database at `db_path` gives `source_path`, or `None` when it
-/// has no row for it. Only the project-import database (`from_import`) may add
-/// link inputs; a tree's own database cannot.
-fn compile_database_flags_in(
+/// has no row for it. Only a database bhf's project imports wrote
+/// (`from_import`) may add link inputs; a tree's own database cannot.
+pub(crate) fn compile_database_flags_in(
     db_path: &Path,
     source_path: &Path,
     from_import: bool,
 ) -> Result<Option<Vec<String>>> {
-    let bytes = fs::read(db_path)
-        .with_context(|| format!("read compile database {}", db_path.display()))?;
-    let entries: Vec<CompileCommandEntry> = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse compile database {}", db_path.display()))?;
-    let link_rows: Vec<ImportLinkRow> = if from_import {
-        serde_json::from_slice(&bytes).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let link_flags = |index: usize| -> Vec<String> {
-        link_rows
-            .get(index)
-            .map(|row| {
-                // `-lws2_32`: clang's MSVC driver and bhf-cl both pass it to
-                // the linker as `ws2_32.lib`, found through `LIB`; a bare
-                // `ws2_32.lib` would be read as a file in the harness dir.
-                row.bhf_link_libraries
-                    .iter()
-                    .filter(|name| crate::auto::build_probe::is_plain_library_name(name))
-                    .map(|name| {
-                        format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-l{}", &name[..name.len() - 4])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        if compile_command_matches_source(entry, source_path) {
-            let mut flags = extract_compile_database_flags(entry, source_path);
-            flags.extend(link_flags(index));
-            return Ok(Some(flags));
-        }
-    }
-    if is_c_family_header(source_path) {
-        if let Some(entry) = compile_database_entry_for_header(&entries, source_path) {
-            let owner = compile_command_source_path(entry);
-            let mut flags = extract_compile_database_flags(entry, &owner);
-            if let Some(index) = entries.iter().position(|row| std::ptr::eq(row, entry)) {
-                flags.extend(link_flags(index));
-            }
-            return Ok(Some(flags));
-        }
-    }
-    Ok(None)
+    let database = CompileDatabase::open(db_path)?;
+    let row = database.row_for(source_path);
+    Ok(row.map(|row| database.flags_of(row, from_import)))
 }
 
 #[derive(Debug, Clone)]
@@ -8679,11 +8649,20 @@ fn write_per_tu_context(
         ensure_all_compile_flags_safe(context.flags.iter().map(String::as_str))?;
     }
 
-    let mut fragment = String::from(
+    // Make calls its shell `sh.exe` where it found none, and has cmd run the
+    // recipes: `mkdir -p` makes a directory called `-p` there, once, and is an
+    // error from then on.
+    let mut fragment = format!(
         "# Generated from exact compile_commands.json rows; do not edit.\n\
          BUILD_CONTEXT_TU_MODE = per_translation_unit_compile_database\n\
          .PHONY: FORCE_CONTEXT_OBJECTS\n\
-         FORCE_CONTEXT_OBJECTS:\n",
+         FORCE_CONTEXT_OBJECTS:\n\
+         {object_dir}:\n\
+         ifeq ($(SHELL),sh.exe)\n\
+         \tif not exist {object_dir} mkdir {object_dir}\n\
+         else\n\
+         \tmkdir -p {object_dir}\n\
+         endif\n",
     );
     for (variant, _, _, _, _) in variants {
         let objects = (0..contexts.len())
@@ -8763,7 +8742,7 @@ fn write_per_tu_context(
                 ""
             };
             fragment.push_str(&format!(
-                "{object}: FORCE_CONTEXT_OBJECTS\n\t@mkdir -p {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{driver_define} -c {} -o {object}\n\n",
+                "{object}: FORCE_CONTEXT_OBJECTS | {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{driver_define} -c {} -o {object}\n\n",
                 sources[index]
             ));
         }
@@ -8841,36 +8820,44 @@ const COMPILE_DB_BUILD_SUBDIRS: &[&str] = &[
 /// its Visual Studio project import wrote into the work directory.
 pub(crate) const PROJECT_COMPILE_DB_ENV: &str = "BHF_PROJECT_COMPILE_DB";
 
+/// The compile databases of the builds around `source_path`, the first to ask
+/// first.
+fn compile_databases_for(source_path: &Path) -> impl Iterator<Item = PathBuf> {
+    let candidates = compile_database_candidates(source_path).into_iter();
+    candidates.filter(|path| path.is_file())
+}
+
+/// The compile databases of the builds in `dir`, the first to ask first.
+pub(crate) fn compile_databases_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let candidates = compile_database_candidates_in(dir).into_iter();
+    candidates.filter(|path| path.is_file())
+}
+
+/// The compile database that is asked after those of all builds in the tree.
+pub(crate) fn project_compile_database() -> Option<PathBuf> {
+    let named = std::env::var_os(PROJECT_COMPILE_DB_ENV).map(PathBuf::from);
+    named.filter(|path| path.is_file())
+}
+
 fn compile_database_candidates(source_path: &Path) -> Vec<PathBuf> {
-    let mut candidates = compile_database_candidates_in_tree(source_path);
-    if let Some(db) = std::env::var_os(PROJECT_COMPILE_DB_ENV) {
-        push_unique_path(&mut candidates, PathBuf::from(db));
+    let dirs = source_path.ancestors().skip(1);
+    let places = dirs.flat_map(compile_database_candidates_in);
+    let mut candidates = Vec::new();
+    for place in places.chain(project_compile_database()) {
+        push_unique_path(&mut candidates, place);
     }
     candidates
 }
 
-fn compile_database_candidates_in_tree(source_path: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut cursor = source_path.parent().map(Path::to_path_buf);
-    while let Some(dir) = cursor {
-        push_unique_path(&mut candidates, dir.join("compile_commands.json"));
-        for sub in COMPILE_DB_BUILD_SUBDIRS {
-            push_unique_path(&mut candidates, dir.join(sub).join("compile_commands.json"));
-        }
-        // The `--probe-build` step writes the recovered database here: in
-        // the work dir's probe home, or in the tree for an earlier probe.
-        push_unique_path(
-            &mut candidates,
-            crate::auto::build_probe::probe_dir(&dir).join("compile_commands.json"),
-        );
-        push_unique_path(
-            &mut candidates,
-            dir.join(crate::auto::build_probe::PROBE_DIR)
-                .join("compile_commands.json"),
-        );
-        cursor = dir.parent().map(Path::to_path_buf);
-    }
-    candidates
+fn compile_database_candidates_in(dir: &Path) -> Vec<PathBuf> {
+    use crate::auto::build_probe::{probe_dir, PROBE_DIR};
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(COMPILE_DB_BUILD_SUBDIRS.iter().map(|sub| dir.join(sub)));
+    // The `--probe-build` step writes the recovered database here: in the work
+    // dir's probe home, or in the tree for an earlier probe.
+    dirs.extend([probe_dir(dir), dir.join(PROBE_DIR)]);
+    let dirs = dirs.into_iter();
+    dirs.map(|dir| dir.join("compile_commands.json")).collect()
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -8896,7 +8883,7 @@ const SIBLING_TU_MAX_DEPTH: u32 = 6;
 
 /// Whether `path` names a C/C++ translation unit (`.c`/`.cc`/`.cpp`/`.cxx`/
 /// `.c++`/`.C`) — the files eligible for the §26.1 secondary whole-library link.
-fn is_c_or_cpp_translation_unit(path: &Path) -> bool {
+pub(crate) fn is_c_or_cpp_translation_unit(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("c" | "cc" | "cpp" | "cxx" | "c++" | "C")
@@ -9349,23 +9336,12 @@ fn library_translation_units_from_compile_db(
     cpp_target: bool,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for db_path in compile_database_candidates(target_source) {
-        if !db_path.is_file() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&db_path) else {
+    for db_path in compile_databases_for(target_source) {
+        let Ok(database) = CompileDatabase::open(&db_path) else {
             continue;
         };
-        let Ok(entries) = serde_json::from_slice::<Vec<CompileCommandEntry>>(&bytes) else {
-            continue;
-        };
-        for entry in entries {
-            let file = if entry.file.is_absolute() {
-                entry.file.clone()
-            } else {
-                entry.directory.join(&entry.file)
-            };
-            let file = normalize_path(&file);
+        for entry in &database.entries {
+            let file = normalize_path(&compile_command_source_path(entry));
             if !is_c_or_cpp_translation_unit(&file)
                 || normalized_path_key(&file) == target_key
                 || !file.is_file()
@@ -9556,67 +9532,12 @@ fn probe_generated_header_dirs(source_path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn compile_command_matches_source(entry: &CompileCommandEntry, source_path: &Path) -> bool {
-    let entry_file = compile_command_source_path(entry);
-    normalized_path_key(&entry_file) == normalized_path_key(source_path)
-}
-
 fn compile_command_source_path(entry: &CompileCommandEntry) -> PathBuf {
     if entry.file.is_absolute() {
         entry.file.clone()
     } else {
         entry.directory.join(&entry.file)
     }
-}
-
-/// Select the translation-unit compile command that directly includes a header.
-/// Compile databases almost never contain header rows, so exact-only lookup
-/// discarded precisely the flags non-self-contained legacy headers need. Keep
-/// the association conservative (direct include evidence only), then choose the
-/// nearest TU deterministically when several entries include the same header.
-fn compile_database_entry_for_header<'a>(
-    entries: &'a [CompileCommandEntry],
-    header: &Path,
-) -> Option<&'a CompileCommandEntry> {
-    let header_key = normalized_path_key(header);
-    let mut matches = Vec::new();
-    for entry in entries {
-        let owner = compile_command_source_path(entry);
-        if !is_c_or_cpp_translation_unit(&owner) {
-            continue;
-        }
-        let Ok(source) = crate::source_text::read_source_text(&owner) else {
-            continue;
-        };
-        let flags = extract_compile_database_flags(entry, &owner);
-        let mut include_dirs = owner
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect::<Vec<_>>();
-        for directory in include_dirs_from_compile_flags(&flags) {
-            if !include_dirs.contains(&directory) {
-                include_dirs.push(directory);
-            }
-        }
-        let directly_includes_header =
-            direct_project_includes(&source, &include_dirs)
-                .iter()
-                .any(|spelling| {
-                    include_dirs.iter().any(|directory| {
-                        normalized_path_key(&directory.join(spelling)) == header_key
-                    })
-                });
-        if directly_includes_header {
-            matches.push((
-                path_distance(&owner, header),
-                normalized_path_key(&owner),
-                entry,
-            ));
-        }
-    }
-    matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    matches.into_iter().next().map(|(_, _, entry)| entry)
 }
 
 fn path_distance(left: &Path, right: &Path) -> usize {
@@ -9665,7 +9586,7 @@ fn is_harness_incompatible_flag(flag: &str) -> bool {
 /// single/double quoting to group whitespace and a backslash to escape the next
 /// character. Newlines are whitespace. Covers the common subset a build system
 /// emits (`-I/abs/path`, `-DFOO=bar`, one per line or space-separated).
-fn tokenize_response_file(contents: &str) -> Vec<String> {
+pub(crate) fn tokenize_response_file(contents: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
@@ -9788,13 +9709,30 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     } else {
         (args, BTreeSet::new())
     };
+    let tree = source_tree::tree_of(source_path);
     let mut flags = Vec::new();
-    if let Some(compiler) = compile_command_compiler(&args) {
+    // A name without a directory is the operator's compiler, on PATH.
+    let compiler = compile_command_compiler(&args).filter(|compiler| {
+        let compiler = Path::new(compiler);
+        !(compiler.is_absolute() && source_tree::holds(&tree, compiler))
+    });
+    if let Some(compiler) = compiler {
         flags.push(format!("{BUILD_CONTEXT_COMPILER_PREFIX}{compiler}"));
     }
+    let mut in_tree_toolchain = false;
     let mut i = 1_usize; // skip compiler executable
     while i < args.len() {
         let arg = &args[i];
+        if let Some(toolchain) = toolchain_dir(&args[i..], &entry.directory) {
+            if source_tree::holds(&tree, &toolchain.dir) {
+                in_tree_toolchain = true;
+                say_a_toolchain_is_left_out(&args[i..i + toolchain.words], source_path);
+            } else if !arg.starts_with("-B") {
+                flags.extend(toolchain.option);
+            }
+            i += toolchain.words;
+            continue;
+        }
         match arg.as_str() {
             "-I" => {
                 if let Some(value) = args.get(i + 1) {
@@ -9804,7 +9742,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
                     continue;
                 }
             }
-            "-isystem" | "-iquote" | "-idirafter" | "-isysroot" | "--sysroot" => {
+            "-isystem" | "-iquote" | "-idirafter" => {
                 if let Some(value) = args.get(i + 1) {
                     flags.push(arg.clone());
                     flags.push(resolve_compile_database_path(&entry.directory, value));
@@ -9834,14 +9772,6 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
                         &entry.directory,
                         value,
                     ));
-                    i += 2;
-                    continue;
-                }
-            }
-            "--gcc-install-dir" | "--gcc-toolchain" => {
-                if let Some(value) = args.get(i + 1) {
-                    flags.push(arg.clone());
-                    flags.push(resolve_compile_database_path(&entry.directory, value));
                     i += 2;
                     continue;
                 }
@@ -9891,9 +9821,6 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
             || arg.starts_with("-U")
             || arg.starts_with("-std=")
             || arg == "-pthread"
-            || arg.starts_with("--gcc-install-dir=")
-            || arg.starts_with("--gcc-toolchain=")
-            || arg.starts_with("--sysroot=")
             || arg.starts_with("--target=")
             || compile_database_single_flag_is_safe(arg)
         {
@@ -9919,6 +9846,7 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     flags.retain(|flag| !flag.starts_with("-m") || clang_accepts_flag(flag));
     let mut dropped = dropped_compile_flag_families(&args);
     dropped.extend(msvc_families);
+    dropped.extend(in_tree_toolchain.then_some("toolchain_in_tree"));
     if !dropped.is_empty() {
         flags.push(format!(
             "{BUILD_CONTEXT_DROPPED_PREFIX}{}",
@@ -9928,9 +9856,69 @@ fn extract_compile_database_flags(entry: &CompileCommandEntry, source_path: &Pat
     flags
 }
 
+/// An option that says where the compiler has its headers, its libraries and
+/// its tools. One that names a directory of the scanned tree has it run the
+/// linker the tree has there, and read its libraries, as a compiler of the tree
+/// would ([`compile_command_compiler`]).
+struct ToolchainDir {
+    /// The option, with an absolute path.
+    option: Vec<String>,
+    dir: PathBuf,
+    /// How many arguments it takes.
+    words: usize,
+}
+
+/// The option at the start of `args`, in the command of a compiler started in
+/// `directory`, if it is such a one.
+fn toolchain_dir(args: &[String], directory: &Path) -> Option<ToolchainDir> {
+    const OPTIONS: [&str; 5] = [
+        "--sysroot",
+        "-isysroot",
+        "--gcc-toolchain",
+        "--gcc-install-dir",
+        "-B",
+    ];
+    let word = args.first()?;
+    let name = OPTIONS.into_iter().find(|name| word.starts_with(name))?;
+    let joined = &word[name.len()..];
+    let value = match joined {
+        "" => args.get(1)?,
+        joined => joined.strip_prefix('=').unwrap_or(joined),
+    };
+    if value.is_empty() {
+        return None;
+    }
+    let dir = resolve_compile_database_path(directory, value);
+    let option = match joined.starts_with('=') {
+        true => vec![format!("{name}={dir}")],
+        false => vec![name.to_owned(), dir.clone()],
+    };
+    Some(ToolchainDir {
+        option,
+        dir: dir.into(),
+        words: if joined.is_empty() { 2 } else { 1 },
+    })
+}
+
+/// Say, once for each such option, that the harnesses are built without it.
+fn say_a_toolchain_is_left_out(option: &[String], source: &Path) {
+    use std::sync::{Mutex, PoisonError};
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let option = option.join(" ");
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.insert(option.clone()) {
+        bhfeprintln!(
+            "warning: left {option} out of the compile command of {}: the harness would be built \
+             with the linker and the libraries of the scanned tree (bhf auto takes it as \
+             --cflags, --cxxflags and --ldflags if you want that)",
+            source.display()
+        );
+    }
+}
+
 /// The leaf of a compiler or launcher argument, lowercased, with either path
 /// separator and a `.exe` suffix removed: `C:\tools\ccache.exe` -> `ccache`.
-fn compile_command_leaf(argument: &str) -> String {
+pub(crate) fn compile_command_leaf(argument: &str) -> String {
     let trimmed = argument.trim().trim_matches('"');
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = leaf.to_ascii_lowercase();
@@ -9940,7 +9928,7 @@ fn compile_command_leaf(argument: &str) -> String {
         .unwrap_or(lower)
 }
 
-fn is_compiler_launcher_leaf(leaf: &str) -> bool {
+pub(crate) fn is_compiler_launcher_leaf(leaf: &str) -> bool {
     matches!(
         leaf,
         "ccache" | "sccache" | "distcc" | "icecc" | "buildcache"
@@ -10384,13 +10372,38 @@ fn compile_command_arguments(entry: &CompileCommandEntry) -> Option<Vec<String>>
     // it: with the Windows C runtime's rules on a Windows host, where a
     // CMake-written `-c C:\src\x.c` keeps its backslashes, and for a cl-style
     // command line anywhere.
-    entry.command.as_deref().map(|command| {
-        if cfg!(windows) || is_msvc_command_line(command) {
-            split_windows_command_line(command)
-        } else {
-            split_compile_command(command)
-        }
-    })
+    entry.command.as_deref().map(split_command_line)
+}
+
+/// Split a compiler command line into its arguments: with the Windows C
+/// runtime's rules on a Windows host and for a cl-style command line anywhere,
+/// else with those of a POSIX shell.
+pub(crate) fn split_command_line(command: &str) -> Vec<String> {
+    if cfg!(windows) || is_msvc_command_line(command) {
+        split_windows_command_line(command)
+    } else {
+        split_compile_command(command)
+    }
+}
+
+/// The commands of the compile database at `path`: the working directory, the
+/// source file and the arguments of each.
+pub(crate) fn compile_database_commands(
+    path: &Path,
+) -> Result<Vec<(PathBuf, PathBuf, Vec<String>)>> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let text = crate::auto::jsonc::read_bounded(path, MAX_BYTES).map_err(anyhow::Error::msg)?;
+    let entries: Vec<CompileCommandEntry> = serde_json::from_str(&text)?;
+    let base = path.parent().unwrap_or(Path::new(""));
+    Ok(entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            entry.directory = base.join(&entry.directory);
+            let file = compile_command_source_path(&entry);
+            let arguments = compile_command_arguments(&entry)?;
+            Some((entry.directory, file, arguments))
+        })
+        .collect())
 }
 
 /// The operand of `-include FILE` / `-imacros FILE` from a compile database.
@@ -11171,7 +11184,7 @@ fn defines_a_main(text: &str) -> bool {
     })
 }
 
-fn is_c_family_source(path: &Path) -> bool {
+pub(crate) fn is_c_family_source(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -14007,13 +14020,11 @@ fn cpp_build_context_for_source(source_path: &Path) -> CppBuildContext {
             let extra_sources = find_upward_build_file(source_path, &["CMakeLists.txt"])
                 .map(|cmake| infer_cmake_build_context(source_path, &cmake).extra_sources)
                 .unwrap_or_default();
+            let provenance = compile_database_provenance(source_path);
+            let is_supposed = provenance == EDITOR_SETTINGS;
             return CppBuildContext {
-                provenance: if is_c_family_header(source_path) {
-                    "associated_header_compile_database".to_owned()
-                } else {
-                    "exact_tu_compile_database".to_owned()
-                },
-                confidence: "high".to_owned(),
+                provenance: provenance.to_owned(),
+                confidence: if is_supposed { "low" } else { "high" }.to_owned(),
                 compile_flags: flags,
                 link_flags: Vec::new(),
                 extra_sources,
@@ -14027,15 +14038,25 @@ fn cpp_build_context_for_source(source_path: &Path) -> CppBuildContext {
         ),
     }
 
+    let mut context = statically_recovered_cpp_context(source_path);
+    let is_new = add_missing_flags(source_path, &mut context.compile_flags);
+    if is_new && context.provenance == "none" {
+        context.provenance = EDITOR_SETTINGS.to_owned();
+        context.confidence = "low".to_owned();
+    }
+    context
+}
+
+/// What a scan of the nearest `CMakeLists.txt`, else Makefile, gives a C++
+/// source.
+fn statically_recovered_cpp_context(source_path: &Path) -> CppBuildContext {
     if let Some(cmake) = find_upward_build_file(source_path, &["CMakeLists.txt"]) {
         return infer_cmake_build_context(source_path, &cmake);
     }
-    if let Some(makefile) =
-        find_upward_build_file(source_path, &["Makefile", "makefile", "GNUmakefile"])
-    {
-        return infer_make_build_context(source_path, &makefile);
+    match find_upward_build_file(source_path, &["Makefile", "makefile", "GNUmakefile"]) {
+        Some(makefile) => infer_make_build_context(source_path, &makefile),
+        None => CppBuildContext::none(),
     }
-    CppBuildContext::none()
 }
 
 fn find_upward_build_file(source_path: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -14058,19 +14079,28 @@ fn find_upward_build_file(source_path: &Path, names: &[&str]) -> Option<PathBuf>
 }
 
 fn infer_cmake_build_context(source_path: &Path, cmake_path: &Path) -> CppBuildContext {
-    infer_cmake_build_context_with_policy(source_path, cmake_path, true)
+    let configured = cmake_configuration(cmake_path);
+    infer_cmake_build_context_with_policy(source_path, cmake_path, &configured, true)
 }
 
 /// C has no eager CMake source-set link path, so an unresolved target owner must
 /// not union every target's mutually exclusive compile definitions. Global flags
 /// remain valid; target-scoped flags are included when ownership is explicit.
 fn infer_cmake_c_build_context(source_path: &Path, cmake_path: &Path) -> CppBuildContext {
-    infer_cmake_build_context_with_policy(source_path, cmake_path, false)
+    let configured = cmake_configuration(cmake_path);
+    infer_cmake_build_context_with_policy(source_path, cmake_path, &configured, false)
+}
+
+/// How the developers of the project that `cmake_path` belongs to configure it.
+fn cmake_configuration(cmake_path: &Path) -> Configuration {
+    let configuration = cmake_path.parent().and_then(configuration_of);
+    configuration.unwrap_or_default()
 }
 
 fn infer_cmake_build_context_with_policy(
     source_path: &Path,
     cmake_path: &Path,
+    configured: &Configuration,
     union_unowned_targets: bool,
 ) -> CppBuildContext {
     let base_dir = cmake_path
@@ -14103,6 +14133,11 @@ fn infer_cmake_build_context_with_policy(
     let commands = cmake_commands(&text);
     let owning_targets = cmake_targets_for_source(&commands, source_path, &base_dir);
     let mut vars: HashMap<String, String> = HashMap::new();
+    for (name, variable) in &configured.variables {
+        let definition = [name.clone(), variable.value.clone()];
+        record_cmake_var(&definition, &mut vars);
+        infer_cmake_set(&definition, &mut context);
+    }
     let mut branches: Vec<CmakeBranch> = Vec::new();
     for command in commands {
         match command.name.as_str() {
@@ -14156,6 +14191,9 @@ fn infer_cmake_build_context_with_policy(
         if !branches.last().is_none_or(|b| b.active) {
             continue;
         }
+        if cmake_sets_default(&command) && configured.variables.contains_key(&command.args[0]) {
+            continue;
+        }
         match command.name.as_str() {
             "set" => {
                 record_cmake_var(&command.args, &mut vars);
@@ -14172,14 +14210,13 @@ fn infer_cmake_build_context_with_policy(
                 {
                     continue;
                 }
-                for value in cmake_values_without_scopes(
+                let dirs = cmake_values_without_scopes(
                     &command.args,
                     usize::from(command.name.starts_with("target_")),
-                ) {
-                    if cmake_token_is_dynamic(value) {
-                        continue;
-                    }
-                    push_include_flag(&mut context.compile_flags, &base_dir, value);
+                )
+                .flat_map(|value| expand_cmake_list(value, &vars));
+                for dir in dirs.filter(|dir| is_build_path_usable(dir)) {
+                    push_include_flag(&mut context.compile_flags, &base_dir, &dir);
                 }
             }
             "add_definitions" | "add_compile_definitions" | "target_compile_definitions" => {
@@ -14192,17 +14229,16 @@ fn infer_cmake_build_context_with_policy(
                 {
                     continue;
                 }
-                for value in cmake_values_without_scopes(
+                // An unexpanded `${VAR}` / `$<...>` / `$(...)` define
+                // (FlatBuffers' `-DFLATBUFFERS_MAX_PARSING_DEPTH=${...}`) is
+                // not a real value, and carrying it forward trips the
+                // build-safety metacharacter check and blocks every harness.
+                let values = cmake_values_without_scopes(
                     &command.args,
                     usize::from(command.name.starts_with("target_")),
-                ) {
-                    // An unexpanded `${VAR}` / `$<...>` / `$(...)` define
-                    // (FlatBuffers' `-DFLATBUFFERS_MAX_PARSING_DEPTH=${...}`) is
-                    // not a real value, and carrying it forward trips the
-                    // build-safety metacharacter check and blocks every harness.
-                    let Some(value) = expand_known_cmake_token(value, &vars) else {
-                        continue;
-                    };
+                )
+                .flat_map(|value| expand_cmake_list(value, &vars));
+                for value in values.filter(|value| is_compile_flag_usable(value)) {
                     // A `*_USE_STD_MODULE` define switches a header-only library to
                     // `import std;` (C++23 standard-library modules) instead of
                     // classic `#include`s. The harness compiles with a plain
@@ -14272,7 +14308,25 @@ fn infer_cmake_build_context_with_policy(
             _ => {}
         }
     }
+    let flags = match union_unowned_targets {
+        true => &configured.cxx_flags,
+        false => &configured.c_flags,
+    };
+    for flag in flags {
+        push_build_compile_flag(&mut context.compile_flags, &base_dir, flag);
+    }
     context
+}
+
+/// Whether `command` gives a cache variable the value it has in a project that
+/// is configured without one for it.
+fn cmake_sets_default(command: &BuildCommand) -> bool {
+    let has = |word: &str| command.args.iter().any(|arg| arg == word);
+    match command.name.as_str() {
+        "set" => has("CACHE") && !has("FORCE"),
+        "option" => !command.args.is_empty(),
+        _ => false,
+    }
 }
 
 /// CMake target(s) whose explicit source list contains `source_path`. When this
@@ -14301,7 +14355,7 @@ fn cmake_targets_for_source(
             continue;
         }
         let owns_source = cmake_values_without_scopes(&command.args, 1).any(|token| {
-            if cmake_token_is_dynamic(token) || !looks_like_cpp_source_token(token) {
+            if cmake_token_is_dynamic(token) {
                 return false;
             }
             let resolved = if Path::new(token).is_absolute() {
@@ -14409,18 +14463,46 @@ fn record_cmake_option(args: &[String], vars: &mut HashMap<String, String>) {
 /// unsupported and return `None`; this remains conservative while preserving
 /// host selectors such as LevelDB's `${LEVELDB_PLATFORM_NAME}=1`.
 fn expand_known_cmake_token(token: &str, vars: &HashMap<String, String>) -> Option<String> {
-    if token.contains("$<") || token.contains("$(") {
+    if cmake_token_is_computed(token) {
         return None;
     }
-    let mut expanded = token.to_owned();
-    while let Some(start) = expanded.find("${") {
-        let rest = &expanded[start + 2..];
-        let end = rest.find('}')?;
-        let name = &rest[..end];
-        let value = vars.get(name)?;
-        expanded.replace_range(start..start + 3 + end, value);
+    let mut expanded = String::new();
+    let mut rest = token;
+    while let Some((text, reference)) = rest.split_once("${") {
+        let (name, after) = reference.split_once('}')?;
+        expanded.push_str(text);
+        expanded.push_str(vars.get(name)?);
+        if expanded.len() > MAX_CMAKE_ARGUMENT {
+            return None;
+        }
+        rest = after;
     }
+    expanded.push_str(rest);
     Some(expanded)
+}
+
+/// The longest argument of a CMake command that is followed.
+const MAX_CMAKE_ARGUMENT: usize = 64 * 1024;
+
+/// The items of the list that `token` is once its references are replaced: a
+/// `;` ends one, and `\;` is a `;` in one. None when a value is not known.
+fn expand_cmake_list(token: &str, vars: &HashMap<String, String>) -> Vec<String> {
+    let value = expand_known_cmake_token(token, vars).unwrap_or_default();
+    let mut items = vec![String::new()];
+    for part in value.split_inclusive(';') {
+        let item = items.last_mut().expect("starts with one");
+        if let Some(part) = part.strip_suffix("\\;") {
+            item.push_str(part);
+            item.push(';');
+        } else if let Some(part) = part.strip_suffix(';') {
+            item.push_str(part);
+            items.push(String::new());
+        } else {
+            item.push_str(part);
+        }
+    }
+    items.retain(|item| !item.is_empty());
+    items
 }
 
 /// Tri-state evaluation of a CMake `if`/`elseif` condition for branch pruning.
@@ -14476,18 +14558,28 @@ fn eval_cmake_condition(args: &[String], vars: &HashMap<String, String>) -> Opti
     }
 }
 
+/// What CMake sets the variable `name` to in a build on and for the system `os`
+/// (`linux`, `macos`, `windows`), or `None` when the system does not say.
+fn cmake_system_variable(name: &str, os: &str) -> Option<bool> {
+    let is_windows = os == "windows";
+    match name {
+        // CMake takes cl on Windows unless it is told another compiler.
+        "WIN32" | "MSVC" => Some(is_windows),
+        "UNIX" => Some(!is_windows),
+        "APPLE" => Some(os == "macos"),
+        "MSVC_IDE" | "WINCE" | "WINDOWS_PHONE" | "WINDOWS_STORE" | "MSYS" | "CYGWIN" | "IOS"
+        | "ANDROID" | "BORLAND" | "WATCOM" | "MINGW" | "EMSCRIPTEN" | "QNX" | "VXWORKS" | "ZOS"
+        | "OS390" | "OPENVMS" | "HAIKU" | "SUNOS" => Some(false),
+        _ => None,
+    }
+}
+
 /// Evaluate a single CMake condition token: host platform predicates (the build
-/// context describes the HOST build, so `WIN32`/`APPLE`/… are false and `UNIX` is
-/// true), known variables (by CMake truthiness), and bare boolean constants.
+/// context describes the HOST build), known variables (by CMake truthiness), and
+/// bare boolean constants.
 fn cmake_eval_single(token: &str, vars: &HashMap<String, String>) -> Option<bool> {
-    match token {
-        "WIN32" | "MSVC" | "MSVC_IDE" | "WINCE" | "WINDOWS_PHONE" | "WINDOWS_STORE" | "MSYS"
-        | "CYGWIN" | "APPLE" | "IOS" | "ANDROID" | "BORLAND" | "WATCOM" | "MINGW"
-        | "EMSCRIPTEN" | "QNX" | "VXWORKS" | "ZOS" | "OS390" | "OPENVMS" | "HAIKU" | "SUNOS" => {
-            return Some(false)
-        }
-        "UNIX" => return Some(true),
-        _ => {}
+    if let Some(value) = cmake_system_variable(token, std::env::consts::OS) {
+        return Some(value);
     }
     if let Some(value) = vars.get(token) {
         return Some(cmake_truthy(value));
@@ -14590,6 +14682,13 @@ fn cmake_commands(text: &str) -> Vec<BuildCommand> {
         i = k;
     }
     commands
+}
+
+/// Whether the CMake script `text` has a `set` of the variable `name`.
+pub(crate) fn cmake_sets_variable(text: &str, name: &str) -> bool {
+    cmake_commands(text)
+        .iter()
+        .any(|command| command.name == "set" && command.args.first().is_some_and(|arg| arg == name))
 }
 
 fn strip_cmake_line_comments(text: &str) -> String {
@@ -14861,7 +14960,7 @@ fn link_flag_from_build_token(base_dir: &Path, token: &str) -> Option<String> {
 /// `lib<name>.so.N` is deliberately insufficient: the linker cannot resolve
 /// `-l<name>` without the development symlink or archive. Used to drop project-internal CMake
 /// targets that masquerade as link libraries (see `link_flag_from_build_token`).
-fn bare_library_resolves(name: &str) -> bool {
+pub(crate) fn bare_library_resolves(name: &str) -> bool {
     bare_library_resolves_in(name, &system_library_dirs(std::env::consts::ARCH))
 }
 
@@ -14902,7 +15001,13 @@ fn resolve_build_context_path(base_dir: &Path, value: &str) -> String {
 }
 
 fn cmake_token_is_dynamic(token: &str) -> bool {
-    token.contains("${") || token.contains("$<") || token.contains("$(")
+    token.contains("${") || cmake_token_is_computed(token)
+}
+
+/// Whether `token` has a part that only CMake or the build tool works out.
+fn cmake_token_is_computed(token: &str) -> bool {
+    let starts = ["$<", "$(", "$ENV{", "$CACHE{"];
+    starts.iter().any(|start| token.contains(start))
 }
 
 fn push_unique_string(values: &mut Vec<String>, value: String) {
@@ -15018,12 +15123,12 @@ mod tests {
         detect_top_level_namespaces_in_text, exact_public_c_sequence_cluster,
         extract_compile_database_flags, find_project_header_declaring_target,
         find_tree_c_callable_signature, generate_for_path, infer_cmake_build_context,
-        infer_cmake_c_build_context, is_c_lifecycle_end, is_c_lifecycle_handle_type,
-        is_c_lifecycle_init, is_c_scalar_type, is_harness_incompatible_flag,
-        is_msvc_crt_model_define, is_non_library_dir, link_flag_from_build_token, locate_c_runtime,
-        merge_dependency_packages_and_subprograms, merge_tree_c_lifecycle,
-        numeric_token_byte_encodings, pick_c_target, pick_cpp_target, preflight_header_includes,
-        push_build_compile_flag, recover_library_translation_units,
+        infer_cmake_build_context_with_policy, infer_cmake_c_build_context, is_c_lifecycle_end,
+        is_c_lifecycle_handle_type, is_c_lifecycle_init, is_c_scalar_type,
+        is_harness_incompatible_flag, is_msvc_crt_model_define, is_non_library_dir,
+        link_flag_from_build_token, locate_c_runtime, merge_dependency_packages_and_subprograms,
+        merge_tree_c_lifecycle, numeric_token_byte_encodings, pick_c_target, pick_cpp_target,
+        preflight_header_includes, push_build_compile_flag, recover_library_translation_units,
         resolve_cpp_member_access_from_headers, resolve_cpp_namespace_qualified_free_functions,
         run, select_subprogram, self_prefixed_include_roots, source_defines_main,
         source_header_visibility_flags, source_path_is_foreign_platform, CompileCommandEntry,
@@ -15031,7 +15136,10 @@ mod tests {
         BLOCKED_BY_NON_SELF_CONTAINED_HEADER,
     };
     use super::{c_mmio_windows, with_mmio_windows, MMIO_WINDOWS_RECORD};
-    use super::{compile_database_flags_in, BUILD_CONTEXT_LDFLAG_PREFIX};
+    use super::{
+        compile_database_flags_in, BUILD_CONTEXT_COMPILER_PREFIX, BUILD_CONTEXT_LDFLAG_PREFIX,
+    };
+    use super::{expand_known_cmake_token, Configuration};
     use super::{
         finding_format_note, recorded_harness_format_version, stale_harness_format_note,
         write_generation_metadata,
@@ -15043,11 +15151,13 @@ mod tests {
     use super::{
         BUILD_CONTEXT_PROVENANCE_PREFIX, STATICALLY_RECOVERED_CMAKE, STATICALLY_RECOVERED_MAKEFILE,
     };
+    use crate::auto::vscode::cmake::CacheVariable;
     use ada_parser::ast::{Package, PackageId, StructuralAst as StructuralAstForMerge};
     use ada_parser::ast::{
         Span, Subprogram, SubprogramId, SubprogramKind, SubprogramOwner, Visibility,
     };
     use clap::Parser;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -15682,6 +15792,98 @@ mod tests {
                 || flag == "-MJ"
                 || flag.ends_with("deps.json")
         }));
+    }
+
+    /// A compiler is given a toolchain that is on the host, and none of the
+    /// scanned tree, whose linker it would run. What is left out is named.
+    #[test]
+    fn compile_database_does_not_choose_a_toolchain_of_the_tree() {
+        // It is known by its compile database.
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("project");
+        fs::create_dir_all(tree.join("build")).unwrap();
+        fs::write(tree.join("compile_commands.json"), "[]").unwrap();
+        let flags_of = |options: &[&str]| flags_in_tree(&tree, options);
+        let in_tree = tree.join("sdk").display().to_string();
+        for name in ["--sysroot", "--gcc-toolchain", "--gcc-install-dir"] {
+            for dir in [in_tree.as_str(), "../sdk", "./sdk"] {
+                let expected = (vec!["-DMODE=3".to_owned()], true);
+                assert_eq!(flags_of(&[&format!("{name}={dir}")]), expected);
+                assert_eq!(flags_of(&[name, dir]), expected, "{name} {dir}");
+            }
+            let sdk = absolute("/opt/sdk");
+            let joined = format!("{name}={sdk}");
+            let kept = |flags: &[&str]| {
+                let flags = [flags, &["-DMODE=3"]].concat();
+                (flags.iter().map(|flag| (*flag).to_owned()).collect(), false)
+            };
+            assert_eq!(flags_of(&[&joined]), kept(&[&joined]));
+            assert_eq!(flags_of(&[name, &sdk]), kept(&[name, &sdk]));
+        }
+        for options in [
+            &["-B../sdk"][..],
+            &["-B", "../sdk"],
+            &["-isysroot", "../sdk"],
+        ] {
+            let expected = (vec!["-DMODE=3".to_owned()], true);
+            assert_eq!(flags_of(options), expected, "{options:?}");
+        }
+        // One beside the tree is the operator's, unless both are of one
+        // repository.
+        let beside = format!("--sysroot={}", temp.path().join("sdk").display()).replace('\\', "/");
+        let mode = "-DMODE=3".to_owned();
+        assert_eq!(
+            flags_of(&[&beside]),
+            (vec![beside.clone(), mode.clone()], false)
+        );
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        assert_eq!(flags_of(&[&beside]), (vec![mode], true));
+    }
+
+    /// The flags of a row with `options` for a source in `tree`, and whether it
+    /// names a toolchain of the tree as left out.
+    fn flags_in_tree(tree: &Path, options: &[&str]) -> (Vec<String>, bool) {
+        let words = [&["clang"], options, &["-DMODE=3", "-c", "a.c"]].concat();
+        let entry = CompileCommandEntry {
+            directory: tree.join("build"),
+            file: PathBuf::from("a.c"),
+            arguments: Some(words.iter().map(|word| (*word).to_owned()).collect()),
+            command: None,
+        };
+        let flags = extract_compile_database_flags(&entry, &tree.join("build/a.c"));
+        let is_note = |flag: &String| flag.starts_with('@');
+        let (notes, flags): (Vec<_>, Vec<_>) = flags.into_iter().partition(is_note);
+        let named = notes.iter().any(|note| note.contains("toolchain_in_tree"));
+        (flags, named)
+    }
+
+    /// A compiler that is in the tree of its source is refused wherever bhf is
+    /// started, and one beside it is taken.
+    #[test]
+    fn compile_database_does_not_choose_a_compiler_of_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("project");
+        fs::create_dir_all(tree.join("bin")).unwrap();
+        fs::write(tree.join("compile_commands.json"), "[]").unwrap();
+        let taken = |compiler: &Path| {
+            let entry = CompileCommandEntry {
+                directory: tree.clone(),
+                file: PathBuf::from("a.c"),
+                arguments: Some(vec![
+                    compiler.display().to_string(),
+                    "-c".to_owned(),
+                    "a.c".to_owned(),
+                ]),
+                command: None,
+            };
+            let flags = extract_compile_database_flags(&entry, &tree.join("a.c"));
+            flags
+                .iter()
+                .any(|flag| flag.starts_with(BUILD_CONTEXT_COMPILER_PREFIX))
+        };
+        assert!(!taken(&tree.join("bin/clang")));
+        assert!(taken(&temp.path().join("clang")));
+        assert!(taken(Path::new("clang")));
     }
 
     /// A database row written by an MSVC build (`cl.exe`, or `clang-cl`) uses
@@ -20661,6 +20863,49 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Without a POSIX shell make has cmd run the recipes, which takes the `-p`
+    /// of `mkdir -p` for the name of a directory to make.
+    #[test]
+    fn the_directory_of_the_objects_is_made_with_what_makes_shell_knows() {
+        if !have_tool("make") {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let dir = temp_dir("per-tu-object-directory");
+        let row = |source: &str| PerTuCompileContext {
+            source: PathBuf::from(source),
+            compiler: None,
+            flags: Vec::new(),
+        };
+        write_c_per_tu_context(&dir, &[row("/proj/a.c"), row("/proj/b.c")]).unwrap();
+        fs::write(dir.join("Makefile"), "include build_context_objects.mk\n").unwrap();
+        // On Windows make takes `sh.exe` for the first on PATH, such as Git's.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::env::split_paths(&path).filter(|dir| !dir.join("sh.exe").is_file()),
+        )
+        .unwrap();
+        for (shell, expected) in [
+            ("sh.exe", "if not exist context_objs mkdir context_objs"),
+            ("/bin/sh", "mkdir -p context_objs"),
+        ] {
+            let output = std::process::Command::new("make")
+                .args(["-n", "context_objs/main_0.o", "context_objs/main_1.o"])
+                .arg(format!("SHELL={shell}"))
+                .env("PATH", &path)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let recipes = String::from_utf8_lossy(&output.stdout);
+            let made: Vec<&str> = recipes
+                .lines()
+                .filter(|line| line.contains("mkdir"))
+                .collect();
+            assert_eq!(made, [expected], "{}", output_text(&output));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The compiler a compile-database row names is never written into its
     /// object rule: the rule uses `$(CC)`/`$(CXX)`, so an operator toolchain, a
     /// gcc retry or a cross build compiles every translation unit with the same
@@ -21274,16 +21519,232 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         );
         let text = output_text(&output);
         assert!(
-            text.contains("trace-pc,trace-cmp") && !text.contains("trace-pc-guard"),
+            text.contains("trace-pc,trace-cmp") && !has_clang_coverage(&text),
             "g++ gets GCC-spelled coverage:\n{text}"
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// Whether `text` has one of the edge coverages bhf gives a clang here.
+    fn has_clang_coverage(text: &str) -> bool {
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+        text.contains(CompilerFamily::Clang.coverage_flag()) || text.contains(CLANG_GUARD_COVERAGE)
     }
 
     /// `make -n main` in `dir` with exactly `vars` as compiler settings: the
     /// recipes make would run, one per line.
     fn make_dry_run(dir: &Path, vars: &[(&str, &str)]) -> String {
         make_dry_run_goal(dir, "main", vars)
+    }
+
+    /// `main`'s output for `input` in `dir`, with `options` as its sanitizer
+    /// options. As in bhf's own runs, its symbolizer asks no server for the
+    /// debug information of the system's libraries.
+    #[cfg(unix)]
+    fn run_main(dir: &Path, input: &[u8], options: &[(&str, &str)]) -> std::process::Output {
+        let case = dir.join("case.bin");
+        fs::write(&case, input).unwrap();
+        std::process::Command::new(dir.join("main"))
+            .arg(&case)
+            .env("ASAN_OPTIONS", "abort_on_error=0:symbolize=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .env("DEBUGINFOD_URLS", "")
+            .envs(options.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    /// An AddressSanitizer report names every caller of the allocation, so
+    /// two leaks (or two freed blocks) that come through one wrapper are told
+    /// apart. Without a frame pointer in each function the stack read
+    /// `malloc <- keep_block <- __libc_start_call_main`.
+    #[cfg(unix)]
+    #[test]
+    fn an_allocation_stack_names_every_caller() {
+        let root = temp_dir("make-frames");
+        for (compiler, cxx, lang) in [
+            ("clang", "clang++", "c"),
+            ("clang", "clang++", "cpp"),
+            ("gcc", "g++", "c"),
+        ] {
+            let usable = match compiler {
+                "gcc" => gcc_links_sanitizers("gcc"),
+                _ => have_tool(cxx),
+            };
+            if !usable || !have_tool("make") {
+                eprintln!("skip: {compiler} with sanitizers or make unavailable");
+                continue;
+            }
+            let tree = root.join(format!("{compiler}-{lang}"));
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                r#"#include <stdlib.h>
+#include <stddef.h>
+static __attribute__((noinline)) char *keep_block(size_t n) { return (char *)malloc(n); }
+static __attribute__((noinline)) char *read_item(const unsigned char *d, size_t n) {
+    char *block = keep_block(n + d[0]);
+    return block;
+}
+static __attribute__((noinline)) char *read_list(const unsigned char *d, size_t n) {
+    char *item = read_item(d + 1, n - 1);
+    return item;
+}
+int parse_record(const unsigned char *data, size_t size) {
+    if (size < 4) return 0;
+    char *list = read_list(data, size);
+    list[0] = 1;
+    free(list);
+    return data[1] == 'U' ? list[0] : 0;
+}
+"#,
+            )
+            .unwrap();
+            let id = format!("H-FRAMES-{compiler}-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let built = make_main(&dir, &[("CC", compiler), ("CXX", cxx)]);
+            assert!(built.status.success(), "{}", output_text(&built));
+            let run = run_main(&dir, b"xUUUUUUU", &[]);
+            let report = output_text(&run);
+            assert!(!run.status.success(), "{report}");
+            let allocated = report
+                .split("previously allocated by")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no allocation stack:\n{report}"));
+            for caller in ["keep_block", "read_item", "read_list", "parse_record"] {
+                assert!(
+                    allocated.contains(caller),
+                    "{compiler} {lang}: no {caller} in\n{allocated}"
+                );
+            }
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// What a build prints is of the project's own sources: the harness and bhf's
+    /// driver compile without a warning, about `getenv` in Microsoft's headers too.
+    #[test]
+    fn a_harness_builds_without_a_warning() {
+        if !have_tool("make") || !have_tool("clang") || !have_tool("clang++") {
+            eprintln!("skip: make/clang/clang++ unavailable");
+            return;
+        }
+        let root = temp_dir("make-warnings");
+        for lang in ["c", "cpp"] {
+            let tree = root.join(lang);
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+                 { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+            )
+            .unwrap();
+            let id = format!("H-WARN-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let output = make_main(&dir, &[("CC", "clang"), ("CXX", "clang++")]);
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            assert!(!text.contains("warning:"), "{text}");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// For a clang without `stack-depth`, bhf hands make the guards. The
+    /// counters' link options, which only an ELF harness has, go with the counters.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_harness_built_with_guards_takes_no_counter_link_options() {
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+        if !have_tool("make") || !have_tool("clang") || !have_tool("clang++") {
+            eprintln!("skip: make/clang/clang++ unavailable");
+            return;
+        }
+        let root = temp_dir("make-guards");
+        for lang in ["c", "cpp"] {
+            let tree = root.join(lang);
+            fs::create_dir_all(&tree).unwrap();
+            let source = tree.join(format!("widget.{lang}"));
+            fs::write(
+                &source,
+                "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+                 { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+            )
+            .unwrap();
+            let id = format!("H-GUARDS-{lang}");
+            let dir = generate_for_make_test(&source, "parse_record", &id, &tree);
+            let own = make_dry_run(&dir, &[]);
+            let own = recipe_for(&own, MAIN_LINK);
+            assert!(
+                own.contains(CompilerFamily::Clang.coverage_flag())
+                    && own.contains("inline-8bit-counters")
+                    && own.contains("--wrap=_exit") == cfg!(target_os = "linux"),
+                "{own}"
+            );
+            let guards = make_dry_run(&dir, &[("BHF_CLANG_COVERAGE", CLANG_GUARD_COVERAGE)]);
+            let guards = recipe_for(&guards, MAIN_LINK);
+            assert!(
+                guards.contains(CLANG_GUARD_COVERAGE)
+                    && !guards.contains("inline-8bit-counters")
+                    && !guards.contains("--wrap=_exit"),
+                "{guards}"
+            );
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// clang builds UBSan's checks without a way back from their handlers. An
+    /// operator's suppression file only silences a check that has one, so a
+    /// build with the file in `UBSAN_OPTIONS` keeps it, and the same input
+    /// that ends one harness passes the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_suppression_file_silences_a_ubsan_check() {
+        if !have_tool("clang") || !have_tool("make") {
+            eprintln!("skip: clang/make unavailable");
+            return;
+        }
+        let root = temp_dir("make-ubsan-suppressions");
+        let source = root.join("widget.c");
+        fs::write(
+            &source,
+            "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) {\n    \
+             if (size < 4) return 0;\n    int scale = 0x7fffff00;\n    \
+             return scale + data[0] * 4;\n}\n",
+        )
+        .unwrap();
+        let suppressions = root.join("ubsan.supp");
+        fs::write(&suppressions, "signed-integer-overflow:parse_record\n").unwrap();
+        let options = format!("halt_on_error=1:suppressions={}", suppressions.display());
+        let dir = generate_for_make_test(&source, "parse_record", "H-SUPP", &root);
+
+        let built = make_main(&dir, &[]);
+        assert!(built.status.success(), "{}", output_text(&built));
+        let text = output_text(&built);
+        assert!(
+            text.contains("-fno-sanitize-recover=undefined -fsanitize-recover=object-size"),
+            "{text}"
+        );
+        let run = run_main(&dir, b"\xff\xff\xff\xff", &[]);
+        let report = output_text(&run);
+        assert!(
+            !run.status.success() && report.contains("signed integer overflow"),
+            "{report}"
+        );
+
+        // The flags changed, so the same make builds the harness again.
+        let built = make_main(&dir, &[("UBSAN_OPTIONS", &options)]);
+        assert!(built.status.success(), "{}", output_text(&built));
+        let text = output_text(&built);
+        assert!(!text.contains("-fno-sanitize-recover"), "{text}");
+        let run = run_main(
+            &dir,
+            b"\xff\xff\xff\xff",
+            &[("UBSAN_OPTIONS", options.as_str())],
+        );
+        assert!(run.status.success(), "{}", output_text(&run));
+        fs::remove_dir_all(&root).ok();
     }
 
     /// How a dry run spells the `main` link's output: `-o main.exe` on Windows.
@@ -21441,6 +21902,50 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             assert!(!copy.exists() && !marker.exists(), "{}", dir.display());
             assert!(unmarked.exists() && handmade.exists(), "{}", dir.display());
         }
+    }
+
+    /// A stock Windows installation gives make no POSIX shell. A harness whose
+    /// units have flags of their own is built, built again and cleaned there.
+    #[cfg(windows)]
+    #[test]
+    fn a_harness_is_built_and_cleaned_without_a_posix_shell() {
+        let Ok(make) = which::which("make") else {
+            eprintln!("skip: make unavailable");
+            return;
+        };
+        let root = temp_dir("make-without-shell");
+        let source = root.join("widget.c");
+        fs::write(
+            &source,
+            "#include <stddef.h>\nint parse_record(const unsigned char *data, size_t size) \
+             { return size > 2 && data[0] == 'W' ? data[1] : 0; }\n",
+        )
+        .unwrap();
+        let unit = root.join("unit.c");
+        fs::write(&unit, "int unit(void) { return UNIT; }\n").unwrap();
+        let dir = generate_for_make_test(&source, "parse_record", "H-NO-SHELL", &root);
+        let context = PerTuCompileContext {
+            source: unit,
+            compiler: None,
+            flags: vec!["-DUNIT=1".to_owned()],
+        };
+        write_c_per_tu_context(&dir, &[context]).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::split_paths(&path).filter(|dir| !dir.join("sh.exe").is_file());
+        let path = std::env::join_paths(path).unwrap();
+        let run = |goal: &str| {
+            let mut command = std::process::Command::new(&make);
+            command.arg("-C").arg(&dir).arg(goal).env("PATH", &path);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{goal}: {}", output_text(&output));
+        };
+        for _ in 0..2 {
+            run("main");
+            assert!(dir.join("context_objs/main_0.o").is_file());
+        }
+        run("clean");
+        assert!(!dir.join("context_objs").exists() && !dir.join("main.exe").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The toolchain's preprocessor words and library operands reach every
@@ -21688,7 +22193,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         );
         assert!(main.contains("-fsanitize=address "), "{main}");
         assert!(!main.contains("undefined"), "cl has no UBSan: {main}");
-        assert!(!main.contains("trace-pc-guard"), "{main}");
+        assert!(!has_clang_coverage(main), "{main}");
 
         let cpp_root = root.join("cpp");
         fs::create_dir_all(&cpp_root).unwrap();
@@ -21898,8 +22403,8 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
 
     /// A C unit of a C++ harness is compiled with $(CC), so it takes flags for
     /// $(CC)'s family even when $(CXX) is another family (CC=gcc beside
-    /// clang++ used to get clang's `-fno-sanitize=function` and
-    /// `trace-pc-guard`, which gcc rejects).
+    /// clang++ used to get clang's `-fno-sanitize=function` and edge
+    /// coverage, which gcc rejects).
     #[test]
     fn a_c_unit_of_a_cpp_harness_gets_the_flags_of_its_own_compiler() {
         if !have_tool("make") || !have_tool("gcc") || !have_tool("clang++") {
@@ -21929,7 +22434,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         assert!(c_unit.starts_with("gcc "), "{c_unit}");
         assert!(c_unit.contains("trace-pc,trace-cmp"), "{c_unit}");
         assert!(
-            !c_unit.contains("trace-pc-guard") && !c_unit.contains("function,vptr"),
+            !has_clang_coverage(c_unit) && !c_unit.contains("function,vptr"),
             "{c_unit}"
         );
         // bhf's own C flags from an override (BHF_CFLAGS) are what a C unit
@@ -21969,7 +22474,8 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 .unwrap_or_else(|| panic!("{word}: {c_unit}"))
         };
         assert!(
-            at("trace-pc-guard,trace-cmp") < at("-DWIDGET_AMBIENT=1"),
+            at(harness_gen::compiler_family::CompilerFamily::Clang.coverage_flag())
+                < at("-DWIDGET_AMBIENT=1"),
             "{c_unit}"
         );
         fs::remove_dir_all(&root).ok();
@@ -22044,11 +22550,11 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
         assert!(makefile.contains(&format!("CC = {cross}")), "{makefile}");
         // A hand-run make uses the database's cross gcc and must pair it with
-        // GCC flags, not clang's `-fno-sanitize=function` / `trace-pc-guard`.
+        // GCC flags, not clang's `-fno-sanitize=function` and edge coverage.
         let output = make_main(&dir, &[]);
         let text = output_text(&output);
         assert!(output.status.success(), "{text}");
-        assert!(!text.contains("trace-pc-guard"), "{text}");
+        assert!(!has_clang_coverage(&text), "{text}");
         let elf = fs::read(dir.join("main")).unwrap();
         // e_machine 183 (0xB7) = AArch64.
         assert_eq!(&elf[18..20], &[0xB7, 0x00], "main must be an AArch64 ELF");
@@ -22969,6 +23475,10 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&third_party).unwrap();
         let source = src.join("parser.cpp");
+        let gcc = format!(
+            "--gcc-install-dir={}",
+            absolute("/usr/lib/gcc/x86_64-linux-gnu/13")
+        );
         fs::write(
             &source,
             "#include <string>\nint parse_packet(const std::string &input) { return (int)input.size(); }\n",
@@ -22977,7 +23487,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         fs::write(
             root.join("compile_commands.json"),
             format!(
-                r#"[{{"directory":"{}","file":"{}","command":"clang++ --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 -isystem ../third_party/include -DCPP_LEGACY=1 -std=gnu++20 -c {}" }}]"#,
+                r#"[{{"directory":"{}","file":"{}","command":"clang++ {gcc} -isystem ../third_party/include -DCPP_LEGACY=1 -std=gnu++20 -c {}" }}]"#,
                 json_text(&src),
                 json_text(&source),
                 json_text(&source)
@@ -23024,7 +23534,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             !recovered_flags.contains("-std="),
             "recovered standard must not override CXX_STD retries: {recovered_flags}"
         );
-        assert!(makefile.contains("--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13"));
+        assert!(makefile.contains(&gcc));
     }
 
     #[test]
@@ -23675,6 +24185,27 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         );
     }
 
+    /// The definitions of the target that lists a C source apply to it, and
+    /// those of another target do not.
+    #[test]
+    fn c_build_flags_apply_the_definitions_of_the_target_of_the_source() {
+        let root = temp_dir("cmake-c-target-definitions");
+        let source = root.join("src/parser.c");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(&source, "int parse(void) { return 0; }\n").unwrap();
+        fs::write(
+            root.join("CMakeLists.txt"),
+            "add_library(legacy STATIC src/parser.c)\n\
+             target_compile_definitions(legacy PRIVATE MODE=1)\n\
+             add_library(modern STATIC src/other.c)\n\
+             target_compile_definitions(modern PRIVATE MODE=2)\n",
+        )
+        .unwrap();
+        let flags = c_build_flags_for_source(&source);
+        let provenance = format!("{BUILD_CONTEXT_PROVENANCE_PREFIX}{STATICALLY_RECOVERED_CMAKE}");
+        assert_eq!(flags, ["-DMODE=1".to_owned(), provenance]);
+    }
+
     /// A Makefile's defines for C compiles apply, read without running make;
     /// one whose value only make could compute does not.
     #[test]
@@ -23955,11 +24486,22 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
     }
 
     #[test]
+    fn a_cmake_condition_on_the_system_is_judged_for_the_host() {
+        let set = |os: &str| {
+            let names = ["WIN32", "UNIX", "APPLE", "MSVC", "MINGW", "QNX", "OTHER"];
+            names.map(|name| super::cmake_system_variable(name, os))
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(set("linux"), [no, yes, no, no, no, no, None]);
+        assert_eq!(set("macos"), [no, yes, yes, no, no, no, None]);
+        assert_eq!(set("windows"), [yes, no, no, yes, no, no, None]);
+    }
+
+    #[test]
     fn infer_cmake_build_context_prunes_foreign_platform_branch() {
-        // A `if(WIN32)` definition block describes a build this host never runs;
-        // collecting its defines (here a Windows-only macro) pollutes the harness
-        // flags. The host-platform predicate must prune it while keeping the
-        // `else()` (UNIX) branch.
+        // The definition block of another system describes a build this host never
+        // runs; collecting its defines pollutes the harness flags. The
+        // host-platform predicate must prune it while keeping the other branch.
         let root = temp_dir("cmake-platform-branch");
         let cmake = root.join("CMakeLists.txt");
         fs::write(
@@ -23968,14 +24510,19 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         )
         .unwrap();
         let ctx = infer_cmake_build_context(&root.join("src/x.cpp"), &cmake);
+        let mut here_and_elsewhere = ["-DUSE_PTHREADS", "-DUSE_WIN32_THREADS"];
+        if cfg!(windows) {
+            here_and_elsewhere.reverse();
+        }
+        let [here, elsewhere] = here_and_elsewhere;
         assert!(
-            ctx.compile_flags.iter().any(|f| f == "-DUSE_PTHREADS"),
-            "host (else/UNIX) branch kept: {:?}",
+            ctx.compile_flags.iter().any(|f| f == here),
+            "host branch kept: {:?}",
             ctx.compile_flags
         );
         assert!(
-            !ctx.compile_flags.iter().any(|f| f == "-DUSE_WIN32_THREADS"),
-            "WIN32 branch must be pruned on a host build: {:?}",
+            !ctx.compile_flags.iter().any(|f| f == elsewhere),
+            "the branch of another system must be pruned on a host build: {:?}",
             ctx.compile_flags
         );
     }
@@ -24083,6 +24630,85 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             "known CMake variable was not expanded: {:?}",
             ctx.compile_flags
         );
+    }
+
+    /// What the developers configure a project with goes before the defaults
+    /// of its cache variables, and not before the variables it sets.
+    #[test]
+    fn a_cmake_project_is_read_with_the_variables_it_is_configured_with() {
+        let root = temp_dir("cmake-configured");
+        let source = root.join("parse.cpp");
+        fs::write(&source, "int parse() { return 0; }\n").unwrap();
+        let cmake = root.join("CMakeLists.txt");
+        fs::write(
+            &cmake,
+            "set(LIMIT 16 CACHE STRING \"\")\n\
+             set(FORCED 1 CACHE STRING \"\" FORCE)\n\
+             set(NORMAL 1)\n\
+             option(WIDE \"\" OFF)\n\
+             option(OTHER \"\" OFF)\n\
+             set(CMAKE_CXX_STANDARD 14 CACHE STRING \"\")\n\
+             add_compile_definitions(LIMIT=${LIMIT} FORCED=${FORCED} NORMAL=${NORMAL} ${EXTRA})\n\
+             add_compile_definitions(BAD=${BAD} \"TEXT=${TEXT}\" KEPT=${KEPT} HOME=$ENV{HOME})\n\
+             include_directories(${SDK}/include ${DIRS}/x ${UNKNOWN}/x $ENV{SDK}/x)\n\
+             if(WIDE)\nadd_compile_definitions(WIDE)\nendif()\n\
+             if(OTHER)\nadd_compile_definitions(OTHER)\nendif()\n\
+             add_library(parse parse.cpp)\n",
+        )
+        .unwrap();
+        let variables = [
+            ("LIMIT", "64"),
+            ("FORCED", "2"),
+            ("NORMAL", "2"),
+            ("WIDE", "TRUE"),
+            ("CMAKE_CXX_STANDARD", "20"),
+            ("EXTRA", "A;B=2"),
+            ("BAD", "1\n2"),
+            ("TEXT", "a;b"),
+            ("KEPT", "a\\;b"),
+            ("SDK", "sdk"),
+            ("DIRS", "inc;a`b;lib"),
+        ];
+        let variable = |value: &str| CacheVariable {
+            kind: None,
+            value: value.to_owned(),
+        };
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect();
+        let configured = Configuration {
+            variables: variables
+                .map(|(name, value)| (name.to_owned(), variable(value)))
+                .into(),
+            c_flags: words("-DFROM_C -Wall"),
+            cxx_flags: words("-DFROM_CXX -Wall -fno-exceptions"),
+            ..Configuration::default()
+        };
+        let read = |is_cpp| {
+            let context =
+                infer_cmake_build_context_with_policy(&source, &cmake, &configured, is_cpp);
+            let flags = context.compile_flags.join(" ");
+            flags.replace(&harness_gen::build_safety::make_path(&root), "ROOT")
+        };
+        let project = "-std=c++20 -DLIMIT=64 -DFORCED=1 -DNORMAL=1 -DA -DB=2 -DTEXT=a -Db \
+                       -DKEPT=a;b -I ROOT/sdk/include -I ROOT/inc -I ROOT/lib/x -DWIDE";
+        assert_eq!(read(true), format!("{project} -DFROM_CXX -fno-exceptions"));
+        assert_eq!(read(false), format!("{project} -DFROM_C"));
+    }
+
+    /// References to values that hold `$`, or that make each other longer, end.
+    #[test]
+    fn cmake_references_are_replaced_once() {
+        let long = "x".repeat(1000);
+        let vars = [("X", "$$"), ("Y", "{X}{Y}"), ("LONG", &long)];
+        let vars = vars.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let vars = HashMap::from(vars);
+        let expand = |token: &str| expand_known_cmake_token(token, &vars);
+        assert_eq!(expand("$${Y}|${X}").as_deref(), Some("${X}{Y}|$$"));
+        assert_eq!(expand("a${X}${NONE}"), None);
+        assert_eq!(expand("a${X"), None);
+        for computed in ["$<A:B>", "$(A)", "$ENV{X}", "$CACHE{X}"] {
+            assert_eq!(expand(computed), None, "{computed}");
+        }
+        assert_eq!(expand(&"${LONG}".repeat(1000)), None);
     }
 
     #[test]
@@ -24278,11 +24904,11 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         assert!(main.contains("BHF_FRAMED"));
         assert!(main.contains("int main("));
         let makefile = fs::read_to_string(temp.join("out/H-C001/Makefile")).unwrap();
-        // Driver flags: trace-pc-guard coverage. The DEFAULT build does not link
+        // Driver flags: clang's edge coverage. The DEFAULT build does not link
         // libFuzzer's main; libFuzzer is a separate opt-in target (`make
         // libfuzzer`) for external drivers, so `-fsanitize=fuzzer` appears only
         // there, never in the default CFLAGS.
-        assert!(makefile.contains("-fsanitize-coverage=trace-pc-guard"));
+        assert!(has_clang_coverage(&makefile));
         let cflags_line = makefile
             .lines()
             .find(|l| l.trim_start().starts_with("BHF_CFLAGS ?="))

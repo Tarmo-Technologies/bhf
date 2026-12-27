@@ -8,6 +8,8 @@
 // from the existing rule catalog (BHF-201..BHF-208), and returns the top-5
 // frames so the caller can attach them to the finding.
 
+use crate::abort::{self, Abort};
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SanitizerReport {
     /// The sanitizer that produced this report, or `None` when the crash was
@@ -119,6 +121,19 @@ impl SanitizerReport {
     pub fn fault_site(&self) -> Option<String> {
         self.site()
             .or_else(|| self.pc_offset.map(|offset| format!("exe+{offset:#x}")))
+    }
+
+    /// Whether it is memory that was not freed. The input has run to its end then,
+    /// other than with a signal that LeakSanitizer's runtime reports.
+    pub fn is_leak(&self) -> bool {
+        self.sanitizer == Some(Sanitizer::LeakSanitizer) && self.rule_id == LEAK_RULE
+    }
+
+    /// Whether a check of UBSan failed, which the place it names tells from another
+    /// one. A signal that UBSan's runtime reports is told by its stack, as with ASan.
+    pub fn is_ubsan_check(&self) -> bool {
+        self.sanitizer == Some(Sanitizer::UndefinedBehaviorSanitizer)
+            && !self.message.starts_with(UBSAN_ERROR_MARKER)
     }
 }
 
@@ -242,10 +257,26 @@ impl Sanitizer {
     }
 }
 
+/// The kind of a crash by a signal that no sanitizer reports as an error.
+pub const FATAL_SIGNAL_KIND: &str = "fatal-signal";
+
+/// The report in `stderr`: a sanitizer's, or that of a language's runtime or of
+/// bhf's driver for it. An `abort()` that a sanitizer's runtime reported is what
+/// [`crate::abort`] makes of it.
 pub fn parse_sanitizer_report(stderr: &str) -> Option<SanitizerReport> {
+    match Abort::find(stderr) {
+        Some(abort) => abort.judged(),
+        None => parse_runtime_report(stderr),
+    }
+}
+
+/// [`parse_sanitizer_report`] of what a process wrote before it aborted, or wrote
+/// at all if it did not.
+pub(crate) fn parse_runtime_report(stderr: &str) -> Option<SanitizerReport> {
     parse_asan(stderr)
         .or_else(|| parse_hwasan(stderr))
         .or_else(|| parse_ubsan(stderr))
+        .or_else(|| parse_signal(stderr))
         .or_else(|| parse_lsan(stderr))
         .or_else(|| parse_msan(stderr))
         .or_else(|| parse_rtsan(stderr))
@@ -733,8 +764,8 @@ pub const HANG_MARKER: &str = "== bhf hang:";
 
 /// The stack a hung process gave when bhf stopped it: an interpreted lane's
 /// driver frames after [`HANG_MARKER`], the Go runtime's goroutine dump on
-/// SIGABRT (without the runtime and harness frames), else the stack of the
-/// sanitizer report SIGABRT produced (`handle_abort=1`).
+/// SIGABRT (without the runtime and harness frames), else the whole stack of
+/// the sanitizer report SIGABRT produced (`handle_abort=1`).
 pub fn hang_frames(stderr: &str) -> Vec<StackFrame> {
     if stderr.contains(HANG_MARKER) {
         return parse_bhf_frames(stderr);
@@ -747,9 +778,12 @@ pub fn hang_frames(stderr: &str) -> Vec<StackFrame> {
         frames.truncate(5);
         return frames;
     }
-    parse_sanitizer_report(stderr)
-        .map(|report| report.stack)
-        .unwrap_or_default()
+    match Abort::find(stderr) {
+        Some(abort) => abort.stack(),
+        None => parse_runtime_report(stderr)
+            .map(|report| report.stack)
+            .unwrap_or_default(),
+    }
 }
 
 /// The frames an interpreted lane's driver prints under its finding line, one
@@ -1029,6 +1063,7 @@ fn parse_python_stack_frames(stderr: &str) -> Vec<StackFrame> {
             .unwrap_or_default();
         if file.ends_with("bhf_driver.py")
             || file.ends_with("bhf_cov.py")
+            || file.ends_with("bhf_cmp.py")
             || file.ends_with("harness.py")
         {
             continue;
@@ -1164,10 +1199,29 @@ fn parse_rust_panic(stderr: &str) -> Option<SanitizerReport> {
 }
 
 fn parse_asan(stderr: &str) -> Option<SanitizerReport> {
-    let pos = stderr.find(ASAN_ERROR_MARKER)?;
+    parse_error_report(stderr, Sanitizer::AddressSanitizer, ASAN_ERROR_MARKER)
+}
+
+/// A fatal signal that the runtime of another sanitizer reports, in ASan's words, as
+/// it does in a build without ASan. One with clang's coverage instrumentation has
+/// UBSan's runtime if it has no other.
+fn parse_signal(stderr: &str) -> Option<SanitizerReport> {
+    [
+        (Sanitizer::UndefinedBehaviorSanitizer, UBSAN_ERROR_MARKER),
+        (Sanitizer::MemorySanitizer, "ERROR: MemorySanitizer:"),
+        (Sanitizer::LeakSanitizer, "ERROR: LeakSanitizer:"),
+    ]
+    .into_iter()
+    .find_map(|(sanitizer, marker)| parse_error_report(stderr, sanitizer, marker))
+    .filter(|report| !report.message.contains(LEAKS_FOUND))
+}
+
+/// The report of `sanitizer` in `stderr`, whose `ERROR:` line opens with `marker`.
+fn parse_error_report(stderr: &str, sanitizer: Sanitizer, marker: &str) -> Option<SanitizerReport> {
+    let pos = stderr.find(marker)?;
     let rest = &stderr[pos..];
     let line = rest.lines().next()?;
-    let kind = asan_kind(&line[ASAN_ERROR_MARKER.len()..])?;
+    let kind = asan_kind(&line[marker.len()..])?;
     let rule_id = asan_rule(&kind);
     // Enrich the message with the access kind — an OOB READ (info disclosure /
     // DoS) vs WRITE (memory corruption / potential RCE) drives severity and is on
@@ -1197,12 +1251,12 @@ fn parse_asan(stderr: &str) -> Option<SanitizerReport> {
             rule_id
         };
     Some(SanitizerReport {
-        sanitizer: Some(Sanitizer::AddressSanitizer),
+        sanitizer: Some(sanitizer),
         kind,
         rule_id,
         stack: stacks.crash,
         message,
-        location: summary_location(rest, "AddressSanitizer:"),
+        location: summary_location(rest, marker.trim_start_matches("ERROR: ")),
         check: None,
         access,
         pc_offset: None,
@@ -1233,6 +1287,9 @@ fn reported_access(report: &str) -> Option<String> {
 
 /// The text that opens the `ERROR:` line of an AddressSanitizer report.
 const ASAN_ERROR_MARKER: &str = "ERROR: AddressSanitizer:";
+
+/// The text that opens the `ERROR:` line of a signal that UBSan's runtime reports.
+const UBSAN_ERROR_MARKER: &str = "ERROR: UndefinedBehaviorSanitizer:";
 
 /// The text that opens the `ERROR:` line of a HWAddressSanitizer report.
 const HWASAN_ERROR_MARKER: &str = "ERROR: HWAddressSanitizer:";
@@ -1414,7 +1471,7 @@ fn asan_rule(kind: &str) -> &'static str {
         | "pvalloc-overflow"
         | "out-of-memory"
         | "rss-limit-exceeded" => "BHF-209",
-        // Any other deadly signal (`BUS`, `ILL`, `ABRT`, `TRAP`; on Windows
+        // Any other deadly signal (`BUS`, `ILL`, `TRAP`; on Windows
         // `illegal-instruction`, `breakpoint`, ...) and every kind with no rule
         // of its own.
         _ => "BHF-210",
@@ -1569,15 +1626,18 @@ fn parse_location_token(token: &str) -> Option<SourceLocation> {
     Some(SourceLocation { file, line, column })
 }
 
+/// The rule of a leak.
+const LEAK_RULE: &str = "BHF-208";
+
+/// How LeakSanitizer says that there is one.
+const LEAKS_FOUND: &str = "LeakSanitizer: detected memory leaks";
+
 fn parse_lsan(stderr: &str) -> Option<SanitizerReport> {
-    let line = stderr.lines().find(|line| {
-        line.contains("ERROR: LeakSanitizer:")
-            || line.contains("LeakSanitizer: detected memory leaks")
-    })?;
+    let line = stderr.lines().find(|line| line.contains(LEAKS_FOUND))?;
     Some(SanitizerReport {
         sanitizer: Some(Sanitizer::LeakSanitizer),
         kind: "memory-leak".to_owned(),
-        rule_id: "BHF-208",
+        rule_id: LEAK_RULE,
         stack: parse_stack_frames(stderr),
         message: line.to_owned(),
         ..Default::default()
@@ -1723,6 +1783,12 @@ struct AsanStacks {
     alloc: Vec<StackFrame>,
     /// `freed by`.
     free: Vec<StackFrame>,
+}
+
+/// The stack of the faulting access of an ASan report, or of another report of
+/// that form, from its `ERROR:` line on.
+pub(crate) fn asan_crash_stack(report: &str) -> Vec<StackFrame> {
+    split_asan_stacks(report).crash
 }
 
 /// Split an ASan report into its crash, allocation and free stacks. The crash
@@ -1887,10 +1953,12 @@ fn faults_in_null_page(access: &MemoryAccess) -> bool {
 /// Windows access violation or in-page error, a stack overflow, an arithmetic
 /// exception or other deadly signal, an overlapping copy, a refused
 /// allocation, ...) the catch-all heap-overflow rule BHF-201
-/// ([`earlier_asan_catch_all`]). `None` when the rule did not change.
+/// ([`earlier_asan_catch_all`]), an `abort()` that ASan reported among them.
+/// `None` when the rule did not change.
 pub fn legacy_rule_id(report: &SanitizerReport) -> Option<&'static str> {
     let legacy = match report.sanitizer {
-        Some(Sanitizer::UndefinedBehaviorSanitizer) => {
+        None if abort::is_abort(report) => "BHF-201",
+        Some(Sanitizer::UndefinedBehaviorSanitizer) if report.is_ubsan_check() => {
             let after = report
                 .message
                 .split_once("runtime error:")
@@ -1939,9 +2007,13 @@ fn earlier_asan_catch_all(kind: &str) -> bool {
 /// from today's. Earlier releases took an ASan report's kind from the first
 /// word of its `ERROR:` line, so a class ASan names with a phrase was that
 /// word (`out` for `out of memory`, `calloc`, `requested`), and a class
-/// followed by a colon kept it (`memcpy-param-overlap:`). `None` when the
-/// kind did not change.
+/// followed by a colon kept it (`memcpy-param-overlap:`). An `abort()` that ASan
+/// reported, as one does with `handle_abort=1` among the user's own options, had
+/// the kind of that report, `ABRT`. `None` when the kind did not change.
 pub fn legacy_kind(report: &SanitizerReport) -> Option<String> {
+    if abort::is_abort(report) {
+        return Some(abort::REPORTED_KIND.to_owned());
+    }
     if !is_asan_banner(report) {
         return None;
     }
@@ -2120,15 +2192,19 @@ fn quoted(text: &str) -> Option<String> {
 /// `#0 0x55d0c3a1b2c4  (/work/build/H/main+0x12b1b2)` gives `main+0x12b1b2`,
 /// the module's file name and the offset in it, which ASLR does not move.
 /// The frames from the report's `ERROR:` or `runtime error:` line up to the
-/// blank line after them; empty when the report's frames were symbolized.
+/// blank line after them; empty when the report's frames were symbolized. Those
+/// of an `abort()` begin where it was called, past the frames of libc.
 /// What tells two crashes apart before either is symbolized.
 pub fn unsymbolized_frames(stderr: &str) -> Vec<String> {
     let mut frames = Vec::new();
     let mut in_report = false;
+    let mut aborted = false;
     for line in stderr.lines() {
         let trimmed = line.trim();
         if !in_report {
-            in_report = line.contains("ERROR: ") || line.contains("runtime error:");
+            let error = line.find("ERROR: ");
+            in_report = error.is_some() || line.contains("runtime error:");
+            aborted = error.is_some_and(|at| abort::opens_report(&line[at..]));
             continue;
         }
         if trimmed.starts_with("SUMMARY:") || (trimmed.is_empty() && !frames.is_empty()) {
@@ -2140,6 +2216,9 @@ pub fn unsymbolized_frames(stderr: &str) -> Vec<String> {
             // A symbolized frame: this report needs no symbolizing.
             return Vec::new();
         }
+    }
+    if aborted {
+        frames = abort::from_its_caller(frames);
     }
     frames
 }

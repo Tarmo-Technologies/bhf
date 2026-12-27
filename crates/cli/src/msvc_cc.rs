@@ -83,6 +83,21 @@ impl Backend {
             _ => Self::Cl,
         }
     }
+
+    /// The library that objects with coverage need. Its start-up code finds the
+    /// driver's exported `__sanitizer_cov_8bit_counters_init` and hands it the
+    /// counters, which clang's own objects do themselves.
+    fn coverage_library(self) -> Option<&'static str> {
+        (self == Self::Cl).then_some("libsancov.lib")
+    }
+}
+
+/// What a link of objects with coverage needs when it does not go through this
+/// front end: for cl's, CMake starts link.exe.
+pub(crate) fn coverage_linker_flags() -> Vec<String> {
+    let compiler = std::env::var(REAL_COMPILER_ENV).unwrap_or_default();
+    let library = Backend::for_compiler(&compiler).coverage_library();
+    library.map(str::to_owned).into_iter().collect()
 }
 
 fn is_source(arg: &str) -> bool {
@@ -146,6 +161,7 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
     let mut output: Option<String> = None;
     let mut compile_only = false;
     let mut syntax_only = false;
+    let mut shared = false;
     let mut preprocess = false;
     let mut defines_probe = false;
     let mut debug = false;
@@ -169,6 +185,7 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
             "-E" => preprocess = true,
             "-dM" => defines_probe = true,
             "-fsyntax-only" => syntax_only = true,
+            "-shared" => shared = true,
             "-" => inputs.push("-".to_owned()),
             "-o" => output = Some(operand(&mut index, "")?),
             "-O0" | "-Og" => compile_args.push("/Od".to_owned()),
@@ -312,6 +329,8 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
 
     if defines_probe && preprocess {
         out.predefined_macros_probe = true;
+        out.args = compile_args;
+        out.stdin_source = Some(if cpp_mode == Some(true) { "cpp" } else { "c" });
         return Ok(out);
     }
     if debug {
@@ -330,6 +349,9 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
         out.stdin_source = Some(if cpp_mode == Some(true) { "cpp" } else { "c" });
     }
     let links = !(compile_only || syntax_only || preprocess);
+    if links && shared {
+        compile_args.push("/LD".to_owned());
+    }
     if syntax_only {
         compile_args.push("/Zs".to_owned());
     } else if preprocess {
@@ -366,10 +388,8 @@ pub(crate) fn translate(gnu: &[String], backend: Backend) -> Result<ClCommand, S
             "/DEBUG".to_owned(),
             "/INCREMENTAL:NO".to_owned(),
         ];
-        if coverage && backend == Backend::Cl {
-            // Its start-up code finds the driver's exported
-            // `__sanitizer_cov_8bit_counters_init` and hands it the counters.
-            tail.push("libsancov.lib".to_owned());
+        if let Some(library) = backend.coverage_library().filter(|_| coverage) {
+            tail.push(library.to_owned());
         }
         tail.extend(link_args);
         out.args.extend(tail.iter().cloned());
@@ -420,7 +440,9 @@ pub(crate) fn split_commands(split: &SplitLink, object_dir: &Path) -> Vec<Vec<St
     let mut link = split
         .compile_args
         .iter()
-        .filter(|arg| arg.starts_with("/fsanitize") || *arg == "/nologo" || arg.starts_with("/Z7"))
+        .filter(|arg| {
+            arg.starts_with("/fsanitize") || ["/nologo", "/Z7", "/LD"].contains(&arg.as_str())
+        })
         .cloned()
         .collect::<Vec<_>>();
     if let Some(output) = &split.output {
@@ -730,10 +752,65 @@ pub(crate) fn routed_compiler() -> Option<String> {
     )
 }
 
-/// The `#define`s a `-dM -E` probe gets: enough for bhf's family detection
-/// to read the MSVC dialect.
-pub(crate) fn predefined_macros() -> &'static str {
-    "#define _MSC_VER 1900\n#define _WIN32 1\n"
+/// The macros cl defines by itself with the options of `command`, a `-dM -E`
+/// probe, as the `#define` lines it asks for: those that tell the compiler and
+/// its version, the system, the processor, and the language.
+pub(crate) fn predefined_macros(
+    command: &ClCommand,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let arch = env("VSCMD_ARG_TGT_ARCH").map(|arch| arch.to_ascii_lowercase());
+    let processor: &[&str] = match arch.as_deref().unwrap_or(crate::windows_env::host_arch()) {
+        "x64" | "amd64" => &["_WIN64 1", "_M_X64 100", "_M_AMD64 100"],
+        "arm64" => &["_WIN64 1", "_M_ARM64 1"],
+        _ => &["_M_IX86 600"],
+    };
+    let version = compiler_version(&env("VCToolsInstallDir").unwrap_or_default());
+    let version = format!("_MSC_VER {version}");
+    let mut macros = vec![version.as_str(), "_WIN32 1"];
+    macros.extend(processor);
+    macros.extend(command.args.iter().flat_map(|option| option_macros(option)));
+    if command.stdin_source == Some("cpp") {
+        // In every standard, as bhf does not pass `/Zc:__cplusplus`.
+        macros.push("__cplusplus 199711L");
+    }
+    let lines = macros.iter().map(|line| format!("#define {line}\n"));
+    lines.collect()
+}
+
+/// The `_MSC_VER` of the compiler in the directory `tools`, which is named after
+/// its version (`...\MSVC\14.44.35207\`): the tools 14.44 have the compiler
+/// 19.44. Any other name gives the first of these compilers.
+fn compiler_version(tools: &str) -> u32 {
+    let separators = ['\\', '/'];
+    let name = tools.trim_end_matches(separators).rsplit(separators).next();
+    let minor = name.and_then(|name| name.strip_prefix("14.")?.split('.').next()?.parse().ok());
+    1900 + minor.filter(|minor| *minor < 100).unwrap_or(0)
+}
+
+/// The macros an `option` of cl defines.
+fn option_macros(option: &str) -> &'static [&'static str] {
+    match option {
+        "/J" => &["_CHAR_UNSIGNED 1"],
+        "/arch:AVX" => &["__AVX__ 1"],
+        "/arch:AVX2" => &["__AVX__ 1", "__AVX2__ 1"],
+        "/arch:AVX512" => &[
+            "__AVX__ 1",
+            "__AVX2__ 1",
+            "__AVX512BW__ 1",
+            "__AVX512CD__ 1",
+            "__AVX512DQ__ 1",
+            "__AVX512F__ 1",
+            "__AVX512VL__ 1",
+        ],
+        "/std:c11" => &["__STDC_VERSION__ 201112L"],
+        "/std:c17" => &["__STDC_VERSION__ 201710L"],
+        "/std:c++14" => &["_MSVC_LANG 201402L"],
+        "/std:c++17" => &["_MSVC_LANG 201703L"],
+        "/std:c++20" => &["_MSVC_LANG 202002L"],
+        "/std:c++latest" => &["_MSVC_LANG 202302L"],
+        _ => &[],
+    }
 }
 
 /// Entry point of the `bhf-cl` front end. Returns the real compiler's exit
@@ -754,7 +831,8 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
         }
     };
     if command.predefined_macros_probe {
-        print!("{}", predefined_macros());
+        let env = |name: &str| std::env::var(name).ok();
+        print!("{}", predefined_macros(&command, &env));
         return 0;
     }
     let _stdin_dir;
@@ -1147,6 +1225,30 @@ mod tests {
         assert!(!unique.split.unwrap().has_colliding_objects());
     }
 
+    /// CMake takes this front end for Clang when that is behind it, and links a DLL
+    /// with `-shared`.
+    #[test]
+    fn a_shared_library_is_a_dll() {
+        let has = |args: &[String], wanted: &str| args.iter().any(|arg| arg == wanted);
+        for backend in [Backend::Cl, Backend::ClangCl] {
+            let dll = translate(
+                &words("-nostdlib -shared -o codec.dll -Xlinker /implib:codec.lib codec.obj -lkernel32"),
+                backend,
+            )
+            .unwrap()
+            .args;
+            let link = dll.iter().position(|arg| arg == "/link").unwrap();
+            assert!(has(&dll[..link], "/LD") && has(&dll[..link], "/Fe:codec.dll"));
+            assert!(has(&dll[link..], "/implib:codec.lib"), "{dll:?}");
+            let object = translate(&words("-shared -c -o codec.obj codec.c"), backend).unwrap();
+            assert!(!has(&object.args, "/LD"), "{:?}", object.args);
+
+            let alike = translate(&words("-shared -o x.dll a/util.c b/util.c"), backend).unwrap();
+            let commands = split_commands(&alike.split.unwrap(), Path::new("objs"));
+            assert!(has(commands.last().unwrap(), "/LD"), "{commands:?}");
+        }
+    }
+
     #[test]
     fn compile_only_syntax_only_and_cxx_lines() {
         let object = translate(
@@ -1205,12 +1307,54 @@ mod tests {
         let probe = translate(&words("-dM -E -x c -"), Backend::Cl).unwrap();
         assert!(probe.predefined_macros_probe);
         assert_eq!(
-            harness_gen::compiler_family::family_from_predefined_macros(predefined_macros()),
+            harness_gen::compiler_family::family_from_predefined_macros(&predefined_macros(
+                &probe,
+                &|_| None
+            )),
             Some(harness_gen::compiler_family::CompilerFamily::Msvc)
         );
         let stdin = translate(&words("-fsanitize=address -x c - -o probe"), Backend::Cl).unwrap();
         assert_eq!(stdin.stdin_source, Some("c"));
         assert!(stdin.args.contains(&"/TC".to_owned()));
+    }
+
+    /// Code for cl asks for its version, the processor and the C++ standard,
+    /// for which it has a macro of its own.
+    #[test]
+    fn a_probe_gets_the_macros_cl_defines_with_its_options() {
+        let macros = |line: &str, tools: &str, arch: &str| {
+            let command = translate(&words(line), Backend::Cl).unwrap();
+            let macros = predefined_macros(&command, &|name| match name {
+                "VCToolsInstallDir" => Some(tools.to_owned()),
+                "VSCMD_ARG_TGT_ARCH" => Some(arch.to_owned()),
+                _ => None,
+            });
+            let definitions = macros.lines().map(|line| line.strip_prefix("#define "));
+            definitions
+                .map(|definition| definition.unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let tools = "C:\\VS\\VC\\Tools\\MSVC\\14.44.35207\\";
+        let x64 = ["_WIN32 1", "_WIN64 1", "_M_X64 100", "_M_AMD64 100"];
+        let c = macros("-dM -E -x c -", tools, "x64");
+        assert_eq!(c, [&["_MSC_VER 1944"], &x64[..]].concat());
+        let cxx = "-std=gnu++20 -mavx2 -funsigned-char -pthread -dM -E -x c++ -";
+        let of_options = [
+            "_MSVC_LANG 202002L",
+            "__AVX__ 1",
+            "__AVX2__ 1",
+            "_CHAR_UNSIGNED 1",
+            "__cplusplus 199711L",
+        ];
+        let expected = [&["_MSC_VER 1929"], &x64[..], &of_options].concat();
+        assert_eq!(macros(cxx, "C:/VS/MSVC/14.29.30133", "x64"), expected);
+        assert_eq!(
+            macros("-dM -E -x c -", "C:/VS/MSVC/15.0", "ARM64"),
+            ["_MSC_VER 1900", "_WIN32 1", "_WIN64 1", "_M_ARM64 1"]
+        );
+        let c11 = macros("-std=c11 -dM -E -x c -", "", "x86");
+        let expected = ["_MSC_VER 1900", "_WIN32 1", "_M_IX86 600"];
+        assert_eq!(c11, [&expected[..], &["__STDC_VERSION__ 201112L"]].concat());
     }
 
     #[test]

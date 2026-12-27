@@ -6723,7 +6723,7 @@ mod tests {
         );
         assert!(line(".PHONY: all").contains(" symcc "), "{mk}");
         assert!(line("BHF_BINARIES =").ends_with(" main_symcc"), "{mk}");
-        let clean = line("\trm -f main$(EXEEXT)");
+        let clean = line("BHF_OUTPUTS = main$(EXEEXT)");
         for file in [
             "main_symcc$(EXEEXT)",
             " main_symcc ",
@@ -6799,7 +6799,7 @@ mod tests {
         ] {
             assert!(link.contains(word), "{word} missing: {link}");
         }
-        for word in ["-fsanitize", "trace-pc-guard", "bhf_driver.o"] {
+        for word in ["-fsanitize", "-Wl,--wrap", "bhf_driver.o"] {
             assert!(!link.contains(word), "{word} in the SymCC link: {link}");
         }
     }
@@ -6922,7 +6922,7 @@ mod tests {
 
         // New driver flags rebuild every driver object.
         for goal in goals {
-            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O2 -g"]);
+            make(goal, &second, &first, &["BHF_DRIVER_CFLAGS=-O3 -g"]);
         }
         assert_eq!(built("bhf_driver.o"), 3, "{}", lines());
         for (_, own) in lane_drivers {
@@ -7086,6 +7086,67 @@ mod tests {
         fs::remove_dir_all(&out).ok();
     }
 
+    /// `C_STD=gnu89` is the standard of every binary the Makefile can build: a
+    /// lane without it rejects the source that the others fuzz, or makes another
+    /// program of it.
+    #[cfg(unix)]
+    #[test]
+    fn every_binary_is_built_with_the_language_standard() {
+        if !std::process::Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("c_standard");
+        let mut args = direct_args("parse_record", out.clone());
+        args.c_runtime_include = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../c_runtime")
+            .canonicalize()
+            .expect("c_runtime dir");
+        generate_c_direct_harness(args).unwrap();
+        let makefile = fs::read_to_string(out.join("Makefile")).unwrap();
+        let binaries = makefile
+            .lines()
+            .find_map(|line| line.strip_prefix("BHF_BINARIES = "))
+            .expect("the list of binaries");
+        for binary in binaries.split(' ') {
+            let link = dry_run_link(&out, binary, binary, &[("C_STD", "gnu89")]);
+            assert!(link.contains(" -std=gnu89 "), "{binary}: {link}");
+        }
+        fs::remove_dir_all(&out).ok();
+    }
+
+    /// A clang harness built for Linux counts its own edges, and is linked so
+    /// that the driver sees every way a run can end before it read them. One
+    /// for another platform, or built by a clang without `stack-depth`, calls
+    /// the driver for each edge.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_harness_counts_its_own_edges() {
+        if !std::process::Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("c_clang_coverage");
+        let mut args = direct_args("parse_record", out.clone());
+        args.c_runtime_include = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../c_runtime")
+            .canonicalize()
+            .expect("c_runtime dir");
+        generate_c_direct_harness(args).unwrap();
+        crate::compiler_family::assert_clang_coverage_of_links(|goal, binary, vars| {
+            dry_run_link(&out, goal, binary, vars)
+        });
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// On Windows every lane's binary is named with `.exe` (`main.exe`,
     /// `main_cov.exe`, ...), so cmd and PowerShell can run it by its path; an
     /// extensionless `main` starts only through CreateProcess. The goals bhf
@@ -7144,12 +7205,27 @@ mod tests {
         let makefile = fs::read_to_string(out.join("Makefile")).unwrap();
         let clean = makefile
             .lines()
-            .find(|line| line.trim_start().starts_with("rm -f main"))
-            .expect("clean recipe");
+            .find(|line| line.starts_with("BHF_OUTPUTS = main"))
+            .expect("what the clean recipe removes");
         assert!(
             clean.contains("main$(EXEEXT)") && clean.contains("main_cov$(EXEEXT)"),
             "{clean}"
         );
+        let cleaned = |shell: &str| {
+            let output = std::process::Command::new("make")
+                .args(["-n", "clean", "OS=Windows_NT"])
+                .arg(format!("SHELL={shell}"))
+                .current_dir(&out)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(cleaned("/bin/sh").starts_with("rm -f main.exe "));
+        // To this shell cmd's NUL is a file like any other. Git's and MSYS2's on
+        // Windows make one of that name too, which hardly anything there can delete.
+        assert!(!out.join("NUL").exists());
+        // What make calls its shell where it found none, and has cmd run it all.
+        assert!(cleaned("sh.exe").starts_with("del /f /q main.exe "));
         fs::remove_dir_all(&out).ok();
     }
 
@@ -7763,6 +7839,53 @@ mod tests {
             fs::read_to_string(out.join("main.c")).unwrap_or_default()
         );
         Some((_out_guard, out))
+    }
+
+    /// A plugin that the project builds with bhf's flags loads into the harness,
+    /// whatever the sanitizers: it takes the word for the deepest stack from there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plugin_finds_the_word_for_the_deepest_stack_in_the_harness() {
+        let params = [("data", "const uint8_t *"), ("size", "size_t")];
+        let host = "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n\
+                    int opens_plugin(const uint8_t *data, size_t size) {\n\
+                        void *plugin = dlopen(\"./plugin.so\", RTLD_NOW);\n\
+                        puts(plugin ? \"loaded\" : dlerror());\n\
+                        if (!plugin) return 1;\n\
+                        int (*parse)(const uint8_t *, size_t);\n\
+                        *(void **)&parse = dlsym(plugin, \"parse\");\n\
+                        return parse(data, size);\n\
+                    }\n";
+        let Some((_guard, out)) = build_c_harness("opens_plugin", &params, host) else {
+            return;
+        };
+        let plugin = "#include <stddef.h>\n#include <stdint.h>\n\
+                      __attribute__((noinline)) int odd(int byte) { return byte & 1; }\n\
+                      int parse(const uint8_t *data, size_t size) {\n\
+                          return size && odd(data[0]) ? 1 + odd(data[size - 1]) : 0;\n\
+                      }\n";
+        fs::write(out.join("plugin.c"), plugin).unwrap();
+        fs::write(out.join("input"), "input").unwrap();
+        for sanitizer in ["none", "undefined", "thread", "address"] {
+            let coverage = crate::compiler_family::CLANG_COUNTER_COVERAGE;
+            let flags = match sanitizer {
+                "none" => format!("-O1 {coverage}"),
+                named => format!("-O1 -fsanitize={named} {coverage}"),
+            };
+            let mut library = Command::new("clang");
+            library.args(flags.split(' '));
+            library.args(["-shared", "-fPIC", "-o", "plugin.so", "plugin.c"]);
+            let mut make = Command::new("make");
+            make.args(["main", &format!("BHF_CFLAGS={flags}")]);
+            for build in [&mut library, &mut make] {
+                let built = build.current_dir(&out).output().unwrap();
+                assert!(built.status.success(), "{sanitizer}: {built:?}");
+            }
+            let mut harness = crate::harness_command(out.join("main"));
+            let ran = harness.arg("input").current_dir(&out).output().unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(said.contains("loaded"), "{sanitizer}: {ran:?}");
+        }
     }
 
     /// The traced harness source must not add a warning a project's
@@ -10776,9 +10899,9 @@ mod tests {
         let mk = fs::read_to_string(&result.makefile).unwrap();
         assert!(mk.contains("ifeq ($(origin CC), default)"));
         assert!(mk.contains("CC = clang"));
-        // #399: the harness ships its own driver main; the default build uses
-        // trace-pc-guard coverage and does NOT link libFuzzer's own main.
-        assert!(mk.contains("-fsanitize-coverage=trace-pc-guard"));
+        // #399: the harness ships its own driver main; the default build has the
+        // coverage it reads and does NOT link libFuzzer's own main.
+        crate::compiler_family::assert_default_clang_coverage(&mk, "BHF_CFLAGS ?=");
         crate::fuzzing_build_mode::assert_every_target_compile_defines_it(&mk, "/tmp/source.c");
         // The DEFAULT build's compile flags carry no libFuzzer; libFuzzer is a
         // separate opt-in target (`make libfuzzer`) for external drivers
@@ -11079,10 +11202,7 @@ mod tests {
                 && makefile.contains("-fsanitize=fuzzer,address,undefined"),
             "a dedicated opt-in libFuzzer target must exist: {makefile}"
         );
-        assert!(
-            makefile.contains("-fsanitize-coverage=trace-pc-guard"),
-            "passthrough build must instrument coverage: {makefile}"
-        );
+        crate::compiler_family::assert_default_clang_coverage(&makefile, "BHF_CFLAGS ?=");
         assert!(
             makefile.contains("main.c /tmp/fuzz.c"),
             "project fuzz source should still be linked: {makefile}"

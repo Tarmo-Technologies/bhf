@@ -2160,7 +2160,7 @@ fn dedup_chain<'a>(frames: &[&'a str]) -> Vec<&'a str> {
 fn humanize_prov(p: &str) -> &str {
     match p {
         "real_defect" => "real_defect (independent of every injected build-recovery stub)",
-        "stub_artifact" => "stub_artifact (the crash needed a value a recovery stub fabricated)",
+        "stub_artifact" => "stub_artifact (an injected build-recovery stub can be its cause)",
         other => other,
     }
 }

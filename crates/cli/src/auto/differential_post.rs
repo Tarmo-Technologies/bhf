@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Cap corpus inputs replayed per harness so a huge queue can't stall the run.
 const MAX_INPUTS: usize = 2000;
@@ -198,15 +198,15 @@ fn differential_one(
 /// Build the `main_diff` target under a specific compiler and copy it to a
 /// side-tagged path (`main_diff.<tag>`). Returns the binary path on success.
 fn build_side(hdir: &Path, is_cpp: bool, cc: &str, cxx: &str, tag: &str) -> Option<PathBuf> {
-    let mut cmd = Command::new("make");
-    cmd.arg("-B").arg("diff").current_dir(hdir);
-    if is_cpp {
-        cmd.arg(format!("DIFF_CXX={}", diff_compiler_word(cxx)));
+    let compiler = if is_cpp {
+        format!("DIFF_CXX={}", diff_compiler_word(cxx))
     } else {
-        cmd.arg(format!("DIFF_CC={}", diff_compiler_word(cc)));
-    }
-    let ok = crate::command_output::output_with_timeout(
-        &mut cmd,
+        format!("DIFF_CC={}", diff_compiler_word(cc))
+    };
+    let ok = crate::build::make_lane(
+        hdir,
+        crate::auto::coverage_replay::recorded_build(hdir).as_ref(),
+        &["-B".to_owned(), "diff".to_owned(), compiler],
         std::time::Duration::from_secs(30 * 60),
     )
     .map(|o| o.status.success())
@@ -260,33 +260,23 @@ fn run_one(bin: &Path, input: &Path) -> Run {
             }
         }
     };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Run {
-                    exit: exit_code(&status),
-                    timed_out: false,
-                }
-            }
-            Ok(None) => {
-                if start.elapsed() >= REPLAY_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Run {
-                        exit: -1,
-                        timed_out: true,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                return Run {
-                    exit: -2,
-                    timed_out: false,
-                }
+    match replay_min::process::wait_exit_within(&mut child, REPLAY_TIMEOUT) {
+        Ok(Some(status)) => Run {
+            exit: exit_code(&status),
+            timed_out: false,
+        },
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Run {
+                exit: -1,
+                timed_out: true,
             }
         }
+        Err(_) => Run {
+            exit: -2,
+            timed_out: false,
+        },
     }
 }
 
@@ -394,6 +384,20 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// Each input is compared as soon as the harness exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_blocks_until_the_harness_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.sh");
+        std::fs::write(&input, "sleep 0.4; exit 3\n").unwrap();
+        let waits = crate::test_support::waits_during(|| {
+            let run = run_one(Path::new("/bin/sh"), &input);
+            assert_eq!((run.exit, run.timed_out), (3, false));
+        });
+        assert!(waits <= 8, "a 400 ms replay took {waits} waits");
+    }
+
     #[test]
     fn parse_spec_splits_and_derives_cxx() {
         let s = parse_spec("clang:gcc").unwrap();
@@ -464,10 +468,15 @@ mod tests {
             "/seeds/seed.bin",
         );
         std::fs::write(hdir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        // A source that a repair of the fuzzed build found, and both sides need.
+        let helper = work.join("helper.c");
+        std::fs::write(&helper, "").unwrap();
+        crate::auto::coverage_replay::record_test_build(work, &hdir, &[helper]);
         // The gcc side exits 3, the clang side 0: every input diverges.
         std::fs::write(
             hdir.join("Makefile"),
             "diff:\n\
+             \ttest -f '$(AUTO_EXTRA_SOURCES)'\n\
              \tprintf '#!/bin/sh\\nexit %s\\n' \"$$( [ '$(DIFF_CC)' = gcc ] && echo 3 || echo 0 )\" > main_diff\n\
              \tchmod +x main_diff\n",
         )

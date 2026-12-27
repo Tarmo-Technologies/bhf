@@ -62,7 +62,7 @@ fn knr_target_report_only_emits_cwe_finding() {
         .expect("K&R function discovered");
 
     let work = tmp("knr-work");
-    let outcome = emit_report_only(knr, "K&R C (test)".to_owned(), &work);
+    let outcome = emit_report_only(knr, "K&R C (test)".to_owned(), &work, &Default::default());
     let count = match &outcome {
         cli::auto::attempt::Outcome::ReportOnly {
             static_findings, ..

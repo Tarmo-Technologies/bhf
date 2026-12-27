@@ -137,18 +137,18 @@ impl FuzzOptions {
     /// Set the fuzz pass's limits these options name.
     pub(crate) fn apply(
         &self,
-        max_len: &mut usize,
+        max_len: &mut Option<usize>,
         timeout: &mut Option<std::time::Duration>,
-        rss_limit_mb: &mut usize,
+        rss_limit_mb: &mut Option<usize>,
     ) {
         if let Some(len) = self.max_len.filter(|&len| len > 0) {
-            *max_len = usize::try_from(len).unwrap_or(usize::MAX);
+            *max_len = Some(usize::try_from(len).unwrap_or(usize::MAX));
         }
         if let Some(secs) = self.timeout_secs.filter(|&secs| secs > 0) {
             *timeout = Some(std::time::Duration::from_secs(secs));
         }
         if let Some(mb) = self.rss_limit_mb {
-            *rss_limit_mb = usize::try_from(mb).unwrap_or(usize::MAX);
+            *rss_limit_mb = Some(usize::try_from(mb).unwrap_or(usize::MAX));
         }
     }
 }
@@ -1226,11 +1226,15 @@ mod tests {
         assert_eq!(record.notes.len(), 1, "{:?}", record.notes);
         // Its `.options` are its fuzz passes' limits.
         let options = fuzz_options(&work, &found[0].harness_id).expect("its options");
-        let (mut max_len, mut timeout, mut rss) = (4096, None, 2048);
+        let (mut max_len, mut timeout, mut rss) = (None, None, Some(2048));
         options.apply(&mut max_len, &mut timeout, &mut rss);
         assert_eq!(
             (max_len, timeout, rss),
-            (64, Some(std::time::Duration::from_secs(5)), 2048)
+            (
+                Some(64),
+                Some(std::time::Duration::from_secs(5)),
+                Some(2048)
+            )
         );
         assert!(fuzz_options(&work, "H-C0001-00000000").is_none());
         assert_eq!(

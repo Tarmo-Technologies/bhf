@@ -1382,12 +1382,11 @@ pub(crate) fn ingest(
         record_finding_arguments(
             &prepared.work_dir,
             &id.0,
-            &prepared.harness_path,
+            &replay_min::HarnessRunner::direct(&prepared.harness_path),
             input,
             TraceInput::ArgvFile,
             &prepared.extra_env,
-            replay_timeout,
-            None,
+            TraceLimits::of(&report, replay_timeout, prepared.rss_limit_mb),
         );
         stamp_discovery(
             &prepared.work_dir,
@@ -1456,14 +1455,14 @@ pub(crate) fn check_page_heap_here(settings: &WinaflSettings) -> Result<(), Stri
 /// (WinAFL has no time limit and no graceful stop of its own).
 struct ProcessTree {
     #[cfg(windows)]
-    job: Option<win_job::Job>,
+    job: Option<replay_min::job::Job>,
 }
 
 impl ProcessTree {
     fn adopt(child: &std::process::Child) -> Self {
         #[cfg(windows)]
         {
-            let job = win_job::Job::new().and_then(|job| job.assign(child).then_some(job));
+            let job = replay_min::job::Job::of(child, replay_min::job::Left::Killed);
             if job.is_none() {
                 bhfeprintln!(
                     "bhf: warning: could not put afl-fuzz in a job object; its target \
@@ -1499,134 +1498,6 @@ impl ProcessTree {
         if !reaped {
             kill_process_group(child);
             let _ = child.wait();
-        }
-    }
-}
-
-#[cfg(windows)]
-mod win_job {
-    //! A job object that kills every process in it when bhf terminates it (or
-    //! exits): `KILL_ON_JOB_CLOSE`. Nested in any job bhf itself runs in.
-    use std::os::windows::io::AsRawHandle;
-    type Handle = *mut core::ffi::c_void;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct BasicLimit {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        counts: [u64; 6],
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ExtendedLimit {
-        basic: BasicLimit,
-        io: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(attributes: *mut core::ffi::c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(
-            job: Handle,
-            class: i32,
-            info: *mut core::ffi::c_void,
-            length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
-    pub(super) struct Job(Handle);
-
-    /// The handles of the jobs alive in this process, for
-    /// [`terminate_all`]; a job leaves it before its handle is closed.
-    static LIVE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-    fn live() -> std::sync::MutexGuard<'static, Vec<usize>> {
-        LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Terminate every live job (the console control handler).
-    pub(super) fn terminate_all() {
-        for &handle in live().iter() {
-            // SAFETY: a handle in LIVE is open until its job leaves LIVE,
-            // which needs this lock.
-            unsafe {
-                TerminateJobObject(handle as Handle, 1);
-            }
-        }
-    }
-
-    impl Job {
-        pub(super) fn new() -> Option<Self> {
-            // SAFETY: plain Win32 calls on a handle this function owns; the
-            // limit struct outlives the call that reads it.
-            unsafe {
-                let handle = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
-                if handle.is_null() {
-                    return None;
-                }
-                let job = Self(handle);
-                let mut limit = ExtendedLimit::default();
-                limit.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let set = SetInformationJobObject(
-                    job.0,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    (&mut limit as *mut ExtendedLimit).cast(),
-                    std::mem::size_of::<ExtendedLimit>() as u32,
-                );
-                if set == 0 {
-                    return None;
-                }
-                live().push(job.0 as usize);
-                Some(job)
-            }
-        }
-
-        pub(super) fn assign(&self, child: &std::process::Child) -> bool {
-            // SAFETY: `child` owns a live process handle for this call.
-            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as Handle) != 0 }
-        }
-
-        pub(super) fn terminate(&self) {
-            // SAFETY: the job handle is owned by `self`.
-            unsafe {
-                TerminateJobObject(self.0, 1);
-            }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            let mut live = live();
-            live.retain(|&handle| handle != self.0 as usize);
-            // SAFETY: closing the handle this value owns, out of LIVE under
-            // its lock; with KILL_ON_JOB_CLOSE this also ends anything still
-            // in the job.
-            unsafe {
-                CloseHandle(self.0);
-            }
         }
     }
 }
@@ -1812,7 +1683,7 @@ impl Host {
 /// control handler's step before it deletes the run copies the targets ran).
 pub(crate) fn stop_all_process_trees() {
     #[cfg(windows)]
-    win_job::terminate_all();
+    replay_min::job::terminate_all();
 }
 
 /// What a run says when it ends before it replayed what WinAFL saved (a
@@ -2180,11 +2051,7 @@ pub(crate) fn run_on_host(
             .env("AFL_SKIP_CRASHES", "1")
             // Concurrent campaigns (auto --jobs) must not fight over one core.
             .env("AFL_NO_AFFINITY", "1");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
+        replay_min::process::isolate_process_group(&mut command);
         let session_start = Instant::now();
         let mut child = command
             .spawn()
@@ -2416,11 +2283,16 @@ pub(crate) fn run_on_host(
         corpus_new: queue.len(),
         corpus_duplicates: 0,
         corpus_persisted: queue_persisted,
+        saved_corpus: None,
+        rng_seed: None,
         execution: ExecutionRunSummary {
             harness_protocol: "winafl_persistent_file".to_owned(),
             forkserver: false,
             persistent: true,
             persistent_iterations: Some(fuzz_iterations),
+            persistent_runs: None,
+            process_ends: None,
+            stateful_crashes: None,
         },
         cmplog: load_cmplog_for_run(prepared.cmplog_log.as_deref(), &prepared.seeds).1,
         sanitizers: sanitizer_summary(&prepared.sanitizers, &prepared.sanitizer_env, false),

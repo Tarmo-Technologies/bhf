@@ -68,7 +68,7 @@ bhf fuzz bhf_work --harness H-X --time 5m \
 
 The second build is any executable linked with bhf's driver (`c_runtime/bhf_driver.c`): another compiler, other flags or defines, or another version of the target. It runs on its own fork server with its own coverage maps. An input that grows either build's coverage is kept, so the campaign explores both.
 
-The second build's process stays in step with the fuzzed build's, so that a target that keeps state between inputs (a counter, a cache, an allocator) holds the same state in both when they are compared. It also runs the inputs the fuzzed build runs outside the comparison (the CmpLog and colorization probes, the calibration re-runs of a new corpus entry). When either process dies (a crash, a hang) or is restarted, both start over.
+The second build's process stays in step with the fuzzed build's, so that a target that keeps state between inputs (a counter, a cache, an allocator) holds the same state in both when they are compared. It also runs the inputs the fuzzed build runs outside the comparison (the calibration re-runs of a new corpus entry, and the run that records an entry's comparisons). When either process dies (a crash, a hang) or is restarted, both start over.
 
 ### What is compared
 

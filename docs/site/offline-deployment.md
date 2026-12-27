@@ -174,7 +174,7 @@ On a connected destination, leave out `--no-system-packages` and `--no-rustup` i
 The release job (`dist`) attaches each app to the GitHub Release for its tag as a separate archive with a `.sha256` sidecar:
 
 - `bhf-*`: the CLI;
-- `bhf-daemon-*`: the JSON-RPC and read-only MCP daemon (only for IDE or MCP use);
+- `bhf-daemon-*`: the JSON-RPC and read-only MCP daemon (only for GNAT Studio or MCP use);
 - `bhf_runtrace_shim-*`: the `LD_PRELOAD` shim `bhf auto` uses for runtime virtualisation on Linux. It is loaded into native C/C++, Ada, Rust, Go, COBOL and Fortran harnesses and into the Python, Perl, Ruby, Lua and PHP interpreters; Java, C#, JavaScript, TypeScript and cross-compiled or emulated targets run without it;
 - `bhf_cc_intercept-*`: the `LD_PRELOAD` shim C/C++ build recovery uses to capture compiler invocations made by absolute path or through `posix_spawn`.
 
@@ -300,14 +300,14 @@ bhf discovers, ranks and recovers source with no external tools. To build and fu
 | Ada | FSF `gnat`, `gprbuild` (and `alr` for dependency resolution, only under `--run-untrusted`) | harness build and fuzz |
 | Rust | `cargo`, `rustc` (nightly, for SanitizerCoverage and ASan), `clang` to link the fork-server driver | harness build and fuzz |
 | Java | `javac`, `java` (JDK 8+), optionally `maven`/`gradle` (coverage from the bundled ASM bytecode agent) | harness build and fuzz |
-| Python | `python3` (3.12+ for `sys.monitoring` edge coverage; `sys.settrace` fallback) | harness build (`py_compile` and an import smoke test) and fuzz |
+| Python | `python3` (3.12+ for `sys.monitoring` branch coverage; slower `sys.settrace` fallback) | harness build (`py_compile` and an import smoke test) and fuzz |
 | Perl | `perl` (per-statement edge coverage from the bundled `-d:BhfCov` debugger) | harness build (`perl -c` and a `require` smoke test) and fuzz |
-| Go | `go` (`-cover -covermode=atomic` block feedback; black-box fallback) | harness build and fuzz |
+| Go | `go` (`-gcflags=-d=libfuzzer` counters, `-cover` block feedback or black-box as fallbacks) | harness build and fuzz |
 | COBOL | `cobc`, `clang`, `make` | GnuCOBOL-to-C harness build and coverage-guided fuzz |
 | Fortran | `gfortran`, `clang`, `make` | ASan and `trace-pc`/`trace-cmp` harness build and fuzz |
 | C# | .NET SDK plus `SharpFuzz.CommandLine` | IL instrumentation, warm-CLR harness and fuzz |
-| JavaScript | `node` | syntax check, V8 block coverage and warm-process fuzz |
-| TypeScript | `node`, `esbuild` | transpile and bundle, V8 block coverage and warm-process fuzz |
+| JavaScript | `node` | syntax check, branch coverage and warm-process fuzz |
+| TypeScript | `node`, `esbuild` | transpile and bundle, branch coverage and warm-process fuzz |
 | Ruby | Ruby 2.0+ | `TracePoint` coverage and interpreter fuzz |
 | Lua | Lua 5.3+ (`lua`/`luac`) | line-hook coverage and interpreter fuzz |
 | PHP | PHP 8.0+; `pcov` recommended | syntax check and interpreter fuzz (`pcov` coverage or black-box fallback) |

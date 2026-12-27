@@ -322,69 +322,6 @@ pub(crate) fn auto_iteration_cap(explicit: Option<usize>) -> usize {
 /// The most bytes of records the per-target cmplog snapshot holds.
 pub(crate) const MAX_CMPLOG_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The lines of a log, one at a time, none held longer than its turn. A line
-/// longer than [`BoundedLines::MAX_LINE_BYTES`] is no record of bhf's: it is
-/// passed over without being read into memory.
-struct BoundedLines<R> {
-    reader: std::io::BufReader<R>,
-    line: Vec<u8>,
-}
-
-impl<R: std::io::Read> BoundedLines<R> {
-    /// Far above a record's size (an event line is a few hundred bytes).
-    const MAX_LINE_BYTES: u64 = 1024 * 1024;
-
-    fn new(source: R) -> Self {
-        Self {
-            reader: std::io::BufReader::new(source),
-            line: Vec::new(),
-        }
-    }
-
-    /// The next line, without its line ending; `None` at the end of the log,
-    /// or where it cannot be read.
-    fn next_line(&mut self) -> Option<&[u8]> {
-        use std::io::{BufRead, Read};
-        loop {
-            self.line.clear();
-            let read = (&mut self.reader)
-                .take(Self::MAX_LINE_BYTES)
-                .read_until(b'\n', &mut self.line)
-                .ok()?;
-            if read == 0 {
-                return None;
-            }
-            if self.line.last() != Some(&b'\n') && read as u64 == Self::MAX_LINE_BYTES {
-                // Too long to be a record: skip to the end of the line.
-                loop {
-                    let buffered = self.reader.fill_buf().ok()?;
-                    if buffered.is_empty() {
-                        return None;
-                    }
-                    match buffered.iter().position(|byte| *byte == b'\n') {
-                        Some(newline) => {
-                            self.reader.consume(newline + 1);
-                            break;
-                        }
-                        None => {
-                            let skipped = buffered.len();
-                            self.reader.consume(skipped);
-                        }
-                    }
-                }
-                continue;
-            }
-            if self.line.last() == Some(&b'\n') {
-                self.line.pop();
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-            }
-            return Some(&self.line);
-        }
-    }
-}
-
 /// #378: append the `{"e":"cmplog",...}` records from a pass's runtrace log to
 /// the per-target cmplog snapshot, so comparison operands accumulate across
 /// passes and feed the next pass's mutator (libFuzzer-style cmplog/RedQueen).
@@ -406,7 +343,7 @@ pub(crate) fn append_cmplog_records(runtrace_log: &std::path::Path, snapshot: &s
     let mut records = String::new();
     // The log is read a line at a time: every process of a pass appends to
     // it, and one of a long pass does not fit in memory with room to spare.
-    let mut lines = BoundedLines::new(log);
+    let mut lines = crate::auto::bounded_lines::BoundedLines::new(log);
     while let Some(line) = lines.next_line() {
         let Ok(line) = std::str::from_utf8(line) else {
             continue;
@@ -599,17 +536,15 @@ pub(crate) fn corpus_format_note(
     ))
 }
 
-/// Cap on inputs reseeded from the persisted corpus into a later pass (#383),
-/// so a long-running target's queue can't blow the seed set up unboundedly.
-pub(crate) const CORPUS_RESEED_CAP: usize = 256;
+/// How many inputs of the saved queue another engine gets as seeds, which it
+/// runs several times each before it makes anything of its own.
+const CORPUS_RESEED_CAP: usize = 1024;
 
-/// #383: load the per-target persisted corpus queue — one input per coverage
-/// signature, written by `CorpusManager` at `<work>/corpus/<id>/queue/*.bin`,
-/// so it is coverage-minimal by construction — into the seed set, so coverage
-/// carries forward to the next pass instead of every pass restarting from the
-/// tiny built-in seeds. Deduped against existing seeds and capped. Returns how
-/// many were added.
-pub(crate) fn reseed_from_corpus_queue(
+/// #383: add what the builtin passes saved in the target's queue
+/// (`<work>/corpus/<id>/queue`) to the `seeds` of an engine that does not start
+/// from it by itself, as the builtin one does. Leaves out what is a seed already,
+/// and stops at `cap`. Returns how many it added.
+fn reseed_from_corpus_queue(
     work_dir: &std::path::Path,
     harness_id: &str,
     seeds: &mut Vec<Vec<u8>>,
@@ -681,6 +616,16 @@ pub struct PassRun {
     /// their re-runs came out (#207). Absent when none was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hangs: Option<crate::fuzz::HangRunSummary>,
+}
+
+impl PassRun {
+    /// Whether an input finished, or one was in the target when the pass was
+    /// over. A pass that began with next to none of the target's time left can be
+    /// over before its first input is.
+    fn shows_something(&self) -> bool {
+        let cut_off = self.hangs.as_ref().map_or(0, |hangs| hangs.not_rerun);
+        self.target_entry_observed || self.executions > cut_off
+    }
 }
 
 /// Target-level throughput across a cascade: total executions ÷ total measured
@@ -1002,6 +947,42 @@ pub struct AttemptTrace {
 }
 
 impl Outcome {
+    /// What the runtrace shim recorded while the target ran, empty for a
+    /// target that did not.
+    pub fn runtrace_events(&self) -> &[crate::auto::runtrace::RuntraceEvent] {
+        match self {
+            Outcome::BuiltAndFuzzed {
+                runtrace_events, ..
+            }
+            | Outcome::BuiltNotEntered {
+                runtrace_events, ..
+            }
+            | Outcome::UnrecoverableRuntime {
+                runtrace_events, ..
+            } => runtrace_events,
+            Outcome::Built { .. }
+            | Outcome::FailedBuild { .. }
+            | Outcome::UnrecoverableLink { .. }
+            | Outcome::SanitizerRuntimeUnavailable { .. }
+            | Outcome::UnsupportedParams { .. }
+            | Outcome::UnsafeBuildPath { .. }
+            | Outcome::UnsupportedSetup { .. }
+            | Outcome::MissingToolchain { .. }
+            | Outcome::ConsentRequired { .. }
+            | Outcome::ReportOnly { .. } => &[],
+        }
+    }
+
+    /// Whether there is a harness that runs.
+    pub(super) fn is_built(&self) -> bool {
+        matches!(
+            self,
+            Outcome::BuiltAndFuzzed { .. }
+                | Outcome::Built { .. }
+                | Outcome::BuiltNotEntered { .. }
+        )
+    }
+
     pub fn attempt_trace(&self) -> AttemptTrace {
         let repair_details = |repairs: &[Repair], retries: usize| {
             (retries > 0 || !repairs.is_empty(), repairs.len())
@@ -1406,9 +1387,20 @@ fn write_source_dictionary(
     let Some(source) = source else {
         return;
     };
+    let label =
+        |file: &Path| crate::generate_harness::dictionary_source_label(file, source_path.parent());
+    if lang == Lang::Go {
+        let mut tokens = Vec::new();
+        for (file, located) in super::go_build::package_dictionary_tokens(source_path) {
+            crate::generate_harness::push_located_tokens(&mut tokens, &label(&file), located);
+        }
+        if !tokens.is_empty() && !harness_dir.join("dictionary.txt").exists() {
+            let _ = crate::generate_harness::write_harness_dictionary(harness_dir, &tokens);
+        }
+        return;
+    }
     let located: Option<Vec<(String, Vec<u32>)>> = match lang {
         Lang::Rust => rust_parser::extract_rust_dictionary_tokens_located(source).ok(),
-        Lang::Go => go_parser::extract_go_dictionary_tokens_located(source).ok(),
         Lang::Java => java_parser::extract_java_dictionary_tokens_located(source).ok(),
         Lang::Python => python_parser::extract_python_dictionary_tokens_located(source).ok(),
         Lang::Perl => perl_parser::extract_perl_dictionary_tokens_located(source).ok(),
@@ -1452,7 +1444,7 @@ fn write_source_dictionary(
             source,
         )),
         // COBOL/Fortran are fuzzed through the generated C; the dictionary comes from that C.
-        Lang::Ada | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Fortran => None,
+        Lang::Ada | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Fortran | Lang::Go => None,
     };
     let Some(located) = located else {
         return;
@@ -1460,9 +1452,8 @@ fn write_source_dictionary(
     if located.is_empty() || harness_dir.join("dictionary.txt").exists() {
         return;
     }
-    let file = crate::generate_harness::dictionary_source_label(source_path, source_path.parent());
     let mut tokens = Vec::new();
-    crate::generate_harness::push_located_tokens(&mut tokens, &file, located);
+    crate::generate_harness::push_located_tokens(&mut tokens, &label(source_path), located);
     let _ = crate::generate_harness::write_harness_dictionary(harness_dir, &tokens);
 }
 
@@ -1661,11 +1652,17 @@ pub fn attempt(
 fn report_only_attempt(
     candidate: &Candidate,
     work_dir: &Path,
+    decl_index: &DeclarationIndex,
     reason: String,
 ) -> Result<AttemptResult> {
     let harness_dir = crate::auto::layout::harness_dir(work_dir, &candidate.harness_id);
     std::fs::create_dir_all(&harness_dir)?;
-    let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+    let outcome = crate::auto::report_only::emit_report_only(
+        candidate,
+        reason,
+        work_dir,
+        &decl_index.static_scans,
+    );
     Ok(AttemptResult {
         candidate: candidate.clone(),
         outcome,
@@ -1734,7 +1731,12 @@ fn attempt_unclassified(
                     dialect.label()
                 )
             };
-            let outcome = crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: candidate.clone(),
                 outcome,
@@ -1775,66 +1777,18 @@ fn attempt_unclassified(
             // record in its dir is an earlier attempt's (an interrupted run a
             // `--resume` continues), not this one's.
             crate::auto::lanes::clear(&harness_dir);
-            AttemptResult {
+            let failed = AttemptResult {
                 candidate: candidate.clone(),
                 outcome,
                 harness_dir,
-            }
+            };
+            or_direct_harness(failed, work_dir, decl_index, options, progress)?
         }
-        None => run_attempt(
-            candidate,
-            work_dir,
-            decl_index,
-            options.clone(),
-            progress,
-            false,
-        )?,
-    };
-    let result = if matches!(result.outcome, Outcome::FailedBuild { .. })
-        && auto_sequence_candidate(
-            candidate,
-            Some(&decl_index.c_type_defs),
-            &decl_index.c_tree_lifecycle,
-        ) {
-        let (sequence_retries, sequence_errors) = match &result.outcome {
-            Outcome::FailedBuild {
-                retries,
-                last_errors,
-                ..
-            } => (*retries, format!("{last_errors:?}")),
-            _ => unreachable!("guarded by FailedBuild"),
-        };
-        let mut direct = run_attempt(candidate, work_dir, decl_index, options, progress, true)?;
-        // This is a BUILD-time degradation, distinct from generation's own
-        // sequence->direct fallback. Preserve it after the direct attempt
-        // regenerates the directory; otherwise the final metadata erases the
-        // fact that the deeper stateful harness could not be linked.
-        let fallback = serde_json::json!({
-            "schema_version": 1,
-            "from": "sequence",
-            "to": "direct",
-            "phase": "build",
-            "retries": sequence_retries,
-            "reason": sequence_errors,
-        });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&fallback) {
-            let _ = crate::auto::report::atomic_write(
-                &direct.harness_dir.join("generation-fallback.json"),
-                &bytes,
-            );
-        }
-        if matches!(
-            direct.outcome,
-            Outcome::BuiltAndFuzzed { .. }
-                | Outcome::Built { .. }
-                | Outcome::BuiltNotEntered { .. }
-        ) {
-            return Ok(direct);
-        }
-        retain_sequence_failure(&result.outcome, &mut direct.outcome);
-        direct
-    } else {
-        result
+        None => crate::auto::settings_fallback::attempt(candidate, work_dir, || {
+            let options = || options.clone();
+            let result = run_attempt(candidate, work_dir, decl_index, options(), progress, false)?;
+            or_direct_harness(result, work_dir, decl_index, options(), progress)
+        })?,
     };
     // Remember an exhausted cascade so the next target in this source inherits
     // the verdict instead of rediscovering it. Only failures that describe the
@@ -1901,8 +1855,12 @@ fn attempt_unclassified(
                     missing.join(", ")
                 );
                 let harness_dir = result.harness_dir.clone();
-                let outcome =
-                    crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    &result.candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: result.candidate,
                     outcome,
@@ -1967,8 +1925,12 @@ fn attempt_unclassified(
                 evidence
             );
             let harness_dir = result.harness_dir.clone();
-            let outcome =
-                crate::auto::report_only::emit_report_only(&result.candidate, reason, work_dir);
+            let outcome = crate::auto::report_only::emit_report_only(
+                &result.candidate,
+                reason,
+                work_dir,
+                &decl_index.static_scans,
+            );
             return Ok(AttemptResult {
                 candidate: result.candidate,
                 outcome,
@@ -1977,6 +1939,57 @@ fn attempt_unclassified(
         }
     }
     Ok(result)
+}
+
+/// `result`, or when it is a sequence harness that does not build, that of a
+/// direct one: a single target call and a constructed receiver compile far more
+/// often.
+fn or_direct_harness(
+    result: AttemptResult,
+    work_dir: &Path,
+    decl_index: &DeclarationIndex,
+    options: AttemptOptions,
+    progress: &dyn crate::auto::progress::ProgressSink,
+) -> Result<AttemptResult> {
+    let candidate = &result.candidate;
+    let Outcome::FailedBuild {
+        retries,
+        last_errors,
+        ..
+    } = &result.outcome
+    else {
+        return Ok(result);
+    };
+    if !auto_sequence_candidate(
+        candidate,
+        Some(&decl_index.c_type_defs),
+        &decl_index.c_tree_lifecycle,
+    ) {
+        return Ok(result);
+    }
+    let mut direct = run_attempt(candidate, work_dir, decl_index, options, progress, true)?;
+    // This is a BUILD-time degradation, distinct from generation's own
+    // sequence->direct fallback. Preserve it after the direct attempt
+    // regenerates the directory; otherwise the final metadata erases the
+    // fact that the deeper stateful harness could not be linked.
+    let fallback = serde_json::json!({
+        "schema_version": 1,
+        "from": "sequence",
+        "to": "direct",
+        "phase": "build",
+        "retries": retries,
+        "reason": format!("{last_errors:?}"),
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&fallback) {
+        let _ = crate::auto::report::atomic_write(
+            &direct.harness_dir.join("generation-fallback.json"),
+            &bytes,
+        );
+    }
+    if !direct.outcome.is_built() {
+        retain_sequence_failure(&result.outcome, &mut direct.outcome);
+    }
+    Ok(direct)
 }
 
 fn retain_sequence_failure(sequence: &Outcome, direct: &mut Outcome) {
@@ -3015,7 +3028,7 @@ fn run_attempt(
     // Step 0: JavaScript / Node.js lane (M3.7). Resolve the target module, `node -c`
     // syntax-check it, copy the framed driver, and emit a launcher `main` that execs
     // `node` on the driver. No native binary: the driver drives the framed protocol +
-    // V8 coverage (like Python/Perl). A missing node, or a target that no longer
+    // coverage (like Python/Perl). A missing node, or a target that no longer
     // parses, skips cleanly.
     if matches!(candidate.lang, crate::auto::candidate::Lang::Js) {
         progress.update(&ProgressUpdate::phase(Phase::Generate));
@@ -3315,8 +3328,12 @@ fn run_attempt(
                      statically analyzed, not fuzzed",
                     candidate.name
                 );
-                let outcome =
-                    crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                let outcome = crate::auto::report_only::emit_report_only(
+                    candidate,
+                    reason,
+                    work_dir,
+                    &decl_index.static_scans,
+                );
                 return Ok(AttemptResult {
                     candidate: candidate.clone(),
                     outcome,
@@ -3420,7 +3437,7 @@ fn run_attempt(
             == Some(harness_gen::compiler_family::CompilerFamily::Gcc)
         {
             let reason = crate::auto::preflight::windows_gcc_refusal(env_var, compiler);
-            return report_only_attempt(candidate, work_dir, reason);
+            return report_only_attempt(candidate, work_dir, decl_index, reason);
         }
     }
     let cross_runner = match &strategy {
@@ -3532,8 +3549,12 @@ fn run_attempt(
             Ok(()) => {}
             Err(reason) => {
                 if generation_error_is_report_only(&reason) {
-                    let outcome =
-                        crate::auto::report_only::emit_report_only(candidate, reason, work_dir);
+                    let outcome = crate::auto::report_only::emit_report_only(
+                        candidate,
+                        reason,
+                        work_dir,
+                        &decl_index.static_scans,
+                    );
                     return Ok(AttemptResult {
                         candidate: candidate.clone(),
                         outcome,
@@ -3912,7 +3933,8 @@ fn run_attempt(
                     bhfeprintln!("bhf auto: note: {note}");
                 }
                 let mut pass_runs: Vec<PassRun> = Vec::new();
-                let mut events: Vec<crate::auto::runtrace::RuntraceEvent> = Vec::new();
+                let mut events = crate::auto::event_list::EventList::default();
+                let program = crate::auto::layout::harness_exe(&harness_dir, "main");
                 let mut env_injected: Vec<(String, String)> = Vec::new();
                 let mut consecutive_crashes = 0_usize;
                 let mut last_fuzz_error = None;
@@ -3962,7 +3984,7 @@ fn run_attempt(
                                 reason: format!(
                                     "exceeded absolute per-target cap of {absolute_cap:?}"
                                 ),
-                                runtrace_events: events.clone(),
+                                runtrace_events: events.listed(&program),
                             },
                             harness_dir,
                         });
@@ -4016,18 +4038,6 @@ fn run_attempt(
                         });
                     };
                     let pass_started = std::time::Instant::now();
-                    // #383: carry coverage forward — reseed this pass from the
-                    // prior passes' persisted, signature-deduped corpus queue so
-                    // deep code reached once stays reachable, instead of every
-                    // pass restarting from the tiny built-in seeds.
-                    if pass_idx > 0 {
-                        reseed_from_corpus_queue(
-                            work_dir,
-                            &candidate.harness_id,
-                            &mut seeds,
-                            CORPUS_RESEED_CAP,
-                        );
-                    }
                     // Feed forward operands mined by earlier passes (#378).
                     let cmplog_log = cmplog_snapshot.exists().then(|| cmplog_snapshot.clone());
                     // How many MORE distinct findings this pass may emit before the
@@ -4053,11 +4063,8 @@ fn run_attempt(
                         options.sanitizers.runtime_set(),
                         Some(&tick),
                     );
-                    let (summary, mut ev) = match result {
-                        Ok(p) => {
-                            consecutive_crashes = 0;
-                            p
-                        }
+                    let (summary, ev) = match result {
+                        Ok(p) => p,
                         Err(error) => {
                             last_fuzz_error = Some(error.clone());
                             bhfeprintln!(
@@ -4094,7 +4101,7 @@ fn run_attempt(
                                         reason: format!(
                                             "{consecutive_crashes} consecutive fuzz passes failed"
                                         ),
-                                        runtrace_events: events.clone(),
+                                        runtrace_events: events.listed(&program),
                                     },
                                     harness_dir,
                                 });
@@ -4141,6 +4148,9 @@ fn run_attempt(
                         findings: summary.findings.clone(),
                         hangs: summary.hangs.clone(),
                     });
+                    if pass_runs.last().is_some_and(PassRun::shows_something) {
+                        consecutive_crashes = 0;
+                    }
 
                     // Stamp every finding this pass produced with its
                     // runtime_mode so `bhf replay` can replay it
@@ -4170,13 +4180,14 @@ fn run_attempt(
                             bhfeprintln!("bhf auto: warning: stamp {fid} runtime_mode: {error}");
                         }
                     }
-                    events.append(&mut ev);
-                    crate::auto::runtrace::dedupe_in_place(&mut events);
+                    events.add(ev);
                     // After pass 1, collect env-var injections for
                     // subsequent passes. Skip when --no-stubs disabled
                     // prosthetics altogether.
                     if pass_idx == 0 && !options.no_stubs {
-                        env_injected = env_injections_from_events(&events);
+                        env_injected = env_injections_from_events(
+                            &events.cut_to(crate::auto::event_list::FAKED_VARIABLES, &program),
+                        );
                         for (k, v) in &env_injected {
                             manifest.repairs.push(Repair::EnvVarInjection {
                                 name: k.clone(),
@@ -4230,6 +4241,7 @@ fn run_attempt(
                                 &candidate.harness_id,
                                 &extra_sources,
                                 &extra_includes,
+                                built_standard.as_deref(),
                             )
                         };
                         if output.status.success() {
@@ -4269,6 +4281,7 @@ fn run_attempt(
                                 &candidate.harness_id,
                                 &extra_sources,
                                 &extra_includes,
+                                built_standard.as_deref(),
                             )
                             .status
                             .success();
@@ -4360,6 +4373,7 @@ fn run_attempt(
                         &candidate.harness_id,
                         &extra_sources,
                         &extra_includes,
+                        built_standard.as_deref(),
                     );
                     let winafl_built = winafl_build.status.success();
                     let winafl_lane = if winafl_built {
@@ -4453,7 +4467,7 @@ fn run_attempt(
                     }
                 }
 
-                if pass_runs.is_empty() {
+                if !pass_runs.iter().any(PassRun::shows_something) {
                     if let Some(reason) = last_fuzz_error {
                         return Ok(AttemptResult {
                             candidate: candidate.clone(),
@@ -4461,11 +4475,13 @@ fn run_attempt(
                                 repairs: manifest.repairs.clone(),
                                 consecutive_crashes,
                                 reason,
-                                runtrace_events: events.clone(),
+                                runtrace_events: events.listed(&program),
                             },
                             harness_dir,
                         });
                     }
+                }
+                if pass_runs.is_empty() {
                     // Cascade aborted before completing pass 1 — no
                     // fuzz signal at all. Downgrade to `Built` so the
                     // outer report still acknowledges the build.
@@ -4570,7 +4586,7 @@ fn run_attempt(
                             per_pass_budget_secs: per_pass_budget.as_secs(),
                             total_wall_budget_secs: total_wall_budget.as_secs(),
                             executions_per_sec,
-                            runtrace_events: events,
+                            runtrace_events: events.listed(&program),
                             entry_miss,
                             reason,
                         },
@@ -4643,7 +4659,7 @@ fn run_attempt(
                         per_pass_budget_secs: per_pass_budget.as_secs(),
                         total_wall_budget_secs: total_wall_budget.as_secs(),
                         executions_per_sec,
-                        runtrace_events: events,
+                        runtrace_events: events.listed(&program),
                     },
                     harness_dir,
                 });
@@ -5775,6 +5791,7 @@ fn run_fuzz_with_runtrace(
     if gated_launcher {
         remove_published_inputs(harness_dir);
     }
+    crate::auto::runtrace::remove_seen_table(&runtrace_log);
     let events = if runtrace_log.is_file() {
         crate::auto::runtrace::parse_log(&runtrace_log).unwrap_or_default()
     } else {
@@ -7532,13 +7549,12 @@ fn try_build_c(
         };
         let mut best: Option<(&'static str, Vec<BuildErrorKind>)> = None;
         for std in ladder.iter().copied() {
-            let out = crate::build::try_run_c_make_build_with_target(
+            let out = try_other_build(
                 work_dir,
                 harness_id,
                 extra_sources,
                 extra_includes,
                 compiler,
-                None,
                 Some(std),
             );
             if build_succeeded(&out) {
@@ -7585,13 +7601,12 @@ fn try_build_c(
         && which::which("gcc").is_ok()
     {
         let alternate = gcc_fallback_override();
-        let out = crate::build::try_run_c_make_build_with_target(
+        let out = try_other_build(
             work_dir,
             harness_id,
             extra_sources,
             extra_includes,
             Some(&alternate),
-            None,
             chosen_std.as_deref(),
         );
         if build_succeeded(&out) {
@@ -7621,6 +7636,39 @@ fn try_build_c(
         }
     }
     BuildOutcome::Failed { errors }
+}
+
+/// Build a harness that failed to compile with another compiler or language
+/// standard. Most failures are ones that neither changes, so the sources are
+/// checked first, and code is generated only when the check finds no error.
+/// Returns the output of the failed check, or of the build.
+fn try_other_build(
+    work_dir: &Path,
+    harness_id: &str,
+    extra_sources: &[PathBuf],
+    extra_includes: &[PathBuf],
+    compiler: Option<&crate::build::CFamilyCompilerOverride>,
+    standard: Option<&str>,
+) -> std::process::Output {
+    let make = |target: Option<&str>| {
+        crate::build::try_run_c_make_build_with_target(
+            work_dir,
+            harness_id,
+            extra_sources,
+            extra_includes,
+            compiler,
+            target,
+            standard,
+        )
+    };
+    let check = make(Some("syntaxcheck"));
+    let found_errors = !check.status.success()
+        && !build_classifier::classify(&combined_build_output(&check)).is_empty();
+    if found_errors {
+        check
+    } else {
+        make(None)
+    }
 }
 
 /// The work-dir C++ compatibility fragment every C++ harness Makefile
@@ -8053,7 +8101,7 @@ fn apply_platform_stub(
 }
 
 /// Cross compiler + replacement flags for a foreign build. The native harness
-/// Makefile bakes clang's `-fsanitize-coverage=trace-pc-guard,trace-cmp` and
+/// Makefile bakes the native compiler's coverage and
 /// `-fsanitize=address,undefined` into `BHF_CFLAGS`/`BHF_CXXFLAGS`, which a cross build
 /// replaces: ASan does not survive qemu-user and mingw has no runtime for it,
 /// so the build is `-O1 -g` plus the coverage the cross compiler accepts. The
@@ -8078,7 +8126,7 @@ fn cross_compiler_override(target: &CrossTarget) -> crate::build::CFamilyCompile
 ///
 /// An emulated Linux build (qemu-user, or an operator's runner) arms coverage
 /// too when the cross compiler accepts it: GCC's `trace-pc` + `trace-cmp`
-/// (clang's `trace-pc-guard` for a clang cross build), whose callbacks the
+/// (clang's own coverage for a clang cross build), whose callbacks the
 /// driver implements, so the emulated harness is fuzzed coverage-guided with
 /// input-to-state comparison hooks instead of blind. With no sanitizer runtime
 /// to intercept `strcmp`/`memcmp`, the harness is also linked with the driver's
@@ -8094,7 +8142,7 @@ fn cross_compiler_override_with(
     accepts: impl Fn(&str, &str) -> bool,
     links: impl Fn(&str, &[String]) -> bool,
 ) -> crate::build::CFamilyCompilerOverride {
-    use harness_gen::compiler_family::CompilerFamily;
+    use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
     let mut cflags = vec!["-O1".to_owned(), "-g".to_owned()];
     let mut cxxflags = vec!["-O1".to_owned(), "-g".to_owned(), "-std=gnu++17".to_owned()];
     let family = crate::toolchain::compiler_family(&target.cc, false);
@@ -8117,7 +8165,15 @@ fn cross_compiler_override_with(
         cflags.push("-static".to_owned());
         cxxflags.push("-static".to_owned());
     } else {
-        let coverage = family.unwrap_or(CompilerFamily::Gcc).coverage_flag();
+        let linux = cfg!(target_os = "linux") && target.triple.contains("linux");
+        let system = if linux {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
+        let coverage = family
+            .unwrap_or(CompilerFamily::Gcc)
+            .coverage_flag_on(system);
         if accepts(&target.cc, coverage) {
             cflags.push(coverage.to_owned());
             cxxflags.push(coverage.to_owned());
@@ -8733,7 +8789,9 @@ fn native_override_for(
             // objects ASan does not track (a pool allocator's chunks).
             if has_ubsan && family.supports_ubsan() {
                 flags.push(family.ubsan_subtraction().to_owned());
+                flags.extend(crate::build::ubsan_stop_flags(family));
             }
+            flags.extend(crate::build::sanitized_frame_flags(family));
         }
         flags.push(family.coverage_flag().to_owned());
         flags
@@ -12340,6 +12398,11 @@ mod sanitizer_override_tests {
         compilers("clang", "clang++", false)
     }
 
+    /// The coverage of a harness clang builds for this host.
+    fn clang_coverage() -> &'static str {
+        CompilerFamily::Clang.coverage_flag()
+    }
+
     #[test]
     fn coverage_only_has_coverage_and_no_fsanitize() {
         // `--sanitizers none` (#434): native crash-only + coverage. The build must
@@ -12352,7 +12415,7 @@ mod sanitizer_override_tests {
         assert_eq!(note, None);
         for flags in [&ov.cflags, &ov.cxxflags] {
             assert!(
-                has_flag(flags, "-fsanitize-coverage=trace-pc-guard,trace-cmp"),
+                has_flag(flags, clang_coverage()),
                 "coverage instrumentation must stay: {flags:?}"
             );
             assert!(
@@ -12392,10 +12455,7 @@ mod sanitizer_override_tests {
         );
         for flags in [&ov.cflags, &ov.cxxflags] {
             assert!(has_flag(flags, "-fsanitize=address,undefined"), "{flags:?}");
-            assert!(
-                has_flag(flags, "-fsanitize-coverage=trace-pc-guard,trace-cmp"),
-                "{flags:?}"
-            );
+            assert!(has_flag(flags, clang_coverage()), "{flags:?}");
             assert!(
                 has_flag(flags, "-fno-sanitize=function,vptr,alignment"),
                 "UBSan noisy checks subtracted: {flags:?}"
@@ -12548,7 +12608,7 @@ mod sanitizer_override_tests {
             note.contains("CC=gcc") && note.contains("-fsanitize=memory") && note.contains("clang"),
             "{note}"
         );
-        assert!(has_flag(&ov.cflags, "trace-pc-guard"), "{:?}", ov.cflags);
+        assert!(has_flag(&ov.cflags, clang_coverage()), "{:?}", ov.cflags);
     }
 
     /// A runtime that links but cannot start here (GCC's ThreadSanitizer
@@ -12590,7 +12650,7 @@ mod sanitizer_override_tests {
             )]
         );
         assert!(has_flag(&ov.cflags, "-fsanitize=thread"), "{:?}", ov.cflags);
-        assert!(has_flag(&ov.cflags, "trace-pc-guard"), "{:?}", ov.cflags);
+        assert!(has_flag(&ov.cflags, clang_coverage()), "{:?}", ov.cflags);
         assert!(!has_flag(&ov.cflags, "-static-libtsan"), "{:?}", ov.cflags);
         // The environment's flags were written for gcc/g++.
         assert!(!ov.ambient_cflags && !ov.ambient_cxxflags, "{ov:?}");
@@ -12636,7 +12696,7 @@ mod sanitizer_override_tests {
             "bhf's own clang is not probed, and g++ is probed as C++"
         );
         assert!(
-            has_flag(&ov.cxxflags, "trace-pc-guard"),
+            has_flag(&ov.cxxflags, clang_coverage()),
             "{:?}",
             ov.cxxflags
         );
@@ -12668,7 +12728,7 @@ mod sanitizer_override_tests {
         assert!(note.is_some_and(|note| note.contains("CXX=g++")));
         assert!(has_flag(&ov.cflags, "-static-libtsan"), "{:?}", ov.cflags);
         assert!(
-            has_flag(&ov.cxxflags, "trace-pc-guard"),
+            has_flag(&ov.cxxflags, clang_coverage()),
             "{:?}",
             ov.cxxflags
         );
@@ -12869,9 +12929,10 @@ mod corpus_reseed_tests {
     #[test]
     #[cfg(unix)]
     fn reseeded_queue_entry_reaches_the_engine_unchanged() {
-        // A later cascade pass (and the AFL++ stage) reseeds from the queue the
-        // earlier passes persisted. A queue entry that is not valid UTF-8 must be
-        // run exactly as stored, not rewritten on its way back into the engine.
+        // A later cascade pass starts from the queue the earlier passes saved, and
+        // the AFL++ stage has it among its seeds. A queue entry that is not valid
+        // UTF-8 must be run exactly as stored, not rewritten on its way back into
+        // the engine.
         use std::os::unix::fs::PermissionsExt;
         let root_guard = crate::test_support::TestDir::new("reseed-bytes");
         let root = root_guard.join("root");
@@ -12905,11 +12966,13 @@ mod corpus_reseed_tests {
         .unwrap();
         std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut seeds = vec![b"".to_vec(), b"A".to_vec()];
+        let seeds = vec![b"".to_vec(), b"A".to_vec()];
+        let mut with_queue = seeds.clone();
         assert_eq!(
-            reseed_from_corpus_queue(&work, "H-RQ", &mut seeds, CORPUS_RESEED_CAP),
+            reseed_from_corpus_queue(&work, "H-RQ", &mut with_queue, CORPUS_RESEED_CAP),
             1
         );
+        assert_eq!(with_queue.last(), Some(&entry));
         let summary = crate::fuzz::run_one_target_programmatic(
             &work,
             "H-RQ",
@@ -13075,6 +13138,36 @@ mod throughput_tests {
             findings: vec![],
             hangs: None,
         }
+    }
+
+    /// What passes that failed say of a target stands when the ones that did not
+    /// fail ran out of time over their first input.
+    #[test]
+    fn a_pass_that_finished_no_input_shows_nothing() {
+        let hangs = |observed: usize, not_rerun: usize| {
+            Some(crate::fuzz::HangRunSummary {
+                timeout_ms: 2,
+                observed,
+                confirmed: 0,
+                cleared: observed - not_rerun,
+                not_rerun,
+            })
+        };
+        let of = |executions, hangs| PassRun {
+            hangs,
+            ..pass(executions, 0.002)
+        };
+        assert!(!of(0, None).shows_something());
+        assert!(!of(1, hangs(1, 1)).shows_something());
+        assert!(of(2, hangs(1, 1)).shows_something());
+        assert!(of(1, hangs(1, 0)).shows_something());
+        assert!(of(1, None).shows_something());
+        // It was in the target when the time was over.
+        let entered = PassRun {
+            target_entry_observed: true,
+            ..of(1, hangs(1, 1))
+        };
+        assert!(entered.shows_something());
     }
 
     fn pass_entered(executions: usize) -> PassRun {
@@ -13329,6 +13422,33 @@ mod source_dictionary_tests {
             dictionary.contains("\n\"__proto__\"\n") && !dictionary.contains(":0\n"),
             "built-in tokens have no source line:\n{dictionary}"
         );
+
+        // A Go target's types are often in another file of its package.
+        let package = root.join("policy");
+        std::fs::create_dir_all(&package).unwrap();
+        let go_source = "package policy\n\nfunc Load(d []byte) bool { return d[0] == 'P' }\n";
+        for (name, text) in [
+            ("load.go", go_source),
+            (
+                "a_rule.go",
+                "package policy\n\ntype Rule struct {\n\tName string `json:\"title\"`\n}\n",
+            ),
+            (
+                "load_test.go",
+                "package policy\n\nconst inTest = \"TEST\"\n",
+            ),
+        ] {
+            std::fs::write(package.join(name), text).unwrap();
+        }
+        let go_dir = root.join("H-GO");
+        std::fs::create_dir_all(&go_dir).unwrap();
+        write_source_dictionary(&go_dir, Some(go_source), &package.join("load.go"), Lang::Go);
+        let dictionary = std::fs::read_to_string(go_dir.join("dictionary.txt")).unwrap();
+        let own = dictionary.find("# from load.go:3\n").expect(&dictionary);
+        let types = dictionary
+            .find("# from a_rule.go:4\n\"title\"\n")
+            .expect(&dictionary);
+        assert!(own < types && !dictionary.contains("TEST"), "{dictionary}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -15321,6 +15441,7 @@ mod platform_stub_tests {
     /// the `[toolchain]`'s published target flags instead of replacing them.
     #[test]
     fn a_clang_lane_builds_for_its_target_and_a_sweep_keeps_the_toolchain_flags() {
+        use harness_gen::compiler_family::{CompilerFamily, HarnessSystem};
         if which::which("clang").is_err() {
             eprintln!("skip: clang unavailable");
             return;
@@ -15341,8 +15462,13 @@ mod platform_stub_tests {
             ov.target_flags,
             Some(vec!["--target=aarch64-linux-gnu".to_owned()])
         );
+        let system = if cfg!(target_os = "linux") {
+            HarnessSystem::Linux
+        } else {
+            HarnessSystem::Other
+        };
         for flag in [
-            "-fsanitize-coverage=trace-pc-guard,trace-cmp",
+            CompilerFamily::Clang.coverage_flag_on(system),
             "-fno-sanitize-link-runtime",
         ] {
             assert!(

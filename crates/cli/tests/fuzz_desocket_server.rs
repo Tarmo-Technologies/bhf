@@ -71,16 +71,15 @@ fn bhf() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bhf"))
 }
 
+/// The runtrace shim beside the bhf under test, where it looks for one. Without
+/// it the server waits in its first `accept` for ever.
 fn shim() -> Option<PathBuf> {
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    let found = ["debug", "release"]
-        .into_iter()
-        .map(|profile| target.join(profile).join("libbhf_runtrace_shim.so"))
-        .any(|path| path.is_file());
-    support::require_tool(found, "the runtrace shim (cargo build --workspace)")
-        .then(|| target.join("debug"))
+    let shim = Path::new(env!("CARGO_BIN_EXE_bhf")).with_file_name("libbhf_runtrace_shim.so");
+    support::require_tool(
+        shim.is_file(),
+        "the runtrace shim (cargo build --workspace)",
+    )
+    .then_some(shim)
 }
 
 fn step(args: &[&std::ffi::OsStr], env: &[(&str, &str)]) -> std::process::Output {
@@ -159,6 +158,14 @@ fn a_server_parser_bug_is_found_in_the_fork_server_lane() {
         &[("BHF_DESOCKET", "1")],
     );
     let stderr = String::from_utf8_lossy(&fuzz.stderr);
+
+    // The loop knows a crash from a server that is done, whether or not the input
+    // reached something new.
+    let summary = std::fs::read(work.join("fuzz_runs/H-SERVE-latest.json")).unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&summary).unwrap();
+    let ends = &summary["execution"]["process_ends"];
+    assert!(ends["crashed"].as_u64() > Some(0), "{ends}\n{stderr}");
+    assert_eq!(ends["exited"], 0, "{ends}\n{stderr}");
 
     let findings_dir = work.join("results").join("findings");
     let overflow = std::fs::read_dir(&findings_dir)
@@ -258,7 +265,7 @@ fn the_framed_harness_survives_each_desocketed_input() {
         eprintln!("skipping: no C compiler on PATH");
         return;
     }
-    let Some(target) = shim() else {
+    let Some(shim) = shim() else {
         eprintln!("skipping: the runtrace shim is not built");
         return;
     };
@@ -289,10 +296,13 @@ fn the_framed_harness_survives_each_desocketed_input() {
         ],
         &[],
     );
-    let mut child = Command::new(work.join("build/H-FRAMED/main"))
+    // One that waits for a client is stopped, and does not answer.
+    let mut child = Command::new("timeout")
+        .args(["-s", "KILL", "60", "env"])
+        .arg(format!("LD_PRELOAD={}", shim.display()))
+        .arg(work.join("build/H-FRAMED/main"))
         .env("BHF_FRAMED", "1")
         .env("BHF_DESOCKET", "1")
-        .env("LD_PRELOAD", target.join("libbhf_runtrace_shim.so"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

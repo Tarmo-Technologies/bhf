@@ -198,6 +198,7 @@ dependencies = [
  "libc",
  "license_policy",
  "llm_harness_gen",
+ "memchr",
  "multicore_fuzz",
  "num_cpus",
  "perl_parser",
@@ -273,8 +274,11 @@ name = "bhf_runtrace_shim"
 version = "0.6.1"
 dependencies = [
  "cc",
+ "finding_rules",
  "libc",
+ "memchr",
  "runtrace_manifest",
+ "serde_json",
  "tempfile",
 ]
 
@@ -486,8 +490,8 @@ name = "compiler_adapter"
 version = "0.6.1"
 dependencies = [
  "ada_parser",
- "libc",
  "regex",
+ "replay_min",
  "serde",
  "tempfile",
  "thiserror",
@@ -1534,6 +1538,7 @@ version = "0.6.1"
 dependencies = [
  "corpus",
  "libc",
+ "replay_min",
  "report",
  "serde",
  "serde_json",
@@ -1880,6 +1885,7 @@ dependencies = [
  "event_log",
  "fuzz_engine_builtin",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "tempfile",

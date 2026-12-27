@@ -31,10 +31,16 @@
 //! value-returning stubs are poisoned; a `void` stub cannot fabricate crash data,
 //! so its presence never demotes a downstream real crash.
 //!
+//! A finding of a sanitizer replay is not run again. `main` does not show it, and
+//! any stub can be its cause, a `void` one too: MemorySanitizer reports a buffer the
+//! real function would have filled, ThreadSanitizer a race its lock would have
+//! prevented. With stubs in the build, such a finding is a **stub_artifact**.
+//!
 //! Best-effort and non-fatal: a harness with no stubs, a poison build that fails to
-//! link (e.g. the real build also linked sibling TUs this reconstruction lacks), or
-//! a min input that no longer reproduces all skip cleanly, leaving the finding as-is.
+//! link, or a min input that no longer reproduces all skip cleanly, leaving the
+//! finding as-is.
 
+use crate::auto::repair::{AUTO_STUBS_CPP_FILE, AUTO_STUBS_FILE};
 use actionability::{ActionabilityConfidence, RunMode, Verdict};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -122,9 +128,23 @@ fn provenance_one(
     if crate::gate_evidence::recorded_runner(&hdir.join("main")).is_some() {
         return stats;
     }
+    let findings = harness_findings_with_input(work_dir, harness_id);
+    let (replayed, findings): (Vec<_>, Vec<_>) = findings
+        .into_iter()
+        .partition(|(finding, _)| found_by_sanitizer_replay(finding));
+    if !replayed.is_empty() {
+        if let Some(stubs) = linked_stubs(hdir) {
+            for (finding_json, _) in replayed {
+                if reclassify(&finding_json, mode, Verdict::LabOnly, &stubs, REPLAY_NOTE) {
+                    stats.stub_artifacts += 1;
+                }
+            }
+        }
+    }
+
     // Only the C lane's weak-stub file is handled today (C++ stub poisoning is a
     // follow-up). No stub file -> nothing was fabricated -> nothing to attribute.
-    let stub_src = hdir.join("repairs").join("auto_stubs.c");
+    let stub_src = hdir.join("repairs").join(AUTO_STUBS_FILE);
     let Ok(stub_text) = std::fs::read_to_string(&stub_src) else {
         return stats;
     };
@@ -132,8 +152,6 @@ fn provenance_one(
         return stats; // only void stubs (or none) -> no value to fabricate.
     };
 
-    // Which findings belong to this harness AND carry a reproducible min input?
-    let findings = harness_findings_with_input(work_dir, harness_id);
     if findings.is_empty() {
         return stats;
     }
@@ -143,7 +161,7 @@ fn provenance_one(
     if std::fs::write(&prov_src, poisoned).is_err() {
         return stats;
     }
-    if !build_prov(hdir, &prov_src) {
+    if !build_prov(hdir, &stub_src, &prov_src) {
         return stats; // couldn't reconstruct the build -> stay honest, skip.
     }
     let prov_bin = crate::auto::layout::harness_exe(hdir, "main_prov");
@@ -162,7 +180,7 @@ fn provenance_one(
         let prov = classify(&prov_bin, &input, &poisoned_names);
         match prov {
             Provenance::StubArtifact(stubs) => {
-                if reclassify(&finding_json, mode, Verdict::LabOnly, &stubs) {
+                if reclassify(&finding_json, mode, Verdict::LabOnly, &stubs, CRASH_NOTE) {
                     stats.stub_artifacts += 1;
                 }
             }
@@ -199,11 +217,11 @@ fn classify(prov_bin: &Path, input: &Path, poisoned_names: &[String]) -> Provena
     };
     let fired = read_fired_stubs(&trace, poisoned_names);
     let _ = std::fs::remove_file(&trace);
-    if !fired.is_empty() || (!cut_off && out.status.code() == Some(STUB_FIRED_EXIT)) {
+    if !fired.is_empty() || (cut_off.is_none() && out.status.code() == Some(STUB_FIRED_EXIT)) {
         return Provenance::StubArtifact(fired);
     }
     // A run killed at its bound died of the kill, not of a sanitizer report.
-    if cut_off {
+    if cut_off.is_some() {
         return Provenance::Inconclusive;
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -252,7 +270,7 @@ fn is_sanitizer_crash(stderr: &str, status: &std::process::ExitStatus) -> bool {
 
 /// Does the real ASan build crash on this input in a fresh process?
 fn reproduces_crash(bin: &Path, input: &Path) -> bool {
-    let Ok((out, false)) = crate::command_output::bounded_replay_output(
+    let Ok((out, None)) = crate::command_output::bounded_replay_output(
         replay_command(bin)
             .arg(input)
             .env("ASAN_OPTIONS", "abort_on_error=1:symbolize=0"),
@@ -272,29 +290,23 @@ fn replay_command(bin: &Path) -> Command {
     crate::command_output::killed_after(bin, 10)
 }
 
-/// Build the `main_prov` provenance variant: `make prov` with the poisoned stub as
-/// the sole extra source. A link failure (the real build linked sibling TUs this
-/// reconstruction lacks) returns false and the harness is skipped.
-fn build_prov(hdir: &Path, prov_src: &Path) -> bool {
-    // Match the auto build's default C/C++ compiler when the caller's env doesn't
-    // already pin one (the generated Makefile's CC default is plain `clang`, which
-    // is correct here — the ASan flags are baked into CFLAGS).
-    // The recipe expands `$(AUTO_PROV_SOURCES)` through the shell, so a work
-    // dir with spaces must arrive quoted.
-    let Ok(prov_src) =
-        harness_gen::build_safety::checked_recipe_path("provenance stub source", prov_src)
-    else {
-        return false;
-    };
-    let mut cmd = Command::new("make");
-    cmd.arg("prov").current_dir(hdir);
-    cmd.env("AUTO_PROV_SOURCES", prov_src);
-    if std::env::var_os("CC").is_none() {
-        cmd.env("CC", "clang");
-    }
-    crate::command_output::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30 * 60))
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Build the `main_prov` provenance variant: `make prov` with what the fuzzed
+/// build was made of, the poisoned stubs `prov_src` in place of `stub_src`.
+fn build_prov(hdir: &Path, stub_src: &Path, prov_src: &Path) -> bool {
+    let mut recorded = crate::auto::coverage_replay::recorded_build(hdir).unwrap_or_default();
+    recorded.extra_sources.retain(|source| source != stub_src);
+    recorded.extra_sources.push(prov_src.to_path_buf());
+    crate::build::make_lane(
+        hdir,
+        Some(&recorded),
+        &[
+            "prov".to_owned(),
+            "AUTO_PROV_SOURCES=$(AUTO_EXTRA_SOURCES)".to_owned(),
+        ],
+        std::time::Duration::from_secs(30 * 60),
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 /// The `(finding.json, min-input)` pairs for a harness's reproducible crash
@@ -331,9 +343,49 @@ fn harness_findings_with_input(
     out
 }
 
-/// Rewrite a runtime crash finding as a `stub_artifact`: demote the verdict (to
-/// `lab_only`), lower confidence, and record which fabricated stub(s) it needed.
-fn reclassify(finding_json: &Path, mode: RunMode, verdict: Verdict, stubs: &[String]) -> bool {
+/// Whether a replay of the corpus found it in a build of its own, under a
+/// sanitizer that a stub can mislead.
+fn found_by_sanitizer_replay(finding_json: &Path) -> bool {
+    let engine = read_json(finding_json).and_then(|finding| {
+        let engine = finding.pointer("/analysis/engine")?;
+        Some(engine.as_str()?.to_owned())
+    });
+    ["msan", "tsan", "cfi"]
+        .iter()
+        .any(|lane| engine.as_deref() == Some(&format!("bhf.dynamic.{lane}.replay")))
+}
+
+/// The functions that stubs stand in for in the harness of `hdir`; `None` when
+/// it has no stubs.
+fn linked_stubs(hdir: &Path) -> Option<Vec<String>> {
+    let texts: Vec<String> = [AUTO_STUBS_FILE, AUTO_STUBS_CPP_FILE]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(hdir.join("repairs").join(file)).ok())
+        .collect();
+    (!texts.is_empty()).then(|| {
+        let lines = texts.iter().flat_map(|text| text.lines());
+        lines
+            .filter_map(parse_weak_stub_open)
+            .map(|(_, name)| name)
+            .collect()
+    })
+}
+
+const CRASH_NOTE: &str = "the crash required a value fabricated by an injected build-recovery \
+                          stub; confirm against the real dependency before treating it as a defect";
+const REPLAY_NOTE: &str = "the replayed build has injected build-recovery stubs in place of real \
+                           functions, and what a stub leaves undone can cause this report; \
+                           confirm against the real dependency before treating it as a defect";
+
+/// Rewrite a runtime finding as a `stub_artifact`: demote the verdict (to
+/// `lab_only`), lower confidence, and record the `stubs` behind it.
+fn reclassify(
+    finding_json: &Path,
+    mode: RunMode,
+    verdict: Verdict,
+    stubs: &[String],
+    note: &str,
+) -> bool {
     let Some(mut raw) = read_json(finding_json) else {
         return false;
     };
@@ -349,8 +401,7 @@ fn reclassify(finding_json: &Path, mode: RunMode, verdict: Verdict, stubs: &[Str
         "stub_provenance".to_owned(),
         json!({
             "fired_stubs": stubs,
-            "note": "the crash required a value fabricated by an injected build-recovery \
-                     stub; confirm against the real dependency before treating it as a defect",
+            "note": note,
         }),
     );
     if let Ok(value) = serde_json::to_value(&record) {
@@ -538,6 +589,89 @@ __attribute__((weak)) int compute_len(const char * _bhf_p0) {
         );
     }
 
+    /// A sanitizer that a stub can mislead proves nothing in a build with
+    /// stubs. Without them its finding stands.
+    #[test]
+    fn a_replay_finding_of_a_build_with_stubs_is_for_the_lab() {
+        let work = tempfile::tempdir().unwrap();
+        let write_finding = |harness: &str, lane: &str| {
+            let dir = corpus::layout::findings_dir(work.path()).join(format!("F-{harness}-{lane}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("testcase.bin"), b"x").unwrap();
+            let finding = json!({
+                "classification": "unhandled",
+                "harness_id": harness,
+                "analysis": { "engine": format!("bhf.dynamic.{lane}.replay") },
+                "actionability": {
+                    "cwe": ["CWE-457"], "verdict": "likely_reachable", "confidence": "high"
+                },
+            });
+            assert!(write_json(&dir.join("finding.json"), &finding));
+            dir.join("finding.json")
+        };
+        let mut findings = Vec::new();
+        for (harness, stub_file) in [
+            ("H-C", Some(AUTO_STUBS_FILE)),
+            ("H-CPP", Some(AUTO_STUBS_CPP_FILE)),
+            ("H-WHOLE", None),
+        ] {
+            let hdir = work.path().join("harnesses").join(harness);
+            std::fs::create_dir_all(hdir.join("repairs")).unwrap();
+            std::fs::write(hdir.join("Makefile"), "").unwrap();
+            if let Some(file) = stub_file {
+                let stub = "__attribute__((weak)) void fill(char * p) {\n}\n";
+                std::fs::write(hdir.join("repairs").join(file), stub).unwrap();
+            }
+            for lane in ["msan", "tsan", "cfi", "rtsan"] {
+                let misled = stub_file.is_some() && lane != "rtsan";
+                findings.push((misled, write_finding(harness, lane)));
+            }
+        }
+
+        let stats = run_stub_provenance(work.path(), RunMode::Reporting);
+        assert_eq!(stats.stub_artifacts, 6);
+        for (misled, finding) in findings {
+            let raw = read_json(&finding).unwrap();
+            let verdict = if misled {
+                assert_eq!(raw["stub_provenance"]["fired_stubs"], json!(["fill"]));
+                "lab_only"
+            } else {
+                "likely_reachable"
+            };
+            assert_eq!(raw["actionability"]["verdict"], verdict, "{raw}");
+        }
+    }
+
+    /// The poisoned stubs take the place of the stubs. What else the repairs
+    /// linked stays.
+    #[cfg(unix)]
+    #[test]
+    fn the_poisoned_build_links_what_the_fuzzed_one_did() {
+        let work = tempfile::tempdir().unwrap();
+        let hdir = work.path().join("harnesses/H-1");
+        let helper = work.path().join("my project/helper.c");
+        let stubs = hdir.join("repairs/auto_stubs.c");
+        let poisoned = hdir.join("repairs/auto_stubs_prov.c");
+        for file in [&helper, &stubs, &poisoned, &hdir.join("main.c")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::write(
+            hdir.join("Makefile"),
+            "prov:\n\tprintf '%s\\n' $(AUTO_PROV_SOURCES) > linked\n",
+        )
+        .unwrap();
+        crate::auto::coverage_replay::record_test_build(
+            work.path(),
+            &hdir,
+            &[helper.clone(), stubs.clone()],
+        );
+        assert!(build_prov(&hdir, &stubs, &poisoned));
+        let linked = std::fs::read_to_string(hdir.join("linked")).unwrap();
+        let expected = format!("{}\n{}\n", helper.display(), poisoned.display());
+        assert_eq!(linked, expected);
+    }
+
     #[test]
     fn parses_weak_stub_openings() {
         assert_eq!(
@@ -603,7 +737,8 @@ __attribute__((weak)) int compute_len(const char * _bhf_p0) {
             &fj,
             RunMode::Reporting,
             Verdict::LabOnly,
-            &["acquire_scratch".to_owned()]
+            &["acquire_scratch".to_owned()],
+            CRASH_NOTE,
         ));
         let raw = read_json(&fj).unwrap();
         assert_eq!(raw["provenance"], "stub_artifact");

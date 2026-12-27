@@ -266,3 +266,49 @@ fn redqueen_int_gate_solved_only_with_per_input_cmplog() {
          RedQueen capture/splice regression"
     );
 }
+
+/// The overflow is behind a search for 12 letters that depend on the input's
+/// length, so no dictionary has them. What `strstr` was looking for is spliced
+/// into the text it looked in, and is a token of the campaign's: either is
+/// enough.
+#[test]
+fn a_search_is_solved_by_what_it_looks_for() {
+    const TARGET: &str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+int bhf_run_one(const uint8_t *data, size_t size) {
+    char text[257], wanted[13];
+    if (size < 16 || size > 256) return 0;
+    memcpy(text, data, size);
+    text[size] = 0;
+    for (size_t i = 0; i < 12; i++) wanted[i] = (char)('A' + (size * (i + 3) * 7 + i * i) % 26);
+    wanted[12] = 0;
+    if (strstr(text, wanted)) {
+        volatile char *heap = malloc(4);
+        heap[size] = 1;
+        free((void *)heap);
+    }
+    return 0;
+}
+"#;
+    let root = tmpdir("search");
+    let work = root.join("work");
+    if !support::build_driver_harness(&work, "H-SEARCH", TARGET) {
+        return;
+    }
+    for without_splices in ["0", "1"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_bhf"))
+            .arg("fuzz")
+            .arg(&work)
+            .args(["--harness", "H-SEARCH", "--iterations", "2000"])
+            .args(["--rng-seed", "1", "--sandbox", "none", "--no-saved-corpus"])
+            .args(["--seed-input", "a text of thirty-two characters."])
+            .env("BHF_DISABLE_REDQUEEN", without_splices)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(count_fuzz_crash_findings(&work), 1, "{output:?}");
+        std::fs::remove_dir_all(work.join("results")).unwrap();
+    }
+}

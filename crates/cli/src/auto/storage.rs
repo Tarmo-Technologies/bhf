@@ -7,6 +7,7 @@
 //! harness has been linked, retaining a private Cargo `target/` tree per target can
 //! consume hundreds of MiB for every Rust candidate.
 
+use super::layout::harness_dir;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -26,39 +27,89 @@ impl CompactResult {
     }
 }
 
-/// A campaign-wide output ceiling. The check is serialized because parallel
-/// workers finish concurrently; without the lock they would all walk the same
-/// potentially large work tree at once.
+/// A campaign-wide output ceiling.
+///
+/// Walking the whole work directory takes longer with every target that has
+/// written to it, so between two walks the directories of the finished targets
+/// are added up instead. The check is serialized because parallel workers finish
+/// concurrently; without the lock they would all walk the same potentially large
+/// work tree at once.
 pub(crate) struct WorkDirBudget {
     max_bytes: u64,
     exhausted: AtomicBool,
     last_bytes: AtomicU64,
-    check_lock: Mutex<()>,
+    growth: Mutex<Growth>,
+}
+
+/// What finished targets have added since the work directory was last measured.
+struct Growth {
+    /// The bytes that were left up to the ceiling then.
+    room: u64,
+    /// The bytes that the kept objects took then.
+    objects: u64,
+    bytes: u64,
+    targets: usize,
+}
+
+impl Growth {
+    /// The most targets that finish between two measurements.
+    const MAX_TARGETS: usize = 100;
+
+    fn since(measured: u64, max_bytes: u64, objects: u64) -> Self {
+        Self {
+            room: max_bytes.saturating_sub(measured),
+            objects,
+            bytes: 0,
+            targets: 0,
+        }
+    }
+
+    /// Count a finished target, with the kept objects taking `objects` bytes,
+    /// and say whether the directory has to be measured again. The sum leaves
+    /// out what a target writes elsewhere (its findings) and the targets still
+    /// running, so it may use up only half of the room.
+    fn add(&mut self, bytes: u64, objects: u64) -> bool {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.targets += 1;
+        let grown = self
+            .bytes
+            .saturating_add(objects.saturating_sub(self.objects));
+        grown >= self.room / 2 || self.targets >= Self::MAX_TARGETS
+    }
 }
 
 impl WorkDirBudget {
     pub(crate) fn new(work_dir: &Path, max_mib: u64) -> std::io::Result<Self> {
         let max_bytes = max_mib.saturating_mul(1024 * 1024);
-        let bytes = work_dir_size_bytes(work_dir)?;
+        let bytes = measure(work_dir, max_bytes)?;
+        let objects = object_bytes(work_dir)?;
         Ok(Self {
             max_bytes,
             exhausted: AtomicBool::new(max_bytes > 0 && bytes >= max_bytes),
             last_bytes: AtomicU64::new(bytes),
-            check_lock: Mutex::new(()),
+            growth: Mutex::new(Growth::since(bytes, max_bytes, objects)),
         })
     }
 
-    /// Re-measure the work directory after a target has been persisted. Returns
-    /// true once the ceiling has been reached. A value of zero disables the cap.
-    pub(crate) fn checkpoint(&self, work_dir: &Path) -> std::io::Result<bool> {
+    /// Count what a target wrote after it has been persisted, and re-measure the
+    /// work directory when it is time to. Returns true once the ceiling has been
+    /// reached. A value of zero disables the cap.
+    pub(crate) fn checkpoint(&self, work_dir: &Path, harness_id: &str) -> std::io::Result<bool> {
         if self.max_bytes == 0 || self.exhausted() {
             return Ok(self.exhausted());
         }
-        let _guard = self.check_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let harness = work_dir_size_bytes(&harness_dir(work_dir, harness_id))?;
+        let corpus = work_dir_size_bytes(&work_dir.join("corpus").join(harness_id))?;
+        let objects = object_bytes(work_dir)?;
+        let mut growth = self.growth.lock().unwrap_or_else(|p| p.into_inner());
         if self.exhausted() {
             return Ok(true);
         }
-        let bytes = work_dir_size_bytes(work_dir)?;
+        if !growth.add(harness.saturating_add(corpus), objects) {
+            return Ok(false);
+        }
+        let bytes = measure(work_dir, self.max_bytes)?;
+        *growth = Growth::since(bytes, self.max_bytes, object_bytes(work_dir)?);
         self.last_bytes.store(bytes, Ordering::SeqCst);
         if bytes >= self.max_bytes {
             self.exhausted.store(true, Ordering::SeqCst);
@@ -70,6 +121,7 @@ impl WorkDirBudget {
         self.exhausted.load(Ordering::SeqCst)
     }
 
+    /// The size of the work directory when it was last measured.
     pub(crate) fn last_bytes(&self) -> u64 {
         self.last_bytes.load(Ordering::SeqCst)
     }
@@ -77,6 +129,21 @@ impl WorkDirBudget {
     pub(crate) fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
+}
+
+fn object_bytes(work_dir: &Path) -> std::io::Result<u64> {
+    work_dir_size_bytes(&work_dir.join(crate::object_cache::DIR))
+}
+
+/// The size of the work directory. The kept objects only save time, so they are
+/// removed before they would make it reach the ceiling.
+fn measure(work_dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
+    let bytes = work_dir_size_bytes(work_dir)?;
+    if max_bytes == 0 || bytes < max_bytes {
+        return Ok(bytes);
+    }
+    crate::object_cache::give_way(work_dir);
+    work_dir_size_bytes(work_dir)
 }
 
 /// Remove compiler caches that are never needed to replay or explain a completed
@@ -121,7 +188,8 @@ pub(crate) fn compact_build_caches(work_dir: &Path) -> std::io::Result<CompactRe
     })
 }
 
-fn is_real_directory(path: &Path) -> bool {
+/// Whether `path` is a directory itself, not a link to one.
+pub(crate) fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         .unwrap_or(false)
@@ -134,6 +202,9 @@ pub(crate) fn compact_work_dir(work_dir: &Path) -> std::io::Result<CompactResult
     let before_bytes = work_dir_size_bytes(work_dir)?;
     let build = compact_build_caches(work_dir)?;
     let mut removed_paths = build.removed_paths;
+    if crate::object_cache::remove(work_dir)? {
+        removed_paths += 1;
+    }
     for scratch in ["fuzz_scratch", "fuzz_inputs", "events"] {
         if remove_directory_if_owned(&work_dir.join(scratch))? {
             removed_paths += 1;
@@ -260,9 +331,128 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("large"), vec![0_u8; 2 * 1024 * 1024]).unwrap();
         let disabled = WorkDirBudget::new(temp.path(), 0).unwrap();
-        assert!(!disabled.checkpoint(temp.path()).unwrap());
+        assert!(!disabled.checkpoint(temp.path(), "H-1").unwrap());
         let bounded = WorkDirBudget::new(temp.path(), 1).unwrap();
         assert!(bounded.exhausted());
+    }
+
+    /// Run a sweep under a ceiling of `max_mib` whose targets each write
+    /// `files` (a path, `ID` standing for the target, and KiB). Returns how many
+    /// targets it took to reach the ceiling, how often the whole directory was
+    /// measured, and the size it had in the end.
+    fn sweep_to_the_ceiling(max_mib: u64, files: &[(&str, usize)]) -> (usize, usize, u64) {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let budget = WorkDirBudget::new(work, max_mib).unwrap();
+        let mut measured = 0;
+        for target in 1..10_000 {
+            let id = format!("H-{target}");
+            for (path, kib) in files {
+                let path = work.join(path.replace("ID", &id));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, vec![1_u8; kib * 1024]).unwrap();
+            }
+            let before = budget.last_bytes();
+            let full = budget.checkpoint(work, &id).unwrap();
+            measured += usize::from(budget.last_bytes() != before);
+            assert_eq!(full, budget.exhausted());
+            if full {
+                assert_eq!(budget.last_bytes(), work_dir_size_bytes(work).unwrap());
+                return (target, measured, budget.last_bytes());
+            }
+        }
+        panic!("the ceiling was not noticed");
+    }
+
+    /// A sweep stops at its ceiling although the whole directory is measured
+    /// only a few times on the way.
+    #[test]
+    fn the_ceiling_is_kept_without_measuring_everything_for_each_target() {
+        let (targets, measured, bytes) = sweep_to_the_ceiling(
+            16,
+            &[
+                ("harnesses/ID/main", 48),
+                ("corpus/ID/queue/1", 12),
+                ("results/findings/F-ID/finding.json", 8),
+            ],
+        );
+        assert!(targets > 150, "{targets}");
+        assert!(measured < 20, "measured {measured} times");
+        let ceiling = 16 * 1024 * 1024;
+        assert!(
+            (ceiling..ceiling + ceiling / 50).contains(&bytes),
+            "{bytes}"
+        );
+    }
+
+    /// What targets write outside their own directories counts too, a hundred
+    /// targets later at the most.
+    #[test]
+    fn output_outside_the_target_directories_reaches_the_ceiling() {
+        let (targets, measured, _) =
+            sweep_to_the_ceiling(8, &[("results/findings/F-ID/finding.json", 64)]);
+        let ceiling_reached_at = 8 * 1024 / 72;
+        assert!(
+            (ceiling_reached_at..=ceiling_reached_at + 100).contains(&targets),
+            "{targets}"
+        );
+        assert!(measured <= 2, "measured {measured} times");
+    }
+
+    /// The kept objects count towards the ceiling, but it is they that go when
+    /// it is reached, not the rest of the sweep.
+    #[test]
+    fn kept_objects_give_way_before_the_ceiling_stops_a_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let objects = work.join(crate::object_cache::DIR).join("units");
+        let write = |path: PathBuf, mib: usize| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![1_u8; mib * 1024 * 1024]).unwrap();
+        };
+        let budget = WorkDirBudget::new(work, 8).unwrap();
+        write(work.join("harnesses/H-1/main"), 3);
+        write(objects.join("a.o"), 4);
+        assert!(!budget.checkpoint(work, "H-1").unwrap());
+        assert!(objects.join("a.o").is_file(), "7 of 8 MiB");
+        write(objects.join("b.o"), 2);
+        assert!(!budget.checkpoint(work, "H-2").unwrap());
+        assert!(!objects.join("a.o").exists() && !objects.join("b.o").exists());
+        assert!(budget.last_bytes() < 4 * 1024 * 1024);
+
+        write(work.join("harnesses/H-3/main"), 6);
+        assert!(budget.checkpoint(work, "H-3").unwrap());
+
+        write(objects.join("c.o"), 1);
+        assert!(WorkDirBudget::new(work, 8).unwrap().exhausted());
+        assert!(!objects.join("c.o").exists());
+        write(objects.join("d.o"), 1);
+        assert_eq!(compact_work_dir(work).unwrap().removed_paths, 1);
+        assert!(!objects.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ceiling_removes_nothing_behind_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let cache = Path::new(crate::object_cache::DIR);
+        for linked in [cache.to_path_buf(), cache.join("units")] {
+            let temp = tempfile::tempdir().unwrap();
+            let (work, outside) = (temp.path().join("work"), temp.path().join("outside"));
+            let kept = [outside.join("part.o"), outside.join("units/part.o")];
+            std::fs::create_dir_all(outside.join("units")).unwrap();
+            for file in &kept {
+                std::fs::write(file, "keep").unwrap();
+            }
+            let link = work.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&outside, &link).unwrap();
+            std::fs::write(work.join("large"), vec![1_u8; 2 << 20]).unwrap();
+
+            assert!(WorkDirBudget::new(&work, 1).unwrap().exhausted());
+            assert!(kept.iter().all(|file| file.is_file()), "{link:?}");
+        }
     }
 
     #[cfg(unix)]

@@ -30,6 +30,7 @@
 
 use crate::dlsym::ResolvedFn;
 use crate::jsonl::Builder;
+use crate::msan::is_set;
 use crate::reentrancy::HookGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,11 +39,16 @@ static REAL_MQ_RECEIVE: ResolvedFn = ResolvedFn::new(b"mq_receive\0");
 static REAL_MQ_TIMEDRECEIVE: ResolvedFn = ResolvedFn::new(b"mq_timedreceive\0");
 static REAL_MQ_SEND: ResolvedFn = ResolvedFn::new(b"mq_send\0");
 
-/// Max fuzz-driven messages delivered per process before `mq_receive` reports
+/// Max fuzz-driven messages delivered for one input before `mq_receive` reports
 /// "empty" (EAGAIN). Generous enough for multi-message protocols, bounded so a
 /// receive loop cannot spin forever on the wrapping fuzz-input cursor.
 const MQ_DELIVERY_CAP: usize = 256;
 static MQ_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+/// The harness published another input: its messages are all still to come.
+pub fn reset_for_input() {
+    MQ_DELIVERED.store(0, Ordering::Relaxed);
+}
 
 fn set_errno(value: i32) {
     unsafe {
@@ -114,7 +120,9 @@ unsafe fn deliver_message(
         return -1;
     }
     // Bound the number of delivered messages so a receive loop terminates.
-    if MQ_DELIVERED.fetch_add(1, Ordering::Relaxed) >= MQ_DELIVERY_CAP {
+    crate::fakes::input_file::follow();
+    let delivered = MQ_DELIVERED.fetch_add(1, Ordering::Relaxed);
+    if delivered >= MQ_DELIVERY_CAP {
         set_errno(if timed { libc::ETIMEDOUT } else { libc::EAGAIN });
         return -1;
     }
@@ -125,8 +133,12 @@ unsafe fn deliver_message(
     let n = crate::fakes::data::fill_bytes(b"mqueue", buf);
     if !msg_prio.is_null() {
         *msg_prio = 0;
+        is_set(&*msg_prio);
     }
-    log_mq(b"mq_receive", n as i64);
+    // The others of this input are the same.
+    if delivered == 0 {
+        log_mq(b"mq_receive", n as i64);
+    }
     n as libc::ssize_t
 }
 
@@ -219,6 +231,7 @@ pub unsafe extern "C" fn mq_getattr(_mqdes: libc::mqd_t, attr: *mut libc::mq_att
             (*attr).mq_maxmsg = 10;
             (*attr).mq_msgsize = 8192;
             (*attr).mq_curmsgs = 1;
+            is_set(&*attr);
         }
         return 0;
     }

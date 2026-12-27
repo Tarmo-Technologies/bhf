@@ -13,6 +13,8 @@
 #![allow(clippy::missing_transmute_annotations)]
 
 use crate::dlsym::ResolvedFn;
+use crate::event_count;
+use crate::event_key::SinkClass;
 use crate::jsonl::Builder;
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
@@ -58,26 +60,19 @@ unsafe fn bytes_from_ptr(p: *const libc::c_char) -> &'static [u8] {
     std::mem::transmute::<&[u8], &'static [u8]>(slice)
 }
 
-/// Minimum run of fuzz-input-derived bytes a command must contain before it
-/// is treated as taint (#422). Matches the floor the filesystem-path hooks
-/// use for byte-origin taint; short runs match almost any input by chance.
-const TAINT_MIN_LEN: usize = 4;
-
 /// Append byte-origin taint fields to a command event when a contiguous run
 /// of the command was derived from the current fuzz input: `u`=1 (controlled)
 /// and `o`=the input offset the controlled run originates from. Mirrors the
 /// filesystem-path hooks' taint flag so the CLI can confirm a fuzz-controlled
 /// command reaching `system`/`popen` (BHF-431) with a source→sink path.
 fn append_command_taint(b: &mut Builder, command: &[u8]) {
-    if let Some((offset, _len)) =
-        crate::fakes::fuzz_input::input_derived_run(command, TAINT_MIN_LEN)
-    {
-        b.field_i64(b"u", 1);
-        b.field_i64(b"o", offset as i64);
-    }
+    b.field_taint(SinkClass::ProcessExec, || {
+        crate::fakes::fuzz_input::input_derived_run(command)
+    });
 }
 
 fn log_command(event: &[u8], command: &[u8]) {
+    event_count::add();
     if command.is_empty() {
         return;
     }
@@ -113,6 +108,7 @@ unsafe fn append_cstr(buf: &mut [u8; 1024], mut n: usize, p: *const libc::c_char
 /// suppressed by the cross-execution correlator. Signal-safe: a fixed 1 KiB
 /// stack buffer, at most 64 argv entries, no heap.
 unsafe fn log_exec(api: &[u8], path: *const libc::c_char, argv: Argv) {
+    event_count::add();
     let mut buf = [0u8; 1024];
     let mut n = append_cstr(&mut buf, 0, path);
     if !argv.is_null() {
@@ -134,7 +130,7 @@ unsafe fn log_exec(api: &[u8], path: *const libc::c_char, argv: Argv) {
         return;
     }
     let mut b = Builder::new(b"exec");
-    b.field_str(b"a", api);
+    b.field_api(api);
     b.field_str(b"p", &buf[..n]);
     append_command_taint(&mut b, &buf[..n]);
     b.emit();

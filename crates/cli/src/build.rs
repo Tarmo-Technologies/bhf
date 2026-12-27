@@ -57,7 +57,7 @@ pub(crate) fn activate_compatible_clang() -> bool {
         if std::env::var_os("CC").is_some() || std::env::var_os("CXX").is_some() {
             return false;
         }
-        if clang_supports_bhf_coverage("clang", None) {
+        if activate_coverage_of("clang".as_ref(), None) {
             return false;
         }
 
@@ -69,7 +69,7 @@ pub(crate) fn activate_compatible_clang() -> bool {
             let root = Path::new(root);
             let clang = root.join("bin/clang");
             let lib64 = root.join("lib64");
-            if !clang.is_file() || !clang_supports_bhf_coverage(&clang, Some(&lib64)) {
+            if !clang.is_file() || !activate_coverage_of(clang.as_os_str(), Some(&lib64)) {
                 continue;
             }
 
@@ -85,21 +85,66 @@ pub(crate) fn activate_compatible_clang() -> bool {
     false
 }
 
+/// The flags of `family` for UBSan checks that end the program, which a build
+/// of a target takes after its `-fsanitize=`: none while the `UBSAN_OPTIONS` of
+/// this process, which the harness runs with, name a suppression file.
+pub(crate) fn ubsan_stop_flags(
+    family: harness_gen::compiler_family::CompilerFamily,
+) -> impl Iterator<Item = String> {
+    let options = std::env::var_os("UBSAN_OPTIONS");
+    let options = options.as_ref().map(|options| options.to_string_lossy());
+    family
+        .ubsan_stop_flags(options.as_deref())
+        .iter()
+        .map(|flag| (*flag).to_owned())
+}
+
+/// The flags that keep every caller in the allocation stacks of a sanitized
+/// build of `family`. MSVC's x64 code is unwound from its tables.
+pub(crate) fn sanitized_frame_flags(
+    family: harness_gen::compiler_family::CompilerFamily,
+) -> impl Iterator<Item = String> {
+    use harness_gen::compiler_family::{CompilerFamily, SANITIZED_FRAME_FLAGS};
+    let flags = match family {
+        CompilerFamily::Clang | CompilerFamily::Gcc => SANITIZED_FRAME_FLAGS,
+        CompilerFamily::Msvc => &[],
+    };
+    flags.iter().map(|flag| (*flag).to_owned())
+}
+
+/// Whether `compiler` takes a coverage bhf builds clang harnesses with
+/// ([`clang_coverage_of`]). Everything this process builds uses that one.
 #[cfg(unix)]
-fn clang_supports_bhf_coverage(
-    compiler: impl AsRef<std::ffi::OsStr>,
+fn activate_coverage_of(compiler: &std::ffi::OsStr, runtime_lib: Option<&Path>) -> bool {
+    use harness_gen::compiler_family::{use_guard_coverage, CompilerFamily};
+    match clang_coverage_of(compiler, runtime_lib) {
+        Some(coverage) if coverage == CompilerFamily::Clang.coverage_flag() => true,
+        Some(_) => {
+            use_guard_coverage();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The coverage `compiler` builds a harness for this host with: bhf's own, or
+/// the guards for a clang before 6, which has no `stack-depth`. `None` when it
+/// takes neither.
+#[cfg(unix)]
+fn clang_coverage_of(
+    compiler: &std::ffi::OsStr,
     runtime_lib: Option<&Path>,
-) -> bool {
+) -> Option<&'static str> {
+    use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+    [CompilerFamily::Clang.coverage_flag(), CLANG_GUARD_COVERAGE]
+        .into_iter()
+        .find(|coverage| clang_supports(compiler, runtime_lib, coverage))
+}
+
+#[cfg(unix)]
+fn clang_supports(compiler: &std::ffi::OsStr, runtime_lib: Option<&Path>, coverage: &str) -> bool {
     let mut command = std::process::Command::new(compiler);
-    command.args([
-        "-x",
-        "c",
-        "-c",
-        "/dev/null",
-        "-o",
-        "/dev/null",
-        "-fsanitize-coverage=trace-pc-guard,trace-cmp",
-    ]);
+    command.args(["-x", "c", "-c", "/dev/null", "-o", "/dev/null", coverage]);
     if let Some(runtime_lib) = runtime_lib {
         let mut paths = vec![runtime_lib.to_path_buf()];
         if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
@@ -2689,11 +2734,70 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
     extra_ldflags: Option<&str>,
 ) -> std::process::Output {
     let harness_dir = crate::auto::layout::harness_dir(work_dir, harness_id);
+    let mut cmd = harness_make(
+        &harness_dir,
+        extra_sources,
+        extra_includes,
+        compiler,
+        cxx_std,
+        extra_ldflags,
+    );
+    cmd.arg(make_target.unwrap_or("main"));
+    let output = crate::command_output::output_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(30 * 60),
+    )
+    .unwrap_or_else(|error| make_spawn_failure(&error));
+    if cfg!(windows) && output.status.success() {
+        stage_sanitizer_runtime(work_dir, &harness_dir, std::env::var_os("PATH").as_deref());
+    }
+    output
+}
+
+/// Run `make <args>`, which builds a lane of the harness in `harness_dir` from
+/// the parts of its fuzzed build, `recorded`: the Makefile names neither the
+/// sources and headers that repairs found nor the language standard that worked.
+/// A harness without a record is built from its Makefile alone.
+pub(crate) fn make_lane(
+    harness_dir: &Path,
+    recorded: Option<&crate::auto::coverage_replay::RecordedBuild>,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = match recorded {
+        Some(recorded) => harness_make(
+            harness_dir,
+            &recorded.extra_sources,
+            &recorded.extra_includes,
+            None,
+            recorded.standard.as_deref(),
+            None,
+        ),
+        None => {
+            let mut cmd = std::process::Command::new("make");
+            cmd.current_dir(harness_dir);
+            cmd
+        }
+    };
+    cmd.args(args);
+    crate::command_output::output_with_timeout(&mut cmd, timeout)
+}
+
+/// `make` in the directory of a harness, with what its build takes beyond the
+/// Makefile.
+fn harness_make(
+    harness_dir: &Path,
+    extra_sources: &[PathBuf],
+    extra_includes: &[PathBuf],
+    compiler: Option<&CFamilyCompilerOverride>,
+    standard: Option<&str>,
+    extra_ldflags: Option<&str>,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("make");
-    cmd.current_dir(&harness_dir);
+    cmd.current_dir(harness_dir);
     let is_cpp = harness_dir.join("main.cpp").is_file();
     let prepared_extra_sources = match crate::generate_harness::prepare_repair_per_tu_context(
-        &harness_dir,
+        harness_dir,
         extra_sources,
         is_cpp,
     ) {
@@ -2710,21 +2814,20 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
             extra_sources.to_vec()
         }
     };
-    cmd.arg(make_target.unwrap_or("main"));
     // Override the language standard for the legacy-dialect ladder. A make
     // command-line assignment wins over the Makefile's `?=` default. The two
     // Makefiles carry different variables, so route by which harness this is:
     // `CXX_STD` names a bare standard (`gnu++14`) that the C++ template splices
     // into `-std=`, and `C_STD` does the same on the C side, where it is empty by
     // default so an ordinary build carries no `-std` at all.
-    if let Some(std) = cxx_std {
+    if let Some(std) = standard {
         cmd.arg(if is_cpp {
             format!("CXX_STD={std}")
         } else {
             format!("C_STD={std}")
         });
     }
-    let force_includes = repair_force_includes(&harness_dir);
+    let force_includes = repair_force_includes(harness_dir);
     apply_c_family_make_env(
         &mut cmd,
         &prepared_extra_sources,
@@ -2735,15 +2838,7 @@ pub(crate) fn try_run_c_make_build_with_target_and_ldflags(
     if let Some(extra_ldflags) = extra_ldflags.filter(|value| !value.trim().is_empty()) {
         append_command_env_flags(&mut cmd, "AUTO_EXTRA_LDFLAGS", extra_ldflags);
     }
-    let output = crate::command_output::output_with_timeout(
-        &mut cmd,
-        std::time::Duration::from_secs(30 * 60),
-    )
-    .unwrap_or_else(|error| make_spawn_failure(&error));
-    if cfg!(windows) && output.status.success() {
-        stage_sanitizer_runtime(work_dir, &harness_dir, std::env::var_os("PATH").as_deref());
-    }
-    output
+    cmd
 }
 
 /// The result of a `make` that could not be started (not installed, or not
@@ -3034,6 +3129,7 @@ pub(crate) fn try_run_c_make_winafl_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     try_run_c_make_build_with_target(
         work_dir,
@@ -3042,7 +3138,7 @@ pub(crate) fn try_run_c_make_winafl_build_with_extras(
         extra_includes,
         None,
         Some("winafl"),
-        None,
+        standard,
     )
 }
 
@@ -3057,6 +3153,7 @@ pub(crate) fn try_run_c_make_afl_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     let (target, _staged) = afl_make_target_and_artifact();
     try_run_c_make_build_with_target_and_ldflags(
@@ -3066,7 +3163,7 @@ pub(crate) fn try_run_c_make_afl_build_with_extras(
         extra_includes,
         None,
         target,
-        None,
+        standard,
         lane_ldflags(work_dir, harness_id).as_deref(),
     )
 }
@@ -3101,6 +3198,7 @@ pub(crate) fn try_run_c_make_afl_cmplog_build_with_extras(
     harness_id: &str,
     extra_sources: &[PathBuf],
     extra_includes: &[PathBuf],
+    standard: Option<&str>,
 ) -> std::process::Output {
     try_run_c_make_build_with_target_and_ldflags(
         work_dir,
@@ -3109,7 +3207,7 @@ pub(crate) fn try_run_c_make_afl_cmplog_build_with_extras(
         extra_includes,
         None,
         Some("afl_cmplog"),
-        None,
+        standard,
         lane_ldflags(work_dir, harness_id).as_deref(),
     )
 }
@@ -3245,6 +3343,7 @@ pub(crate) fn apply_c_family_make_env(
         }
         (effective.cc, effective.cxx)
     };
+    crate::object_cache::add_to(cmd, &cc, &cxx);
     // The Makefile picks its instrumentation flags from the compiler that
     // runs. Probe each compiler once per process and hand make the answer, so
     // the Makefile need not ask again; an unknown compiler leaves the
@@ -3256,6 +3355,12 @@ pub(crate) fn apply_c_family_make_env(
         if let Some(family) = crate::toolchain::compiler_family(compiler, cxx) {
             cmd.env(variable, family.make_value());
         }
+    }
+    if harness_gen::compiler_family::guard_coverage_only() {
+        cmd.env(
+            "BHF_CLANG_COVERAGE",
+            harness_gen::compiler_family::CLANG_GUARD_COVERAGE,
+        );
     }
 
     let inherited_includes = std::env::var("AUTO_EXTRA_INCLUDES").ok();
@@ -4013,6 +4118,36 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    /// A clang before 6 has no `stack-depth`: it builds harnesses with the
+    /// guards bhf used before. A compiler without edge coverage builds none.
+    #[cfg(unix)]
+    #[test]
+    fn a_clang_without_stack_depth_builds_with_the_guards() {
+        use harness_gen::compiler_family::{CompilerFamily, CLANG_GUARD_COVERAGE};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let refusing = |name: &str, word: &str| {
+            let path = temp.path().join(name);
+            let script = format!("#!/bin/sh\ncase \"$*\" in *{word}*) exit 1 ;; esac\n");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let coverage = |compiler: &Path| clang_coverage_of(compiler.as_os_str(), None);
+        assert_eq!(
+            coverage(&refusing("clang-18", "no-such-flag")),
+            Some(CompilerFamily::Clang.coverage_flag())
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                coverage(&refusing("clang-5", "stack-depth")),
+                Some(CLANG_GUARD_COVERAGE)
+            );
+        }
+        assert_eq!(coverage(&refusing("clang-3", "sanitize-coverage")), None);
+        assert_eq!(coverage(&temp.path().join("missing")), None);
+    }
+
     /// A runner applies to an Ada harness built for another target (the Ada
     /// target, else the tool prefix), and is refused for one this host runs,
     /// which would otherwise drop it silently.
@@ -4095,7 +4230,7 @@ mod tests {
         .unwrap();
         fs::write(
             harness.join("Makefile"),
-            "-include build_context_objects.mk\n.PHONY: all\nall: main\nmain: main.c\n\ttouch main\n",
+            "-include build_context_objects.mk\n.PHONY: all\nall: main\nmain: main.c\n\techo built > main\n",
         )
         .unwrap();
 
@@ -4833,7 +4968,7 @@ mod tests {
     fn write_trivial_cpp_harness(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("main.cpp"), "int main() { return 0; }\n").unwrap();
-        fs::write(dir.join("Makefile"), "main:\n\tprintf built > main\n").unwrap();
+        fs::write(dir.join("Makefile"), "main:\n\techo built > main\n").unwrap();
     }
 
     /// The C/C++ make path with no toolchain configured.
@@ -5018,12 +5153,12 @@ mod tests {
         let main = crate::auto::layout::harness_exe_name("main");
         fs::write(
             harness.join("Makefile"),
-            format!("main:\n\tprintf built > {main}\n"),
+            format!("main:\n\techo built > {main}\n"),
         )
         .unwrap();
         assert_eq!(c_make_build(&c_build_args(&harness, None)), Some(0));
         let staged = work.join("build").join("H-ONE").join(&main);
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "built");
+        assert_eq!(fs::read_to_string(&staged).unwrap().trim(), "built");
         fs::remove_file(&staged).unwrap();
         assert_eq!(
             c_make_build(&c_build_args(&work.join("harnesses"), Some("H-ONE"))),
@@ -5057,7 +5192,7 @@ mod tests {
         fs::write(
             harness.join("Makefile"),
             format!(
-                "main:\n\tprintf main > {}\nwinafl:\n\tprintf winafl > {}\n",
+                "main:\n\techo main > {}\nwinafl:\n\techo winafl > {}\n",
                 exe("main"),
                 exe("main_winafl")
             ),
@@ -5069,7 +5204,7 @@ mod tests {
         let build_dir = work.join("build").join("H-ONE");
         let staged = crate::auto::layout::harness_exe(&build_dir, crate::fuzz::WINAFL_BINARY);
         assert_eq!(staged, build_dir.join(exe("main_winafl")));
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "winafl");
+        assert_eq!(fs::read_to_string(&staged).unwrap().trim(), "winafl");
         assert!(
             !build_dir.join(exe("main")).exists() && !harness.join(exe("main")).exists(),
             "only `make winafl` ran"

@@ -5,9 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use ada_parser::ast::AdaStandard;
 use ada_parser::lexer::{lex, ByteRange, Token, TokenKind};
 
+use crate::rng::MutationRng;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dictionary {
+    /// The curated tokens (the operator's, and those mined from the target's
+    /// source), then those learnt from what the target compares.
     tokens: Vec<Vec<u8>>,
+    /// How many of `tokens` were learnt.
+    learnt: usize,
     entries: Vec<DictionaryEntry>,
     /// The one-byte tokens that are nesting openers, each once, in token
     /// order: the mutator asks for them on every mutation.
@@ -44,8 +50,46 @@ impl Dictionary {
         Self {
             nesting_openers: nesting_opener_tokens(&tokens),
             tokens,
+            learnt: 0,
             entries: Vec::new(),
         }
+    }
+
+    /// Add tokens learnt from the target during the run. A run learns
+    /// thousands of them, so [`Self::choose`] keeps half of its picks for the
+    /// curated ones.
+    pub fn learn<I, T>(&mut self, tokens: I)
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<[u8]>,
+    {
+        let before = self.tokens.len();
+        self.tokens.extend(
+            tokens
+                .into_iter()
+                .map(|token| token.as_ref().to_vec())
+                .filter(|token| !token.is_empty()),
+        );
+        self.learnt += self.tokens.len() - before;
+        for opener in nesting_opener_tokens(&self.tokens[before..]) {
+            if !self.nesting_openers.contains(&opener) {
+                self.nesting_openers.push(opener);
+            }
+        }
+    }
+
+    /// A token at random: a curated one half of the time where there are
+    /// curated and learnt ones, and any where there is one sort.
+    pub fn choose(&self, rng: &mut MutationRng) -> Option<&[u8]> {
+        let curated = self.tokens.len() - self.learnt;
+        let tokens = if curated == 0 || self.learnt == 0 {
+            &self.tokens[..]
+        } else if rng.coin() {
+            &self.tokens[..curated]
+        } else {
+            &self.tokens[curated..]
+        };
+        Some(&tokens[rng.choose_index(tokens.len())?])
     }
 
     /// The one-byte tokens among `[`, `{`, `(` and `<`, each once, in token
@@ -101,6 +145,7 @@ impl Dictionary {
         Self {
             nesting_openers: nesting_opener_tokens(&tokens),
             tokens,
+            learnt: 0,
             entries,
         }
     }
@@ -764,7 +809,41 @@ fn grams_4(value: &[u8]) -> Vec<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::MutationRng;
     use crate::typed::{typed_candidates, TypedValueKind};
+
+    /// What a run learns does not crowd out what the operator gave: ten
+    /// curated tokens keep half of the picks beside a thousand learnt ones.
+    #[test]
+    fn learnt_tokens_leave_half_of_the_picks_to_the_curated_ones() {
+        let curated: Vec<String> = (0..10).map(|n| format!("curated{n}")).collect();
+        let mut dictionary = Dictionary::from_tokens(&curated);
+        let picks = |dictionary: &Dictionary| {
+            let mut rng = MutationRng::new(3);
+            (0..4_000)
+                .filter(|_| {
+                    dictionary
+                        .choose(&mut rng)
+                        .is_some_and(|token| token.starts_with(b"curated"))
+                })
+                .count()
+        };
+        assert_eq!(picks(&dictionary), 4_000);
+        dictionary.learn((0..1_000).map(|n| format!("learnt{n}")));
+        dictionary.learn([&b""[..], b"["]);
+        assert_eq!(dictionary.len(), 1_011);
+        assert_eq!(dictionary.nesting_openers(), b"[");
+        let kept = picks(&dictionary);
+        assert!((1_800..2_200).contains(&kept), "{kept} of 4000");
+
+        let mut learnt_only = Dictionary::default();
+        assert_eq!(learnt_only.choose(&mut MutationRng::new(1)), None);
+        learnt_only.learn(["one"]);
+        assert_eq!(
+            learnt_only.choose(&mut MutationRng::new(1)),
+            Some(&b"one"[..])
+        );
+    }
 
     #[test]
     fn dictionary_filters_empty_tokens() {

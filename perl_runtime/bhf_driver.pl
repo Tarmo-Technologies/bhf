@@ -49,12 +49,14 @@ sub bug_cwe {
 # records them where the die happened; the message's own `at FILE line N` is
 # trimmed from the finding line.
 my @DIE_FRAMES;
-sub capture_die_frames {
+sub capture_die_frames { capture_frames_from(1); }
+sub capture_frames_from {
+    my ($first) = @_;
     @DIE_FRAMES = ();
     # Frame $i is where the sub named by frame $i + 1 was running.
     # The coverage hook (DB::DB) runs inside the target's statements.
     my $coverage = defined($INC{'Devel/BhfCov.pm'}) ? $INC{'Devel/BhfCov.pm'} : '';
-    for (my $i = 0; my @here = caller($i); $i++) {
+    for (my $i = $first; my @here = caller($i); $i++) {
         next if $here[1] eq __FILE__ || $here[1] eq $harness || $here[1] =~ /^\(eval/;
         next if $here[1] eq $coverage;
         my @in = caller($i + 1);
@@ -75,7 +77,10 @@ sub arm_hang_report {
     my $left = $after / 1000 - (time() - $^T);
     $left = 0.001 if $left <= 0;
     $SIG{ALRM} = sub {
-        capture_die_frames();
+        # Perl runs a handler in an `eval` of its own, between it and the code
+        # that was interrupted: no frame of the target's.
+        my @by = caller(1);
+        capture_frames_from(@by && $by[3] eq '(eval)' ? 2 : 1);
         print STDERR "== bhf hang: perl\n";
         print STDERR "== bhf frame: $_\n" for @DIE_FRAMES;
         require POSIX;
@@ -88,12 +93,25 @@ sub arm_hang_report {
     }
 }
 
-# The file the runtrace shim reads the current input from, when bhf preloads
-# it (#300): the shim cannot see this process's bytes otherwise, so a sink the
-# target reached could not be traced back to the input. One per process, since
-# bhf runs fresh processes beside this one; removed at exit.
+# When bhf preloads the runtrace shim (#300), the shim has to know the input
+# that runs: it cannot see this process's bytes otherwise, so a sink the target
+# reached could not be traced back to them. It makes a file in memory for them
+# and names its descriptor in BHF_SHIM_INPUT_FD. The file begins with the number
+# of the current input. At 16 MiB it has the last input with an even number, at
+# 32 MiB the last one with an odd number, each after its length. The number is
+# written last, so that it never names an input that is only half there.
+my $SHIM_INPUT_ROOM = 16 << 20;
+my $SHIM_INPUT;
+if (defined $ENV{BHF_SHIM_INPUT_FD}) {
+    open($SHIM_INPUT, '+<&=', $ENV{BHF_SHIM_INPUT_FD}) or undef $SHIM_INPUT;
+    binmode($SHIM_INPUT) if defined $SHIM_INPUT;
+}
+my $shim_inputs = 0;
+
+# A shim that makes no such file reads the input from one on disk: one per
+# process, since bhf runs fresh processes beside this one; removed at exit.
 my $SHIM_INPUT_FILE =
-    (defined $ENV{BHF_SHIM_INPUT_FILE} && length $ENV{BHF_SHIM_INPUT_FILE})
+    (!defined $SHIM_INPUT && defined $ENV{BHF_SHIM_INPUT_FILE} && length $ENV{BHF_SHIM_INPUT_FILE})
     ? "$ENV{BHF_SHIM_INPUT_FILE}.$$"
     : undef;
 my $SHIM_INPUT_PID = $$;
@@ -101,6 +119,15 @@ END { unlink $SHIM_INPUT_FILE if defined $SHIM_INPUT_FILE && $$ == $SHIM_INPUT_P
 
 sub publish_input {
     my ($data) = @_;
+    if (defined $SHIM_INPUT) {
+        $shim_inputs++;
+        $data = substr($data, 0, $SHIM_INPUT_ROOM - 8);
+        sysseek($SHIM_INPUT, (1 + $shim_inputs % 2) * $SHIM_INPUT_ROOM, 0);
+        syswrite($SHIM_INPUT, pack('Q', length $data) . $data);
+        sysseek($SHIM_INPUT, 0, 0);
+        syswrite($SHIM_INPUT, pack('Q', $shim_inputs));
+        return;
+    }
     return if !defined $SHIM_INPUT_FILE;
     open(my $fh, '>:raw', $SHIM_INPUT_FILE) or return;
     print $fh $data;
@@ -109,7 +136,7 @@ sub publish_input {
 
 sub run_input {
     my ($data) = @_;
-    Devel::BhfCov::reset_prev();
+    Devel::BhfCov::begin_input();
     publish_input($data);
     @DIE_FRAMES = ();
     my $ok = eval {
