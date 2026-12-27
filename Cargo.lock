@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actionability"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "finding_rules",
  "serde",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ada_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "cc",
  "serde",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "ada_state_machine"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "serde",
@@ -163,7 +163,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bhf"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "actionability",
  "ada_parser",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "bhf-daemon"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "bhf",
@@ -254,14 +254,14 @@ dependencies = [
 
 [[package]]
 name = "bhf_cc_intercept"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "bhf_collector_win"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "runtime_collector",
  "serde_json",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "bhf_runtrace_shim"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "cc",
  "finding_rules",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "binary_analysis"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "lzma-rs",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "build_classifier"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -382,7 +382,7 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "c_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "c_stub_gen",
  "thiserror",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "c_stub_gen"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "tempfile",
 ]
@@ -462,7 +462,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cmplog"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "memchr",
  "serde_json",
@@ -487,7 +487,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "compiler_adapter"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "regex",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "confidence_model"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "toml",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "continuous_daemon"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "corpus",
  "libc",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "corpus"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "actionability",
  "event_log",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "cpp_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "c_parser",
  "c_stub_gen",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "event_log"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "extension_host"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "fake_corba"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "tempfile",
@@ -842,7 +842,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "finding_rules"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
 ]
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "fuzz_engine_builtin"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "cmplog",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "fuzz_engine_libafl_adapter"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "corpus",
  "event_log",
@@ -959,7 +959,7 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
 name = "go_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "governance"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "ring",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "harness_gen"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "anyhow",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "idl_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "tempfile",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "iiop"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "idl_parser",
 ]
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "instrumenter"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "anyhow",
@@ -1196,7 +1196,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "java_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -1266,7 +1266,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "lang_profile"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
 ]
@@ -1380,7 +1380,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "license_policy"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "config",
  "serde_json",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "llm_harness_gen"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "multicore_fuzz"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "corpus",
  "libc",
@@ -1677,7 +1677,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perl_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "probe_gnat_actions"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "proc-macro2"
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "project_profile"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "project_synth"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "serde",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "protocol_session"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_state_machine",
  "fuzz_engine_builtin",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "python_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -1861,14 +1861,14 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rehost"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "relational"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "replay_min"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "corpus",
  "event_log",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "report"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "actionability",
  "confidence_model",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "results"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "actionability",
  "corpus",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_collector"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "finding_rules",
  "serde",
@@ -1949,11 +1949,11 @@ dependencies = [
 
 [[package]]
 name = "runtrace_manifest"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "rust_parser"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "sbom_ingest"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -2216,7 +2216,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "spdx_check"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2233,7 +2233,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "static_analysis"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "finding_rules",
  "rayon",
@@ -2263,7 +2263,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stub_gen"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "compiler_adapter",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "target_rank"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ada_parser",
  "c_parser",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "target_transport"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "event_log",
  "serde_json",
@@ -2573,7 +2573,7 @@ checksum = "5283634e518fe9e82c7b20520bb4bc209009fd16c82077c802f8111ecbb0117a"
 
 [[package]]
 name = "type_model"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "c_parser",
 ]

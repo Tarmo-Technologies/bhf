@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-27
+
 ### Added
 - `bhf auto` builds a C or C++ project whose only build description is that of VS Code. It reads `.vscode/c_cpp_properties.json`, the `C_Cpp.default.*` settings, `*.code-workspace` files and the compile commands in `.vscode/tasks.json` into a compile database in the work directory, and runs nothing for it. A compile database or a Visual Studio solution goes first; beside a CMake, Make or other build file the settings only add what bhf's reading of that file leaves out. `--vscode-config NAME` (config key `vscode-config`) picks the configuration, and `--no-vscode-import` (`vscode-import = false`) turns the import off. A harness that does not build with the settings is built once more without them.
 - `--probe-build` and the static reading of `CMakeLists.txt` use the cache variables and compiler flags of the project's CMake configure preset (`CMakePresets.json`, `CMakeUserPresets.json`) or of the `cmake.*` settings of VS Code's CMake Tools extension, and `--probe-build` their environment too. bhf's own compilers, sanitizers, optimization and build directory stay, assertions stay on with a release preset, and a project that does not configure with the variables is configured and built without them.
