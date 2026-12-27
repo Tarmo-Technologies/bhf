@@ -8,7 +8,7 @@
 bhf auto path/to/src --mode attacking
 ```
 
-The mode sets which targets `bhf auto` fuzzes first and which findings the report puts first. Verdicts come from the collected evidence in both modes (see below). Every finding's actionability record carries the mode, so other tools can group runs by it.
+The mode sets which targets `bhf auto` fuzzes first. The order of the report (by severity) and the verdicts are the same in both modes (see below). Every finding's actionability record carries the mode, so other tools can group runs by it.
 
 ## Verdicts Are the Same in Both Modes
 
@@ -28,10 +28,9 @@ Reporting mode serves the developer workflow. Findings come with replay commands
 
 ## Attacking Mode
 
-Attacking mode puts the externally reachable, security-relevant findings first: the attacker's view. It changes two things:
+Attacking mode fuzzes the externally reachable, security-relevant targets first: the attacker's view. bhf re-sorts the candidate queue so that attacker-reachable targets and targets near dangerous sinks are fuzzed first. To each candidate's base rank it adds `+50` when the target name contains a reachable-surface keyword (`parse`, `decode`, `read`, `open`, `connect`, `spawn`, `query`, `sql`, `load`), and `+100` for each dangerous-API oracle whose API appears in the source text. Under a target cap or time budget (`--max-targets`, `--campaign-time`) this decides which targets run before the budget runs out. On a full sweep with no cap it changes only the order. `bhf fuzz` drives a single harness, so for it the mode changes only the actionability profile.
 
-- **Target scheduling (`bhf auto` only).** bhf re-sorts the candidate queue so that attacker-reachable targets and targets near dangerous sinks are fuzzed first. To each candidate's base rank it adds `+50` when the target name contains a reachable-surface keyword (`parse`, `decode`, `read`, `open`, `connect`, `spawn`, `query`, `sql`, `load`), and `+100` for each dangerous-API oracle whose API appears in the source text. Under a target cap or time budget (`--max-targets`, `--campaign-time`) this decides which targets run before the budget runs out. On a full sweep with no cap it changes only the order. `bhf fuzz` drives a single harness, so for it the mode changes only the actionability profile.
-- **Report emphasis.** Externally reachable, security-relevant findings come first. Findings that depend on stubs, fakes, injected environment values or mocks are still recorded, stay classified `lab_only`, and are left out of the real-reachable counts.
+In both modes, findings that depend on stubs, fakes, injected environment values or mocks are recorded, stay classified `lab_only`, and are left out of the real-reachable counts.
 
 ## Gating CI on Actionability
 
@@ -53,7 +52,7 @@ bhf ci . --fail-on-actionability likely --min-actionability-confidence medium
 ## When To Use Which
 
 - **Reporting** for routine development and your own triage, with the fix workflow in front.
-- **Attacking** for an audit under a budget: it schedules the reachable, dangerous surface first and puts first the findings an external attacker could reach. It has the most effect with `--max-targets` or `--campaign-time` on a large tree.
+- **Attacking** for an audit under a budget: it schedules the reachable, dangerous surface first. It has the most effect with `--max-targets` or `--campaign-time` on a large tree.
 
 ## See Also
 

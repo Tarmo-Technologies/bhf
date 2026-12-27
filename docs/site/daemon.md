@@ -106,7 +106,7 @@ Under `--security-config` a tenant submits jobs for projects inside its workspac
 
 The library API is `continuous_daemon::Scheduler` (`submit`, `list_jobs`, `cancel`). When the library's `webhook_url` is set, the scheduler POSTs a notification to it once a job reaches a terminal state (`complete`, `failed` or `cancelled`). The webhook supports `http://` URLs; put an `https://` endpoint behind a TLS-terminating proxy. The post, host resolution included, has a 10-second deadline. `bhf-daemon` sets no webhook.
 
-Stopping the scheduler takes a bounded time. Each worker tells its job to stop, kills it when it has not ended within half of the shutdown timeout (2 s), and queues it again. The scheduler waits that long for its workers plus 1 s, then 1 s more for the results refresh. A thread still running after that, such as a webhook post or a long results rebuild, finishes in the background. Until it has, the data directory stays locked, so no other scheduler starts on it.
+Stopping the scheduler takes a bounded time. Each worker tells its job to stop, kills it when it has not ended within 1 s, half of the shutdown timeout, and queues it again. The scheduler waits the 2 s of that timeout for its workers plus 1 s, then 1 s more for the results refresh. A thread still running after that, such as a webhook post or a long results rebuild, finishes in the background. Until it has, the data directory stays locked, so no other scheduler starts on it.
 
 ### Results refresh
 

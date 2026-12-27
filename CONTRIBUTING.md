@@ -5,7 +5,7 @@ This guide covers how to build, test, and submit changes. By contributing you ag
 
 ## Development setup
 
-bhf is a Rust workspace of about 60 crates under `crates/`. You need Rust 1.88 or newer (`rust-toolchain.toml` pins the version CI uses), plus a **nightly** toolchain for the Rust fuzzing lane's sanitizer build. Each language lane also needs its own toolchain: GNAT and GPRbuild for Ada, `clang` and `make` for C/C++, a JDK for Java, `python3`, `perl` or `go` for those lanes. See [From source](./README.md#from-source) and the per-language guides under [`docs/site/`](./docs/site/index.md); install only the lanes you work on.
+bhf is a Rust workspace of about 60 crates under `crates/`. You need Rust 1.88 or newer (`rust-toolchain.toml` pins the version CI uses), plus a **nightly** toolchain for the Rust fuzzing lane's sanitizer build. Each language lane also needs its own toolchain: GNAT and GPRbuild for Ada, `clang` and `make` for C/C++, a JDK (11 or newer) for Java, `python3`, `perl` or `go` for those lanes. See [From source](./README.md#from-source) and the per-language guides under [`docs/site/`](./docs/site/index.md); install only the lanes you work on.
 
 A test that needs a missing toolchain skips itself, so a run on a partial toolchain covers only the lanes you have installed. With `BHF_REQUIRE_TOOLS=1` a test fails instead of skipping when a tool it needs is missing (a compiler, GNAT, a JDK, node, ...) or when the runtrace shim is not built beside the `bhf` under test (`cargo build -p bhf_runtrace_shim`). The nightly integration suite sets it. Every tool check in `crates/cli/tests/` goes through `support::require_tool` (`crates/cli/tests/support/mod.rs`).
 

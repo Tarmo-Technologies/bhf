@@ -41,7 +41,7 @@ The CLI works without the daemon. On Windows, skip the two Linux preload shims. 
 | `bhf-*` | Main CLI | every CLI workflow |
 | `bhf_runtrace_shim-*` | Runtime virtualisation `LD_PRELOAD` shim | full `bhf auto` runtime audit and fake resources |
 | `bhf_cc_intercept-*` | Build-time compiler interception `LD_PRELOAD` shim | C/C++ `--probe-build` and `--build-command` recovery when builds start compilers by absolute path or through `posix_spawn` |
-| `bhf-daemon-*` | JSON-RPC and read-only MCP daemon | IDE, editor, MCP and agent integrations |
+| `bhf-daemon-*` | JSON-RPC and read-only MCP daemon | GNAT Studio, JSON-RPC, MCP and agent integrations |
 | `source.tar.gz` | Release source snapshot | source audit or rebuild |
 | `dist-manifest.json`, `sha256.sum`, `*.sha256` | dist metadata and checksums | automation and integrity checks |
 
@@ -103,7 +103,7 @@ The bundled `install.sh` shows a terminal checklist for languages, compile targe
 
 The installer needs a policy, provisioned independently, that pins the publisher's public key. Authenticate the archive, the verifier and the key out of band before you extract or run anything: a checksum sidecar from the same channel cannot establish who published it. Check the detached signature with a separately trusted `scripts/verify-offline-dist.sh` and the publisher's public key before extraction. A pack built as checksum-only (`--legacy-integrity-only`) is unauthenticated and installs only with `--allow-legacy-integrity-only`.
 
-After installing, the installer runs the bundled smoke fixture. Pass `--no-smoke` to skip it, for example on a host without a C toolchain.
+Before it activates the new install, the installer runs the bundled smoke fixture. Pass `--no-smoke` to skip it, for example on a host without a C toolchain.
 
 For every tagged release, the release workflow runs the same packager on the EL7-baseline prebuilt binaries. It verifies the archive checksum and the required payload, extracts the bundle, checks that `install.sh`, `INSTALL.md`, `LICENSE`, `README.md` and `RELEASE_NOTES.md` are present, runs the installer into a temporary prefix, and publishes the tarball and its sidecar. The all-in-one bundle is therefore on the same glibc 2.17 baseline as the component archives.
 

@@ -3,7 +3,7 @@
 
 The container sweep runs `bhf auto` inside the Docker image over a pinned corpus of 32 public projects, two per language across 16 languages, and writes a pass/fail report. It checks that each language lane builds, harnesses and fuzzes real code in the image. The scripts and the manifest are in [`docker/`](../docker/README.md): `sweep-manifest.tsv` (the corpus), `fetch-corpus.sh` (`bhf-fetch-corpus`), `bhf-sweep.sh` (`bhf-sweep`) and `sweep_contract.py` (the checks below).
 
-Status: the strict Linux image gate passed on the image built from the current code (evidence below). The qualification gates listed under [Open gates](#open-gates) are tracked separately.
+Status: the strict Linux image gate passed on 2026-09-25, on an image of version 0.2.32 (evidence below). Run it again on the image that you release. The qualification gates listed under [Open gates](#open-gates) are tracked separately.
 
 ## What the gate checks
 
@@ -18,7 +18,7 @@ The report records the edge count of every row, so a `PASS` campaign that reache
 
 Build recovery executes code from the target project. Run the sweep only on these public pinned projects, inside the disposable container. Keep earlier `bhf:local` images and sweep volumes; write new evidence to a new directory or volume.
 
-## Evidence: current-code image, 2026-09-25 UTC
+## Evidence: image of 2026-09-25 UTC
 
 | Item | Value |
 |---|---|

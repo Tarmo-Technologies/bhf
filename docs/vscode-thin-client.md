@@ -26,7 +26,7 @@ code --install-extension bhf.vsix
 | `BHF: Fuzz Function at Cursor` | Adds `--target-file` and `--target` for the function that the cursor is in. |
 | `BHF: Stop Fuzzing` | Ends the run. |
 
-The commands are in the command palette. The context menus of the editor and the explorer have those for a file and a function too, on source files of [the languages that bhf reads](site/auto.md#discovery).
+The commands are in the command palette. The context menu of the editor has those for a file and a function too, and that of the explorer the one for a file, on source files of [the languages that bhf reads](site/auto.md#discovery).
 
 **The run.** A run is a task in a terminal of its own, with no shell in between, so bhf shows its progress there and takes its keys as in any terminal. One run goes on at a time in a window; starting a second one says so, and offers to stop the first. VS Code saves the changed files first (its setting `task.saveBeforeRun`). When the extension host is restarted (`Developer: Restart Extension Host`, or the update of an extension that asks for it), a run goes on in its terminal, but the extension does not know of it any more: stop it there with `q` or Ctrl-C, and use `BHF: Refresh Findings` when it has ended.
 

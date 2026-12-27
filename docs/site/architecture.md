@@ -38,8 +38,7 @@ The individual subcommands expose the pipeline steps for manual use. Their langu
 | Command | Languages |
 |---|---|
 | `bhf scan`, `bhf generate-harness` | Ada, C, C++ |
-| `bhf list targets` | Ada, C, C++, Java, Rust |
-| `bhf auto` | all sixteen |
+| `bhf list targets`, `bhf auto` | all sixteen |
 
 Each command's `--help` output is the exact current contract.
 
@@ -56,7 +55,7 @@ Parsers and rankers:
 
 Harness and project synthesis:
 
-- `crates/harness_gen`: emits Ada, C, C++, Java and Rust harnesses plus build-local support files. The other lanes emit their harnesses from the CLI lane builders (`crates/cli/src/auto/{python,perl,go,cobol,fortran,csharp,js,ruby,lua,php}_build.rs`) against the matching `*_runtime/` decode runtimes; Go decodes inline.
+- `crates/harness_gen`: emits Ada, C, C++, Java and Rust harnesses plus build-local support files. The other lanes emit their harnesses from the CLI lane builders (`crates/cli/src/auto/{python,perl,go,cobol,fortran,csharp,js,ruby,lua,php}_build.rs`) against the matching `*_runtime/` decode runtimes; the Go runtime is in `crates/cli/src/auto/go_runtime/`.
 - `crates/project_synth`: Ada partial-build `.gpr` generation.
 - `crates/stub_gen`: Ada package, identifier and visibility stubs.
 - `crates/c_stub_gen`: C placeholder headers, typedef placeholders, and declared and blind function stubs.
@@ -72,6 +71,8 @@ Build, fuzz and replay:
 - `crates/bhf_runtrace_shim`: the `LD_PRELOAD` shim (`libbhf_runtrace_shim.so`) that records and fakes the runtime environment around a fuzz target, on the lanes listed in step 6 of the pipeline.
 - `crates/cmplog`: comparison logs (CmpLog, RedQueen style) turned into fuzzing dictionaries.
 - `crates/replay_min`: replay and delta-debugging minimization.
+- `crates/protocol_session` and `crates/iiop`: the sessions of `bhf fuzz --protocol-profile`, and the GIOP messages of a `giop` profile.
+- `crates/target_transport`: runs inputs on a device or in an emulator.
 - `crates/rehost`: runs an unmodified Cortex-M firmware image from its reset vector in bhf's own ARMv7-M Thumb-2 interpreter. The image is an ELF, or a raw image at a base address. Each input reaches the firmware through a fixed buffer in its memory or through its peripheral reads. Peripheral windows come from a CMSIS-SVD file (`svd.rs`, its own XML reader), and each register has an MMIO model: passthrough from the input, a constant, or a bit-extract. bhf infers the bit-extract model for status-register polling loops by probing a recorded trace of the reads. The interpreter raises the interrupts the firmware enables on a schedule the input chooses (`nvic.rs`) and counts the basic blocks it enters in a 64 KiB edge map. `bhf binary rehost` (`crates/cli/src/binary_rehost.rs`) fuzzes with it and writes each fault as a finding that `bhf replay` reproduces.
 
 Output and policy:
@@ -90,6 +91,7 @@ Output and policy:
 IDE and orchestration:
 
 - `crates/daemon` (binary `bhf-daemon`): a JSON-RPC service for editor clients, and a separate read-only MCP stdio mode that returns bounded, deterministic evidence. See [Daemon](daemon.md).
+- `crates/continuous_daemon`: the job scheduler behind the daemon.
 - `crates/extension_host`: the host side of the `bhf.extension.v1` out-of-process extension protocol. See [Extension Protocol](extension-protocol.md).
 - `crates/llm_harness_gen` (Cargo feature `llm`): provider-neutral prompt preparation, Ada, C and C++ harness-candidate preflight, memory-aware capture, and bounded adapters for hosted and OpenAI-compatible model providers. Model output is advisory and stays outside the deterministic pipeline above. See [LLM and MCP](llm.md).
 - `crates/cli`: the `bhf` command-line entry point. Its `auto` module drives the full sweep; a build with the `llm` feature adds the `bhf llm` command group.

@@ -9,6 +9,7 @@
 - `auto` and `fuzz` seed complete JSON documents as starting inputs, so the first executions reach the target's parser logic instead of failing to decode.
 - A target that takes `[]byte` followed by a JSON data argument gets two input fields: a length-prefixed raw field and a trailing JSON document. Paired starting seeds fill both.
 - A Go parser of the shape `Unmarshal(in []byte, out interface{})` (or `any`) is driven with a fresh `*interface{}` as the output argument.
+- Beside another parameter that takes the data (`Decode(r io.Reader, cfg *Config)`), a struct is not filled from the input: the target gets an empty one.
 - For any other nameable type, `--force` declares a zero value (`var z T`, through `harness_visible_go_type()` in `crates/cli/src/auto/go_build.rs`) and does not fill it from the fuzz input. Without `--force`, such a target is skipped with `unsupported Go parameter type`.
 
 The code is in `decode_for_type()`, `generate_call()` and `is_plain_json_parameter()` in `crates/cli/src/auto/go_build.rs`.
@@ -21,7 +22,7 @@ bhf builds a JSON-backed value only when the parsed declarations show that every
 - every reachable field is exported; one unsupported field rejects the whole type, so no field is silently left out;
 - leaves are scalar and string types, and compositions are pointers, slices, arrays and string-keyed maps of allowed types;
 - interfaces, channels, functions, unexported or embedded fields, custom `UnmarshalJSON` or `UnmarshalText` hooks, `unsafe.Pointer`, synchronization primitives, handles, readers and writers, loggers, clients, file descriptors, and types whose declaration cannot be read are rejected;
-- bhf never calls a guessed `New*`, `Open*`, `Connect*` or other constructor.
+- bhf never calls a constructor to make a parameter. It makes the receiver of a method with an exported `New…` function of the package that returns the type, and calls no `Open*`, `Connect*` or other function for it.
 
 ## Evidence
 

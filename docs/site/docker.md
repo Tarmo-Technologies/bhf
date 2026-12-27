@@ -148,11 +148,11 @@ Your target project's own build dependencies are not in the image. To fuzz a rea
 
 Java Maven/Gradle, Rust Cargo and C# MSBuild project builds need `--run-untrusted`, and so do the C/C++ and Ada project build probes. Cargo runs with `--offline`, Maven and Gradle with their offline flags, and NuGet resolves against the staged package cache and a local empty feed. A missing dependency fails the build with its diagnostics. A denied project build is reported as unsupported. These flags do not stop network calls made by project scripts; use the isolated profile (`--network none`) for that. Without `--run-untrusted`, `auto` still runs compilers and interpreters directly, and runs the target. Stage dependency-bearing sources in a disposable writable copy as described above, including projects whose MSBuild targets write next to their sources.
 
-With the dependencies staged, run with `--network none` so the run is disconnected:
+With the dependencies staged, run with `--network none` so the run is disconnected. `copy` is a disposable copy of the project, as Maven writes into it:
 
 ```sh
 docker run --rm --network none --shm-size=2g --cap-add=SYS_PTRACE \
-  -v "$PWD":/src:ro -v "$HOME/.m2":/home/fuzzer/.m2 -v bhf_work:/work \
+  -v "$PWD/copy":/src -v "$HOME/.m2":/home/fuzzer/.m2 -v bhf_work:/work \
   bhf:local auto /src --work-dir /work/run --run-untrusted
 ```
 
@@ -278,4 +278,4 @@ python3 scripts/ci/container-selection-matrix.py --evidence /tmp/bhf-selection -
 python3 scripts/ci/container-selection-matrix.py --evidence /tmp/bhf-selection --resume
 ```
 
-An interrupted attempt keeps its logs in a separate directory. A failed row stays failed in a resumed matrix; start a new evidence directory after a source fix. The control targets use ordinary source paths by default. The optional `--paths-with-spaces` mode records path compatibility separately; C/C++ Makefile generation rejects paths with spaces.
+An interrupted attempt keeps its logs in a separate directory. A failed row stays failed in a resumed matrix; start a new evidence directory after a source fix. The control targets use ordinary source paths by default. The optional `--paths-with-spaces` mode records path compatibility separately.

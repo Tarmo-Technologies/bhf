@@ -132,7 +132,7 @@ To find the next class, re-run the capture (about an hour for 53 projects), fix 
 
 ---
 
-## 3. `--force` outside C, C++ and Ada: Go and C# done, Rust open
+## 3. `--force` outside C, C++ and Ada: Go and C# done, Rust mostly done
 
 ### Symptom
 
@@ -150,17 +150,14 @@ Go's undrivable count was the same, 219, in both arms: nothing attempted it.
 
 Both lanes now have a counterpart of the C family's `best_effort_param_emission` (`crates/harness_gen/src/c_generate.rs`): a driver that compiles, without aiming for correct values.
 
-- **Go** (`crates/cli/src/auto/go_build.rs`): an undrivable parameter becomes its type's zero value. Every Go type has one, so the only thing that can fail is naming the type from the harness package. An exported target type gains the `tgt.` qualifier; a predeclared name, or a qualifier into a package the harness already imports, is kept; an unexported, generic, variadic or inline-literal spelling is refused. A method is called on a zero receiver with `(&recv).M(...)`, which works for pointer and value receivers. A nil `*T` is not used, because it panics as soon as the method touches a field, and that panic would come from bhf, not the target.
+- **Go** (`crates/cli/src/auto/go_build.rs`): an undrivable parameter becomes its type's zero value. Every Go type has one, so the only thing that can fail is naming the type from the harness package. An exported target type gains the `tgt.` qualifier; a predeclared name, or a qualifier into a package the harness already imports, is kept; an unexported, generic, variadic or inline-literal spelling is refused. A method whose type has no constructor that bhf can call is called on a zero receiver with `(&recv).M(...)`, which works for pointer and value receivers. A nil `*T` is not used, because it panics as soon as the method touches a field, and that panic would come from bhf, not the target.
 - **C#** (`crates/cli/src/auto/csharp_build.rs`): a receiver type whose only constructors take parameters or are private is allocated without running one, through the runtime's `GetUninitializedObject`, resolved by reflection so the shim compiles on any target framework (the method moved namespace in .NET 5). An abstract type or interface is still refused: there is no instance to allocate.
 
 A fabricated value can panic by itself, so a target built this way records a `ForcedSyntheticParams` repair that names what was synthesized. The report floors its findings to Low with the forced note in `fidelity.caveats` and counts it in `summary.forced`, as for a stub-only C build. **Keep that coupling**: without it a forced nil-map panic would read as a confirmed CWE-476.
 
-### Rust: open
+### Rust: mostly done
 
-The three Rust shapes are separate problems:
-
-- **"no byte decoder for T" (37)** follows from the type system. Rust has no universal zero value, and `T::default()` compiles only if `T: Default`, which codegen cannot test without type resolution. Emitting it anyway trades a clean skip for a `failed_build` and a wasted build; measure before treating that as an improvement.
-- **Target kind (16)** and **private-module trait impl (11)** are separate known gaps, not parameter problems.
+A parameter of a crate type that the lane can reach and that has a `Default` impl or derive is built from `T::default()`, without `--force` too. Trait-impl methods in private modules, and static methods of another crate's trait, are called. References to project types without `Default`, raw pointers and engine handles have no decoder yet ([Rust-1](expected-gaps.md#rust)), and an `unsafe fn` whose caller must hold to a precondition is refused by design.
 
 ### Go environment blockers
 

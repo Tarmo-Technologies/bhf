@@ -684,12 +684,13 @@ pub struct AutoArgs {
 
     /// After the sweep, try to install the dependencies that still block
     /// targets, with the package managers present (apt-get for known headers
-    /// and libraries, `alr get` for Ada units). This is the only part of
-    /// `bhf auto` that uses the network, and it is off by default. A manager
-    /// that is missing or fails (no root for apt, no network, unknown package)
-    /// is reported with the command to run by hand. Run `bhf auto` again to
-    /// build with the installed dependencies; `--deps-only` first finds them
-    /// quickly.
+    /// and libraries, `alr get` for Ada units). This uses the network and is
+    /// off by default. Without it, only the Java lane (ASM, once) and the Go
+    /// lane (modules that are not in the module cache) download anything. A
+    /// manager that is missing or fails (no root for apt, no network, unknown
+    /// package) is reported with the command to run by hand. Run `bhf auto`
+    /// again to build with the installed dependencies; `--deps-only` first
+    /// finds them quickly.
     #[arg(long = "install-deps")]
     pub install_deps: bool,
 

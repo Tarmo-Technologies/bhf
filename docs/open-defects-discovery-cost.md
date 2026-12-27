@@ -7,7 +7,7 @@ All measurements here come from the 2026-07-27 re-run of the 500-project sweep (
 
 ## Context: how the class was found
 
-The sweep's `--problems` list showed 22 projects ending `exit=-9` with `timed_out=False` (SIGKILL with no timeout, 44 to 250 seconds in) and 14 more ending at the 510-second campaign ceiling. All but three were C++.
+The problems list that the sweep's `aggregate.py` prints showed 22 projects ending `exit=-9` with `timed_out=False` (SIGKILL with no timeout, 44 to 250 seconds in) and 14 more ending at the 510-second campaign ceiling. All but three were C++.
 
 In the sweep harness `exit=-9` has two causes: `timed_out=True` is the harness's own kill, and `timed_out=False` is the kernel. The cgroup counter `/sys/fs/cgroup/user.slice/memory.events` confirmed the kernel (`oom_kill 46`). The kernel log was not readable on that host; on a host without `dmesg`, use the cgroup counter.
 

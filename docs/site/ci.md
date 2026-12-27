@@ -43,7 +43,7 @@ The same workflow is in `.github/workflows/bhf-pr.example.yml`. On the next pull
 5. **Posts a sticky summary comment** (one comment, updated in place) that links `results/INDEX.md`, the full findings index.
 6. **Enforces the gate** (see [Gate policy](#gate-policy)).
 
-With `corpus-cache` on (the default), the action restores the newest cache of the PR's branch, else of its base branch, into the work dir before the run. The cache holds the corpus each harness grew (`corpus/`), the discovery cache, and the findings the last run stored, which `bhf ci` replays first as [regressions](#regression-replay). The log and the job summary give the number of inputs and findings restored. After the run the action saves the cache under a new key, whatever the verdict, because a cache key cannot be overwritten. Each run continues the last one.
+With `corpus-cache` on (the default), the action restores the newest cache of the PR's branch, else of its base branch, else of any branch, into the work dir before the run. The cache holds the corpus each harness grew (`corpus/`), the discovery cache, and the findings the last run stored, which `bhf ci` replays first as [regressions](#regression-replay). The log and the job summary give the number of inputs and findings restored. After the run the action saves the cache under a new key, whatever the verdict, because a cache key cannot be overwritten. Each run continues the last one.
 
 ## Inputs
 

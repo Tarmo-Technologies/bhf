@@ -30,7 +30,7 @@ The blind 30-project C and C++ line comparison ([benchmarks/harness-parity-20/](
 | C++ templates and defaults | Public member templates, defaulted parameters, common rvalue byte strings and default-template aliases produce legal calls. |
 | ABI-specific arrays | Fortran assumed-shape character arrays receive the required descriptor and the full input extent. |
 | Managed instrumentation | C# compiles project code into a separate target library and instruments only project IL. |
-| Coverage fallback | When a module-wide Go coverage build fails, Go retries instrumentation for the selected package before it falls back to black-box fuzzing. |
+| Coverage fallback | Go builds with the compiler's counters for a fuzzer first, for the whole program and then for the target's module, then with `-cover` for the module and for the selected package, before it falls back to black-box fuzzing. |
 | Build context | Static MSBuild paths keep resolved project properties and drop unresolved configuration variables rather than inventing include paths. |
 
 ## Remaining expert-parity gaps

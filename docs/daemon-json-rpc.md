@@ -88,6 +88,6 @@ An authorized response carries a top-level `bhfAudit` object with the tenant, ro
 
 ## Model Context Protocol mode
 
-`bhf-daemon --mcp` serves newline-delimited MCP over stdio instead of the framed JSON-RPC above. A default build exposes three read-only tools: Ada structure scan, Ada/C/C++ ranked targets, and bounded finding loading. A build with `--features llm` adds assistance-prompt preparation and an Ada/C/C++ structural harness preflight. The MCP tools do not build, fuzz, replay, minimize, edit files, or run shell commands. MCP mode has no authentication, so `--mcp` and `--security-config` cannot be combined.
+`bhf-daemon --mcp` serves newline-delimited MCP over stdio instead of the framed JSON-RPC above. A default build exposes three read-only tools: Ada structure scan, Ada/C/C++ ranked targets, and bounded finding loading. A build with `--features llm` adds assistance-prompt preparation and an Ada/C/C++ structural harness preflight. The MCP tools do not build, fuzz, replay, minimize, edit files, or run shell commands. MCP mode has no authentication, so `--mcp` and `--security-config` cannot be combined; nor can `--mcp` and `--jobs-dir`, as it has no job methods.
 
 The host model does the reasoning, so BHF receives no host API token. The [LLM and MCP guide](site/llm.md) covers registration, schemas, provider choices, memory limits, privacy boundaries, and verification workflows.

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # What 500 real projects say about bhf
 
-This page reports bhf run over 500 open-source projects picked by star rank rather than by suitability, across all sixteen languages bhf supports, with every failure counted.
+This page reports bhf run over 500 open-source projects picked by star rank rather than by suitability, across all sixteen languages bhf supports, with every failure counted. The sweep ran in July 2026, and some of what it could not do works since then ([Measured gaps](../expected-gaps.md)).
 
 The sweep was run to find defects in bhf. It found thirty, listed below with the project that exposed each one. The measurements below were taken after the fixes, with a single pinned binary over the whole corpus.
 

@@ -16,7 +16,7 @@ For a first run on an unfamiliar tree, fuzz one target for ten seconds:
 bhf auto path/to/src --work-dir bhf_work --jobs 1 --max-targets 1 --per-target-time 10
 ```
 
-Keep the work directory outside the scanned tree. Read `bhf_work/results/INDEX.md` for the findings and `bhf_work/auto/summary.txt` for what built, fuzzed or was skipped. [Outputs](#outputs) lists every file a run writes. Add `--resume` to the same command to continue a stopped run. For a whole-tree campaign, start from the [recommended sweep](../recommended-sweep.md).
+Keep the work directory outside the scanned tree. Read `bhf_work/results/INDEX.md` for the findings and `bhf_work/auto/summary.txt` for what built, fuzzed or was skipped. [Outputs](#outputs) shows the main files a run writes. Add `--resume` to the same command to continue a stopped run. For a whole-tree campaign, start from the [recommended sweep](../recommended-sweep.md).
 
 `auto` never calls a language model. The optional model assistant is built only with `cargo build -p bhf --features llm`; the [LLM and MCP guide](llm.md) shows how to use it to plan a run, diagnose an artifact, or review findings after `auto` has produced them. Model output does not change target ranking, build status, coverage, finding verdicts, replay or minimization.
 
@@ -66,7 +66,7 @@ The flags are grouped by purpose below. `bhf auto --help` prints the same flags,
 | `--work-dir <DIR>` | `bhf_work` | Output root. Keep it outside the scanned tree |
 | `--max-work-dir-mb <MiB>` | `4096` | Stop starting new targets once the work directory's allocated size reaches this ceiling. Completed and running targets finish and are reported, so parallel jobs can overshoot by their final artifacts. Findings are never deleted to stay under it. `0` disables the ceiling |
 | `--max-corpus-mb <MiB>` | `64` | Per-target ceiling on the retained coverage corpus, both in memory and in `corpus/<harness-id>/queue/`. Finding testcases are stored separately and always kept |
-| `--reuse-legacy-corpus` | off | In a work dir from an earlier release (migrated from the 0.2.x layout, or written by an earlier `bhf auto`), keep reseeding its old corpus instead of moving it to `corpus-legacy/` on the first run (see [Seed lineage](#seed-lineage)) |
+| `--reuse-legacy-corpus` | off | In a work dir from an earlier release (migrated from the 0.2.x layout, or written by an earlier `bhf auto`), keep reseeding its old corpus instead of moving it to `corpus-legacy/` on the first run (see [Corpus from an earlier release](#corpus-from-an-earlier-release)) |
 | `--config <PATH>` | `.bhf.toml` in the tree root | Load run options from a TOML file so a project's runs are reproducible; see [Config file](#config-file). Command-line flags override it, relative paths in it resolve against the file's own directory, and an unknown key is an error. A `.bhf.toml` that is auto-loaded from the scanned tree is untrusted: bhf ignores, with a note, the keys that execute something (`build-command`, `run-untrusted`, `unsafe-search-and-run-build-commands`, `probe-build`, `msbuild-evaluate`, `winafl-path`, `dynamorio-path`, and the `[toolchain]` and `[cross.<guard>]` tables) unless the file is passed with `--config` |
 | `--dry-run` | off | Plan only: discover and rank targets, run the toolchain preflight, print the build-recovery plan, and exit without building or fuzzing. Use it to check scope, config and toolchains before a long run |
 | `--list-targets` | off | Print the ranked targets (highest score first, with file:line, language and input reachability) and exit without building or fuzzing |
@@ -75,7 +75,7 @@ The flags are grouped by purpose below. `bhf auto --help` prints the same flags,
 | `--debug` | off | For problems in bhf itself: record a backtrace for any internal panic (sets `RUST_BACKTRACE`), keep going past a file that crashes bhf, and always write `auto/bug-report.json` and `bug-report.md` |
 | `--profile <PROFILE>` | `strict-permissive` | Global license profile, checked against the capabilities named with the top-level `bhf --probe <PROBE>` option and against the tools `--external-tools` and `--symcc` run. Without it, `--external-tools` and `--symcc` use `BHF_PROFILE`, else `external-tools` (see their rows and [Licensing](licensing.md)) |
 | `--deps-only` | off | Build each target as far as it goes, write the missing-dependency manifest (`auto/missing-deps.txt`), and skip fuzzing. Use it to collect everything an offline host needs in one pass |
-| `--install-deps` | off | After the sweep, fetch the still-blocking dependencies from the manifest with the package managers present (`apt-get` for known headers and libraries, `alr get` for Ada units). This is the only part of `auto` that uses the network. A manager that is missing or fails is reported with the command to run by hand; nothing is fatal. Re-run `auto` afterwards |
+| `--install-deps` | off | After the sweep, fetch the still-blocking dependencies from the manifest with the package managers present (`apt-get` for known headers and libraries, `alr get` for Ada units). The Java and Go lanes can use the network too, for [what is not staged](offline-deployment.md#java-and-go-dependencies). A manager that is missing or fails is reported with the command to run by hand; nothing is fatal. Re-run `auto` afterwards |
 | `--sbom` | off | At the end of the run, write an evidence-graded SBOM and VEX bundle to `<work>/sbom/` (`sbom.json`, `cyclonedx.json`, `vulnerabilities.json`, `openvex.json`, `sbom.csv`). Components a harness drove, according to `auto/run.json`, are marked exercised. `bhf sbom` has finer `--emit` and `--ecosystems` control |
 | `--sloc <FILE>` | unset | Write a per-language SLOC breakdown of the tree (files, total, comments, blanks, SLOC), then run as usual. A relative path lands in `<work>/auto/`; a `.json` name writes JSON, any other name a text table |
 | `--mode <reporting\|attacking>` | `reporting` | Actionability profile. In `attacking` mode, target scheduling prefers real source targets and dangerous-sink evidence (see [Actionability](#actionability-in-auto-runs)) |
@@ -358,7 +358,7 @@ When a run both scans statically and fuzzes (`--static`, or the static analysis 
 - **Match.** The static finding is updated in place to `confirmation: fuzz_confirmed`, its confidence is set to `high`, and it joins the confirming crash's cluster, so the report shows one issue row: the crash as representative and the static finding as a member, with both CWEs. When the fuzzer reached the site only through an entry point that is not attacker-reachable, the finding is confirmed with the verdict `lab_only`.
 - **No match.** The static finding keeps `confirmation: static` and its confidence, since a site the fuzzer did not reach can still be reachable. The one exception is a static finding in a function whose fuzzed entry was shown not to be attacker-reachable (input reachability `reachability_unproven` or `output_serializer`): its verdict becomes `lab_only`.
 
-Every row of `findings.csv` and every SARIF result carries a `confirmation` value (`static`, `fuzz`, `runtime` or `fuzz_confirmed`), and the `run.json` summary counts the `fuzz_confirmed` findings. A `fuzz_confirmed` finding is a static finding at the same file and line as a crash or oracle hit the fuzzer produced.
+Every SARIF result carries a `confirmation` property (`static`, `fuzz`, `runtime` or `fuzz_confirmed`), and the `run.json` summary counts the `fuzz_confirmed` findings. The `confirmation` column of `findings.csv` holds the [confirmation level](../finding-report-fields.md#confirmation-levels), which is `static_confirmed` for them. A `fuzz_confirmed` finding is a static finding at the same file and line as a crash or oracle hit the fuzzer produced.
 
 ## Corpus replays after the sweep
 
@@ -582,8 +582,8 @@ The runtime shim (see [Runtime Virtualisation](runtime-virtualisation.md)) runs 
     ├── findings.json               # schema bhf.findings.v1
     ├── findings.csv
     ├── findings.sarif
-    ├── manifest.json               # what each file holds, with digests
-    ├── attestation.json
+    ├── manifest.json               # tool, source and the commands that wrote here
+    ├── attestation.json            # digests of the files under results/
     ├── coverage/<harness-id>/      # lcov.info, html/, functions.*, blockers.*
     └── findings/<finding-id>/      # finding.json, testcase.bin, replay.py, ...
 ```
@@ -697,14 +697,14 @@ When a finding is saved, its input's chain is followed back to the root through 
 - `parent_sha256` and `donor_sha256`;
 - `reason`, when the lineage stops short of a seed or is unknown.
 
-The lineage is `unknown`, with a reason, when the chain names an entry with no record (a corpus saved before lineage was kept, or a line the record cap dropped), loops, or runs past 100000 generations. It is also `unknown` for a crash AFL++ found, through `bhf fuzz --engine afl++` or `bhf binary-fuzz --engine afl-qemu`: AFL++ schedules its own queue, so bhf does not see what that input was mutated from, and the reason names the AFL++ crash file. A harness run one input per process (a `-fsanitize=fuzzer` binary) still gets its lineage, since bhf's own engine picks every input it runs. The lineage describes `testcase.bin`, the input the fuzzer saved; minimization does not change it.
+The lineage is `unknown`, with a reason, when the chain names an entry with no record (a corpus saved before lineage was kept, or a line the record cap dropped), loops, or runs past 100000 generations. It is also `unknown` for a crash AFL++ found, through `bhf fuzz --engine afl++` or `bhf binary fuzz --engine afl-qemu`: AFL++ schedules its own queue, so bhf does not see what that input was mutated from, and the reason names the AFL++ crash file. A harness run one input per process (a `-fsanitize=fuzzer` binary) still gets its lineage, since bhf's own engine picks every input it runs. The lineage describes `testcase.bin`, the input the fuzzer saved; minimization does not change it.
 
 Lanes that replay inputs bhf already knows record their lineage too:
 
 - The corpus replays (the MSan and TSan replays, the memory profile and the `--differential` post-pass) look up the queue entry they ran in `lineage.jsonl`, as a pass does; an entry with no line there is a `corpus` root.
 - An MSan or TSan finding's lineage is that of the queue entry that first showed the site, which its oracle evidence names by `input_sha256` (left out, with the reason in the lineage, when the entry could not be read back). `bhf explain` prints that lineage under the entry's sha256. An MSan finding also saves that entry as its `testcase.bin`.
 - The capability profile folds what the whole corpus reached into one finding, and saves as its `testcase.bin` the queue entry that reached the most of the finding's operands (named in `capability.testcase_operands`), so its lineage is that entry's. With no such entry it is `unknown`, and the reason says so.
-- `bhf differential` and the builtin engine of `bhf binary-fuzz` run your inputs unchanged: `user_seed`, depth `0`, with the file's path (`generated` for the empty input `bhf binary-fuzz` runs when it has no seed). A blind mutation of one in `bhf binary-fuzz` is one generation below it: depth `1`, with `parent_sha256` the seed's.
+- `bhf differential` and the builtin engine of `bhf binary fuzz` run your inputs unchanged: `user_seed`, depth `0`, with the file's path (`generated` for the empty input `bhf binary fuzz` runs when it has no seed). A blind mutation of one in `bhf binary fuzz` is one generation below it: depth `1`, with `parent_sha256` the seed's.
 
 Findings saved before lineage was kept have no `lineage`, and neither do the findings of lanes that observe a whole run rather than one input: the target-transport and protocol-session lanes, `bhf relational`, the JVM sink oracle, the campaign-wide collector view, and extensions.
 

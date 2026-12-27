@@ -91,12 +91,13 @@ The C/C++ signature scorer uses named additive fields so that each score can be 
 | Harness feasibility | Arity of 1–4 | +5 | Small constructibility tie-breaker; convenience must not dominate target value |
 | Target value | Whole-artifact `from_memory`, `from_buffer`, `from_bytes`, or `from_string` entry | +30 | Strong indication of an end-to-end boundary likely to exercise more of the format pipeline |
 | Target value | General `parse/load/read/decode/..._from_*` entry | +10 | Adds a breadth preference for dispatch across formats or modes |
+| Target value | Registered interrupt handler, task or callback, or a function that reads a message queue, a publish/subscribe channel or a memory-mapped register | +30 | Input that arrives as an event, which the signature does not show; the −20 for no proven channel does not apply |
 | Target value | Helper/static marker | −20 | Softly moves likely narrow implementation helpers behind public boundaries without removing them from backfill |
 | Target value | No proven attacker channel | −20 | Softly demotes caller-controlled or ambiguous surfaces until reachability can be established |
 | Target value | Output serializer | −40 | Stronger demotion because the buffer direction points away from the attacker-facing parse surface |
 | Harness feasibility | Requires pre-built token/AST context | −60 | Dominant construction penalty: raw fuzz bytes cannot safely recreate already-parsed state |
 | Target value | Compression-direction codec | −25 | Prefers the attacker-facing decode direction while retaining the candidate |
-| Harness feasibility | Static/internal opaque `void *` context special case | additional −100 | Prevents an artifact-prone target that is difficult to construct from outranking a public boundary |
+| Harness feasibility | Opaque `void *` parameter of a static function, or of any function without a length parameter | additional −100 | Prevents an artifact-prone target that is difficult to construct from outranking a public boundary |
 
 Known non-callable C++ targets, including inaccessible members and unresolved templates, are filtered before scoring. Allocator free/reallocation primitives are also excluded because fabricating their pointer ownership would create harness artifacts.
 
@@ -172,7 +173,7 @@ The objective is the same in every language, and each language's parser exposes 
 
 ### Ada
 
-The structural Ada ranker includes public/library-level visibility `+20`, an untrusted input parameter `+15`, a parser name `+15`, each fuzzable parameter `+5`, swallowed `when others` in the package `+15`, each explicit raise in or below the operation `+10`, and each handler in or below it `+8`. Serializer names receive `−20`; an unsupported fuzz-input type receives the dominant `−1000` harness-viability penalty. Smaller signals cover constrained scalars, arrays/slices, variants, access types, dispatch, middleware, concurrency, accessors, and limited-private inputs.
+The structural Ada ranker includes public/library-level visibility `+20`, an untrusted input parameter `+15`, a parser name `+15`, each fuzzable parameter `+5`, swallowed `when others` in the package `+15`, each explicit raise in or below the operation `+10`, and each handler in or below it `+8`. Serializer names receive `−20`; an unsupported fuzz-input type receives the dominant `−1000` harness-viability penalty. Smaller signals cover constrained scalars, arrays/slices, variants, access types, dispatch, middleware, accessors, and limited-private inputs. Discovery then puts the subprograms of a unit with tasks or protected objects, and of a generic that bhf cannot instantiate, below every other target (`−1000000`).
 
 Implementation: `crates/target_rank/src/score.rs` and `crates/target_rank/src/heuristics.rs`.
 
@@ -184,7 +185,7 @@ Implementation: `crates/target_rank/src/rust_rank.rs`.
 
 ### Java
 
-A Jazzer `fuzzerTestOneInput` method receives `+100`; byte/string/stream channel `+30`; security-sink name `+25`; parser name `+15`; directly callable static or constructor `+10`; byte-channel method declaring checked exceptions `+8`; arity 1–4 `+5`; no byte channel `−20`; getter/writer `−20`; throwable constructor `−40`; and low-value helper `−35`. Non-public, abstract, or enclosing-type- inaccessible methods are gated out.
+A Jazzer `fuzzerTestOneInput` method receives `+100`; byte/string/stream channel `+30`; security-sink name `+25`; parser name `+15`; directly callable static or constructor `+10`; byte-channel method declaring checked exceptions `+8`; arity 1–4 `+5`; no byte channel `−20`; getter/writer `−20`; throwable constructor `−40`; and low-value helper `−35`. Non-public, abstract, or enclosing-type-inaccessible methods are gated out.
 
 The Rust and Java bonuses recognize declarations and methods that other fuzzing frameworks already use. These constructs explicitly declare fuzzing intent and define an existing mutated-input boundary.
 
@@ -206,7 +207,7 @@ Implementations: `crates/target_rank/src/python_rank.rs` and `crates/target_rank
 
 ### Name-prior lanes
 
-COBOL, Fortran, C#, JavaScript/TypeScript, Ruby, Lua and PHP use a semantic name prior. It starts at 50, adds 45 for parser/decoder/validator actions or 25 for useful transformation actions, adds 15 for `from_*` and 10 for data- format nouns, then demotes low-value helpers `−35`, path names `−25`, lifecycle/ registry verbs `−20`, and selected framework-host namespaces `−45`.
+COBOL, Fortran, C#, JavaScript/TypeScript, Ruby, Lua and PHP use a semantic name prior. It starts at 50, adds 45 for parser/decoder/validator actions or 25 for useful transformation actions, adds 15 for `from_*` and 10 for data-format nouns, then demotes low-value helpers `−35`, path names `−25`, lifecycle/registry verbs `−20`, and selected framework-host namespaces `−45`. An accessor, mutator or predicate, and a name that starts with `__`, has 20 and no other signal.
 
 Implementation: `crates/cli/src/auto/discovery.rs`.
 

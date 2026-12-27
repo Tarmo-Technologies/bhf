@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # BHF enterprise-readiness plan
 
-This page tracks the status and order of the enterprise-readiness work: the phases P0 to P7 below, what each one has delivered, and what is still open. The goal is a production-ready BHF whose capability and effectiveness hold up against AFL++ and Mayhem. No comparative study has measured that yet (see [P5](#p5-comparative-effectiveness-baseline)).
+This page tracks the status and order of the enterprise-readiness work: the phases P0 to P7 below, what each one has delivered, and what is still open. The goal is a production-ready BHF whose capability and effectiveness hold up against AFL++ and Mayhem. Two comparisons with other engines have been made, on small fixtures and on a few libraries, and neither is broad enough for the exit gate of [P5](#p5-comparative-effectiveness-baseline).
 
 The status below was recorded on 2026-09-25 at workspace version `0.2.32` (baseline commit `5528a41df1968e7ec7efb843b9dac12cbe377c8c`), with [later changes](#changes-since-2026-09-25) listed after it. Use a recorded test result as evidence for that tree only; re-run the gates on the tree you release.
 
@@ -47,8 +47,9 @@ Three qualification gates had no environment and are open: a licensed Mayhem com
 
 ### Changes since 2026-09-25
 
+- **Comparative baseline (P5):** the four-engine study of 2026-09-27 ran bhf, AFL++, libFuzzer and honggfuzz on four fixtures ([Engine benchmark](docs/enterprise-engine-benchmark.md)), and on 2026-12-25 bhf, AFL++ and libFuzzer ran on six libraries and on the known bugs of five ([record](docs/validation/2026-12-25-engine-speed-and-coverage.md)). So the libFuzzer arm is no longer open; a study with more targets and trials and a Mayhem comparison are.
 - **Typed Go data parameters:** the 2026-11-16 [Go re-sweep](docs/validation/2026-11-16-go-resweep.md) re-ran the 59 targets skipped as Go-1; 7 now build and fuzz and 52 still skip.
-- **Scheduler:** jobs record their tenant and workspace, tenants see only their workspace's jobs, and a job left `Running` by a crashed scheduler is marked `Failed` on restart, with its leftover process stopped on Linux (#385). Webhook DNS resolution has a deadline and scheduler shutdown is bounded (#272). See [Scheduler reliability](docs/scheduler-reliability.md).
+- **Scheduler:** jobs record their tenant and workspace, tenants see only their workspace's jobs, and a job left `Running` by a crashed scheduler is marked `Failed` on restart, with its leftover process stopped on Linux (#385). Webhook DNS resolution has a deadline and scheduler shutdown is bounded (#272). A cancelled job saves its queue and summary before it ends. See [Scheduler reliability](docs/scheduler-reliability.md).
 - **Daemon tenant paths** are pinned with `openat2` on Linux; see [Daemon](docs/site/daemon.md#security-modes).
 
 ## Fixes recorded during this work

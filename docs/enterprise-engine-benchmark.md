@@ -14,6 +14,8 @@ bhf's effectiveness is measured by two separate experiments, which are reported 
 
 **Engine quality, controlled fixtures.** The four-engine trade study of 2026-09-27 ran bhf's builtin engine, AFL++ 4.09c, libFuzzer (clang 18.1.3) and honggfuzz on the four `engine_parity` fixtures (`magic_byte`, `const_gate`, `len_field`, `redqueen_int`), 10 trials each, 30 s per trial, one pinned core. Report: [`results/trade-study-report-20260927.md`](../benchmarks/engine-comparison/results/trade-study-report-20260927.md).
 
+**Engine quality, libraries.** On 2026-12-25 bhf's builtin engine, AFL++ 4.09c and libFuzzer (clang 18) ran on the same harnesses. With 600 s of CPU time and two seeds each on libpng, libyaml, re2 and SQLite, bhf reached the most edges in all eight campaigns. With 30 s and three seeds each on six libraries its median was the highest on five; on zlib libFuzzer reached 240 edges and bhf 238. Of the 19 known bugs of Magma that any engine triggered in 240 s, bhf triggered 17, AFL++ 14 and libFuzzer 8. These are few targets and seeds, on one machine. Record: [Engine speed, memory and coverage](validation/2026-12-25-engine-speed-and-coverage.md).
+
 | Fixture | Fastest confirmed crash (AFL++ median) | bhf median time to first crash | Highest median shared coverage |
 |---|---|---|---|
 | `magic_byte` | AFL++ (0.234 s) | 0.502 s | bhf, AFL++, honggfuzz (7 edges) |
@@ -68,6 +70,7 @@ Rendering into an existing report replaces only its generated results, between t
 | `--sources` | `<workdir>/sources` | Checkout root for `--fetch` |
 | `--dry-run` | off | Validate and print the plan without building |
 | `--list-targets` | off | Print the resolved target set and exit |
+| `--bhf-harness-mode` | each target's own | `generated` or `provided`: the harness that bhf runs |
 | `--trials` | `10` | Trials per engine and target |
 | `--budget` | `60` | Fuzzing wall seconds per trial |
 | `--timeout-ms` | `1000` | Per-input timeout |
