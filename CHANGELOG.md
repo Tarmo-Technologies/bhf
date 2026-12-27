@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Fixed
+- The example workflow for scheduled runs, `bhf-scheduled.example.yml`, grants `security-events: write`. Without it the SARIF upload failed the weekly batch run, and the prune and coverage runs after it were cancelled. Its checkouts now also set `persist-credentials: false`, so the job's token is not on the disk while fuzzed code runs. Add both to a copy you made.
+- The `bhf-pr` action no longer passes the job's token to the build when it installs bhf from source.
+- The `coverage` mode of the `bhf-pr` action keeps to `campaign-time`. It ignored the input, so on a tree with many targets it ran until the job was cancelled and reported nothing.
+
 ## 0.7.0 - 2026-12-27
 
 ### Added
