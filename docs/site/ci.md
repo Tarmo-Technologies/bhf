@@ -72,7 +72,7 @@ The action's outputs are `exit-code` (the `bhf ci` exit code: `0` pass, `1` gate
 | `pr` (default) | `bhf ci --changed-since <base>`: the changed code's targets, with the gate. |
 | `batch` | `bhf ci` over the whole tree, with the gate: every target's corpus grows. |
 | `prune` | A one-second `bhf auto` rebuilds the harnesses, then `bhf corpus minimize` keeps the inputs of each corpus that add coverage. The log and the job summary give the counts before and after. |
-| `coverage` | `bhf auto` for `per-target-time`, which replays each corpus through a source-coverage build. The run's line coverage goes to the job summary, and `results/coverage/` is uploaded as an artifact. |
+| `coverage` | `bhf auto` within `campaign-time`, `per-target-time` for each target, which replays the corpus of each target it fuzzed through a source-coverage build. The run's line coverage goes to the job summary, and `results/coverage/` is uploaded as an artifact. |
 
 Run `batch`, `prune` and `coverage` on a schedule. They share the corpus cache with the PR runs, so the corpus a PR check restores is the one the scheduled runs grew and pruned. `.github/workflows/bhf-scheduled.example.yml` runs the three in turn each week, and any one of them by hand.
 
