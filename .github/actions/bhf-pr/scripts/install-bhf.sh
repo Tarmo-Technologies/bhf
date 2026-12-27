@@ -13,7 +13,9 @@ build_from_source="${INPUT_BUILD_FROM_SOURCE:-false}"
 
 install_from_source() {
   echo "bhf: installing from source (cargo install --git https://github.com/${REPO})"
-  cargo install --git "https://github.com/${REPO}" bhf --locked
+  # The build scripts of the dependencies have no use for the job's token.
+  env -u GH_TOKEN -u GITHUB_TOKEN \
+    cargo install --git "https://github.com/${REPO}" bhf --locked
   echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
 }
 

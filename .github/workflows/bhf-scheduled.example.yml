@@ -27,6 +27,8 @@ jobs:
         mode: [batch, prune, coverage]
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false # the job runs fuzzed code; keep its token off the disk
       - uses: Tarmo-Technologies/bhf/.github/actions/bhf-pr@main
         with:
           mode: ${{ matrix.mode }}
@@ -42,6 +44,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false # the job runs fuzzed code; keep its token off the disk
       - uses: Tarmo-Technologies/bhf/.github/actions/bhf-pr@main
         with:
           mode: ${{ inputs.mode }}
