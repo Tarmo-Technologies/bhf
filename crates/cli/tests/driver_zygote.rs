@@ -481,6 +481,22 @@ fn a_fresh_run_has_the_surroundings_of_a_process_of_its_own() {
            return 0;\n\
          }\n",
     );
+    // What the tests were started with, such as a CI runner's own files, is none
+    // of the harness's.
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let fd: i32 = entry
+            .unwrap()
+            .file_name()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if fd > 2 {
+            // SAFETY: FD_CLOEXEC only says that a program started from here does
+            // not get the descriptor, which stays open in this process.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
     let mut fresh = harness.start();
     // SAFETY: getpriority reads this process's nice value.
     let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
@@ -1089,16 +1105,22 @@ fn the_forking_process_stays_as_it_started() {
         ..Limits::default()
     };
     let big = vec![b'x'; 700_000];
-    assert!(fresh.run_within(&big, limits).status().success());
+    let mut runs = |count: usize| {
+        for n in 0..count {
+            let size = big.len() / count * (n + 1);
+            assert!(fresh.run_within(&big[..size], limits).status().success());
+        }
+        for _ in 0..count / 4 {
+            fresh.persist(WAIT, limits);
+            assert!(fresh.feed(b"x").is_none());
+            fresh.run_out();
+        }
+    };
+    // The first ones bring in the pages of the program and its libraries that
+    // the process had not used yet, on some kernels a megabyte of them.
+    runs(20);
     let kib = resident();
-    for size in (0..400).map(|n| n * 1_750) {
-        assert!(fresh.run_within(&big[..size], limits).status().success());
-    }
-    for _ in 0..100 {
-        fresh.persist(WAIT, limits);
-        assert!(fresh.feed(b"x").is_none());
-        fresh.run_out();
-    }
+    runs(400);
     assert!(
         resident() <= kib + 512,
         "grew from {kib} KiB to {} KiB",

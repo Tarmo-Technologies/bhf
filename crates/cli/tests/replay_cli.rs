@@ -838,9 +838,17 @@ fn replay_output_unsandboxed(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// What a command printed, without the line that says that this host has no
+/// sandbox, which comes before anything else.
 #[cfg(unix)]
 fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    let text = String::from_utf8_lossy(bytes);
+    match text.split_once('\n') {
+        Some((first, rest)) if first.starts_with("bhf: harnesses run without a sandbox: ") => {
+            rest.to_owned()
+        }
+        _ => text.into_owned(),
+    }
 }
 
 /// A MATCH prints what crashed: rule, kind, sink, frames, the memory access,
