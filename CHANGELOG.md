@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+### Fixed
+- The example workflow for scheduled runs, `bhf-scheduled.example.yml`, grants `security-events: write`. Without it the SARIF upload failed the weekly batch run, and the prune and coverage runs after it were cancelled. Add the line to a copy you made.
+
 ## 0.7.0 - 2026-12-27
 
 ### Added

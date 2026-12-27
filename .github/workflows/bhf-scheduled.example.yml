@@ -15,6 +15,7 @@ on:
         default: batch
 permissions:
   contents: read
+  security-events: write # SARIF upload → code scanning
 jobs:
   scheduled:
     if: ${{ github.event_name == 'schedule' }}
