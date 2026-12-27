@@ -118,6 +118,24 @@ fn auto_confirms_exec_program_controlled_bhf431() {
         taint_path.contains("execv(command)"),
         "BHF-431 exec finding must carry an execv source→sink taint path, got: {taint_path:?}"
     );
+
+    // The finding has no stack: the results place it at the fuzzed target and
+    // name that function (#470).
+    let results: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("bhf_work/results/findings.json")).expect("results/findings.json"),
+    )
+    .unwrap();
+    let located: Vec<&serde_json::Value> = results["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|finding| finding["rule"]["id"] == "BHF-431")
+        .map(|finding| &finding["location"])
+        .collect();
+    assert!(!located.is_empty(), "no BHF-431 row in {results:#}");
+    for location in located {
+        assert_eq!(location["function"], "run_exec", "{location:#}");
+    }
 }
 
 #[test]

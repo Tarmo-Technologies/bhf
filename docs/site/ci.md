@@ -43,7 +43,7 @@ The same workflow is in `.github/workflows/bhf-pr.example.yml`. On the next pull
 5. **Posts a sticky summary comment** (one comment, updated in place) that links `results/INDEX.md`, the full findings index.
 6. **Enforces the gate** (see [Gate policy](#gate-policy)).
 
-With `corpus-cache` on (the default), the action restores the newest cache of the PR's branch, else of its base branch, into the work dir before the run. The cache holds the corpus each harness grew (`corpus/`), the discovery cache, and the findings the last run stored, which `bhf ci` replays first as [regressions](#regression-replay). The log and the job summary give the number of inputs and findings restored. After the run the action saves the cache under a new key, whatever the verdict, because a cache key cannot be overwritten. Each run continues the last one.
+With `corpus-cache` on (the default), the action restores the newest cache of the PR's branch, else of its base branch, else of any branch, into the work dir before the run. The cache holds the corpus each harness grew (`corpus/`), the discovery cache, and the findings the last run stored, which `bhf ci` replays first as [regressions](#regression-replay). The log and the job summary give the number of inputs and findings restored. After the run the action saves the cache under a new key, whatever the verdict, because a cache key cannot be overwritten. Each run continues the last one.
 
 ## Inputs
 
@@ -95,6 +95,8 @@ When the changed code has no target bhf can harness, the check passes and the jo
 Before a run is judged, `bhf ci` replays the findings an earlier run stored against this run's build of their harness. A finding that still reproduces fails the gate, unless `pr-gate` is `never`; one that no longer reproduces is reported fixed and passes. The stored findings come from the work dir's `regressions/` directory and from each `--regressions <DIR>` (a directory of finding directories, laid out as `results/findings/` holds them).
 
 A work dir restored from a CI cache still holds its last run's findings in `results/findings/`. Before the run they move to `regressions/`, one per root cause, so they are checked as regressions instead of being counted again as this run's findings. Their minimized inputs (`min_testcase.bin`, else `testcase.bin`) also seed the run, so the engines run them first. The summary gives the counts, and the `--ci-json` result has a `regressions` object listing the ids that `reproduced`, were `fixed`, or could not be replayed (`unverified`).
+
+A run of a change's files (`--changed-since`, `--changed-paths-from`, and the action on a pull request) builds the harnesses of those files only. A stored finding that names none of them, neither as its target nor in its stack, is not replayed and does not count for any gate: it stays in `regressions/` until a run looks at its file, such as the scheduled run of the whole tree. The log and the summary say how many there are, and `regressions.out_of_scope` in the `--ci-json` result lists them.
 
 ## Requirements
 

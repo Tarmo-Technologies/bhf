@@ -23,19 +23,19 @@ Every sink class below is confirmed by the same taint correlator, carries a spec
 
 | Sink class | APIs interposed | Rule | CWE |
 |---|---|---|---|
-| **File-open path traversal** | `open`, `openat` | BHF-405 | CWE-22 |
-| **Process execution** | `system`, `popen`, `execv`, `execvp`, `execvpe`, `execve`, `fexecve`, `posix_spawn`, `posix_spawnp` | BHF-431 | CWE-78 |
+| **File-open path traversal** | `open`, `openat`, `fopen` and their 64-bit and fortified forms | BHF-405 | CWE-22 |
+| **Process execution** | `system`, `popen`, `execl`, `execlp`, `execle`, `execv`, `execvp`, `execvpe`, `execve`, `fexecve`, `posix_spawn`, `posix_spawnp` | BHF-431 | CWE-78 |
 | **Network egress / SSRF** | `getaddrinfo` (hostname), `connect` (destination) | BHF-433 | CWE-918 |
 | **Controlled library load** | `dlopen`, `dlmopen` | BHF-435 | CWE-427 |
 | **SQL injection** | `sqlite3_exec`, `sqlite3_prepare[_v2/_v3]`, `PQexec`, `PQexecParams`, `mysql_query`, `mysql_real_query` | BHF-441 | CWE-89 |
 | **Destructive filesystem operation** | `unlink`, `unlinkat`, `remove`, `rename`, `renameat`, `mkdir`, `mkdirat`, `rmdir`, `symlink`, `symlinkat`, `link`, `linkat`, `truncate` | BHF-440 | CWE-73 |
 | **Format string** | `printf`, `fprintf`, `sprintf`, `snprintf`, `dprintf` | BHF-408 | CWE-134 |
 
-`bhf list oracles` prints the full oracle inventory with the APIs each one watches.
+`bhf list oracles` prints the full oracle inventory with the dangerous APIs each class is about; the table above has what the shim interposes.
 
 Notes on individual classes:
 
-- **Process execution.** `system` and `popen` hand their whole argument to `/bin/sh -c`, so any controlled span is shell-interpreted: command injection without a shell metacharacter. A confirmed `system`/`popen` command that also holds shell syntax is reported a second time, under the shell-metacharacter rule BHF-304 (oracle `command-injection`). The `exec*` and `posix_spawn` forms run an attacker-chosen program or argument vector directly. The variadic `execl*` wrappers take arguments fixed at compile time (a dynamically controlled command uses the argv-array forms), so they are not interposed separately.
+- **Process execution.** `system` and `popen` hand their whole argument to `/bin/sh -c`, so any controlled span is shell-interpreted: command injection without a shell metacharacter. A confirmed `system`/`popen` command that also holds shell syntax is reported a second time, under the shell-metacharacter rule BHF-304 (oracle `command-injection`). The `exec*` and `posix_spawn` forms run an attacker-chosen program or argument vector directly. The variadic `execl`, `execlp` and `execle` are logged as the `execv`, `execvp` and `execve` they stand for.
 - **SSRF.** The `getaddrinfo` hostname is the usual attacker-controllable destination; `connect` also covers controlled `AF_UNIX` socket paths. Loopback destinations are not reported.
 - **SQL injection.** The SQL client symbols belong to client libraries, not libc. The shim exports them, so an LD_PRELOAD run interposes them whenever the target links the client library dynamically, and forwards each call to the real symbol. Taint in the query text (rather than in a bound parameter) is the injection signal; a parameterized query keeps untrusted values out of the text and reports nothing.
 - **Destructive filesystem operations.** Separate from the read and open traversal sink, this covers mutating operations where a controlled name lets an attacker delete, move, overwrite or link arbitrary files. Two-path operations (`rename`, `link`, `symlink`) check both the source and the destination.

@@ -35,8 +35,8 @@ The user-facing current behavior is documented under `docs/site/`. In brief:
 - The C/C++ lane includes direct-call harnesses for common byte-oriented APIs,
   compile database flag ingestion, sanitizer findings, build repair, runtime
   audit, and optional AFL++ targets through `bhf build --c-engine afl++`
-  (the AFL++ adapter is native C/C++ only; every lane uses the built-in engine
-  by default).
+  (`bhf auto --engine afl++` also runs it on COBOL, Fortran, Rust and Ada
+  targets; every lane uses the built-in engine by default).
 - The Rust and Java lanes are native fuzzing lanes (not SBOM-only). Both are
   built before the repair loop and share the built-in cascade with direct-only
   harnesses (no public sequence harness). Rust compiles a staticlib with
@@ -66,8 +66,9 @@ The user-facing current behavior is documented under `docs/site/`. In brief:
   LD_PRELOAD shim interposes the CPython and Perl interpreter processes and the
   native Go binary), unlike Java.
 - COBOL and Fortran compile through GnuCOBOL/gfortran into the native C driver;
-  C# uses SharpFuzz IL coverage in a warm CLR; JavaScript/TypeScript use V8 block
-  coverage in warm Node; and Ruby, Lua, and PHP use interpreter coverage. The
+  C# uses SharpFuzz IL coverage in a warm CLR; JavaScript/TypeScript use
+  counters that the driver puts into the source as warm Node loads it (V8 block
+  coverage for ES modules); and Ruby, Lua, and PHP use interpreter coverage. The
   Linux runtrace shim also covers native COBOL/Fortran and the Ruby/Lua/PHP
   interpreter processes.
 - The parity program closes the remaining C/C++ gaps: richer build-system
@@ -131,7 +132,7 @@ The license-policy gate refuses to build a `strict-permissive` artifact if the r
 | GNAT.Exception_Traces | Symbolic backtrace | GPLv3 + GCC RLE | **Optional plug-in** | Same | Opt-in. |
 | GNATfuzz | AdaCore fuzzing tool | Proprietary / non-free distribution | **Forbidden** | Direct competitor; license incompatible | Never depend on. |
 | GNATcoverage | Coverage tool | GPLv3 | **Forbidden** in core | Subprocess use still pulls in copyleft tooling expectations and doesn't fit MVP | `research-lab` only. |
-| AFL++ | Coverage-guided fuzzer | Apache-2.0 | **Optional adapter** | Low | Adapter in `crates/fuzz_engine/afl_adapter`. Not bundled binary; user-installed. |
+| AFL++ | Coverage-guided fuzzer | Apache-2.0 | **Optional adapter** | Low | `afl-fuzz` runs as a subprocess on the AFL++ build of the harness (`make afl`). Not bundled; user-installed. |
 | LibAFL | Embeddable fuzzing library | MIT/Apache-2.0 dual | **Optional embedded** | Low | Optional Cargo feature `libafl-engine`. |
 | LLVM / libFuzzer | LLVM compiler infra and in-process fuzzer | Apache-2.0 with LLVM exceptions | **Optional adapter** | LLVM/Ada front end is not production-grade | Adapter only. Never required. |
 | PolyORB | Free Ada ORB | GPLv3 | **Forbidden** as core dep | Copyleft | `research-lab` only. |
@@ -170,7 +171,7 @@ The native Rust lane (Phase 1) emits a `fuzz/` cargo-fuzz crate whose generated 
 
 **Non-goals**: no paid Ada compiler, no GNATfuzz/GNATcoverage/PolyORB requirement, no full-build requirement, no live ORB, crashes are not the only bug class, raw IIOP fuzzing is not first-class.
 
-> **Update (HDF-7, 2026-09-25).** "Raw IIOP fuzzing is not first-class" still holds as a product non-goal, but it is no longer *absent*: the `iiop` crate now has a library-level GIOP request **encode → decode → servant dispatch** round-trip (`crates/iiop/src/{encode,dispatch}.rs`, proven by `dispatch::tests::encoded_request_roundtrips_and_dispatches_to_servant`). This is an in-process, pure-function path a harness can call — there is still **no live ORB, no IIOP-over-TCP driver, and no wired `bhf` subcommand** that feeds it corpus bytes. Wiring it to the engine's binary-framed input model is the tracked HDF-7 follow-up (see `docs/high-demand-fuzzing-roadmap.md`).
+> **Update (HDF-7, 2026-09-25).** "Raw IIOP fuzzing is not first-class" still holds as a product non-goal, but it is no longer *absent*: the `iiop` crate now has a library-level GIOP request **encode → decode → servant dispatch** round-trip (`crates/iiop/src/{encode,dispatch}.rs`, proven by `dispatch::tests::encoded_request_roundtrips_and_dispatches_to_servant`). This is an in-process, pure-function path a harness can call — there is still **no live ORB**. Since #315 `bhf fuzz --protocol-profile` feeds it: a `giop` profile sends GIOP 1.2 requests to a servant over TCP (see `docs/high-demand-fuzzing-roadmap.md`).
 
 ---
 
@@ -1096,10 +1097,10 @@ TLV block 5   : replay_metadata (cwd, env subset, time, seeds, target/runtime/to
 ### 13.2 AFL++ adapter
 
 - Persistent mode (`__AFL_LOOP`).
-- Thin C shim under `crates/fuzz_engine/afl_adapter/` (Apache-2.0).
+- `afl-fuzz` runs as a subprocess on the AFL++ build of the harness (`make afl`).
 - Forks the harness binary; maps shared memory.
 - Translates exception signatures into AFL++ feedback via custom-mutator hook.
-- Native C/C++ targets only; Ada, Rust, Java, Python, Perl, and Go use the built-in engine.
+- C/C++, COBOL, Fortran, Rust and Ada targets; the other lanes use the built-in engine.
 - User-installed; not bundled.
 
 ### 13.3 LibAFL adapter
@@ -1447,10 +1448,10 @@ Each milestone: goal, deliverables, tasks, acceptance, example, risks, deferrabl
   cross-builds a PE, fuzzes it under wine with real edge coverage, and reports the
   planted crash (`crates/cli/tests/windows_cross_fixture.rs`); `bhf.exe` builds
   clean and, under wine, runs the CLI + fuzzes a harness + detects a crash.
-- **Follow-ups**: coverage-guided feedback + persistent fork-server on the
-  *native-Windows* build (Win32 SHM readers + a Windows handshake timeout);
-  general `bhf auto` multi-file-library build-context (project include-dir
-  discovery + library source linking) for real OSS libraries.
+- **Follow-ups**: delivered. Native Windows has coverage feedback and the
+  persistent fork server, and `bhf auto` takes the build context of a library
+  from its solution, compile database, CMake files or VS Code settings (see
+  `docs/site/windows.md`).
 
 ### M18 — Daemon and IDE plug-ins (stretch)
 - **Goal**: long-running JSON-RPC daemon + thin VS Code client.
@@ -1965,18 +1966,22 @@ end Main;
 ## 24. Open items for v1.1+
 
 1. Raw IIOP mode (research-lab graduation).
-   - Foundation started: `iiop` crate for GIOP message headers, whole-message framing, service contexts, GIOP 1.2 request headers, and CDR primitive/string decoding. **Extended (HDF-7):** a CDR/GIOP **encoder** (`encode.rs`) and an in-process request **dispatch to a fake servant** (`dispatch.rs`) now close the encode → decode → dispatch loop as a library capability. This still does not add a live ORB, an IIOP-over-TCP transport, or a wired `bhf` subcommand — those remain the graduation work.
-2. Daemon multi-tenant authentication and RBAC.
-3. GNAT Studio plug-in feature parity with VS Code plug-in.
+   - Foundation started: `iiop` crate for GIOP message headers, whole-message framing, service contexts, GIOP 1.2 request headers, and CDR primitive/string decoding. **Extended (HDF-7):** a CDR/GIOP **encoder** (`encode.rs`) and an in-process request **dispatch to a fake servant** (`dispatch.rs`) now close the encode → decode → dispatch loop as a library capability. **Delivered over TCP (#315):** `bhf fuzz --protocol-profile` with a `giop` profile sends GIOP 1.2 requests to a servant. A live ORB remains.
+2. Daemon multi-tenant authentication and RBAC. **Delivered:** `bhf-daemon --security-config`
+   (viewer, operator and workspace-admin roles; see `docs/site/daemon.md`).
+3. GNAT Studio plug-in feature parity with VS Code plug-in: it does not start fuzz
+   runs or delete a finding; the other finding workflows are in both (`docs/ide-parity.md`).
 4. Container/sandbox harness execution (firejail/bwrap) by default.
-   - **Delivered (2026-06-19).** `--sandbox` defaults to `Auto` across the auto
-     loop, binary-fuzz, minimize, and replay; Auto prefers bwrap then firejail.
+   - **Delivered (2026-06-19).** `--sandbox` defaults to `auto` in `bhf fuzz`,
+     minimize, and replay, and the fuzz passes of `bhf auto` are sandboxed; `auto`
+     prefers bwrap then firejail. `bhf binary fuzz --sandbox` is off by default (#447).
      A cached 3-state bwrap probe degrades robustly when the environment denies
      user/network namespaces (FS-only without `--unshare-net`, or full
      degradation to a direct run when non-strict / `SandboxUnavailable` when
      strict). The runtrace shim dir is ro-bound and the runtrace-log dir
      rw-bound so the executable oracles still fire under the sandbox.
 5. Symbolic-execution-assisted seed generation for deeply guarded paths.
+   **Delivered:** `bhf auto --symcc` (C/C++) and `bhf fuzz --symbolic-seed-source` (Ada).
 6. Differential fuzzing across Ada compilers (FSF GNAT vs another open-source Ada front end if one matures).
 7. Broader Ada semantic call resolution (reclassified from §25 #341): follow
    subprogram renamings through to their target, resolve dispatching/tagged
@@ -1995,14 +2000,14 @@ end Main;
      <file>` loads a JSON grammar object (rule name → production alternatives) and
      generates conformant inputs from it (`load_grammar_for_run` in
      `crates/cli/src/fuzz.rs`). **Remaining:** arbitrary `.g`/EBNF grammar-file
-     ingestion (only the JSON grammar format is accepted today) and
-     stateful/protocol mutators.
+     ingestion (only the JSON grammar format is accepted today). Stateful
+     sessions ship as `bhf fuzz --protocol-profile`.
 9. Additional executable-oracle classes (reclassified from §25 #343) and deeper
    C/C++ recursive object graphs + full C++ template/parity harnessing
    (reclassified from §25 #345).
    - **Advanced (2026-06-19).** Added BHF-417 insecure-temporary-file oracle
      (CWE-377, CERT FIO21-C): `open`/`openat` creating a file in a
-     world-writable dir without `O_EXCL` (18 registered oracles now).
+     world-writable dir without `O_EXCL` (18 registered oracles then; `bhf list oracles` prints them all).
      **Advanced further.** The TOCTOU runtime oracle shipped (BHF-418
      `ToctouRuntime`, CWE-367): the runtrace shim logs the time-of-check path
      probe and matches it with a later tainted open (`log_path_check` in
@@ -2096,8 +2101,8 @@ program office adopts". Each is tracked as a GitHub issue:
    first-pass metamorphic relation violation findings, and runtime
    insecure-file-permission assignment (setuid/setgid/world-writable `chmod`,
    CWE-732 — e.g. an archive extractor honoring an attacker-controlled entry
-   mode). **Delivered** (17 registered oracles spanning the OWASP/CWE logic-bug
-   classes); additional oracle classes are continuous improvement. The
+   mode). **Delivered** (17 oracles then, spanning the OWASP/CWE logic-bug classes;
+   `bhf list oracles` prints those there are now); additional oracle classes are continuous improvement. The
    behavioral/taint oracles run on the Linux LD_PRELOAD runtrace shim. The
    current shim scope is native C/C++/Ada/Rust/Go/COBOL/Fortran plus the
    Python/Perl/Ruby/Lua/PHP interpreter processes; it is off for Java, C#,
@@ -2225,6 +2230,8 @@ candidate to promote to an issue / §24 item when scheduled.
    Fix direction: link the project's built static library, or compile+link the
    library's full TU/object set from the compile DB. Area: `build.rs` harness
    build + compile-DB ingestion.
+   **SHIPPED**: a harness links the other sources of the library when it needs
+   them (`recover_library_translation_units`, up to 40).
 
 2. **A missing external dependency aborts the CMake probe with no fallback.**
    libspng's `find_package(ZLIB REQUIRED)` fails `cmake` configure → no
@@ -2232,6 +2239,8 @@ candidate to promote to an issue / §24 item when scheduled.
    the failed-dependency configure error and report the missing package
    actionably; optionally retry a degraded configure or stub the dependency.
    Area: `auto/build_probe.rs`.
+   **SHIPPED**: the probe names the missing package and records it in
+   `auto/missing-deps.txt` (`cmake_missing_dependency`).
 
 3. **Ranking attempts non-public / internal symbols.** `auto` ranks and tries
    `static` or non-header-declared functions that cannot be harnessed from a
@@ -2266,6 +2275,8 @@ candidate to promote to an issue / §24 item when scheduled.
    `mz_alloc_func` / `mz_free_func` (fn-ptr typedefs) are unsatisfiable params, so
    the target is skipped/failed. Fix direction: pass `NULL` (or a generated no-op
    stub) for function-pointer parameters. Area: `harness_gen/c_decoders`.
+   **SHIPPED**: such a parameter gets a generated callback
+   (`build_callback_trampoline`).
 
 6. **`double` / `float` parameters are reported "unsupported" in the C++ lifecycle
    path.** tinyxml2 skipped `DoubleAttribute`/`FloatAttribute` with
@@ -2278,8 +2289,8 @@ candidate to promote to an issue / §24 item when scheduled.
    `cpp_parameter_type_supported_accepts_floating_point_scalars` (harness_gen) pins
    the gate; the `cpp_float_double_method_builds_and_fuzzes` e2e fixture proves a
    `record(double, float, const std::string&)` method builds+fuzzes under clang++.
-   (By-REFERENCE scalars — `const double &` — remain a separate pre-existing
-   limitation shared with `const int &`.)
+   By-reference scalars (`const double &`, `const int &`) decode as well
+   (`select_cpp_ref_scalar_decoder`).
 
 7. **Heavy C++ template / overloaded APIs are largely skipped.** tomlplusplus:
    most discovered signatures (the template-heavy `toml::parse` family) are
@@ -2301,6 +2312,8 @@ candidate to promote to an issue / §24 item when scheduled.
    copy generated headers beside the recovered DB. Area: `auto/build_probe.rs` +
    `generate_harness` include resolution. (Same "generated header" follow-up noted
    for the MSBuild `.sln` tier.)
+   **SHIPPED**: the probe's build directories that hold generated headers are on the
+   harness's include path (`generated_header_dirs`).
 
 Environment note (not a bhf defect): one pugixml target failed with
 `clang++: error: unable to make temporary file: The file or directory is corrupted
@@ -2369,12 +2382,10 @@ temp-file/FS error rather than recording it as a missing dependency.
    function-pointer STRUCT FIELD now gets a callback trampoline assigned at
    struct-decode time (`DecodeContext` carries the registry + a file-scope
    `support` accumulator; `build_callback_trampoline` in `c_decoders.rs`) — the
-   cJSON_Hooks / libxml2-SAX-handler idiom. Two slices remain: (a) a callback
-   ARRAY field `void (*h[N])(...)` should allocate `N` trampolines and fill the
-   array (needs funcptr-element handling in `emit_array_decode`); (b) a VARIADIC
-   callback needs a `va_list` trampoline stub consuming a fixed cursor-byte arg
-   budget. Inline (non-typedef) function-pointer fields also stay zeroed until the
-   C parser emits the inline funcptr type intact. Area: `harness_gen/c_decoders`.
+   cJSON_Hooks / libxml2-SAX-handler idiom. **SHIPPED** since: every slot of a
+   callback ARRAY field `void (*h[N])(...)` points at a trampoline, a VARIADIC
+   callback gets one that ignores the variadic arguments, and an inline
+   (non-typedef) function-pointer field is filled too (`auto_c_callbacks`).
 
 4. **C++ abstract-receiver substitution — #456, deferred phases.** A method on an
    abstract class now harnesses through a concrete, default-constructible DIRECT
@@ -2435,8 +2446,8 @@ temp-file/FS error rather than recording it as a missing dependency.
    `template_instantiate_flag_steers_codegen` e2e fixtures. **Remaining**:
    cross-file instantiation aggregation (the template DEF in a header, the call site
    in a different TU) — a discovery-layer increment, since detection is per-file;
-   and member-template (`obj.m<T>()`) call sites, which the parser does not yet
-   collect.
+   and member-template (`obj.m<T>()`) call sites, of which the parser collects only a
+   public static `parse`/`decode`/`deserialize` that takes the whole input.
 
 6. **C/C++ preprocessor pre-parse — #460, discovery wiring (own cycle).** A
    reusable, recovering CPP-lite entry now exists: `preprocess_c_like(source,
@@ -2509,7 +2520,8 @@ temp-file/FS error rather than recording it as a missing dependency.
    stay on the null decoder — a follow-up. Area: `harness_gen/registry` +
    `harness_gen/generate`.
 
-9. **Inline function-pointer C parameters — #466, parser fix (deferred).** The C
+9. **Inline function-pointer C parameters — #466. SHIPPED since** (`auto_c_callbacks`:
+   such a parameter gets a synthesized typedef and a trampoline). As planned then: the C
    decoder now skips a malformed (unbalanced-paren) parameter type cleanly instead
    of scalar-decoding a split inline-funcptr fragment into a build-breaking
    `bhf_i32` harness (the part-3 safety net). The deeper fix is upstream: keep an
@@ -2538,12 +2550,11 @@ temp-file/FS error rather than recording it as a missing dependency.
     and clang-links the crate staticlib with the C driver. Verified build+fuzz of a
     private-module `Parser::parse` (planted crash FOUND) via
     `tests/fixtures/rust_incrate`. Known limitations (documented, not yet handled):
-    a target crate with RELATIVE path-deps to siblings won't resolve from the copy
-    (the copy needs path-dep rewriting); workspace-inherited manifest fields
-    (`version.workspace = true`) and an edition-2015 crate (needs `extern crate`)
-    are out of scope; in-crate param/ctor-arg OVERRIDES (enum picks, scratch consts)
-    and in-crate trait-impl methods skip cleanly (they would need `crate`-rooted
-    override/trait paths).
+    an edition-2015 crate (needs `extern crate`) is out of scope, and in-crate
+    param/ctor-arg OVERRIDES (enum picks, scratch consts) skip cleanly (they would
+    need `crate`-rooted override paths). Since then the copy has its relative
+    path-deps rewritten and its workspace-inherited fields resolved, and in-crate
+    trait-impl methods are called.
 
 11. **Configurable decoder caps via CLI flags — #464 (C) / #465 (C++). DELIVERED.**
     A large over-cap fixed scalar array fuzzes its fill count (`0..cap`) instead of a
@@ -2730,7 +2741,7 @@ with a `not fuzzed: <reason>` status, never silently dropped.
 `python_parser::parse_python2_functions`, a tolerant line-based extractor (the
 tree-sitter grammar is Python 3 only), discovers Python 2 functions so they are
 ranked and reported on instead of dropped. Where a `python2` interpreter is
-present a later increment fuzzes them; absent, report-only is the fallback.
+present they are fuzzed (#285); absent, report-only is the fallback.
 
 ### Phase 3 — legacy C / K&R (#474)
 
@@ -2738,6 +2749,7 @@ present a later increment fuzzes them; absent, report-only is the fallback.
 parameter lists + a separate declaration block) and synthesizes the ANSI
 prototype as a `CFunction`, so K&R targets are discovered + reported on (the
 substring C rules, e.g. BHF-401 strcpy, fire on K&R source → CWE findings).
+They are fuzzed through that prototype (#283).
 
 ### Phase 4 — Ada 83 (#475)
 
@@ -2755,10 +2767,8 @@ rather than degrading.
 ### Deferred limits
 
 - Interpreter-level **Python 2** fuzzing needs a `python2` install (EOL); absent,
-  report-only is the fallback. A py2-compatible runtime + lane is the increment.
-- Compile-level **K&R** fuzzing (building the recovered prototype under `-std=c89`
-  via an `AUTO_EXTRA_CFLAGS` injection) is the richer follow-up; the runtime is
-  already C89-clean and the extractor recovers the signatures.
+  report-only is the fallback. The runtime and the lane shipped with #285.
+- Compile-level **K&R** fuzzing shipped with #283.
 - **cfront** pre-C++98 code that the permissive tree-sitter-cpp grammar
   cannot parse at all yields no candidate (documented limitation); modern-C++-
   with-pre-standard-headers is the common, handled case.
@@ -2831,7 +2841,8 @@ C/C++ harness under both compilers (a portable `make diff` target) and replays t
 fuzz corpus through both, flagging **exit/crash divergence** as a BHF-301 finding in
 the normal report (bhf harnesses suppress target stdout, so exit status is the
 signal). Remaining: two-source-tree / two-git-ref differential (build the same API
-from two trees and compare) and richer semantic comparators.
+from two trees and compare). `bhf fuzz --differential-harness` compares two builds by
+return value, observed bytes and how the run ended.
 
 ### 30.3 New language lanes — COBOL, Fortran, JavaScript, C#
 
@@ -2864,14 +2875,14 @@ mainstream.
   (LGPLv3) links into the user harness like the C runtime. Campaign: 20 projects /
   40,367 files, 0 panics, 13,406 fuzzable procedures, 6,500+ exec/s, 0 FP. See
   `docs/site/fortran.md`. **Remaining:** numeric-array / Fortran-`READ` surfaces,
-  module `use`-dependency compilation, full fixed-form (.f77) column parsing.
+  full fixed-form (.f77) column parsing.
 - **JavaScript / Node.js** — **Shipped 2026-07-12.** Node interpreted lane (like
   Python/Perl): an exported function (CommonJS + ESM) taking a `Buffer`/`string` is
   discovered and fuzzed by the builtin engine driving one warm Node process over the
-  framed protocol. Coverage is **real V8 precise block coverage** (inspector
-  Profiler, no source rewrite) folded per input — keyed on `(script, block span,
-  taken-bit)` — into the shared `BHF_COV_SHM` map, so the engine gets genuine
-  branch feedback. An uncaught non-rejection exception hard-halts (exit 86); stack
+  framed protocol. Coverage comes from counters that the driver puts into each CommonJS
+  file as Node loads it, in the shared `BHF_COV_SHM` map; V8 precise block coverage,
+  which the lane shipped with, is left for ES modules and for files that the parser
+  cannot read. An uncaught non-rejection exception hard-halts (exit 86); stack
   overflow → BHF-207, resource `RangeError`/OOM → BHF-209, else BHF-210. `TypeError`
   (+ `SyntaxError`/`URIError`) is input rejection (the untyped-lane policy), and a
   first-argument name filter drops internal array/options helpers. Validated on a
@@ -2880,7 +2891,7 @@ mainstream.
   literal **dictionary** (past `==` gates), **class instance + static methods**, and
   a taint-confirmed **command-injection detector** (BHF-431/CWE-78). See
   `docs/site/javascript.md`. **Remaining:** multi-argument synthesis; more sink
-  detectors (path traversal, prototype pollution).
+  detectors (path traversal). Prototype pollution shipped as BHF-509.
 - **TypeScript** — **Shipped 2026-07-12.** Reuses the JS parser + Node framed
   driver: the `.ts`/`.tsx` source is discovered directly (the name-extracting
   parser strips type annotations; interfaces/type aliases/`private`/`abstract`
@@ -2902,7 +2913,7 @@ mainstream.
   YamlDotNet at ~15k exec/s with 2,304 edges and 8 fuzz-confirmed
   `IndexOutOfRangeException` findings (a real empty-string edge case). See
   `docs/site/csharp.md`. **Remaining:** widen beyond a single input parameter
-  (constructed options/context objects, generic methods), and a dictionary miner.
+  (constructed options/context objects, generic methods).
 
 ### 30.4 Sequencing and evidence
 
@@ -2911,6 +2922,6 @@ mainstream.
 - **Strict-permissive thesis holds:** any GPL compiler (GnuCOBOL, gfortran) is
   subprocess-only, never linked; every new tree-sitter grammar is re-verified
   MIT/permissive per §1.2 before vendoring.
-- **Coverage-guided where the runtime allows.** Shipped: JS/TS use V8 coverage,
+- **Coverage-guided where the runtime allows.** Shipped: JS/TS use counters in the source,
   C# uses SharpFuzz IL coverage, and COBOL/Fortran use compiler edge/compare
   coverage on the generated/native C path.

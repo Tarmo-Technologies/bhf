@@ -6,7 +6,7 @@ bhf runs with no network access. This page covers installing and updating bhf on
 
 bhf fuzzes sixteen languages (Ada, C, C++, Rust, Java, Python, Perl, Go, COBOL, Fortran, C#, JavaScript, TypeScript, Ruby, Lua and PHP), and each needs its own toolchain on the offline host; see [Toolchains on the offline host](#toolchains-on-the-offline-host).
 
-bhf has no auto-updater and makes no network call of its own. You update it by transferring a new package yourself. If you build from a private source checkout and do not want to hand the checkout to the destination user, use the binary-only distribution flow below.
+bhf has no auto-updater and sends no telemetry. You update it by transferring a new package yourself. If you build from a private source checkout and do not want to hand the checkout to the destination user, use the binary-only distribution flow below.
 
 ---
 
@@ -23,7 +23,7 @@ Both models also need the build and fuzz toolchains (`clang`, `make`, optionally
 
 ## Optional LLM assistance in an enclave
 
-The deterministic bhf workflow needs no model and makes no network request. On a host that must stay air-gapped, do not configure the `openai`, `anthropic`, `codex` or `claude` providers. If local policy permits model assistance, transfer approved model weights separately and point `--provider local --model <id> --base-url <local-openai-compatible-url>` at an endpoint inside the enclave. bhf's distribution bundles no weights and no model server.
+The deterministic bhf workflow needs no model, and makes no network request once the [Java and Go dependencies](#java-and-go-dependencies) are staged. On a host that must stay air-gapped, do not configure the `openai`, `anthropic`, `codex` or `claude` providers. If local policy permits model assistance, transfer approved model weights separately and point `--provider local --model <id> --base-url <local-openai-compatible-url>` at an endpoint inside the enclave. bhf's distribution bundles no weights and no model server.
 
 `bhf-daemon --mcp` can also serve its read-only tools locally. The MCP host must then itself use an enclave-approved local model, because the MCP transport does not make a cloud-backed host offline. Review prompts, code, logs, findings and MCP transcripts as controlled data. See [LLM Assistance](llm.md) for the provider, agent, memory and privacy boundaries.
 
@@ -43,9 +43,10 @@ The package contains:
 - `tool/c_runtime`, `tool/ada_runtime`, `tool/java_runtime`, `tool/python_runtime`, `tool/perl_runtime`, `tool/crates/rust_runtime`, `tool/csharp_runtime`, `tool/js_runtime`, `tool/ruby_runtime`, `tool/lua_runtime` and `tool/php_runtime`;
 - `content/packs/current/update-pack.json`, a content pack, signed when signing inputs are supplied;
 - `content/bhf-policy.json`, content policy metadata (not a publisher trust anchor);
-- `smoke/c/bhf_smoke.c`, a small post-install `bhf auto` fixture;
+- `smoke/c/bhf_smoke.c`, the small `bhf auto` fixture that the installer runs before it activates an install;
 - `install.sh`, the interactive and update-safe installer;
-- `README.md`, `LICENSE`, `RELEASE_NOTES.md`, `VERSION`, and the guides `README-DIST.md`, `INSTALL.md` and `RUN-BHF.md` (install choices and running after install), `AUTO-OFFLINE-RUNBOOK.md` and `RECOMMENDED-SWEEP.md`.
+- `README.md`, `LICENSE`, `RELEASE_NOTES.md`, `VERSION`, and the guides `README-DIST.md`, `INSTALL.md` and `RUN-BHF.md` (install choices and running after install), `AUTO-OFFLINE-RUNBOOK.md` and `RECOMMENDED-SWEEP.md`;
+- the documentation that `README.md` links: `CHANGELOG.md`, `NOTICE`, `THIRD_PARTY.md`, `docs/`, `examples/`, `schemas/` and the write-ups under `benchmarks/`.
 
 The content pack carries these pack kinds:
 
@@ -125,7 +126,7 @@ cd bhf-dist-*
   --extras build-recovery,sandbox,archives
 ```
 
-The installer defaults to `/opt/bhf` and symlinks `bhf` into `/usr/local/bin`. It backs up an existing install to `/opt/bhf.backup.<timestamp>`, keeps the existing `packs/` and `corpora/`, authenticates the content pack against the external policy, and installs it under `/opt/bhf/packs/<pack_id>`. It then runs a small C `bhf auto` smoke test on the bundled `smoke/c` fixture to check discovery, harness generation, build, fuzz execution and reporting. Run `./install.sh --help` for `--prefix`, `--bin-dir`, `--package-manager`, `--no-system-packages`, `--no-rustup`, `--no-content`, `--install-seeds`, `--no-smoke` and the other automation controls.
+The installer defaults to `/opt/bhf` and symlinks `bhf`, `bhf-daemon` and `bhf-bug-report` into `/usr/local/bin`. It backs up an existing install to `/opt/bhf.backup.<timestamp>`, keeps the existing `packs/` and `corpora/`, authenticates the content pack against the external policy, and installs it under `/opt/bhf/packs/<pack_id>`. Before it activates the new install, it runs a small C `bhf auto` smoke test on the bundled `smoke/c` fixture to check discovery, harness generation, build, fuzz execution and reporting. Run `./install.sh --help` for `--prefix`, `--bin-dir`, `--package-manager`, `--no-system-packages`, `--no-rustup`, `--no-content`, `--install-seeds`, `--no-smoke` and the other automation controls.
 
 On a fully air-gapped destination, stage the apt/dnf and rustup toolchains through your normal offline mirror first, then run the installer with `--no-system-packages` and/or `--no-rustup`. The older `--no-apt` spelling is a compatibility alias of `--no-system-packages`.
 
@@ -136,27 +137,27 @@ The release publishes `bhf-dist-<version>-x86_64-unknown-linux-gnu.tar.gz` with 
 On the **connected** host:
 
 ```sh
-gh release download vX.Y.Z --repo Tarmo-Technologies/bhf \
-  --pattern 'bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz*'
+gh release download X.Y.Z --repo Tarmo-Technologies/bhf \
+  --pattern 'bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz*'
 
 # Authenticate the complete archive with a verifier from a trusted channel.
-sha256sum -c bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
 bash /trusted/verify-offline-dist.sh \
-  --archive bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-  --signature bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sig \
+  --archive bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --signature bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sig \
   --trusted-public-key /trusted/publisher.pub
 ```
 
 Transfer the archive and its sidecars, then on the **offline** host:
 
 ```sh
-sha256sum -c bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
 bash /trusted/verify-offline-dist.sh \
-  --archive bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-  --signature bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sig \
+  --archive bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --signature bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sig \
   --trusted-public-key /trusted/publisher.pub
-tar xzf bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
-cd bhf-dist-vX.Y.Z-x86_64-unknown-linux-gnu
+tar xzf bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+cd bhf-dist-X.Y.Z-x86_64-unknown-linux-gnu
 
 ./install.sh --non-interactive --trust-policy /trusted/operator-policy.json \
   --languages all \
@@ -178,20 +179,20 @@ The release job (`dist`) attaches each app to the GitHub Release for its tag as 
 - `bhf_runtrace_shim-*`: the `LD_PRELOAD` shim `bhf auto` uses for runtime virtualisation on Linux. It is loaded into native C/C++, Ada, Rust, Go, COBOL and Fortran harnesses and into the Python, Perl, Ruby, Lua and PHP interpreters; Java, C#, JavaScript, TypeScript and cross-compiled or emulated targets run without it;
 - `bhf_cc_intercept-*`: the `LD_PRELOAD` shim C/C++ build recovery uses to capture compiler invocations made by absolute path or through `posix_spawn`.
 
-Use this path when policy or storage limits require individually selected files. For the usual full Linux `bhf auto` deployment, transfer the CLI, runtrace shim and compiler-interception shim archives with their three sidecars. Transfer the daemon only for IDE, JSON-RPC or MCP clients. Leave the component shell installers behind: they download archives from the network, which the disconnected side cannot reach.
+Use this path when policy or storage limits require individually selected files. For the usual full Linux `bhf auto` deployment, transfer the CLI, runtrace shim and compiler-interception shim archives with their three sidecars. Transfer the daemon only for GNAT Studio, JSON-RPC or MCP clients. Leave the component shell installers behind: they download archives from the network, which the disconnected side cannot reach.
 
 On the **connected** host:
 
 ```sh
 # Download the archives and checksums for the host's Linux target
 # (use aarch64-unknown-linux-gnu in these names for a 64-bit ARM host).
-gh release download vX.Y.Z --repo Tarmo-Technologies/bhf \
+gh release download X.Y.Z --repo Tarmo-Technologies/bhf \
   --pattern 'bhf-x86_64-unknown-linux-gnu.tar.xz*' \
   --pattern 'bhf_runtrace_shim-x86_64-unknown-linux-gnu.tar.xz*' \
   --pattern 'bhf_cc_intercept-x86_64-unknown-linux-gnu.tar.xz*'
 
 # Only if the disconnected host will serve JSON-RPC or MCP:
-gh release download vX.Y.Z --repo Tarmo-Technologies/bhf \
+gh release download X.Y.Z --repo Tarmo-Technologies/bhf \
   --pattern 'bhf-daemon-x86_64-unknown-linux-gnu.tar.xz*'
 
 # Check integrity (re-runnable offline: the sidecar travels with the file).
@@ -250,7 +251,7 @@ Transfer the CLI and the Linux components the planned workload needs, and keep t
 target/release/bhf
 target/release/libbhf_runtrace_shim.so # recommended: runtime audit and fake resources
 target/release/libbhf_cc_intercept.so  # optional: complex C/C++ build recovery
-target/release/bhf-daemon              # optional: IDE JSON-RPC or MCP
+target/release/bhf-daemon              # optional: GNAT Studio, JSON-RPC or MCP
 ```
 
 > **Match the runtime, not just the CPU.** The runtrace shim is `LD_PRELOAD`-ed into the harness processes bhf compiles on the offline host, so it must be built against the same libc that the offline host's `clang` links against. Build on a host whose glibc is the same as, or older than, the offline host's. A newer glibc shows up as `version 'GLIBC_2.xx' not found` when a harness runs. When in doubt, use Model B.
@@ -299,7 +300,7 @@ bhf discovers, ranks and recovers source with no external tools. To build and fu
 | C / C++ | `clang`, `clang++` (ASan/UBSan and SanitizerCoverage), `make` | harness build and fuzz |
 | Ada | FSF `gnat`, `gprbuild` (and `alr` for dependency resolution, only under `--run-untrusted`) | harness build and fuzz |
 | Rust | `cargo`, `rustc` (nightly, for SanitizerCoverage and ASan), `clang` to link the fork-server driver | harness build and fuzz |
-| Java | `javac`, `java` (JDK 8+), optionally `maven`/`gradle` (coverage from the bundled ASM bytecode agent) | harness build and fuzz |
+| Java | `javac`, `java`, `jar` (JDK 11 or newer), optionally `maven`/`gradle` (coverage from bhf's ASM bytecode agent) | harness build and fuzz |
 | Python | `python3` (3.12+ for `sys.monitoring` branch coverage; slower `sys.settrace` fallback) | harness build (`py_compile` and an import smoke test) and fuzz |
 | Perl | `perl` (per-statement edge coverage from the bundled `-d:BhfCov` debugger) | harness build (`perl -c` and a `require` smoke test) and fuzz |
 | Go | `go` (`-gcflags=-d=libfuzzer` counters, `-cover` block feedback or black-box as fallbacks) | harness build and fuzz |
@@ -319,6 +320,13 @@ The binary installer maps both Debian/Ubuntu (`apt-get`) and RHEL-family (`dnf`/
 
 On RHEL 7, point `yum` at an active subscription or an organization mirror before running the installer. A CentOS 7 compatibility lab needs an archive mirror, because the retired default mirrorlist no longer supplies dependencies.
 
+### Java and Go dependencies
+
+Two lanes fetch what they do not find on the host, so stage it before you go offline:
+
+- **Java.** The first Java target builds bhf's coverage agent from ASM 9.7 and takes `asm-9.7.jar` and `asm-tree-9.7.jar` from Maven Central, checked against pinned SHA-256 digests. Put both files into `~/.cache/bhf/jvm` (`$BHF_JVM_CACHE`; `%LOCALAPPDATA%\bhf\jvm` on Windows) or into a directory that `ASM_JAR_DIR` names, or let `BHF_JVM_AGENT_JAR` name an agent jar that was built on a connected host. The container image has the agent built in.
+- **Go.** `bhf auto` runs `go mod tidy` for a harness's own module, which downloads the modules that are not in the module cache. Fill `GOMODCACHE` on a connected host or keep the project's `vendor/` directory, and set `GOPROXY=off` so that Go does not wait for a proxy it cannot reach.
+
 > **License note.** GNAT and GPRbuild are GPL. bhf runs them as subprocesses and never links them. Keep that in mind when you stage toolchains for an air-gapped Ada deployment; see [Licensing](licensing.md).
 
 ---
@@ -330,7 +338,7 @@ The toolchains build the harnesses, but the harnesses also need the project's ow
 | Flag | Network | What it does |
 |---|---|---|
 | `--deps-only` | offline | Discovers and builds each target as far as possible (stubbing what is missing), writes the missing-dependency manifest, and skips fuzzing. The fast "what does this tree need?" pass. |
-| `--install-deps` | **online** | After the sweep, fetches the still-blocking dependencies with the package managers present (`apt-get` for headers and libraries, `alr get` for Ada units). The only part of `auto` that uses the network; run it on the connected host. |
+| `--install-deps` | **online** | After the sweep, fetches the still-blocking dependencies with the package managers present (`apt-get` for headers and libraries, `alr get` for Ada units). Run it on the connected host. |
 | `--ada-deps <DIR>` | offline | Adds a local directory of Ada dependency source to the build path, for vendored units a project `with`s. Repeatable. |
 | `--extra-include <DIR>` | offline | Adds a C/C++ include directory for dependency headers outside the swept tree (a vendored SDK's `include/`). Read from disk only. Repeatable. |
 | `--probe-build` | offline | Recovers the project's real compile wiring (`-I`, `-D`, `-std`, generated headers) by running its own build once. Executes the project's untrusted build scripts, in bwrap or firejail when one is available. |
@@ -345,7 +353,7 @@ bhf auto path/to/src --work-dir bhf_work --deps-only
 #           bhf_work/auto/missing-deps.json (machine-readable)
 
 # Carry missing-deps.txt to the CONNECTED host and fetch there: run
-# `auto --install-deps` (the only network path), or stage the headers,
+# `auto --install-deps`, or stage the headers,
 # libraries and Ada units by hand. Then transfer them back across the gap.
 
 # Back on the OFFLINE host: point auto at the staged dependencies and fuzz.
@@ -392,7 +400,7 @@ The update stages the new install in `<prefix>.new.$$` and then swaps it in:
 | **Backed up** (full rollback) | The previous install moves to `<prefix>.backup.<timestamp>` before the swap. Roll back with `mv <prefix>.backup.<ts> <prefix>`. |
 | **Not touched** | Your run outputs (findings, reports, harnesses and corpora under any `--work-dir` you pass at run time) live outside the prefix, and the installer does not read them. |
 
-On the same offline machine you can drop in a newer package and run `./install.sh`: it replaces the binaries and runtimes and keeps your content packs, seed corpora and all earlier run data. `bhf --version` (or `cat <prefix>/VERSION`) confirms the new build. If the old and new selections differ, pass the same `--languages`, `--targets` and `--fuzzers` flags you used before, or use interactive mode, which pre-fills them.
+On the same offline machine you can drop in a newer package and run `./install.sh`: it replaces the binaries and runtimes and keeps your content packs, seed corpora and all earlier run data. `bhf --version` (or `cat <prefix>/VERSION`) confirms the new build. Pass the same `--languages`, `--targets` and `--fuzzers` flags as before: the installer does not remember an earlier selection.
 
 ---
 

@@ -5,7 +5,7 @@ This page describes the `continuous_daemon::Scheduler` library: how it owns its 
 
 A clean shutdown queues an interrupted job again, and the job runs from the start after restart. A job left `Running` by a scheduler that stopped without stopping it is marked `Failed` on restart (see [Restart after a crash](#restart-after-a-crash)).
 
-A job can be cancelled (`Scheduler::cancel`). A queued job becomes `Cancelled` and is persisted at once. A running job is stopped by its worker, which kills the job's process tree as it does at a deadline and records `Cancelled`. If persisting a queued cancellation fails, the `Cancellation` storage fault is latched.
+A job can be cancelled (`Scheduler::cancel`). A queued job becomes `Cancelled` and is persisted at once. A running job is stopped by its worker, which records `Cancelled`. On Unix the worker sends the job SIGTERM, on which `bhf fuzz` saves its queue and its summary, and kills the process tree when it has not ended after 12 seconds; on Windows it kills the tree at once. If persisting a queued cancellation fails, the `Cancellation` storage fault is latched.
 
 ## One owner per storage directory
 
@@ -61,7 +61,7 @@ pub fn begin_shutdown(scheduler: &Scheduler) {
 
 `accepting_submissions` reflects the shutdown flag and the coarse remaining capacity at that moment; it does not reserve room for the next submission, which still depends on its size and budget, free storage, and concurrent submissions. Read `storage_fault` to tell a persistence shutdown from an ordinary shutdown or full retention capacity.
 
-`request_shutdown()` is idempotent and returns without joining the worker threads. It stops admission and signals the workers; waiting and interrupted jobs are kept for restart, not cancelled. Dropping the scheduler waits for its threads until a deadline: the shutdown timeout (2 seconds by default) within which workers kill and reap their jobs, plus a fixed slack. A thread still running after that (posting a webhook, for example) is joined in the background, and that background thread holds the storage lease until it ends. Both calls take the state mutex, so they can wait behind filesystem I/O. A webhook delivery, DNS resolution included, has its own 10-second deadline and a 64 KiB response cap.
+`request_shutdown()` is idempotent and returns without joining the worker threads. It stops admission and signals the workers; waiting and interrupted jobs are kept for restart, not cancelled. Dropping the scheduler waits for its threads until a deadline: the shutdown timeout (2 seconds by default), within which workers tell their jobs to stop, kill after half of it those that still run, and reap them, plus a fixed slack. A thread still running after that (posting a webhook, for example) is joined in the background, and that background thread holds the storage lease until it ends. Both calls take the state mutex, so they can wait behind filesystem I/O. A webhook delivery, DNS resolution included, has its own 10-second deadline and a 64 KiB response cap.
 
 ## Recovery procedure
 

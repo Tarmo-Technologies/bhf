@@ -9,6 +9,11 @@
 //! interpreter and a symbolizer are where they are outside of it, and can
 //! write only where it is told to. `/tmp`, `/var/tmp` and `/run` are empty and
 //! its own there, which also keeps the sockets of the host's services from it.
+//!
+//! A program that is itself not trusted ([`SandboxConfig::for_untrusted`]) gets
+//! no more than bubblewrap gives in firejail either: it writes only where it is
+//! told to, and finds neither the services of the host nor its other processes.
+//! Without all of that there is no sandbox for it.
 
 use crate::remembered::{remembered, Remembered};
 use crate::replay::ReplayError;
@@ -25,6 +30,8 @@ pub struct SandboxConfig {
     wanted: Wanted,
     /// Whether it is an error that none of [`Wanted::FirstOf`] works.
     strict: bool,
+    /// Whether the program itself is not trusted.
+    untrusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +69,7 @@ impl SandboxConfig {
         Self {
             wanted,
             strict: false,
+            untrusted: false,
         }
     }
 
@@ -103,6 +111,25 @@ impl SandboxConfig {
         self
     }
 
+    /// The sandbox for a program that is not trusted, such as a binary from
+    /// elsewhere: it has no network, writes only where it is told to, and reaches
+    /// no service and no other process of the host. One that cannot do all of
+    /// that does not work, and it is an error when none works.
+    pub fn for_untrusted(mut self) -> Self {
+        self.strict = true;
+        self.untrusted = true;
+        self
+    }
+
+    pub(crate) fn is_for_untrusted(&self) -> bool {
+        self.untrusted
+    }
+
+    /// Whether no sandbox is wanted.
+    pub fn is_none(&self) -> bool {
+        matches!(self.wanted, Wanted::None)
+    }
+
     /// The sandbox to use for a harness with `runtime`: none when none is
     /// wanted, or when the first that works is and none does. One that was asked
     /// for by name, or strictly, and does not work is an error.
@@ -112,8 +139,11 @@ impl SandboxConfig {
     ) -> Result<Option<Sandbox>, ReplayError> {
         let (found, needed) = match &self.wanted {
             Wanted::None => return Ok(None),
-            Wanted::This(tool) => (tool.sandbox(runtime), true),
-            Wanted::FirstOf(tools) => (first_that_works(tools, runtime), self.strict),
+            Wanted::This(tool) => (tool.sandbox(runtime, self.untrusted), true),
+            Wanted::FirstOf(tools) => (
+                first_that_works(tools, runtime, self.untrusted),
+                self.strict,
+            ),
         };
         match found {
             Ok(sandbox) => Ok(Some(sandbox)),
@@ -131,7 +161,9 @@ impl SandboxConfig {
     /// wanted.
     pub(crate) fn missing(&self, runtime: SanitizerRuntime) -> Option<String> {
         match &self.wanted {
-            Wanted::FirstOf(tools) if !self.strict => first_that_works(tools, runtime).err(),
+            Wanted::FirstOf(tools) if !self.strict => {
+                first_that_works(tools, runtime, self.untrusted).err()
+            }
             _ => None,
         }
     }
@@ -146,10 +178,14 @@ impl SandboxConfig {
     }
 }
 
-fn first_that_works(tools: &[Tool], runtime: SanitizerRuntime) -> Result<Sandbox, String> {
+fn first_that_works(
+    tools: &[Tool],
+    runtime: SanitizerRuntime,
+    untrusted: bool,
+) -> Result<Sandbox, String> {
     let mut reasons = Vec::new();
     for tool in tools {
-        match tool.sandbox(runtime) {
+        match tool.sandbox(runtime, untrusted) {
             Ok(sandbox) => return Ok(sandbox),
             Err(why) => reasons.push(why),
         }
@@ -167,26 +203,29 @@ impl Tool {
 
     /// The sandbox this makes for a harness with `runtime`, or why it makes none.
     /// Tried once: what the host allows it does not change while bhf runs.
-    fn sandbox(&self, runtime: SanitizerRuntime) -> Result<Sandbox, String> {
-        type Asked = (Tool, SanitizerRuntime);
+    fn sandbox(&self, runtime: SanitizerRuntime, untrusted: bool) -> Result<Sandbox, String> {
+        type Asked = (Tool, SanitizerRuntime, bool);
         static TRIED: Remembered<Asked, Result<Sandbox, String>> =
             Remembered::new(Default::default);
         let program = find(&self.program, std::env::var_os("PATH"))
             .ok_or_else(|| format!("{} is not installed", self.program.display()))?;
-        let asked = (Self::new(self.kind, program), runtime);
-        remembered(&TRIED, asked, |(tool, runtime)| tool.tried(*runtime))
+        let asked = (Self::new(self.kind, program), runtime, untrusted);
+        remembered(&TRIED, asked, |(tool, runtime, untrusted)| {
+            tool.tried(*runtime, *untrusted)
+        })
     }
 
     /// Start a program in the sandbox this makes ([`try_sandboxes_with`]), with one
     /// after the other of the ways to do that, until one works.
-    fn tried(&self, runtime: SanitizerRuntime) -> Result<Sandbox, String> {
+    fn tried(&self, runtime: SanitizerRuntime, untrusted: bool) -> Result<Sandbox, String> {
         let mut first_reason = None;
-        for (isolation, end) in self.kind.starts(runtime) {
+        for (isolation, end) in self.kind.starts(runtime, untrusted) {
             let sandbox = Sandbox {
                 kind: self.kind,
                 program: self.program.clone(),
                 isolation,
                 end,
+                untrusted,
             };
             let (program, arg) = tried_program();
             let command = sandbox.command(&Needs {
@@ -227,8 +266,36 @@ impl Kind {
     /// The ways to start a program in it, the best first. An older firejail
     /// stops at an option it does not know, and a container can refuse bubblewrap
     /// one of the namespaces.
-    fn starts(self, runtime: SanitizerRuntime) -> Vec<(Isolation, End)> {
+    fn starts(self, runtime: SanitizerRuntime, untrusted: bool) -> Vec<(Isolation, End)> {
         let isolations: &[Isolation] = match self {
+            // `--nosound` keeps firejail from writing a configuration of its own
+            // to the home directory, which is read-only there.
+            Kind::Firejail if untrusted => &[
+                &[
+                    "--quiet",
+                    "--net=none",
+                    "--ipc-namespace",
+                    "--private-dev",
+                    "--nosound",
+                    FIREJAIL_FIRST_EXIT,
+                ],
+                &[
+                    "--quiet",
+                    "--net=none",
+                    "--ipc-namespace",
+                    "--private-dev",
+                    "--nosound",
+                ],
+            ],
+            // Nothing less than this. Another session has no hold on the
+            // terminal bhf runs in.
+            Kind::Bubblewrap if untrusted => &[&[
+                "--die-with-parent",
+                UNSHARE_NET,
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--new-session",
+            ]],
             Kind::Firejail => &[
                 &["--quiet", "--net=none", FIREJAIL_FIRST_EXIT],
                 &["--quiet", "--net=none"],
@@ -241,6 +308,15 @@ impl Kind {
             ],
         };
         let ends = match self {
+            // A session of its own, as bubblewrap makes with an option.
+            Kind::Firejail if untrusted => firejail_ends(runtime)
+                .into_iter()
+                .map(|mut end| {
+                    let program = end.iter().position(|arg| *arg == "--");
+                    end.insert(program.map_or(end.len(), |at| at + 1), "setsid");
+                    end
+                })
+                .collect(),
             Kind::Firejail => firejail_ends(runtime),
             Kind::Bubblewrap => vec![vec!["--"]],
         };
@@ -304,6 +380,7 @@ pub(crate) struct Sandbox {
     pub(crate) program: PathBuf,
     isolation: Isolation,
     end: End,
+    untrusted: bool,
 }
 
 /// What a harness needs of the host in its sandbox.
@@ -338,7 +415,12 @@ impl Sandbox {
     pub(crate) fn command(&self, needs: &Needs<'_>) -> Command {
         let mut command = self.isolated();
         match self.kind {
-            Kind::Firejail => show_what_is_hidden(&mut command, needs),
+            Kind::Firejail => {
+                show_what_is_hidden(&mut command, needs);
+                if self.untrusted {
+                    hold_to_what_it_writes(&mut command, needs);
+                }
+            }
             Kind::Bubblewrap => bind_what_it_needs(&mut command, needs),
         }
         for (key, value) in needs.env {
@@ -494,6 +576,130 @@ fn show_what_is_hidden(command: &mut Command, needs: &Needs<'_>) {
             command.arg(option);
         }
     }
+}
+
+/// Let a program in firejail write only where it `needs` to and to a `/tmp` of
+/// its own, and hide `/run` from it, where the sockets of the host's services
+/// are: the one of a container engine, or the user's message bus, starts programs
+/// outside of the sandbox.
+fn hold_to_what_it_writes(command: &mut Command, needs: &Needs<'_>) {
+    let mut option = |name: &str, path: &Path| {
+        let mut option = OsString::from(name);
+        option.push(path);
+        command.arg(option);
+    };
+    let [tmp, run, dev] = ["/tmp", "/run", "/dev"].map(Path::new);
+    let written: Vec<PathBuf> = needs.written.iter().flat_map(|dir| places(dir)).collect();
+
+    // What it needs in `/tmp` is all that it finds there.
+    let mut shown: Vec<PathBuf> = needs
+        .read
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([needs.harness])
+        .flat_map(places)
+        .chain(written.iter().cloned())
+        .filter_map(|path| Some(tmp.join(path.strip_prefix(tmp).ok()?.components().next()?)))
+        .filter(|path| path.exists())
+        .collect();
+    shown.sort();
+    shown.dedup();
+    if shown.is_empty() {
+        option("--private-tmp", Path::new(""));
+        // Which firejail leaves there.
+        option("--blacklist=", &tmp.join(".X11-unix"));
+    }
+    for path in &shown {
+        option("--whitelist=", path);
+    }
+
+    // A read-only root does not make what is mounted in it read-only.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut read_only = mounts_that_can_be_written_to();
+    read_only.extend(["/", "/var/tmp"].map(PathBuf::from));
+    read_only.extend(home);
+    read_only.retain(|dir| ![tmp, run, dev].iter().any(|own| dir.starts_with(own)));
+    read_only.extend(shown);
+    read_only.retain(|path| path.exists());
+    read_only.sort();
+    read_only.dedup();
+    for path in &read_only {
+        option("--read-only=", path);
+    }
+
+    for path in &services(run) {
+        option("--blacklist=", path);
+    }
+    for dir in &written {
+        option("--read-write=", dir);
+    }
+}
+
+/// What is in `run`, but for firejail's own directory and what leads out of it:
+/// `/run/shm` is a link to `/dev/shm`.
+fn services(run: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(run).into_iter().flatten().flatten();
+    let mut services: Vec<PathBuf> = entries
+        .map(|entry| entry.path())
+        .filter(|path| !path.ends_with("firejail") && !path.ends_with("current-system"))
+        .filter(|path| {
+            path.canonicalize()
+                .map_or(true, |real| real.starts_with(run))
+        })
+        .collect();
+    services.sort();
+    services
+}
+
+/// Where a file system is mounted that is not the kernel's own and is not
+/// read-only.
+fn mounts_that_can_be_written_to() -> Vec<PathBuf> {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    mounts.lines().filter_map(written_mount).collect()
+}
+
+/// The directory of a line of `/proc/self/mountinfo`, if it can be written to.
+fn written_mount(line: &str) -> Option<PathBuf> {
+    const OF_THE_KERNEL: [&str; 18] = [
+        "autofs",
+        "binfmt_misc",
+        "bpf",
+        "cgroup",
+        "cgroup2",
+        "configfs",
+        "debugfs",
+        "devpts",
+        "devtmpfs",
+        "fusectl",
+        "hugetlbfs",
+        "mqueue",
+        "nsfs",
+        "proc",
+        "pstore",
+        "securityfs",
+        "sysfs",
+        "tracefs",
+    ];
+    let (mount, system) = line.split_once(" - ")?;
+    let mut mount = mount.split(' ').skip(4);
+    let (dir, options) = (mount.next()?, mount.next()?);
+    let kind = system.split(' ').next()?;
+    let written = options.split(',').any(|option| option == "rw");
+    (written && !OF_THE_KERNEL.contains(&kind)).then(|| unescaped(dir).into())
+}
+
+/// A path as `/proc/self/mountinfo` has it, where a space is `\040`.
+fn unescaped(path: &str) -> String {
+    [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ]
+    .iter()
+    .fold(path.to_owned(), |path, (escape, plain)| {
+        path.replace(escape, plain)
+    })
 }
 
 /// Show a program in bubblewrap what the harness `needs` that is in an emptied
@@ -659,13 +865,121 @@ mod tests {
     }
 
     fn sandbox(kind: Kind) -> Sandbox {
-        let (isolation, end) = kind.starts(NO_RUNTIME).swap_remove(0);
+        sandbox_for(kind, false)
+    }
+
+    fn sandbox_for(kind: Kind, untrusted: bool) -> Sandbox {
+        let (isolation, end) = kind.starts(NO_RUNTIME, untrusted).swap_remove(0);
         Sandbox {
             kind,
             program: "tool".into(),
             isolation,
             end,
+            untrusted,
         }
+    }
+
+    /// A program that is not trusted has no network, no other processes and one
+    /// place to write to in either sandbox, or it has no sandbox.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_untrusted_program_is_held_to_what_it_is_given() {
+        let written = tempfile::tempdir_in("/tmp").unwrap();
+        let of = |kind| {
+            let command = sandbox_for(kind, true).command(&Needs {
+                harness: Path::new("/work/main"),
+                read: &[],
+                written: vec![written.path().to_path_buf()],
+                events: None,
+                env: &[],
+            });
+            arguments(&command)
+        };
+        let firejail = of(Kind::Firejail);
+        let given = format!("--read-write={}", written.path().display());
+        let first = Path::new("/tmp").join(
+            written
+                .path()
+                .strip_prefix("/tmp")
+                .unwrap()
+                .components()
+                .next()
+                .unwrap(),
+        );
+        let shown = format!("--whitelist={}", first.display());
+        let read_only = format!("--read-only={}", first.display());
+        for option in ["--net=none", "--read-only=/", &shown, &read_only, &given] {
+            assert!(
+                firejail.iter().any(|arg| arg == option),
+                "{option}: {firejail:?}"
+            );
+        }
+        let at = |option: &str| firejail.iter().position(|arg| arg == option);
+        assert!(
+            at(&read_only) < at(&given),
+            "the last one holds: {firejail:?}"
+        );
+        for service in services(Path::new("/run")) {
+            let hidden = format!("--blacklist={}", service.display());
+            assert!(firejail.contains(&hidden), "{hidden}: {firejail:?}");
+        }
+
+        for (isolation, _) in Kind::Bubblewrap.starts(NO_RUNTIME, true) {
+            for option in [UNSHARE_NET, "--unshare-pid", "--new-session"] {
+                assert!(isolation.contains(&option), "{option}: {isolation:?}");
+            }
+        }
+
+        // A tool that cannot do it is none, and that is an error.
+        let dir = tempfile::tempdir().unwrap();
+        let body = "case \"$*\" in *--unshare-net*) echo no network namespace >&2; exit 1;; esac\n\
+                    while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"";
+        let tool = script(dir.path(), "bwrap", body);
+        let config = SandboxConfig::auto_with(&tool);
+        assert_eq!(config.metadata(NO_RUNTIME).mode, "bubblewrap-fs-only");
+        let refused = config.for_untrusted().sandbox(NO_RUNTIME).unwrap_err();
+        assert!(
+            refused.to_string().contains("no network namespace"),
+            "{refused}"
+        );
+    }
+
+    /// A link that leads out of `/run` is not followed: hiding what it leads to
+    /// would take the program's own `/dev/shm` from it.
+    #[test]
+    fn what_is_in_run_is_hidden_and_not_what_it_leads_to() {
+        let host = tempfile::tempdir().unwrap();
+        let at = |name: &str| host.path().canonicalize().unwrap().join(name);
+        for dir in ["run/firejail", "run/user", "dev/shm"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
+        fs::write(at("run/docker.sock"), "").unwrap();
+        for (to, link) in [
+            ("dev/shm", "run/shm"),
+            ("run/user", "run/alias"),
+            ("gone", "run/gone"),
+        ] {
+            std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+        }
+        let hidden = ["run/alias", "run/docker.sock", "run/gone", "run/user"].map(at);
+        assert_eq!(services(&at("run")), hidden);
+    }
+
+    #[test]
+    fn a_mount_that_can_be_written_to_is_known() {
+        let mount = |dir: &str, options: &str, kind: &str| {
+            written_mount(&format!(
+                "36 35 98:0 /mnt1 {dir} {options} master:1 - {kind} /dev/root rw,errors=continue"
+            ))
+        };
+        assert_eq!(
+            mount("/mnt/data", "rw,noatime", "ext4"),
+            Some("/mnt/data".into())
+        );
+        assert_eq!(mount("/my\\040disk", "rw", "ext4"), Some("/my disk".into()));
+        assert_eq!(mount("/snap/x", "ro,nodev", "squashfs"), None);
+        assert_eq!(mount("/proc", "rw,nosuid", "proc"), None);
+        assert_eq!(written_mount("not a mount"), None);
     }
 
     /// What the loader reads reaches the harness and not the sandbox's tool:

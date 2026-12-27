@@ -40,4 +40,4 @@ docker run --rm --shm-size=2g --cap-add=SYS_PTRACE -v bhf_work:/work \
 
 ## Runtime privileges
 
-Fuzzing needs two grants: `--cap-add=SYS_PTRACE` (LeakSanitizer and ASan stop-the-world) and `--shm-size=2g` (coverage bitmaps and cmplog shared memory). The container runs as UID 10001 and keeps the default seccomp profile; under `compose.yaml` it also gets `cap_drop: ALL` and `no-new-privileges`. The guide has the read-only root filesystem recipe and the resource and troubleshooting notes.
+Fuzzing needs two grants: `--cap-add=SYS_PTRACE` (LeakSanitizer and ASan stop-the-world) and `--shm-size=2g` (coverage bitmaps, cmplog shared memory and the input files of harnesses that take a path). The container runs as UID 10001 and keeps the default seccomp profile; under `compose.yaml` it also gets `cap_drop: ALL` and `no-new-privileges`. The guide has the read-only root filesystem recipe and the resource and troubleshooting notes.

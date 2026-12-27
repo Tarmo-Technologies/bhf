@@ -418,12 +418,13 @@ class IntegrationNightlyBinaryAnalyzerTests(unittest.TestCase):
 class IntegrationNightlyOssfuzzSandboxTests(unittest.TestCase):
     """The OSS-Fuzz import's sandbox tests run nightly under a bubblewrap
     allowed its namespaces on that job's runner only (#334), and under
-    firejail (#443); those of `bhf fuzz --sandbox` run with them, and those of
-    the runner that it shares with `bhf replay`."""
+    firejail (#443); those of `bhf fuzz --sandbox` and `bhf binary fuzz
+    --sandbox` run with them, and those of the runner that `bhf fuzz` shares
+    with `bhf replay`."""
 
     TESTS = (
         "-E 'binary_id(=bhf::ossfuzz_import) + binary_id(=bhf::sandbox)"
-        " + binary_id(=replay_min::sandbox)'"
+        " + binary_id(=bhf::binary_fuzz_sandbox) + binary_id(=replay_min::sandbox)'"
     )
 
     def setUp(self) -> None:

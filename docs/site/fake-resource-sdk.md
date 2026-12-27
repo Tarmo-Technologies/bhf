@@ -42,7 +42,7 @@ Do:
 
 ## Diagnostics
 
-`bhf auto --list-fakes` prints the inventory (output of a 0.3.0-dev build):
+`bhf auto --list-fakes .` prints the inventory:
 
 ```
 NAME                STATE        ENV_VAR                     INTERCEPTS

@@ -113,7 +113,7 @@ bhf_runtrace_shim-x86_64-unknown-linux-gnu.tar.xz
 bhf_cc_intercept-x86_64-unknown-linux-gnu.tar.xz
 ```
 
-The daemon archive is needed only for an IDE, JSON-RPC or MCP. Verify and extract the archives in their download directory:
+The daemon archive is needed only for GNAT Studio, JSON-RPC or MCP. Verify and extract the archives in their download directory:
 
 ```sh
 sha256sum -c bhf-x86_64-unknown-linux-gnu.tar.xz.sha256

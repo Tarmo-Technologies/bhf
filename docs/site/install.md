@@ -9,6 +9,7 @@ Prerequisites:
 
 - **Rust** 1.88 or newer. `rust-toolchain.toml` pins Rust 1.99.0, and `rustup` installs it on the first build.
 - **`make`** and **`clang`/`clang++`** with SanitizerCoverage, ASan and UBSan support, to build and fuzz C and C++ with the built-in engine.
+- **`lld`** on 64-bit ARM Linux, to link the runtime shim.
 
 ```sh
 git clone https://github.com/Tarmo-Technologies/bhf.git
@@ -21,7 +22,7 @@ The binaries land in `target/release/` (`bhf`, `bhf-daemon`) next to `libbhf_run
 
 ### Supported OS matrices
 
-The published GNU/Linux release target is x86_64 and supports RHEL 7, 8, 9 and 10. Supported means three things: the release binaries keep to the EL7 glibc 2.17 ABI, the installer handles the `yum` or `dnf` family, and bhf can select a compiler with the sanitizer-coverage features it needs.
+The x86_64 GNU/Linux release supports RHEL 7, 8, 9 and 10. Supported means three things: the release binaries keep to the EL7 glibc 2.17 ABI, the installer handles the `yum` or `dnf` family, and bhf can select a compiler with the sanitizer-coverage features it needs.
 
 | Version | Release status | Package manager | C/C++ compiler | Validation evidence |
 |---|---|---|---|---|
@@ -32,7 +33,7 @@ The published GNU/Linux release target is x86_64 and supports RHEL 7, 8, 9 and 1
 
 The validation guests run the binary-compatible distributions in the last column. The [EL7 validation record](../validation/2026-07-21-rhel7-proxmox.md), the [EL9 validation record](../validation/2026-07-20-rhel9-proxmox.md) and the [current-platform validation record](../validation/2026-07-21-current-platform-matrix.md) list the exact VMs and results.
 
-The 64-bit ARM (`aarch64-unknown-linux-gnu`) component archives and installers build on the same glibc 2.17 baseline and are smoke-tested on an Ubuntu 24.04 ARM64 runner; the guest validation above is x86_64. Release 0.3.0 ships x86_64 Linux and Windows assets, so check a release's asset list for the ARM64 archives. Other architectures build from source.
+The 64-bit ARM (`aarch64-unknown-linux-gnu`) component archives and installers build on the same glibc 2.17 baseline and are smoke-tested on an Ubuntu 24.04 ARM64 runner; the guest validation above is x86_64. Releases before 0.4.0 have no ARM64 archives. Other architectures build from source.
 
 The tested Ubuntu and Windows versions:
 
@@ -52,7 +53,7 @@ bhf fuzzes sixteen languages. Each lane needs its own toolchain, which you insta
 sudo apt-get update
 sudo apt-get install -y make clang llvm                 # C/C++ (required to build/fuzz)
 sudo apt-get install -y gnat gprbuild                   # Ada
-sudo apt-get install -y default-jdk maven gradle        # Java
+sudo apt-get install -y default-jdk maven gradle        # Java (JDK 11 or newer)
 sudo apt-get install -y python3                         # Python (3.12+ for sys.monitoring coverage)
 sudo apt-get install -y perl                            # Perl
 sudo apt-get install -y golang-go                       # Go
@@ -73,7 +74,7 @@ On RHEL 8, 9 or 10 and compatible distributions (AlmaLinux, Rocky Linux), the ba
 ```sh
 sudo dnf install -y curl tar xz                         # release installer prerequisites
 sudo dnf install -y gcc gcc-c++ make clang llvm lld    # source build + C/C++ fuzzing
-sudo dnf install -y java-17-openjdk-devel maven        # Java
+sudo dnf install -y java-17-openjdk-devel maven        # Java (JDK 11 or newer)
 sudo dnf install -y python3 perl golang                # Python / Perl / Go
 sudo dnf install -y gcc-gfortran                       # Fortran
 sudo dnf install -y nodejs npm ruby lua php-cli        # interpreter lanes
@@ -143,10 +144,10 @@ The recommended full Linux install is the all-in-one bundle. Its manual equivale
 
 ### Complete Linux installation with the bundled `install.sh`
 
-Obtain the verifier (`scripts/verify-offline-dist.py`), the publisher's public key and your operator policy through a trusted channel that is independent of the archive. Verification needs Python 3.8 or newer and an OpenSSL with Ed25519 support; on EL7, use an approved newer OpenSSL or a separate verification host. Set `VERSION` to the release you received. The example uses 0.6.1.
+Obtain the verifier (`scripts/verify-offline-dist.py`), the publisher's public key and your operator policy through a trusted channel that is independent of the archive. Verification needs Python 3.8 or newer and an OpenSSL with Ed25519 support; on EL7, use an approved newer OpenSSL or a separate verification host. Set `VERSION` to the release you received. The example uses 0.7.0.
 
 ```sh
-VERSION=0.6.1
+VERSION=0.7.0
 BASE="https://github.com/Tarmo-Technologies/bhf/releases/download/${VERSION}"
 ARCHIVE="bhf-dist-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 
@@ -163,7 +164,7 @@ cd "${ARCHIVE%.tar.gz}"
 ./install.sh --trust-policy /trusted/operator-policy.json
 ```
 
-The interactive installer asks which language toolchains, compile targets, fuzzers and optional extras to install. It installs to `/opt/bhf` by default and creates `bhf` and `bhf-daemon` symlinks in `/usr/local/bin`. For automation:
+The interactive installer asks which language toolchains, compile targets, fuzzers and optional extras to install. It installs to `/opt/bhf` by default and creates `bhf`, `bhf-daemon` and `bhf-bug-report` symlinks in `/usr/local/bin`. For automation:
 
 ```sh
 ./install.sh --non-interactive --trust-policy /trusted/operator-policy.json \
@@ -222,7 +223,7 @@ A prefix with a space or colon in it (`/opt/Program Files (x86)/bhf`) also works
 Releases include `bhf-x86_64-pc-windows-msvc.zip`, `bhf-daemon-x86_64-pc-windows-msvc.zip`, their SHA-256 sidecars, and native PowerShell installers. For example:
 
 ```powershell
-$Version = "0.6.1"
+$Version = "0.7.0"
 irm "https://github.com/Tarmo-Technologies/bhf/releases/download/$Version/bhf-installer.ps1" | iex
 bhf.exe --version
 ```

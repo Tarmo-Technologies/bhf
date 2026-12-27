@@ -17,7 +17,7 @@ Every command that produces or changes findings writes into one self-contained d
 | `results/findings/<ID>/` | Evidence for findings that have files: `finding.json`, `testcase.bin`, `min_testcase.bin` (when minimized), `sanitizer.log`, `decoded.json`, `replay.py` / `repro.adb` (an imported kernel crash: `sanitizer.log`, `console.log`, `repro.syz`, `repro.c`); plus `replay.log`, the raw output of `bhf replay`, and `replay-other-harness.log`, that of a `bhf replay` of another harness than the finding's own that did not `MATCH` (both covered by `attestation.json`, neither an evidence role) |
 | `results/legacy/` | Only in a work dir migrated from bhf ≤ 0.2.x: the old `FINDINGS.md`, `findings.csv`, `auto/findings.csv` and `findings/<ID>/replay.py`, and `migration.json` (what was moved, when) |
 | `results/static/` | Native `static-scan` output (`static-report.{json,md,sarif}`) |
-| `results/sbom/` | Native `sbom` output (`cyclonedx.json`, `sbom.spdx.json`, `openvex.json`, `vulnerabilities.json`, ...) |
+| `results/sbom/` | Native `sbom` output (`cyclonedx.json`, `openvex.json`, `vulnerabilities.json`, ...; `sbom.spdx.json` with `--format spdx-json`) |
 
 `static-scan` (`S-*`) and SCA (`F-SCA-*`) findings have no evidence directory; their evidence (a location, or a component) is inline in `findings.json`. The static findings `auto` writes as directories (`F-STATIC-*`, `F-RO-*`, `F-EXT-*`) have one, as dynamic findings do.
 
@@ -26,9 +26,10 @@ Every command that produces or changes findings writes into one self-contained d
 | IDs | `kind` |
 |---|---|
 | `F-NNNN-<sig8>` | `fuzz` (sanitizer crash, unhandled exception, or oracle hit during fuzzing) |
-| `F-MSAN-*`, `F-TSAN-*`, `F-MEM-*`, `F-JSINK-*`, `F-CAP-*` | `runtime` (replay/profiling passes over the corpus) |
-| `F-DIFF-*` | `differential` |
-| `BF-*` | `binary` |
+| `F-KERNEL-*` | `fuzz` (a kernel crash, imported or found by `bhf kernel fuzz`) |
+| `F-MSAN-*`, `F-TSAN-*`, `F-CFI-*`, `F-RTSAN-*`, `F-MEM-*`, `F-JSINK-*`, `F-CAP-*` | `runtime` (replay/profiling passes over the corpus) |
+| `F-DIFF-*`, `F-REL-*` | `differential` |
+| `BF-*` | `binary` (`bhf binary fuzz` and `bhf binary rehost`) |
 | `F-STATIC-*`, `F-RO-*`, `F-EXT-*`, `S-*` | `static` |
 | `F-SCA-*` | `sca` |
 
@@ -40,11 +41,11 @@ Every command that produces or changes findings writes into one self-contained d
 
 Some keys and values were added to v1 after its first release. The schema marks the keys optional, so older documents still validate; bhf always writes them, and a validator holding an older copy of the schema rejects them:
 
-- keys: `fuzz.access`, `fuzz.access.parameter`, `fuzz.access.allocated_by_harness`, `fuzz.input_to_state`, `fuzz.input_to_state_input`, `fuzz.input_to_state_status`, `fuzz.input_to_state_reason`, `fuzz.input_to_state_search`, `fuzz.arguments`, `verdict_reason`;
+- keys: `fuzz.access`, `fuzz.access.parameter`, `fuzz.access.allocated_by_harness`, `fuzz.input_to_state`, `fuzz.input_to_state_input`, `fuzz.input_to_state_status`, `fuzz.input_to_state_reason`, `fuzz.input_to_state_search`, `fuzz.arguments`, `fuzz.sanitizer_second_opinion`, `fuzz.lineage`, `verdict_reason`;
 - `producer` values: `binary rehost`, `kernel import` (an imported syzkaller crash), `kernel fuzz` (a crash bhf found in a kernel guest);
 - evidence roles: `runtrace`, and `console_log`, `repro_syz` and `repro_c` for kernel crashes.
 
-`reproduce.build.fidelity` is optional the same way, and is written only for a finding whose harness build used fabricated inputs (below).
+`reproduce.build.fidelity` is optional the same way, and is written only for a finding whose harness build used fabricated inputs (below); so is `groups[].observations`, for a sink that was reached through more than one call stack.
 
 Document-level fields: `schema_version`, `generated_at`, `tool` (`{name, version, build}`), `source` (`{root, vcs}`), `producers[]` (the last 50 producer-history entries; `manifest.json` keeps the last 1000), `counts` (`{total, by_kind, by_severity, by_confirmation}`), `findings[]`, `groups[]` (`{key, representative, members, observations}`), and `errors[]` (`{path, reason}` for records that failed to load; a bad record does not stop the rebuild).
 
@@ -120,14 +121,17 @@ A finding with `fidelity.forced: true` is floored to `low`. `ci --fail-on` gatin
 
 | Level | Rule |
 |---|---|
+| `advisory` | SCA match |
+| `static_confirmed` | static finding confirmed by a fuzz run (`fuzz_confirmed` / `fuzz_exercised`) |
+| `static` | any other static finding |
 | `capability` | classification `capability` |
 | `intended_rejection` | classification `intended_rejection` |
-| `crash_lead` | prosthetics/stubs were used, or a sanitizer/unhandled crash with low confidence |
-| `runtime_oracle` | classification `oracle_hit`, confirmation `runtime`, or a differential divergence (a `bhf fuzz --differential-harness` divergence is an `oracle_hit` whose finding.json has a `differential` block with `mode: in_loop` and the `timeout_ms` of the fresh-process runs that confirmed it; `bhf replay` runs both builds of it) |
-| `sanitizer_crash` | sanitizer or unhandled crash |
-| `static_confirmed` | static finding confirmed by a fuzz run (`fuzz_confirmed` / `fuzz_exercised`) |
-| `static` | static finding, otherwise |
-| `advisory` | SCA match |
+| `crash_lead` | prosthetics/stubs were used |
+| `runtime_oracle` | classification `oracle_hit` or confirmation `runtime` (a `bhf fuzz --differential-harness` divergence is an `oracle_hit` whose finding.json has a `differential` block with `mode: in_loop` and the `timeout_ms` of the fresh-process runs that confirmed it; `bhf replay` runs both builds of it) |
+| `crash_lead` | sanitizer or unhandled crash with low confidence |
+| `sanitizer_crash` | any other sanitizer or unhandled crash |
+| `runtime_oracle` | a differential divergence |
+| `crash_lead` | any other finding, such as a crash that `bhf binary fuzz` found without a sanitizer report |
 
 `confirmation.detail` keeps the raw `confirmation` string the record carried.
 
@@ -140,9 +144,10 @@ Every per-finding evidence record (`results/findings/<ID>/finding.json`) carries
 | `schema_version` | `"bhf.finding.v1"` |
 | `finding_kind` | one of the `kind` values above (not called `kind`: binary-fuzz records already use `kind: "binary_crash"`) |
 | `created_at` | RFC 3339, set when the finding was first emitted |
-| `last_seen` | RFC 3339, updated when a later run reproduces the same `fingerprint.primary` |
+| `last_seen` | RFC 3339, updated when a later run reproduces the same `fingerprint.primary`, or a `bhf replay` of it is a `MATCH` |
 | `forced` | `true` when the finding came from a forced/stub-heavy build under `--force` |
-| `history[]` | `{at, command, fields[]}` — one entry per enrichment pass (`minimize`, `cartography`, `confirm`, fidelity) that edited this record in place |
+| `history[]` | `{at, command, fields[]}` — one entry per command that edited this record in place (`auto`, `minimize`, `cartography`, a `replay` that matched, `bhf report --backfill`) |
+| `provenance`, `stub_provenance` | set by `auto` for a crash of a harness that has stubs: `stub_artifact` when a stub was on the path to the crash (verdict `lab_only`), `real_defect` when the crash came back with every stub that returns a value made to abort; `stub_provenance` is `{fired_stubs[], note}` |
 | `minimization_skipped` | `true` when `auto`'s minimization pass ran out of budget before reaching this finding's group |
 | `gates` | comparison evidence for the input named in `gate_capture.input`: each input span (`offset`, `len`) whose bytes reached a comparison, with `operand_hex`, `compared_with_hex`, `cmp_kind`, `site`, `location` (`{file, line, function}` or `null`), `relation` and `operands_equal`. Written by `bhf auto` after minimization and by `bhf report --backfill`. An operand counts only when its bytes occur in the input and a replay with those bytes changed shows it change with them (`derived`: flipping a byte changed it, and two replays of the unchanged input agreed on it, so a process id or clock reading does not count). Comparisons the harness makes before entering the target are left out, and so are later ones whose site symbolizes to harness code (this needs `llvm-symbolizer`) |
 | `gate_capture` | how `gates` was recorded: `{input, input_len, status, reason, comparisons, truncated, unconfirmed, runs, shim_armed, runner, served_resources, harness}`. `status` is `recorded`, `no_input_comparisons`, `no_comparisons` (the target made no comparison the driver recorded on this input; the reason gives the counts it left out) or `unavailable` (the capture could not run; with `reason`); `unconfirmed` counts operands whose bytes occur in the input but that did not follow a change of them; `shim_armed` says the replay ran with the runtrace shim, whose events for this one input are in the finding's `runtrace.jsonl`; `runner` names the emulator the capture replayed a harness built for another platform under (`qemu-aarch64`), and is absent for a native replay; `served_resources` lists the faked resources the shim served bytes to while the input replayed and crashed (`[]` when none), and is absent when the shim was not loaded for the replay, the replay did not crash (a sanitizer or runtime report; a fatal signal alone does not count, as for env-capsule), or the capture predates it; `harness` names the binary the capture replayed in place of the one the finding was fuzzed with (`main`, the driver build beside an AFL++ finding's `main_afl`, which has no bhf driver), and is absent otherwise, including for an `unavailable` capture, which replayed nothing. `reason` for an `unavailable` capture says why a harness cannot record comparisons: an AFL++ build with no driver build beside it, a lane whose harnesses do not link bhf's driver (only the C, C++, Rust, Fortran and COBOL lanes link it), a Rust, Fortran or COBOL binary built without it (by an earlier bhf or some other way; re-run `bhf auto`), or a C/C++ harness an earlier bhf generated (rebuild it), built some other way, or not generated by bhf |
@@ -172,8 +177,8 @@ SARIF results carry the actionability verdict as `actionabilityVerdict` and its 
 bhf 0.3.0 unified every command's output under `results/`. If you have tooling reading the old layout directly:
 
 - `FINDINGS.md`, `findings.csv` / `auto/findings.csv` at the work-dir top, `auto/attestation.json`, and `reports/run-last.*` are gone. Use `results/INDEX.md`, `results/findings.{json,csv,sarif}`, and `results/attestation.json`.
-- The per-finding writeup used to live in `run.md`; it no longer does. `run.md`/`run.json` keep campaign mechanics only (targets built/fuzzed/ skipped, missing build deps) — read findings from `results/` instead.
-- `findings.csv` has the single column set above. The per-harness stub accounting (`stub_total`, `stub_blind`, `stub_declared`, `linked_real`) moved to `auto/run.json` `targets[]`; `--static-dynamic` is a no-op.
+- The per-finding writeup used to live in `run.md`; it no longer does. `run.md`/`run.json` keep campaign mechanics only (targets built/fuzzed/skipped, missing build deps) — read findings from `results/` instead.
+- `findings.csv` has the single column set above. The per-harness stub accounting is in `auto/run.json` `targets[].stub_execution` (`blind_stubbed_symbols`, `declared_stubbed_symbols`, `real_linked_symbols`, `resolved_called_symbols`, `blind_stub_fraction`, `stub_only`); `--static-dynamic` is a no-op.
 - `runtime_mode` stays in each finding's `finding.json` (see above); `findings.json` does not carry it.
 - An old-layout work dir (`<work>/findings/` at the top) is migrated automatically the first time any command opens it, including commands that only read (`explain`, `capsule`): `findings/` is renamed to `results/findings/` and the legacy index files and reproducer scripts are kept under `results/legacy/`. The command prints what it moved and kept. A read-only command does not rebuild `results/`; `bhf report` or the next `bhf auto` (or any other command that records findings) does, and `bhf explain`'s migration message ends with the `bhf report --work-dir <W>` command to run. `replay`, `minimize`, `capsule`, and `--resume` keep working against a migrated work dir. See [Upgrading a 0.2.x work dir](#upgrading-a-02x-work-dir).
 - Tools that read `bhf_work/findings.csv` or `bhf_work/findings/` directly must switch to `results/findings.json` (schema in `schemas/`, reference fixture in `tests/fixtures/golden_results/`).

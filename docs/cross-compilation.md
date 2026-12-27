@@ -2,7 +2,7 @@
 
 # Ada Cross-Compilation and Probe Backends
 
-This page covers building an Ada harness for another target with GNAT/GPRbuild, the embedded probe backends, and qemu-user replay of an Ada harness. C and C++ cross builds, wine for Windows targets, RTOS platform-stub packs (VxWorks, INTEGRITY, QNX) and whole-sweep cross targets in `bhf auto` are in [Cross-Compilation](site/cross-compilation.md). That page also lists what runs under emulation: Rust cross builds share the qemu-user path, Java runs on the host JVM only, and the LD_PRELOAD runtrace shim (behavioral and taint oracles) and the AFL++ engine run on native targets only.
+This page covers building an Ada harness for another target with GNAT/GPRbuild, the embedded probe backends, and qemu-user replay of an Ada harness. C and C++ cross builds, wine for Windows targets, RTOS platform-stub packs (VxWorks, INTEGRITY, QNX) and whole-sweep cross targets in `bhf auto` are in [Cross-Compilation](site/cross-compilation.md). That page also lists what runs under emulation: Rust harnesses build for the host only, Java runs on the host JVM only, and the LD_PRELOAD runtrace shim (behavioral and taint oracles) and the AFL++ engine run on native targets only.
 
 ## Build Flags
 

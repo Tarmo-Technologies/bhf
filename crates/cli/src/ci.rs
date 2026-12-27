@@ -365,16 +365,30 @@ pub fn run(args: CiArgs) -> i32 {
     // `regressions/`, and every one's minimized input seeds the run, so the
     // engines run them first; each is replayed once this run has built its
     // harness again.
-    let regressions = crate::ci_regression::collect(&work_dir, &args.regressions);
-    if !regressions.is_empty() {
+    let scope = if scoping_requested {
+        crate::ci_regression::Scope::of(&args.path, &scoped_files)
+    } else {
+        crate::ci_regression::Scope::everything()
+    };
+    let stored = crate::ci_regression::collect(&work_dir, &args.regressions, &scope);
+    if !stored.to_replay.is_empty() {
         bhfeprintln!(
             "bhf ci: {} stored finding(s) to replay as regressions",
-            regressions.len()
+            stored.to_replay.len()
+        );
+    }
+    if !stored.out_of_scope.is_empty() {
+        bhfeprintln!(
+            "bhf ci: {} stored finding(s) are of files outside this change and are not checked; \
+             they stay stored for a run that has those files: {}",
+            stored.out_of_scope.len(),
+            stored.out_of_scope.join(", ")
         );
     }
     let mut auto_args = auto_args_from_ci(&args, &scoped_files);
     auto_args.seed_files.extend(
-        regressions
+        stored
+            .to_replay
             .iter()
             .map(|regression| regression.input.clone()),
     );
@@ -385,8 +399,8 @@ pub fn run(args: CiArgs) -> i32 {
     if auto_exit != 0 && auto_exit != 2 {
         return auto_exit;
     }
-    let regression_outcome = crate::ci_regression::replay(&regressions);
-    crate::ci_regression::keep_unverified(&work_dir, &regressions, &regression_outcome);
+    let regression_outcome = crate::ci_regression::replay(&stored);
+    crate::ci_regression::keep_unverified(&work_dir, &stored.to_replay, &regression_outcome);
 
     // Fail closed: if the findings directory cannot be enumerated, the
     // gate must error out (exit 1), never report zero findings and pass.
@@ -454,6 +468,13 @@ pub fn run(args: CiArgs) -> i32 {
                 regression_outcome.reproduced.len(),
                 regression_outcome.fixed.len(),
                 regression_outcome.unverified.len()
+            ));
+        }
+        if !regression_outcome.out_of_scope.is_empty() {
+            markdown.push_str(&format!(
+                "\n{} stored finding(s) are of files outside this change and were not checked; \
+                 they stay stored for a run that has those files.\n",
+                regression_outcome.out_of_scope.len()
             ));
         }
         if let Err(error) = append_summary(&path, &markdown) {

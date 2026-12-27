@@ -22,7 +22,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sha2::Digest as _;
+use corpus::lineage::{digest, hex, parse_hex, Digest};
 
 /// The campaign's sync directory, set by the orchestrator for each worker.
 pub(crate) const SYNC_DIR_ENV: &str = multicore_fuzz::SYNC_DIR_ENV;
@@ -49,20 +49,24 @@ pub(crate) struct PeerSync {
     started: Instant,
     last: Instant,
     /// What the next sync writes for the peers, by content hash.
-    outbox: Vec<(String, Vec<u8>)>,
+    outbox: Vec<(Digest, Vec<u8>)>,
     /// Content hashes this worker has: exported, imported or seeded.
-    known: HashSet<String>,
-    /// Content hashes a peer has written: never exported.
-    at_peers: HashSet<String>,
-    /// Peer files already read.
-    seen: HashSet<PathBuf>,
+    known: HashSet<Digest>,
+    /// Content hashes a peer has written: never exported, and looked at once.
+    at_peers: HashSet<Digest>,
     pending: VecDeque<Vec<u8>>,
     max_len: usize,
     log: Option<fs::File>,
 }
 
-fn hash(bytes: &[u8]) -> String {
-    corpus::hex_lower(&sha2::Sha256::digest(bytes))
+/// What the entry with the content hash `id` is called in a sync directory.
+fn file_name(id: &Digest) -> String {
+    format!("{}.bin", hex(id))
+}
+
+/// The content hash of the entry that a peer called `name`.
+fn id_of(name: &std::ffi::OsStr) -> Option<Digest> {
+    parse_hex(name.to_str()?.strip_suffix(".bin")?)
 }
 
 impl PeerSync {
@@ -109,7 +113,7 @@ impl PeerSync {
     ) -> Self {
         let own = root.join(name);
         let _ = fs::create_dir_all(&own);
-        let known: HashSet<String> = seeds.into_iter().map(hash).collect();
+        let known = seeds.into_iter().map(digest).collect();
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -125,7 +129,6 @@ impl PeerSync {
             outbox: Vec::new(),
             known,
             at_peers: HashSet::new(),
-            seen: HashSet::new(),
             pending: VecDeque::new(),
             max_len,
             log,
@@ -135,16 +138,16 @@ impl PeerSync {
     /// Have the next sync write `input` for the peers, unless they have it: it
     /// was one of the seeds, or came from one of them.
     pub(crate) fn share(&mut self, input: &[u8]) {
-        let digest = hash(input);
-        if self.known.insert(digest.clone()) {
-            self.outbox.push((digest, input.to_vec()));
+        let id = digest(input);
+        if self.known.insert(id) {
+            self.outbox.push((id, input.to_vec()));
         }
     }
 
     /// The peers have `input` from elsewhere: it is neither written for them
     /// nor taken from one of them.
     pub(crate) fn knows(&mut self, input: &[u8]) {
-        self.known.insert(hash(input));
+        self.known.insert(digest(input));
     }
 
     /// When the interval has passed: queue the peers' entries not seen yet,
@@ -159,22 +162,23 @@ impl PeerSync {
     pub(crate) fn sync(&mut self) {
         self.last = Instant::now();
         self.import();
-        for (digest, bytes) in std::mem::take(&mut self.outbox) {
-            if !self.at_peers.contains(&digest) {
-                self.export(&digest, &bytes);
+        for (id, bytes) in std::mem::take(&mut self.outbox) {
+            if !self.at_peers.contains(&id) {
+                self.export(&id, &bytes);
             }
         }
     }
 
-    fn export(&self, digest: &str, bytes: &[u8]) {
-        let path = self.own.join(format!("{digest}.bin"));
+    fn export(&self, id: &Digest, bytes: &[u8]) {
+        let name = file_name(id);
+        let path = self.own.join(&name);
         if path.exists() {
             return;
         }
         // Written aside and renamed in, so a peer never reads half of it.
         let partial = self
             .own
-            .join(format!(".{digest}.{}.part", std::process::id()));
+            .join(format!(".{name}.{}.part", std::process::id()));
         if fs::write(&partial, bytes).is_ok() && fs::rename(&partial, &path).is_err() {
             let _ = fs::remove_file(&partial);
         }
@@ -194,37 +198,38 @@ impl PeerSync {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let mut files: Vec<PathBuf> = fs::read_dir(&peer)
+            let mut new: Vec<Digest> = fs::read_dir(&peer)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+                .filter_map(|entry| id_of(&entry.file_name()))
+                .filter(|id| !self.at_peers.contains(id))
                 .collect();
-            files.sort();
-            for file in files {
-                if !self.seen.insert(file.clone()) {
+            new.sort_unstable();
+            for id in new {
+                if self.known.contains(&id) {
+                    self.at_peers.insert(id);
                     continue;
                 }
-                let too_long = fs::metadata(&file)
-                    .map(|meta| meta.len() > self.max_len as u64)
-                    .unwrap_or(true);
-                if too_long {
+                let file = peer.join(file_name(&id));
+                let Ok(length) = fs::metadata(&file).map(|meta| meta.len()) else {
+                    continue;
+                };
+                if length > self.max_len as u64 {
+                    self.at_peers.insert(id);
                     continue;
                 }
                 let Ok(bytes) = fs::read(&file) else {
                     continue;
                 };
-                let digest = hash(&bytes);
-                self.at_peers.insert(digest.clone());
-                if !self.known.insert(digest.clone()) {
-                    continue;
-                }
+                self.at_peers.insert(id);
+                self.known.insert(id);
                 if let Some(log) = self.log.as_mut() {
                     let _ = writeln!(
                         log,
-                        "{} {peer_name} {digest}",
-                        self.started.elapsed().as_millis()
+                        "{} {peer_name} {}",
+                        self.started.elapsed().as_millis(),
+                        hex(&id)
                     );
                 }
                 self.pending.push_back(bytes);
@@ -291,14 +296,14 @@ mod tests {
         sync(&mut a, &[b"seed", b"saved", b"found-by-a"]);
         assert_eq!(
             names(&root.join("worker-0")),
-            [format!("{}.bin", hash(b"found-by-a"))]
+            [file_name(&digest(b"found-by-a"))]
         );
         sync(&mut b, &[b"seed"]);
         assert_eq!(b.next_import(), Some(b"found-by-a".to_vec()));
         assert_eq!(b.next_import(), None);
         let log = fs::read_to_string(work_b.join(IMPORT_LOG)).unwrap();
         assert!(
-            log.contains(&format!("worker-0 {}", hash(b"found-by-a"))),
+            log.contains(&format!("worker-0 {}", hex(&digest(b"found-by-a")))),
             "{log}"
         );
     }
@@ -325,10 +330,7 @@ mod tests {
             .flat_map(|worker| names(&root.join(worker)))
             .collect();
         all.sort();
-        let mut expected = vec![
-            format!("{}.bin", hash(b"shared")),
-            format!("{}.bin", hash(b"b-only")),
-        ];
+        let mut expected = vec![file_name(&digest(b"shared")), file_name(&digest(b"b-only"))];
         expected.sort();
         assert_eq!(all, expected);
         // A takes B's own entry, and not its own back.
@@ -363,14 +365,35 @@ mod tests {
         sync(&mut a, &[b"both"]);
         sync(&mut b, &[b"both", b"b-only"]);
         assert_eq!(b.next_import(), None, "B has it already");
-        assert_eq!(
-            names(&root.join("worker-0")),
-            [format!("{}.bin", hash(b"both"))]
-        );
+        assert_eq!(names(&root.join("worker-0")), [file_name(&digest(b"both"))]);
         assert_eq!(
             names(&root.join("worker-1")),
-            [format!("{}.bin", hash(b"b-only"))]
+            [file_name(&digest(b"b-only"))]
         );
+    }
+
+    /// What a peer wrote is known by its name: an entry the worker has is not
+    /// read, and one it has read is not read again.
+    #[test]
+    fn an_entry_the_worker_has_is_not_read() {
+        let dir = crate::test_support::TestDir::new("peer-sync-names");
+        let root = dir.join("sync");
+        let (peer, work) = (root.join("worker-0"), dir.join("b"));
+        fs::create_dir_all(&peer).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let seeds: &[&[u8]] = &[b"seed"];
+        let seeds = seeds.iter().copied();
+        let mut b = PeerSync::new(root, "worker-1", Duration::ZERO, &work, seeds, 64);
+        // It would be imported if it were read.
+        fs::write(peer.join(file_name(&digest(b"seed"))), b"read").unwrap();
+        let new = peer.join(file_name(&digest(b"new")));
+        fs::write(&new, b"new").unwrap();
+        b.sync();
+        assert_eq!(b.next_import(), Some(b"new".to_vec()));
+        assert_eq!(b.next_import(), None);
+        fs::write(&new, b"read").unwrap();
+        b.sync();
+        assert_eq!(b.next_import(), None);
     }
 
     /// A sync is not due before the interval, and an entry over the length
@@ -401,7 +424,7 @@ mod tests {
         a.tick();
         assert!(!root
             .join("worker-0")
-            .join(format!("{}.bin", hash(b"long-entry")))
+            .join(file_name(&digest(b"long-entry")))
             .exists());
         sync(&mut a, &[b"ok"]);
         sync(&mut b, &[]);

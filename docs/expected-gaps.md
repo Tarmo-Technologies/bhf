@@ -144,6 +144,8 @@ The [2026-11-16 re-sweep](validation/2026-11-16-go-resweep.md) re-ran by name th
 
 Several of the named types are a basic type underneath (`type DeviceID [32]byte`), which decoding through the underlying type would drive.
 
+Since that re-run the byte-reader interfaces of `io` (`io.ReadSeeker`, `io.ReaderAt`, `io.ByteReader` and others), `*bytes.Reader`, `*bytes.Buffer`, `*strings.Reader`, `*bufio.Reader`, `*bufio.Scanner`, `io.Writer` and `*bufio.Writer` have a value too. The counts were not taken again.
+
 ### Go-2. Method needs a receiver — 24 — **[FIXED]** for a sibling constructor
 
 Said "pass `--force`", whose zero receiver (taken by address so `(&r).M()` is valid for both value and pointer receivers) still works. A REAL receiver from a sibling `func NewT() *T` is now attempted unforced, which is what a human would write: `go_parser::GoFunc` records its return type (`returns`), and the Go lane finds the package's constructor for the receiver type (`find_go_constructor`). For `func NewParser() *Parser` beside `func (p *Parser) Parse(data []byte) int`, `bhf auto` without `--force` builds and fuzzes `Parse`. A constructor whose parameters bhf has a value for does as well (`NewDecoder(r io.Reader) *Decoder`, alone or with an error), and when the method has no data of its own, the input goes there. A receiver with no such constructor still skips unforced.

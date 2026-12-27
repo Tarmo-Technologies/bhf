@@ -19,7 +19,7 @@ bhf is a fuzzer that writes its own harnesses. Point it at a source tree and it 
 - **Binaries and firmware.** `bhf binary scan` inventories ELF, PE, Mach-O and raw firmware, including the members of `ar`, `.deb` and gzip/xz/zstd tar archives. `bhf binary fuzz` fuzzes an executable with no source, with coverage under AFL++ QEMU or Frida mode, or with a blind havoc loop when neither is installed. `bhf binary rehost` runs Cortex-M firmware in bhf's emulator.
 - **Embedded and kernel targets.** bhf fuzzes code on a device through an on-target agent, a gdb-remote probe or a `qemu-system` snapshot, and Linux kernel drivers through syzlang descriptions and a KCOV guest.
 - **Legacy code.** Fuzzes old-style (K&R) definitions in C through the prototype their parameter declarations give, `pragma Ada_83` units from a modern Ada harness, and sources written for `python2` when that interpreter is installed (report-only without it). Discovers and statically analyzes pre-C++98 sources (report-only: they are not fuzzed), and reads Latin-1/Windows-1252 sources.
-- **Offline, permissive core.** bhf needs no network access, sends no telemetry and has no updater. In `bhf auto`, only the opt-in `--install-deps` downloads anything. The binaries link only Apache-2.0, MIT and BSD code; GPL tools such as GNAT, GPRbuild and AFL++ run as separate processes when you install them.
+- **Offline, permissive core.** bhf runs without network access, sends no telemetry and has no updater. `bhf auto` itself downloads three things at most: what the opt-in `--install-deps` fetches, the ASM library for the first Java target, and the modules of a Go target that are not in the module cache. [Offline Deployment](docs/site/offline-deployment.md#java-and-go-dependencies) says how to stage the last two. The binaries link only Apache-2.0, MIT and BSD code; GPL tools such as GNAT, GPRbuild and AFL++ run as separate processes when you install them.
 
 ## Install
 
@@ -37,7 +37,7 @@ Then install the compiler or interpreter for each language you want to fuzz. C a
 
 | What you want to do | Install or download |
 |---|---|
-| Install complete BHF on Linux with one `install.sh` | `bhf-dist-0.6.1-x86_64-unknown-linux-gnu.tar.gz` plus its `.sha256` and `.sig` files |
+| Install complete BHF on Linux with one `install.sh` | `bhf-dist-0.7.0-x86_64-unknown-linux-gnu.tar.gz` plus its `.sha256` and `.sig` files |
 | Run the CLI on Windows | `bhf-installer.ps1`, or `bhf-x86_64-pc-windows-msvc.zip` plus its `.sha256` file for a manual or offline install |
 | Run basic CLI workflows on Linux | `bhf-installer.sh`, or `bhf-x86_64-unknown-linux-gnu.tar.xz` (`bhf-aarch64-unknown-linux-gnu.tar.xz` on 64-bit ARM) plus its `.sha256` file |
 | Get the Linux runtime audit, sink oracles and fake resources | Add `bhf_runtrace_shim-installer.sh`, or the matching `bhf_runtrace_shim-*.tar.xz` archive |
@@ -61,7 +61,7 @@ Before you download, get three things through a channel other than the download 
 Keep them outside the extracted bundle. The verifier needs Python 3.8 or newer and OpenSSL with Ed25519 support. From your download directory:
 
 ```sh
-VERSION=0.6.1
+VERSION=0.7.0
 BASE="https://github.com/Tarmo-Technologies/bhf/releases/download/${VERSION}"
 ARCHIVE="bhf-dist-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 
@@ -85,7 +85,7 @@ The installer asks which language toolchains, targets, fuzzers and extras to set
 On a connected host, the component installers download and install their archives:
 
 ```sh
-VERSION=0.6.1
+VERSION=0.7.0
 BASE="https://github.com/Tarmo-Technologies/bhf/releases/download/${VERSION}"
 
 curl --proto '=https' --tlsv1.2 -LsSf "$BASE/bhf-installer.sh" | sh
@@ -103,7 +103,7 @@ The PowerShell installers install the native x64 CLI and daemon. For C and C++ f
 choco install llvm make visualstudio2022buildtools `
   visualstudio2022-workload-vctools -y
 
-$Version = "0.6.1"
+$Version = "0.7.0"
 $Base = "https://github.com/Tarmo-Technologies/bhf/releases/download/$Version"
 irm "$Base/bhf-installer.ps1" | iex
 irm "$Base/bhf-daemon-installer.ps1" | iex       # optional: RPC/MCP service
@@ -123,7 +123,7 @@ docker run --rm --shm-size=2g --cap-add=SYS_PTRACE \
   bhf:local auto /src --work-dir /work/run --per-target-time 60
 ```
 
-`--cap-add=SYS_PTRACE` lets LeakSanitizer run, and `--shm-size=2g` gives the coverage and CmpLog maps room in shared memory. The results stay in the `bhf_work` volume under `/work/run/results/`. To read the index:
+`--cap-add=SYS_PTRACE` lets LeakSanitizer run, and `--shm-size=2g` gives the coverage and CmpLog maps, and the input files of harnesses that take a path, room in shared memory. The results stay in the `bhf_work` volume under `/work/run/results/`. To read the index:
 
 ```sh
 docker run --rm -v bhf_work:/work bhf:local sh -c 'cat /work/run/results/INDEX.md'

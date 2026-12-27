@@ -22,7 +22,7 @@ This page records the defects found in `crates/daemon`, `crates/continuous_daemo
 - The daemon bounds a `findings` response: the number of findings and the raw and normalized bytes it loads scale with the daemon's memory budget.
 - On Linux, a tenant's paths are pinned for the call with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`); see [Daemon: Security Modes](site/daemon.md#security-modes).
 - The GNAT Studio plugin's `daemon-timeout-seconds` preference (default 30) bounds a findings refresh and terminates the daemon process when it passes.
-- Scheduler shutdown signals the workers and waits for them until a deadline (the shutdown timeout within which workers kill and reap their jobs, plus a fixed slack). A thread still running after that is joined in the background, and that thread holds the data directory's lock until it ends.
+- Scheduler shutdown signals the workers and waits for them until a deadline (the shutdown timeout, within which workers tell their jobs to stop, kill those that still run after half of it and reap them, plus a fixed slack). A thread still running after that is joined in the background, and that thread holds the data directory's lock until it ends.
 
 ## Open item
 

@@ -148,6 +148,32 @@ pub enum RuntraceEvent {
 /// workers can be joined into one. A log with more events than the limit
 /// is read up to it, and a warning says so.
 pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
+    let log = std::fs::File::open(path)
+        .with_context(|| format!("open runtrace log {}", path.display()))?;
+    Ok(parse_open_log(log, path))
+}
+
+/// [`parse_log`] for a log in a directory that a target which is not trusted
+/// writes to: what is there is read only when it is a file, and not when the
+/// target put a link or a pipe in its place.
+#[cfg(unix)]
+pub(crate) fn parse_untrusted_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let log = opened.with_context(|| format!("open runtrace log {}", path.display()))?;
+    anyhow::ensure!(
+        log.metadata()?.is_file(),
+        "the target replaced its runtrace log {}",
+        path.display()
+    );
+    Ok(parse_open_log(log, path))
+}
+
+/// The events of `log`, which is the one at `path`.
+fn parse_open_log(log: std::fs::File, path: &Path) -> Vec<RuntraceEvent> {
     let limit = crate::resource_limits::dynamic_bytes(
         "BHF_MAX_RUNTRACE_PARSE_BYTES",
         512,
@@ -155,8 +181,6 @@ pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
         16 * crate::resource_limits::MIB,
         256 * crate::resource_limits::MIB,
     );
-    let log = std::fs::File::open(path)
-        .with_context(|| format!("open runtrace log {}", path.display()))?;
     let (events, whole) = read_events(log, limit);
     if !whole {
         bhfeprintln!(
@@ -164,7 +188,7 @@ pub fn parse_log(path: &Path) -> Result<Vec<RuntraceEvent>> {
             path.display()
         );
     }
-    Ok(events)
+    events
 }
 
 /// The events of `log`, up to `limit` bytes of them, and whether that is all.

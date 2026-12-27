@@ -1983,6 +1983,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/binary_fuzz/sandbox.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/binary_rehost.rs",
       "license": "Apache-2.0"
     },
@@ -3336,6 +3340,10 @@
     },
     {
       "path": "crates/cli/tests/binary_fuzz_cli.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/binary_fuzz_sandbox.rs",
       "license": "Apache-2.0"
     },
     {

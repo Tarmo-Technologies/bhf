@@ -21,7 +21,7 @@ A native C or C++ harness is built with `-fsanitize=address,undefined` (AddressS
 | Python, Perl, Ruby, Lua, PHP | interpreter coverage, exception and error oracles |
 | C# | SharpFuzz IL coverage |
 | JavaScript, TypeScript | branch counters in the source, exception and error oracles |
-| Go | atomic compiler coverage and recovered panics, with a black-box fallback |
+| Go | the counters that the Go compiler adds for a fuzzer (`go build -cover`, then no coverage, for a module that does not build with them) and recovered panics |
 | COBOL, Fortran | lane-owned ASan and coverage builds |
 
 A cross-compiled harness that runs under qemu-user or wine is built without host sanitizers, because ASan's shadow memory does not work under those emulators. [Instrumentation](instrumentation.md) has the per-lane feedback matrix and its fallbacks.
@@ -72,7 +72,7 @@ ASan's defaults are for a program that runs once, and cost a loop that runs thou
 Minimization, `bhf replay`, `bhf report --backfill` and the generated `replay.py` run C/C++ harnesses with these `ASAN_OPTIONS` and `UBSAN_OPTIONS` keys:
 
 - `abort_on_error=1:halt_on_error=1:symbolize=1:handle_abort=1`, after the inherited value, so an inherited value cannot turn a report into a clean exit, an inherited `symbolize=0` cannot erase the frames a replay compares, and an `abort()` of the target is reported with its stack;
-- `detect_leaks=1` for a leak finding (bhf never sets `detect_leaks=0`);
+- `detect_leaks=1` for a leak finding (these runs never set `detect_leaks=0`);
 - for UBSan, also `print_stacktrace=1` and `report_error_type=1`, so UBSan prints the stack of each report and names the failed check (`missing-return`, `invalid-shift-exponent`, ...) on its `SUMMARY:` line.
 
 AddressSanitizer walks an allocation's stack by frame pointer, so every sanitized C, C++ and Rust build keeps one in each function and a frame for each call (`-fno-omit-frame-pointer -fno-optimize-sibling-calls`): the report of a leak or a use after free names every caller of the allocation.
@@ -419,7 +419,7 @@ A replay can also miss some of the targets: their build for it failed, or the ru
 | A default sweep | Omit `--sanitizers`: ASan and UBSan in the fuzzed build, and, in `bhf auto`, the MSan and TSan replays. |
 | Fewer false positives | Keep ASan and set `ASAN_OPTIONS` ([above](#tuning-sanitizers-with-san_options)), or use `--sanitizers none` for coverage-guided, crash-only fuzzing. |
 | A custom static-pool allocator | Keep ASan and call the `bhf_asan.h` hooks, so overflows inside the pool are reported. |
-| Leaks | `--sanitizers asan,ubsan,lsan` |
+| Leaks | nothing to add on Linux: the default ASan build looks for them (`--sanitizers lsan` looks for leaks alone) |
 | Fuzzing under MSan or TSan | `--sanitizers msan` or `--sanitizers tsan`, each as a separate campaign |
 | C++ type confusion and bad indirect calls | Add `cfi` to `bhf auto --sanitizers`. |
 | Interrupt handlers and RTOS tasks that must not block | Add `realtime`, and name the targets with `--nonblocking` when the default entry-point match misses them. |

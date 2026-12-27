@@ -50,11 +50,14 @@ The response limit still applies to the complete JSON-RPC envelope. The budget b
 | Wait to reap a child after its process tree is killed | 2 s | `Scheduler::start_with_shutdown_timeout` |
 | Build and setup grace added to a job's wall deadline | 30 s | `Scheduler::start_with_limits` |
 
-A job with a positive budget has its budget rounded up to whole seconds. Its wall deadline is that budget plus the grace, followed by the reap wait. A job with a zero budget runs until shutdown.
+A job with a positive budget has its budget rounded up to whole seconds. Its wall deadline is that budget plus the grace, followed by the reap wait. A job with a zero budget runs until it is cancelled or the scheduler shuts down.
+
+A job that is cancelled is told to stop first, as Ctrl-C does it, so that `bhf fuzz` saves its queue and its summary. What is left of its process tree is killed after 12 s, or, when the scheduler shuts down, after half of the shutdown timeout (1 s by default). On Windows the tree is killed at once.
 
 | Event | Stored job state |
 |---|---|
 | Wall deadline expires | `Failed` |
+| Job is cancelled | `Cancelled` |
 | Scheduler shuts down while the job runs | `Queued`, so a later start retries it |
 | Scheduler shuts down while the job waits | Unchanged |
 

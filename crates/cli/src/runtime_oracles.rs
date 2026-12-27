@@ -97,12 +97,17 @@ impl RuntimeOracles {
     ///
     /// [`hits_from_log`]: Self::hits_from_log
     pub fn apply(&self, cmd: &mut Command, log: &Path) {
-        cmd.env("LD_PRELOAD", &self.ld_preload)
-            .env("BHF_RUNTRACE_LOG", log)
-            .env("BHF_RUNTRACE_MODE", &self.mode_label);
+        cmd.envs(self.target_env(log));
+    }
+
+    /// The variables [`apply`](Self::apply) sets.
+    pub fn target_env(&self, log: &Path) -> Vec<(String, String)> {
+        let mut env = self.env_pairs(log);
         if std::env::var_os("ASAN_OPTIONS").is_none() {
-            cmd.env("ASAN_OPTIONS", "abort_on_error=0:exitcode=0:symbolize=0");
+            let options = "abort_on_error=0:exitcode=0:symbolize=0";
+            env.push(("ASAN_OPTIONS".to_owned(), options.to_owned()));
         }
+        env
     }
 
     /// Env pairs to splice into a command's environment set (the `bhf fuzz`
@@ -124,6 +129,40 @@ impl RuntimeOracles {
     /// The shim's SHA-256, recorded in finding provenance.
     pub fn shim_sha256(&self) -> &str {
         &self.shim_sha256
+    }
+}
+
+/// The bytes of a target's input, published to the runtrace shim in it through a
+/// descriptor that it inherits and maps (`BHF_FUZZ_INPUT_FD`, with their number
+/// in `BHF_FUZZ_INPUT_LEN`): what a sink is given is then known to come from the
+/// input also in a target that never calls `bhf_shim_set_fuzz_input`. This
+/// process's own copy is closed when it is dropped, once the target is started.
+pub(crate) struct PublishedInput {
+    _file: std::fs::File,
+}
+
+impl PublishedInput {
+    /// Publish the file at `path` to what `command` starts. `None` when it is
+    /// empty or cannot be read.
+    #[cfg(unix)]
+    pub(crate) fn of(command: &mut Command, path: &Path) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).ok()?;
+        let length = file.metadata().ok().filter(|file| file.len() > 0)?.len();
+        // SAFETY: fcntl(2) on a descriptor that `file` owns. Without the flag the
+        // target inherits it.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+            return None;
+        }
+        command
+            .env("BHF_FUZZ_INPUT_FD", file.as_raw_fd().to_string())
+            .env("BHF_FUZZ_INPUT_LEN", length.to_string());
+        Some(Self { _file: file })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn of(_command: &mut Command, _path: &Path) -> Option<Self> {
+        None
     }
 }
 

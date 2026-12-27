@@ -36,7 +36,7 @@ To write the harness yourself, wrap an existing `LLVMFuzzerTestOneInput`, or edi
 - a working C++ standard library for C++ harnesses
 - sanitizer support for `-fsanitize=address,undefined` and `-fsanitize-coverage=inline-8bit-counters,trace-cmp,stack-depth` (clang 6 or newer; an older clang needs `trace-pc-guard,trace-cmp`); the libFuzzer runtime (`-fsanitize=fuzzer`) only for the optional `make libfuzzer` build
 - `afl-fuzz` and `afl-clang-fast` / `afl-clang-fast++`, only for AFL++
-- on Linux, for runtime virtualisation, the runtrace shim `libbhf_runtrace_shim.so` (the build also stages a copy named `libbhf_runtrace.so` beside the `bhf` binary, which `bhf auto` prefers)
+- on Linux, for runtime virtualisation, the runtrace shim `libbhf_runtrace_shim.so` (the build also stages a copy named `libbhf_runtrace.so` beside the `bhf` binary, which `bhf auto` uses only when the first is not there)
 
 ## Builds
 
@@ -45,10 +45,14 @@ Generated C/C++ harnesses are Makefile-based. Each Makefile target builds one bi
 | Make target | Binary | Built by |
 |---|---|---|
 | `make` (default) | `main`: bhf's own driver (a framed fork server and a SanitizerCoverage runtime), with ASan and UBSan | `bhf build`, `bhf auto` |
-| `make libfuzzer` | `main_libfuzzer`, for libFuzzer and other fuzzers (see the harness's `PORTABILITY.md`) | by hand |
+| `make libfuzzer` | `main_libfuzzer`, for libFuzzer and other fuzzers (see the harness's `PORTABILITY.md`) | `bhf fuzz --engine libfuzzer`, or by hand |
 | `make afl` | `main_afl`, for `bhf fuzz --engine afl++` | `bhf build --c-engine afl++`, `bhf auto --engine afl++` |
 | `make afl_cmplog` | `main_afl_cmplog`, the same build under `AFL_LLVM_CMPLOG=1` | `bhf build --c-engine afl++`, `bhf auto --engine afl++` |
+| `make honggfuzz` | `main_honggfuzz`, for honggfuzz (C harnesses only) | `bhf fuzz --engine honggfuzz`, or by hand |
+| `make winafl` | `main_winafl`, without sanitizers, for WinAFL on Windows | `bhf build --c-engine winafl`, `bhf auto --engine winafl` |
 | `make symcc` | `main_symcc`, built with SymCC | `bhf auto --symcc` |
+
+`make msan`, `tsan`, `cfi`, `rtsan`, `cov`, `diff` and `prov` build the binaries that replay a corpus after a sweep; `tsan` and `prov` are for C harnesses only.
 
 `main` is not a libFuzzer binary; `make libfuzzer` builds one.
 
@@ -370,7 +374,7 @@ A sequence harness picks its calls from its control block, so its layout is not 
 
 ### Reading arguments in a debugger
 
-`bhf replay --debugger` runs the testcase under gdb or lldb (cdb on Windows) in batch mode. It breaks at the target function the generation metadata names, prints `info args` and `bt full` there, then continues to the crash and prints `bt full` again. It sets `ASAN_OPTIONS=handle_segv=0:abort_on_error=1:detect_leaks=0`, so the debugger sees the fault, and applies the replay's runtime mode, injected variables and runtrace shim, so a crash that depends on them happens there too (see [CLI](cli.md#replaying-a-finding)). The debugger session runs the harness outside the replay's sandbox.
+`bhf replay --debugger` runs the testcase under gdb or lldb (cdb on Windows) in batch mode. It breaks at the target function the generation metadata names, prints `info args` and `bt full` there, then continues to the crash and prints `bt full` again. It adds `handle_segv=0:handle_sigbus=0:handle_sigfpe=0:handle_sigill=0:handle_abort=0:abort_on_error=1:detect_leaks=0` to `ASAN_OPTIONS` and `halt_on_error=1:handle_abort=0:abort_on_error=1:print_stacktrace=1` to `UBSAN_OPTIONS`, so the debugger sees the fault, and applies the replay's runtime mode, injected variables and runtrace shim, so a crash that depends on them happens there too (see [CLI](cli.md#replaying-a-finding)). The debugger session runs the harness outside the replay's sandbox.
 
 To do the same by hand: harnesses are built with `-O1 -g`, so gdb can show the target's arguments:
 

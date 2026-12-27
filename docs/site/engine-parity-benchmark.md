@@ -75,3 +75,5 @@ Each cell gives the confirmed crash-find rate and the median TTFC. honggfuzz wri
 The AFL++, libFuzzer and honggfuzz columns come from the four-engine run of 2026-09-27 (bhf `0.2.32-62`). In that run bhf solved `redqueen_int` in 0 of 10 trials. The bhf column comes from the bhf-only rerun of 2026-09-28, on a build one commit later (`0.2.32-63`), which solved all four targets in every trial.
 
 The data and the method are in [benchmarks/engine-comparison/](../../benchmarks/engine-comparison/METHODOLOGY.md): `results/trade-study-report-20260927.md`, `results/trade-study-4engine-20260927.json` and `results/trade-study-bhf-refix-20260928.json`.
+
+A later comparison with AFL++ and libFuzzer, on six libraries and on the known bugs of five, is in the [record of 2026-12-25](../validation/2026-12-25-engine-speed-and-coverage.md).

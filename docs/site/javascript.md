@@ -118,4 +118,4 @@ A 30-project campaign ran over widely depended-on npm libraries, including expre
 
 - The fuzzed input is the **first argument** (a Buffer, string or file). A function whose behaviour depends on a second structured argument, such as an options object, is called with the first argument only, and the rejection policy above absorbs the `TypeError`s that causes.
 - An `import`-only ESM package without `.mjs` or a `package.json` `"type"` can fail to load with `require`; point bhf at the built or published `lib/` directory instead.
-- bhf fuzzes one function at a time. The target's own `require`d dependencies load, and coverage is scoped to the module under test.
+- bhf fuzzes one function at a time. The target's own `require`d dependencies load with it, and their branches count as coverage too.
