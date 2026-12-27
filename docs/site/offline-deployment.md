@@ -452,7 +452,7 @@ The installer checks `SHA256SUMS`, verifies the manifest signature, checks every
 | `--trusted-public-key FILE` | `/etc/bhf/trust/publisher.pub` |
 | `--trust-policy FILE` | `/etc/bhf/trust/operator-policy.json` |
 | `--prefix DIR` | `/opt/bhf` |
-| `--activate-hook PATH`, or `--no-activate-hook` | `/usr/local/sbin/vams-bhf-activate`, if it exists and is executable |
+| `--activate-hook PATH`, or `--no-activate-hook` | `/usr/local/sbin/bhf-activate`, if it exists and is executable |
 | `--no-native`, `--no-image` | Install both |
 | `--dry-run` | Verify the package, print the install, load and hook commands, and change nothing |
 
@@ -464,11 +464,12 @@ Reinstalling the same version: `install.sh` keeps `<prefix>/packs/` and refuses 
 - Exit 0 means the consumer now uses that tag. Any other exit stops the installer with exit 1 and prints the rollback steps.
 - The installer does not tag or retag images. The hook decides how the consumer refers to the image.
 - With no hook, the installer prints that the image is loaded as `bhf:<version>`, and the consumer must switch to it.
+- Up to 0.7.0 the default hook had another path. The installer still runs a hook at that path when there is none at the default one, and prints a note with both paths. A later release will stop looking for it, so install the hook at the default path, or pass `--activate-hook`.
 
 ### Rollback
 
 - Native: `install.sh` moves the previous install to `<prefix>.backup.<timestamp>`, and the installer prints that path. Restore it with `mv -T /opt/bhf /opt/bhf.failed && mv -T /opt/bhf.backup.<timestamp> /opt/bhf`.
-- Image: `docker load` does not remove earlier images, and the consumer keeps its current image until the hook succeeds. To go back after a successful activation, run the hook with the earlier tag, for example `/usr/local/sbin/vams-bhf-activate bhf:<previous-version>`. On failure, the installer lists the `bhf` images that were present before the update, and the image `bhf:<version>` pointed at if it already existed.
+- Image: `docker load` does not remove earlier images, and the consumer keeps its current image until the hook succeeds. To go back after a successful activation, run the hook with the earlier tag, for example `/usr/local/sbin/bhf-activate bhf:<previous-version>`. On failure, the installer lists the `bhf` images that were present before the update, and the image `bhf:<version>` pointed at if it already existed.
 
 ---
 

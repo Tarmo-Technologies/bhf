@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -451,6 +452,64 @@ class InstallerTests(OfflineUpdateFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"The image is loaded as {TAG}; the consumer must switch to it.", result.stdout)
         self.assertFalse(self.hook_log.exists())
+
+    def install_with_default_hooks(self, *extra, current=False, former=False):
+        """Install without a hook option, with the script's default paths moved into the work dir."""
+        script = self.pkg / "install-offline-update.sh"
+        source = script.read_text()
+        logs = {}
+        for name, present in (("DEFAULT_ACTIVATE_HOOK", current), ("FORMER_ACTIVATE_HOOK", former)):
+            path, log = self.work / name, self.work / f"{name}.log"
+            source, count = re.subn(rf'^{name}="/usr/local/sbin/[a-z-]+"$', f'{name}="{path}"', source, flags=re.M)
+            self.assertEqual(count, 1, name)
+            if present:
+                path.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >>{log}\n')
+                path.chmod(0o755)
+            logs[name] = log
+        moved = self.work / "install-with-moved-hooks.sh"
+        moved.write_text(source)
+        result = subprocess.run(
+            ["bash", str(moved), "--package-dir", str(self.pkg), "--trusted-public-key", str(self.keys.public),
+             "--trust-policy", str(self.policy), "--prefix", str(self.prefix), *extra],
+            env=self.env_for(self.work), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ran = {name for name, log in logs.items() if log.exists()}
+        for name in ran:
+            self.assertEqual(logs[name].read_text(), f"{TAG}\n")
+        return ran, result
+
+    def test_the_default_hook_runs_without_an_option(self):
+        ran, result = self.install_with_default_hooks(current=True)
+        self.assertEqual(ran, {"DEFAULT_ACTIVATE_HOOK"})
+        self.assertNotIn("former default", result.stderr)
+
+    def test_the_former_default_hook_still_runs_and_names_its_successor(self):
+        ran, result = self.install_with_default_hooks(former=True)
+        self.assertEqual(ran, {"FORMER_ACTIVATE_HOOK"})
+        [notice] = [line for line in result.stderr.splitlines() if "former default" in line]
+        self.assertIn(str(self.work / "FORMER_ACTIVATE_HOOK"), notice)
+        self.assertIn(str(self.work / "DEFAULT_ACTIVATE_HOOK"), notice)
+
+    def test_the_default_hook_wins_over_the_former_one(self):
+        ran, result = self.install_with_default_hooks(current=True, former=True)
+        self.assertEqual(ran, {"DEFAULT_ACTIVATE_HOOK"})
+        self.assertNotIn("former default", result.stderr)
+
+    def test_the_former_default_hook_obeys_the_hook_options(self):
+        ran, result = self.install_with_default_hooks("--activate-hook", str(self.hook), former=True)
+        self.assertEqual(ran, set())
+        self.assertEqual(self.hook_log.read_text(), f"{TAG}\n")
+        self.assertNotIn("former default", result.stderr)
+        for option in ("--no-activate-hook", "--dry-run", "--no-image"):
+            with self.subTest(option=option):
+                prefix = str(self.work / f"opt{option}")
+                ran, _ = self.install_with_default_hooks(option, "--prefix", prefix, former=True)
+                self.assertEqual(ran, set())
+
+    def test_no_default_hook_at_all_is_not_an_error(self):
+        ran, result = self.install_with_default_hooks()
+        self.assertEqual(ran, set())
+        self.assertIn("No activation hook.", result.stdout)
 
     def test_same_version_with_identical_pack_skips_content(self):
         self.assertEqual(self.install().returncode, 0)
