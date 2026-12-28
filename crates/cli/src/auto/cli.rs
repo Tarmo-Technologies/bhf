@@ -3693,6 +3693,10 @@ fn run_inner(mut args: AutoArgs) -> Result<i32> {
             ),
         }
     }
+    // Nothing measured is not 0% coverage: say which harnesses, and why.
+    if let Some(note) = coverage.unavailable_note() {
+        bhfeprintln!("bhf auto: {note}");
+    }
     // Portable expert covered-line sidecars work for interpreted harnesses and
     // do not require an LLVM coverage build, so oracle reporting cannot be
     // nested under the compiled-lane measurement count.

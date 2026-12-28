@@ -32,6 +32,7 @@ use crate::auto::run_status::RunStatus;
 use crate::auto::sanitizer_replay;
 use crate::auto::sanitizer_replay::{LaneReplay, ReplayBounds};
 use crate::auto::{capability, cfi, coverage_replay, layout, memprofile, msan, rtsan, tsan};
+use crate::llvm_tools::CoverageToolFinder;
 
 /// A harness whose corpus is replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,12 +191,10 @@ impl Replays<'_> {
         if let Some(announcement) = self.announcement(corpora) {
             bhfeprintln!("{announcement}");
         }
-        let llvm = coverage_replay::llvm_tools();
+        let llvm = CoverageToolFinder::new();
         let outlasts = crate::command_output::outlast_campaign();
         let turns = turns(&targets, &measures);
-        let seen = self.on_each(&targets, &turns, |target| {
-            self.replay(target, llvm.as_ref())
-        });
+        let seen = self.on_each(&targets, &turns, |target| self.replay(target, &llvm));
         drop(outlasts);
 
         let mut replayed = Replayed {
@@ -245,7 +244,7 @@ impl Replays<'_> {
     }
 
     /// The replays of one target, one after another.
-    fn replay(&self, target: &Target, llvm: Option<&(String, String)>) -> Seen {
+    fn replay(&self, target: &Target, llvm: &CoverageToolFinder) -> Seen {
         let mut seen = Seen::default();
         // Each sanitizer skips the inputs that hung under one before it.
         if self.lanes.msan {
@@ -644,8 +643,13 @@ mod tests {
         };
         let started = Instant::now();
         let replayed = replay_all(work, lanes, &bounds);
-        let tools = ("llvm-profdata".to_owned(), "llvm-cov".to_owned());
-        let coverage = coverage_replay::measure(work, &target, Some(&tools), None, &bounds);
+        // Any tools do: it gets no further than the replay.
+        let bin = tempfile::tempdir().unwrap();
+        for tool in ["llvm-profdata", "llvm-cov"] {
+            std::fs::write(bin.path().join(tool), "").unwrap();
+        }
+        let tools = CoverageToolFinder::in_path(bin.path().into());
+        let coverage = coverage_replay::measure(work, &target, &tools, None, &bounds);
         let took = started.elapsed();
         assert!(took < Duration::from_secs(50), "{took:?}");
 

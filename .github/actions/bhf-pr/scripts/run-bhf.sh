@@ -133,9 +133,21 @@ case "$mode" in
     log="$RUNNER_TEMP/bhf-coverage.log"
     bhf auto "$path" --work-dir "$work" --per-target-time "${INPUT_PER_TARGET_TIME:-30}" \
       --campaign-time "${INPUT_CAMPAIGN_TIME:-180}" "${lang_arg[@]}" 2> "$log" >/dev/null
-    line="$(grep -m1 '^bhf auto: line coverage' "$log" | sed 's/^bhf auto: //')"
-    echo "bhf: ${line:-no line coverage was measured}"
-    echo "> **bhf**: ${line:-no line coverage was measured}." >> "$summary"
+    # `line coverage 12/40 ...` of what was measured, and `line coverage
+    # unavailable for 3 harness(es): <why>` of what was not.
+    said="$(sed -n 's/^bhf auto: \(line coverage \)/\1/p' "$log" | tr -d '\r')"
+    lost="$(grep -m1 '^line coverage unavailable' <<< "$said")"
+    line="$(grep -m1 -v '^line coverage unavailable' <<< "$said")"
+    if [[ -n "$line" ]]; then
+      echo "bhf: $line"
+      echo "> **bhf**: $line." >> "$summary"
+    else
+      lost="no line coverage was measured${lost:+: $lost}"
+    fi
+    if [[ -n "$lost" ]]; then
+      echo "::warning title=bhf::${lost//%/%25}"
+      echo "> **bhf**: $(sed 's/</\&lt;/g' <<< "$lost")." >> "$summary"
+    fi
     echo "coverage_dir=$work/results/coverage" >> "$GITHUB_OUTPUT"
     echo "exit=0" >> "$GITHUB_OUTPUT"
     ;;

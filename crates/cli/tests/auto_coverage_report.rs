@@ -17,9 +17,7 @@ use test_support::TestDir;
 
 #[test]
 fn a_one_file_target_gets_lcov_html_and_a_function_table() {
-    let present = which::which("clang").is_ok()
-        && (which::which("llvm-cov").is_ok() || which::which("llvm-cov-18").is_ok());
-    if !support::require_tool(present, "clang and llvm-cov") {
+    if !support::have_clang_with(&["llvm-cov", "llvm-profdata"]) {
         eprintln!("skipping: clang or llvm-cov unavailable");
         return;
     }
@@ -112,5 +110,56 @@ fn a_one_file_target_gets_lcov_html_and_a_function_table() {
     assert!(
         unused["lines_instrumented"].as_u64().unwrap() > 0,
         "{unused:#}"
+    );
+}
+
+/// Another clang than the default one builds the coverage harness (`COV_CC`).
+/// A raw profile can be read by the `llvm-profdata` of the release that wrote
+/// it only, so the tools have to be that clang's (#497).
+#[test]
+fn the_coverage_of_another_clang_is_read_with_its_own_tools() {
+    let tools = |compiler: &str| {
+        ["llvm-cov", "llvm-profdata"].map(|tool| support::clang_tool(compiler, tool))
+    };
+    let default = tools("clang");
+    let other = (14..=40)
+        .rev()
+        .map(|major| format!("clang-{major}"))
+        .find(|compiler| {
+            let own = tools(compiler);
+            own.iter().all(Option::is_some) && own != default
+        });
+    let Some(other) = other.filter(|_| default.iter().all(Option::is_some)) else {
+        eprintln!("skipping: no second clang with its own llvm-cov");
+        return;
+    };
+    let root = TestDir::new("coverage-other-clang");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("sum.c"),
+        "#include <stddef.h>\n#include <stdint.h>\n\
+         int sum(const uint8_t *data, size_t len) {\n\
+         \x20   int total = 0;\n\
+         \x20   for (size_t i = 0; i < len; i++) total += data[i];\n\
+         \x20   return total;\n\
+         }\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bhf"))
+        .arg("auto")
+        .arg(&src)
+        .arg("--work-dir")
+        .arg(root.join("work"))
+        .args(["--target", "sum"])
+        .args(["--per-target-time", "3", "--jobs", "1"])
+        .env("COV_CC", &other)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("reports in results/coverage/"),
+        "no coverage with {other}:\n{stderr}"
     );
 }

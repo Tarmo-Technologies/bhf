@@ -20,8 +20,7 @@ fn an_ada_target_gets_a_report_of_its_subprograms() {
         .iter()
         .all(|tool| which::which(tool).is_ok())
         && (which::which("addr2line").is_ok()
-            || which::which("llvm-symbolizer").is_ok()
-            || which::which("llvm-symbolizer-18").is_ok());
+            || support::clang_tool("clang", "llvm-symbolizer").is_some());
     if !support::require_tool(present, "GNAT, objdump and addr2line") {
         eprintln!("SKIP: gnatmake/gprbuild/objdump/addr2line not installed — Ada lane unavailable");
         return;

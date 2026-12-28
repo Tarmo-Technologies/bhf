@@ -74,7 +74,7 @@ impl RtsanReplay {
 }
 
 /// The major version a `clang --version` banner names.
-fn clang_major(banner: &str) -> Option<u32> {
+pub(crate) fn clang_major(banner: &str) -> Option<u32> {
     let after = banner.split("clang version ").nth(1)?;
     after
         .split(|c: char| !c.is_ascii_digit())

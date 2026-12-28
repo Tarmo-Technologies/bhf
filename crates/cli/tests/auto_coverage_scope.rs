@@ -19,11 +19,7 @@ use test_support::TestDir;
 
 #[test]
 fn covered_lines_are_the_projects_and_the_edge_figure_is_labelled() {
-    let present = ["clang", "llvm-cov"]
-        .iter()
-        .all(|tool| which::which(tool).is_ok())
-        || (which::which("clang").is_ok() && which::which("llvm-cov-18").is_ok());
-    if !support::require_tool(present, "clang and llvm-cov") {
+    if !support::have_clang_with(&["llvm-cov", "llvm-profdata"]) {
         eprintln!("skipping: clang or llvm-cov unavailable");
         return;
     }

@@ -153,6 +153,7 @@ pub mod list_oracles;
 mod list_targets;
 #[cfg(feature = "llm")]
 mod llm;
+mod llvm_tools;
 mod minimize;
 mod model;
 mod msvc_cc;

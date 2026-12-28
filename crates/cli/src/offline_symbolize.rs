@@ -67,33 +67,11 @@ fn find_in(explicit: Option<PathBuf>, path: Option<&std::ffi::OsStr>) -> Option<
         };
         return Some(Symbolizer { kind, program });
     }
-    let dirs: Vec<PathBuf> = path
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten()
-        .collect();
-    if let Some(program) = dirs
-        .iter()
-        .map(|dir| dir.join("llvm-symbolizer"))
-        .find(|candidate| candidate.is_file())
-    {
+    let path = path.unwrap_or_default();
+    if let Some(program) = crate::llvm_tools::find_in("llvm-symbolizer", path) {
         return Some(llvm(program));
     }
-    let versioned = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let version: u32 = name.strip_prefix("llvm-symbolizer-")?.parse().ok()?;
-            Some((version, entry.path()))
-        })
-        .max_by_key(|(version, _)| *version);
-    if let Some((_, program)) = versioned {
-        return Some(llvm(program));
-    }
-    dirs.iter()
+    std::env::split_paths(path)
         .map(|dir| dir.join("addr2line"))
         .find(|candidate| candidate.is_file())
         .map(|program| Symbolizer {
