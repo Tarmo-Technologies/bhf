@@ -33,6 +33,23 @@ pub fn require_tool_with(available: bool, what: &str, required: bool) -> bool {
     available
 }
 
+/// The `tool` (`llvm-cov`, `llvm-symbolizer`, ...) that `compiler`, a clang,
+/// finds for itself, beside it or on `PATH`, with its links resolved.
+pub fn clang_tool(compiler: &str, tool: &str) -> Option<PathBuf> {
+    let answer = Command::new(compiler)
+        .arg(format!("-print-prog-name={tool}"))
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&answer.stdout).trim());
+    path.is_absolute().then(|| path.canonicalize().ok())?
+}
+
+/// Whether `clang` and each of its `tools` are installed.
+pub fn have_clang_with(tools: &[&str]) -> bool {
+    let present = tools.iter().all(|tool| clang_tool("clang", tool).is_some());
+    require_tool(present, &format!("clang with {}", tools.join(", ")))
+}
+
 /// Whether a capsule can be rebuilt here with its `build.sh`. A Windows without
 /// Git's `usr\bin`, MSYS2 or w64devkit on `PATH` has no `sh`, and rebuilds
 /// only what has a `build.ps1`.

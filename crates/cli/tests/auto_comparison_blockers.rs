@@ -16,10 +16,7 @@ use test_support::TestDir;
 
 #[test]
 fn an_unsolved_magic_compare_is_listed_as_a_blocker() {
-    let present = which::which("clang").is_ok()
-        && (which::which("llvm-cov").is_ok() || which::which("llvm-cov-18").is_ok())
-        && (which::which("llvm-symbolizer").is_ok() || which::which("llvm-symbolizer-18").is_ok());
-    if !support::require_tool(present, "clang, llvm-cov and llvm-symbolizer") {
+    if !support::have_clang_with(&["llvm-cov", "llvm-profdata", "llvm-symbolizer"]) {
         eprintln!("skipping: clang, llvm-cov or llvm-symbolizer unavailable");
         return;
     }

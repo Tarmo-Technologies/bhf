@@ -40,7 +40,8 @@ pub(crate) const CFI: &str = "cfi";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LaneStatus {
     pub built: bool,
-    /// `make main_cov failed: <first error line>`; absent when it built.
+    /// `make main_cov failed: <first error line>`, or what the lane needs and
+    /// this host lacks; absent when it built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the lane's build was recorded (RFC 3339, UTC), set by [`record`].
@@ -67,6 +68,15 @@ impl LaneStatus {
                 Some(line) => format!("make {binary} failed: {line}"),
                 None => format!("make {binary} failed"),
             }),
+            recorded_at: None,
+        }
+    }
+
+    /// A lane whose build was not tried, or got nowhere, for `reason`.
+    pub(crate) fn not_built(reason: String) -> Self {
+        Self {
+            built: false,
+            reason: Some(reason),
             recorded_at: None,
         }
     }

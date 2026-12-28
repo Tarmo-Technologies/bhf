@@ -1646,7 +1646,7 @@ fn write_vendor_library(dir: &Path) -> PathBuf {
 /// not only in a diagnostic file.
 #[test]
 fn toolchain_libraries_reach_the_coverage_and_afl_lanes() {
-    let llvm_cov = ["llvm-cov-18", "llvm-cov"].into_iter().any(have);
+    let llvm_cov = support::clang_tool("clang", "llvm-cov").is_some();
     if !have("clang") || !have("make") || !have("ar") || !llvm_cov {
         eprintln!("skip: clang/make/ar/llvm-cov unavailable");
         return;

@@ -24,8 +24,9 @@
 //! are the instrumented ones, and `addr2line` places both on Ada lines, which the
 //! instrumented copies' line maps take back to the original source.
 //!
-//! Best-effort: a missing `llvm-cov`/`llvm-profdata`, a failed coverage build, or an
-//! empty corpus all skip cleanly. Never fatal.
+//! Best-effort, never fatal: an empty corpus skips cleanly, and a run says which
+//! harnesses it could not measure and why (no `llvm-cov` and `llvm-profdata` of the
+//! release of the clang that built them, a failed coverage build).
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ use crate::auto::build_probe;
 use crate::auto::replays::{Replayed, Target};
 use crate::auto::sanitizer_replay::ReplayBounds;
 use crate::command_output::CutOff;
+use crate::llvm_tools::{self, CoverageToolFinder, CoverageTools};
 
 const MAX_INPUTS: usize = 2000;
 const REPLAY_BUDGET: Duration = Duration::from_secs(30);
@@ -290,7 +292,7 @@ fn diagnostic_tail(bytes: &[u8]) -> String {
 }
 
 /// Aggregate coverage across the harnesses a replay measured.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoverageTotals {
     pub harnesses: usize,
     pub covered_lines: usize,
@@ -301,9 +303,26 @@ pub struct CoverageTotals {
     pub expert_parity_or_better: usize,
     pub expert_marginal_gaps: usize,
     pub expert_build_unavailable: usize,
+    /// How many harnesses with a corpus could not be measured, by why.
+    pub unavailable: std::collections::BTreeMap<String, usize>,
 }
 
 impl CoverageTotals {
+    /// What to tell the operator about the harnesses that could not be
+    /// measured, when there are any.
+    pub fn unavailable_note(&self) -> Option<String> {
+        let all: usize = self.unavailable.values().sum();
+        let (reason, &commonest) = self.unavailable.iter().max_by_key(|(_, count)| **count)?;
+        let others = if commonest < all {
+            format!(" ({commonest} of them; the others: harnesses/<id>/{COVERAGE_DIAGNOSTIC_FILE})")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "line coverage unavailable for {all} harness(es): {reason}{others}"
+        ))
+    }
+
     /// Fraction of instrumented lines the campaign executed, or `None` when
     /// nothing was instrumented — which is a different statement from 0%, and
     /// must not be reported as one.
@@ -313,10 +332,15 @@ impl CoverageTotals {
     }
 }
 
-/// The `llvm-profdata` and `llvm-cov` a native target's coverage is measured
-/// with, when both are here.
-pub(crate) fn llvm_tools() -> Option<(String, String)> {
-    llvm_tool("llvm-profdata").zip(llvm_tool("llvm-cov"))
+/// The compiler that `make cov` builds the harness in `hdir` with: `COV_CC` or
+/// `COV_CXX` from the environment, else the Makefile's default.
+fn coverage_compiler(hdir: &Path) -> String {
+    let (variable, default) = if hdir.join("main.cpp").is_file() {
+        ("COV_CXX", "clang++")
+    } else {
+        ("COV_CC", "clang")
+    };
+    std::env::var(variable).unwrap_or_else(|_| default.to_owned())
 }
 
 /// Build a target and replay its corpus under source coverage, writing its
@@ -335,18 +359,20 @@ pub(crate) fn llvm_tools() -> Option<(String, String)> {
 pub(crate) fn measure(
     work_dir: &Path,
     target: &Target,
-    llvm: Option<&(String, String)>,
+    llvm: &CoverageToolFinder,
     source_root: Option<&Path>,
     bounds: &ReplayBounds,
 ) -> CoverageTotals {
     let mut totals = CoverageTotals::default();
-    if let Some((covered, instrumented, blockers)) = llvm.and_then(|(profdata, cov)| {
-        replay_one(work_dir, target, profdata, cov, source_root, bounds)
-    }) {
-        totals.harnesses += 1;
-        totals.covered_lines += covered;
-        totals.instrumented_lines += instrumented;
-        totals.blockers += blockers;
+    match replay_one(work_dir, target, llvm, source_root, bounds) {
+        Ok(Some((covered, instrumented, blockers))) => {
+            totals.harnesses += 1;
+            totals.covered_lines += covered;
+            totals.instrumented_lines += instrumented;
+            totals.blockers += blockers;
+        }
+        Ok(None) => {}
+        Err(reason) => *totals.unavailable.entry(reason).or_default() += 1,
     }
     if let Some((covered, instrumented)) = replay_ada(work_dir, target, source_root, bounds) {
         totals.harnesses += 1;
@@ -383,6 +409,9 @@ pub fn totals(replayed: &Replayed) -> CoverageTotals {
         totals.expert_parity_or_better += one.expert_parity_or_better;
         totals.expert_marginal_gaps += one.expert_marginal_gaps;
         totals.expert_build_unavailable += one.expert_build_unavailable;
+        for (reason, count) in &one.unavailable {
+            *totals.unavailable.entry(reason.clone()).or_default() += count;
+        }
     }
     totals
 }
@@ -406,31 +435,36 @@ fn read_expert_oracle_verdict(hdir: &Path) -> Option<String> {
     value.get("verdict")?.as_str().map(ToOwned::to_owned)
 }
 
+/// The covered lines, the instrumented ones and the blockers of a native
+/// target; `None` when there is nothing to measure, or a cut-off run, which
+/// `bounds` tells. An error says why a target that has a corpus could not be
+/// measured, and its diagnostic does too.
 fn replay_one(
     work_dir: &Path,
     target: &Target,
-    profdata: &str,
-    cov: &str,
+    llvm: &CoverageToolFinder,
     source_root: Option<&Path>,
     bounds: &ReplayBounds,
-) -> Option<(usize, usize, usize)> {
+) -> Result<Option<(usize, usize, usize)>, String> {
     let Target {
         harness_id,
         dir: hdir,
         ..
     } = target;
     if !hdir.join("Makefile").is_file() {
-        return None;
+        return Ok(None);
     }
     // Don't clobber a covered-lines set an interpreted lane already wrote.
     if hdir.join("covered-lines.txt").is_file() {
-        return None;
+        return Ok(None);
     }
     // No recipe means no proof that coverage is built from the program that was
     // fuzzed. Report no measurement instead of producing a plausible but wrong
     // percentage. Cross-compiled recipes are rejected by `read_build_recipe`:
     // a host clang coverage build is not the target-platform program.
-    let recipe = read_build_recipe(hdir)?;
+    let Some(recipe) = read_build_recipe(hdir) else {
+        return Ok(None);
+    };
     let _ = std::fs::remove_file(hdir.join(COVERAGE_DIAGNOSTIC_FILE));
     // Check for replay work before compiling a potentially large project-level
     // coverage archive. In particular, `--deps-only` writes a successful build
@@ -438,16 +472,27 @@ fn replay_one(
     let mut inputs = target.inputs();
     inputs.truncate(MAX_INPUTS);
     if inputs.is_empty() {
-        return None;
+        return Ok(None);
     }
 
+    let failed = |reason: String| {
+        write_coverage_diagnostic(hdir, &format!("{reason}\n"));
+        reason
+    };
+    let tools = llvm.of(&coverage_compiler(hdir)).map_err(|reason| {
+        crate::auto::lanes::record(
+            hdir,
+            crate::auto::lanes::COVERAGE,
+            crate::auto::lanes::LaneStatus::not_built(reason.clone()),
+        );
+        failed(reason)
+    })?;
     let bin = build_main_cov(work_dir, target, &recipe)?;
     let deadline = Instant::now() + REPLAY_BUDGET;
     let prof_dir = hdir.join("cov_profraw");
     let _ = std::fs::remove_dir_all(&prof_dir);
-    if std::fs::create_dir_all(&prof_dir).is_err() {
-        return None;
-    }
+    std::fs::create_dir_all(&prof_dir)
+        .map_err(|error| failed(format!("no directory for the profiles: {error}")))?;
     let mut replayed = 0usize;
     for (i, path) in inputs.into_iter().enumerate() {
         if Instant::now() >= deadline {
@@ -462,14 +507,14 @@ fn replay_one(
             ),
             Duration::from_secs(15),
         )
-        .ok()?;
+        .map_err(|error| failed(format!("main_cov did not run: {error}")))?;
         if let Some(cut_off) = cut_off {
             bounds.note_cut_off(MEASURES, harness_id, cut_off);
-            return None;
+            return Ok(None);
         }
     }
     if replayed == 0 {
-        return None;
+        return Ok(None);
     }
 
     // Merge the raw profiles, then export covered lines.
@@ -483,10 +528,10 @@ fn replay_one(
         })
         .unwrap_or_default();
     if raws.is_empty() {
-        return None;
+        return Err(failed("main_cov wrote no coverage profile".to_owned()));
     }
-    let merge_ok = crate::command_output::output_with_timeout(
-        Command::new(profdata)
+    let merge = crate::command_output::output_with_timeout(
+        Command::new(&tools.profdata)
             .arg("merge")
             .arg("-sparse")
             .args(&raws)
@@ -494,22 +539,22 @@ fn replay_one(
             .arg(&merged),
         Duration::from_secs(300),
     )
-    .map(|o| o.status.success())
-    .unwrap_or(false);
-    if !merge_ok {
-        return None;
+    .map_err(|error| failed(format!("{}: {error}", tools.profdata.display())))?;
+    if !merge.status.success() {
+        let said = String::from_utf8_lossy(&merge.stderr);
+        return Err(failed(tools.refusal(&said)));
     }
-    let Ok(export) = crate::command_output::output_with_timeout(
-        Command::new(cov)
+    let export = crate::command_output::output_with_timeout(
+        Command::new(&tools.cov)
             .args(["export", "--format=lcov"])
             .arg(format!("-instr-profile={}", merged.display()))
             .arg(&bin),
         Duration::from_secs(300),
-    ) else {
-        return None;
-    };
+    )
+    .map_err(|error| failed(format!("{}: {error}", tools.cov.display())))?;
     if !export.status.success() {
-        return None;
+        let said = String::from_utf8_lossy(&export.stderr);
+        return Err(failed(llvm_tools::failure(&tools.cov, &said)));
     }
     let export_text = String::from_utf8_lossy(&export.stdout);
     if export_text.contains("[bhf: subprocess output truncated]") {
@@ -528,14 +573,14 @@ fn replay_one(
             hdir,
             harness_id,
             source_root,
-            cov,
+            cov: &tools.cov,
             profile: &merged,
             binary: &bin,
         },
         &export_text,
     );
     if covered.is_empty() {
-        return None;
+        return Ok(None);
     }
     // The denominator, next to the covered set. `1,400 lines covered` says
     // nothing without knowing whether the target has 2,000 or 200,000; the
@@ -549,9 +594,8 @@ fn replay_one(
             covered.len()
         ),
     );
-    if std::fs::write(hdir.join("covered-lines.txt"), covered.join("\n")).is_err() {
-        return None;
-    }
+    std::fs::write(hdir.join("covered-lines.txt"), covered.join("\n"))
+        .map_err(|error| failed(format!("covered-lines.txt: {error}")))?;
     run_expert_harness_oracle(
         hdir,
         harness_id,
@@ -559,10 +603,9 @@ fn replay_one(
         &covered,
         instrumented,
         &measurement.instrumented_files,
-        profdata,
-        cov,
+        llvm,
     );
-    Some((covered.len(), instrumented, blockers))
+    Ok(Some((covered.len(), instrumented, blockers)))
 }
 
 /// Build the target's `main_cov` from the recipe of its fuzzed build. A build
@@ -571,7 +614,12 @@ fn build_main_cov(
     work_dir: &Path,
     target: &Target,
     recipe: &CoverageBuildRecipe,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
+    let lost = |status: crate::auto::lanes::LaneStatus| {
+        // Said in run.json, summary.txt and run.md, not only in the diagnostic.
+        crate::auto::lanes::record(&target.dir, crate::auto::lanes::COVERAGE, status.clone());
+        Err(status.reason.unwrap_or_default())
+    };
     let Target {
         harness_id,
         dir: hdir,
@@ -588,14 +636,12 @@ fn build_main_cov(
         if build_probe::is_probe_static_library(source) {
             let primary = source.clone();
             let Some(coverage) = build_probe::coverage_variant_for_probe_archive(&primary) else {
-                write_coverage_diagnostic(
-                    hdir,
-                    &format!(
-                        "could not recover the source-coverage counterpart of probe archive {}\n",
-                        primary.display()
-                    ),
+                let reason = format!(
+                    "could not recover the source-coverage counterpart of probe archive {}",
+                    primary.display()
                 );
-                return None;
+                write_coverage_diagnostic(hdir, &format!("{reason}\n"));
+                return lost(crate::auto::lanes::LaneStatus::not_built(reason));
             };
             *source = coverage;
         }
@@ -628,20 +674,17 @@ fn build_main_cov(
                 build_output.status,
             ),
         );
-        // Said in run.json, summary.txt and run.md, not only in the diagnostic.
-        crate::auto::lanes::record(
-            hdir,
-            crate::auto::lanes::COVERAGE,
-            crate::auto::lanes::LaneStatus::failed("main_cov", &format!("{stderr}\n{stdout}")),
-        );
-        return None;
+        return lost(crate::auto::lanes::LaneStatus::failed(
+            "main_cov",
+            &format!("{stderr}\n{stdout}"),
+        ));
     }
     crate::auto::lanes::record(
         hdir,
         crate::auto::lanes::COVERAGE,
         crate::auto::lanes::LaneStatus::built(),
     );
-    Some(bin)
+    Ok(bin)
 }
 
 #[derive(Debug, Serialize)]
@@ -687,8 +730,7 @@ fn run_expert_harness_oracle(
     generated_covered: &[String],
     generated_instrumented: usize,
     generated_instrumented_files: &std::collections::BTreeSet<String>,
-    profdata: &str,
-    cov: &str,
+    llvm: &CoverageToolFinder,
 ) {
     let Some((source_path, target)) = read_harness_target(hdir) else {
         return;
@@ -728,7 +770,7 @@ fn run_expert_harness_oracle(
         .take(4)
         .enumerate()
     {
-        match build_and_replay_expert(hdir, &expert, index, recipe, &root, &queue, profdata, cov) {
+        match build_and_replay_expert(hdir, &expert, index, recipe, &root, &queue, llvm) {
             Ok(expert_measurement) => {
                 let total_covered = expert_measurement.covered.len();
                 let mut common_files = expert_measurement
@@ -1151,8 +1193,7 @@ fn build_and_replay_expert(
     recipe: &CoverageBuildRecipe,
     project_root: &Path,
     queue: &Path,
-    profdata: &str,
-    cov: &str,
+    llvm: &CoverageToolFinder,
 ) -> Result<LcovMeasurement, String> {
     let extension = expert
         .extension()
@@ -1178,6 +1219,7 @@ fn build_and_replay_expert(
         .map_err(|error| format!("write expert driver: {error}"))?;
     let binary = oracle_dir.join("expert_cov");
     let compiler = if cpp { "clang++" } else { "clang" };
+    let tools = llvm.of(compiler)?;
     let mut command = Command::new(compiler);
     command.args([
         "-O0",
@@ -1287,7 +1329,7 @@ fn build_and_replay_expert(
             diagnostic.chars().take(2000).collect::<String>()
         ));
     }
-    replay_expert_coverage(hdir, &oracle_dir, &binary, queue, profdata, cov)
+    replay_expert_coverage(hdir, &oracle_dir, &binary, queue, &tools)
 }
 
 fn expert_driver_source(cpp: bool) -> String {
@@ -1376,8 +1418,7 @@ fn replay_expert_coverage(
     oracle_dir: &Path,
     binary: &Path,
     queue: &Path,
-    profdata: &str,
-    cov: &str,
+    tools: &CoverageTools,
 ) -> Result<LcovMeasurement, String> {
     let input_dir = oracle_dir.join("inputs");
     let profile_dir = oracle_dir.join("profraw");
@@ -1436,7 +1477,7 @@ fn replay_expert_coverage(
     }
     let merged = oracle_dir.join("expert.profdata");
     let merge = crate::command_output::output_with_timeout(
-        Command::new(profdata)
+        Command::new(&tools.profdata)
             .arg("merge")
             .arg("-sparse")
             .args(&raws)
@@ -1449,7 +1490,7 @@ fn replay_expert_coverage(
         return Err("failed to merge expert coverage profiles".to_owned());
     }
     let export = crate::command_output::output_with_timeout(
-        Command::new(cov)
+        Command::new(&tools.cov)
             .args(["export", "--format=lcov"])
             .arg(format!("-instr-profile={}", merged.display()))
             .arg(binary),
@@ -1572,7 +1613,7 @@ struct ReportInputs<'a> {
     hdir: &'a Path,
     harness_id: &'a str,
     source_root: Option<&'a Path>,
-    cov: &'a str,
+    cov: &'a Path,
     profile: &'a Path,
     binary: &'a Path,
 }
@@ -1881,8 +1922,7 @@ fn replay_ada(
 /// as an offset from its image's start: every edge GNAT's trace-pc
 /// instrumentation planted (#310).
 fn trace_pc_sites(binary: &Path) -> Vec<u64> {
-    let Some(objdump) = llvm_tool("llvm-objdump")
-        .or_else(|| which::which("objdump").ok().map(|_| "objdump".to_owned()))
+    let Some(objdump) = llvm_tools::find("llvm-objdump").or_else(|| which::which("objdump").ok())
     else {
         return Vec::new();
     };
@@ -2041,7 +2081,7 @@ fn symbolize(binary: &Path, addresses: &[u64]) -> Places {
 /// `FILE:LINE[:COLUMN]` line for each. Neither may ask a debuginfod server
 /// (`DEBUGINFOD_URLS`, set on stock Ubuntu) for the debug info of every library.
 fn symbolizer_command(binary: &Path) -> Option<Command> {
-    let mut command = if let Some(symbolizer) = llvm_tool("llvm-symbolizer") {
+    let mut command = if let Some(symbolizer) = llvm_tools::find("llvm-symbolizer") {
         let mut command = Command::new(symbolizer);
         command.arg(format!("--obj={}", binary.display())).args([
             "--functions=linkage",
@@ -2114,9 +2154,7 @@ fn places_in(answers: &str, addresses: &[u64]) -> Places {
 /// The link-time address of `binary`'s image start (`__executable_start`):
 /// 0 for a position-independent executable.
 fn link_base(binary: &Path) -> u64 {
-    let Some(nm) =
-        llvm_tool("llvm-nm").or_else(|| which::which("nm").ok().map(|_| "nm".to_owned()))
-    else {
+    let Some(nm) = llvm_tools::find("llvm-nm").or_else(|| which::which("nm").ok()) else {
         return 0;
     };
     Command::new(nm)
@@ -2363,8 +2401,8 @@ fn write_coverage_report(inputs: &ReportInputs, lcov: &str) -> usize {
             .arg(subcommand)
             .arg(format!("-instr-profile={}", inputs.profile.display()))
             .arg(inputs.binary);
-        if let Some(demangler) = llvm_tool("llvm-cxxfilt") {
-            command.arg(format!("-Xdemangler={demangler}"));
+        if let Some(demangler) = llvm_tools::find("llvm-cxxfilt") {
+            command.arg(format!("-Xdemangler={}", demangler.display()));
         }
         command.args(&files);
         command
@@ -2407,14 +2445,6 @@ fn is_native_translation_unit(path: &str) -> bool {
         .is_some_and(|extension| matches!(extension, "c" | "cc" | "cpp" | "cxx" | "C"))
 }
 
-/// Resolve an llvm tool, preferring the versioned name available in this image
-/// (`llvm-cov-18`) and falling back to the unversioned one.
-fn llvm_tool(base: &str) -> Option<String> {
-    [format!("{base}-18"), base.to_owned()]
-        .into_iter()
-        .find(|name| which::which(name).is_ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2451,8 +2481,157 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             assert!(!next.is_finished(), "two harnesses have the archives");
             drop(archives);
-            assert!(next.join().unwrap().is_none(), "no build made the archive");
+            assert!(next.join().unwrap().is_err(), "no build made the archive");
         });
+    }
+
+    /// A built harness with one input, whose `make cov` runs `recipe`.
+    #[cfg(unix)]
+    fn target_with_cov(work: &Path, recipe: &str) -> Target {
+        let target = Target::new(work, "H-C0001");
+        std::fs::create_dir_all(&target.dir).unwrap();
+        let queue = work.join("corpus/H-C0001/queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("1"), "input").unwrap();
+        std::fs::write(target.dir.join("Makefile"), format!("cov:\n\t{recipe}\n")).unwrap();
+        std::fs::write(
+            target.dir.join(BUILD_RECIPE_FILE),
+            r#"{"schema_version":1,"native":true,"extra_sources":[],"extra_includes":[]}"#,
+        )
+        .unwrap();
+        target
+    }
+
+    #[cfg(unix)]
+    fn script(file: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Measures `target` with the tools in `bin`: the one reason it could not,
+    /// which its diagnostic has too, and what is recorded of its lane.
+    #[cfg(unix)]
+    fn unavailable(
+        work: &Path,
+        target: &Target,
+        bin: &Path,
+    ) -> (String, Option<crate::auto::lanes::LaneStatus>) {
+        let llvm = CoverageToolFinder::in_path(bin.into());
+        let bounds = ReplayBounds::unbounded(Duration::from_secs(50));
+        let totals = measure(work, target, &llvm, None, &bounds);
+        assert_eq!(totals.harnesses, 0);
+        let reasons: Vec<_> = totals.unavailable.into_iter().collect();
+        let [(reason, 1)] = &reasons[..] else {
+            panic!("not one reason: {reasons:?}");
+        };
+        let diagnostic = target.dir.join(COVERAGE_DIAGNOSTIC_FILE);
+        let diagnostic = std::fs::read_to_string(diagnostic).unwrap();
+        assert!(!diagnostic.is_empty());
+        let lane = crate::auto::lanes::read(&target.dir).remove(crate::auto::lanes::COVERAGE);
+        (reason.clone(), lane)
+    }
+
+    /// It said nothing, and the run looked as if there was no C or C++ in it
+    /// (#497).
+    #[test]
+    #[cfg(unix)]
+    fn a_harness_without_llvms_tools_says_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = target_with_cov(temp.path(), "touch built");
+        let bin = tempfile::tempdir().unwrap();
+        let (reason, lane) = unavailable(temp.path(), &target, bin.path());
+        assert!(
+            reason.starts_with("llvm-profdata and llvm-cov, ") && reason.contains("install llvm"),
+            "{reason}"
+        );
+        let lane = lane.unwrap();
+        assert_eq!((lane.built, lane.reason), (false, Some(reason)));
+        assert!(!target.dir.join("built").exists(), "built for nothing");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn profiles_that_llvm_profdata_refuses_are_told() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = target_with_cov(temp.path(), "cp harness main_cov");
+        script(
+            &target.dir.join("harness"),
+            "echo profile >\"$LLVM_PROFILE_FILE\"",
+        );
+        let bin = tempfile::tempdir().unwrap();
+        script(&bin.path().join("llvm-cov"), "");
+        script(
+            &bin.path().join("llvm-profdata"),
+            "echo \"warning: $3: raw profile version mismatch\" >&2; exit 1",
+        );
+        let (reason, lane) = unavailable(temp.path(), &target, bin.path());
+        let profdata = bin.path().join("llvm-profdata");
+        assert!(
+            reason.starts_with(&format!("{} does not read", profdata.display()))
+                && reason.contains("(raw profile version mismatch)"),
+            "{reason}"
+        );
+        assert!(lane.unwrap().built);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_export_that_fails_is_told_in_one_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = target_with_cov(temp.path(), "cp harness main_cov");
+        script(
+            &target.dir.join("harness"),
+            "echo profile >\"$LLVM_PROFILE_FILE\"",
+        );
+        let bin = tempfile::tempdir().unwrap();
+        script(&bin.path().join("llvm-profdata"), "");
+        let cov = bin.path().join("llvm-cov");
+        script(
+            &cov,
+            "printf '\\nerror: no coverage data\\nmore\\n' >&2; exit 1",
+        );
+        let (reason, _) = unavailable(temp.path(), &target, bin.path());
+        assert_eq!(
+            reason,
+            format!("{} failed: error: no coverage data", cov.display())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_coverage_harness_that_does_not_build_is_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = target_with_cov(temp.path(), "@echo 'w.c:1:1: error: planted'; false");
+        let bin = tempfile::tempdir().unwrap();
+        for tool in ["llvm-cov", "llvm-profdata"] {
+            script(&bin.path().join(tool), "");
+        }
+        let (reason, lane) = unavailable(temp.path(), &target, bin.path());
+        assert_eq!(reason, "make main_cov failed: w.c:1:1: error: planted");
+        assert_eq!(lane.unwrap().reason, Some(reason));
+    }
+
+    #[test]
+    fn the_note_on_unmeasured_harnesses_gives_the_commonest_reason() {
+        let note = |reasons: &[(&str, usize)]| {
+            let unavailable = reasons.iter().map(|(why, n)| ((*why).to_owned(), *n));
+            CoverageTotals {
+                unavailable: unavailable.collect(),
+                ..CoverageTotals::default()
+            }
+            .unavailable_note()
+        };
+        assert_eq!(note(&[]), None);
+        assert_eq!(
+            note(&[("no tools", 26)]).unwrap(),
+            "line coverage unavailable for 26 harness(es): no tools"
+        );
+        assert_eq!(
+            note(&[("a", 1), ("no tools", 4), ("b", 2)]).unwrap(),
+            "line coverage unavailable for 7 harness(es): no tools (4 of them; the others: \
+             harnesses/<id>/coverage-replay-diagnostic.txt)"
+        );
     }
 
     /// The answers to so many addresses fill the pipe while the questions are
