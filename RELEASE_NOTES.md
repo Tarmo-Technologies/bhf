@@ -1,8 +1,26 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# BHF v0.7.0
+# BHF v0.7.1
 
-2026-12-27
+2026-12-28
+
+- C and C++ functions in a source called `main.c` or `main.cpp` can be fuzzed (#499). A harness that has to include such a source, as for a `static` function, included itself instead and did not build.
+- So can every function and method of a C++ file with a `main` of its own (#499). The file was linked beside the harness, which has a `main` too.
+- Line coverage of C and C++ targets works with any LLVM release: bhf takes the `llvm-cov` and `llvm-profdata` of the clang that built the harness (#497). A target whose coverage could not be measured is reported with the reason.
+- On Windows, a sanitizer report without symbols is resolved with `addr2line` when there is no `llvm-symbolizer` (#500).
+- The example workflow for scheduled runs has the permission its SARIF upload needs, and the `coverage` mode of the `bhf-pr` action keeps to `campaign-time`.
+
+### Upgrading
+
+- To fuzz what #499 kept from building, run `bhf auto` with `--resume` on the same work directory: it keeps the targets that 0.7.0 fuzzed and attempts the others again.
+- A copy of `bhf-scheduled.example.yml` needs `security-events: write`, and `persist-credentials: false` on its checkouts.
+- `install-offline-update.sh` looks for the activation hook at `/usr/local/sbin/bhf-activate`. It still runs one at the earlier default path, with a note; a later release will not.
+
+See the [changelog](CHANGELOG.md#071---2026-12-28) for the full list of changes.
+
+## Previous release: v0.7.0
+
+Released 2026-12-27.
 
 - The builtin engine finds more in the same time. On six C and C++ libraries, with ASan and UBSan and 30 seconds of CPU time each, it reaches 6 to 64% more edges than 0.6.1 at 4 to 27 times as many executions a second, and a harness takes 19 to 66 MB of memory in place of 166 to 502. [The record](docs/validation/2026-12-25-engine-speed-and-coverage.md) has the tables, those against AFL++ and libFuzzer, what the measurements do not say, and what was left out.
 - It finds what it missed before: leaks on inputs that reach nothing new, crashes that take more than one input (saved with the command that repeats them), and what lies behind a state that some input leaves the target in.
@@ -22,7 +40,7 @@
 - A crashing harness dumps no core. `BHF_CORE_DUMPS=1` brings the dumps back.
 - The VS Code extension runs nothing in a workspace that is not trusted, and looks for findings in `bhf_work/results/findings` by default.
 
-See the [changelog](CHANGELOG.md#070---2026-12-27) for the full list of changes.
+See the [v0.7.0 changelog](CHANGELOG.md#070---2026-12-27) for the full list of changes.
 
 ## Previous release: v0.6.1
 
