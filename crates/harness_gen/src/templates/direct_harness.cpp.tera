@@ -72,8 +72,16 @@
 #include <variant>
 {%- endif %}
 #include "bhf_decode.h"
-{%- for header in target_includes %}
-#include "{{ header }}"
+{%- for include in target_includes %}
+{%- if include.has_main %}
+// The target's whole source file, with its own `main` renamed: the harness
+// driver has one too.
+#define main bhf_included_main_{{ loop.index }}
+#include "{{ include.path }}"
+#undef main
+{%- else %}
+#include "{{ include.path }}"
+{%- endif %}
 {%- endfor %}
 
 // Keep target-header libc redirects out of the generated coverage/runtime

@@ -2405,7 +2405,7 @@ fn other_error_is_placeholder_class_misuse(tail: &str, placeholders: &[&String])
             // the member-inferred struct bhf synthesizes today yields
             // arity, return-type and comparison mismatches that share no
             // wording at all with the scalar phrasings above.
-            Some(file) if !is_generated_harness_file(file) => accepted = true,
+            Some(file) if !build_classifier::is_harness_driver(file) => accepted = true,
             // Our own generated harness, or a line with no source location (a
             // link error): not attributable to the placeholder.
             _ => return false,
@@ -2432,19 +2432,12 @@ fn diagnostic_source_file(line: &str) -> Option<&str> {
     if !message.to_ascii_lowercase().contains("error") {
         return None;
     }
-    let path = path.trim();
-    Some(path.rsplit('/').next().unwrap_or(path))
+    Some(path.trim())
 }
 
 fn is_ascii_number(s: &str) -> bool {
     let s = s.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
-}
-
-/// Whether a diagnostic's file is the harness bhf generated, as opposed to
-/// the project's own source.
-fn is_generated_harness_file(file: &str) -> bool {
-    matches!(file, "main.cpp" | "main.c" | "main.cc" | "main.cxx")
 }
 
 /// Clear and recreate a harness's `repairs/` directory at the start of an
@@ -3271,6 +3264,7 @@ fn run_attempt(
     // itself (cpp_generate's `include_source_for_receiver` fallback), making a
     // `.cpp`-local class fully visible and buildable — so a header-less single-TU
     // class (no public interface, the common "one .cpp" case) must NOT be skipped.
+    // Neither must one whose file has a `main`: the harness includes that file too.
     if !is_prebuilt && !options.force && matches!(candidate.lang, crate::auto::candidate::Lang::Cpp)
     {
         if let Some(class) = cpp_owner_class(&candidate.name) {
@@ -3286,6 +3280,7 @@ fn run_attempt(
             .is_empty();
             if harness_includes_a_header
                 && decl_index.cpp_class_defined_only_in_translation_unit(class)
+                && !crate::generate_harness::source_defines_main(&candidate.source_path)
             {
                 return Ok(AttemptResult {
                     candidate: candidate.clone(),
@@ -12147,6 +12142,23 @@ mod undefined_external_types_tests {
             undefined_external_types(&errors, &idx, &synthesized),
             None,
             "a fault in bhf's own generated code must stay visible"
+        );
+    }
+
+    /// The same error in the project's own `main.cpp`, which the compiler
+    /// names by its path, is the placeholder's fault as in any project file.
+    #[test]
+    fn an_error_in_the_projects_main_cpp_is_not_the_harness_s() {
+        let idx = DeclarationIndex::default();
+        let errors = vec![BuildErrorKind::Other {
+            tail: "/p/src/main.cpp:88:9: error: too many arguments to function call, expected \
+                   0, have 1"
+                .to_owned(),
+        }];
+        let synthesized = BTreeSet::from(["CString".to_owned()]);
+        assert_eq!(
+            undefined_external_types(&errors, &idx, &synthesized),
+            Some(vec!["CString".to_owned()])
         );
     }
 

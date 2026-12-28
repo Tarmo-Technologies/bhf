@@ -1,0 +1,23 @@
+{#- SPDX-License-Identifier: Apache-2.0 -#}
+{%- for include in target_includes %}
+{%- if include.whole_source %}
+/* Whole translation-unit include (reaches the TU's static/internal functions).
+ * Rename any `main` it defines so it can't collide with the harness driver's own
+ * `main` — an example/REPL TU (tinyexpr's repl.c, *example*.c, benchmark.c) ships
+ * its own `int main`, which otherwise causes "redefinition of 'main'". */
+#define main bhf_included_main_{{ loop.index }}
+#include "{{ include.path }}"
+#undef main
+/* A whole-TU include may macro-poison the standard allocator names to force a
+ * project's own wrappers (tomlc99: `#define free(x) error - forbidden - use FREE
+ * instead`). That poison is still active for the harness's own free/malloc below,
+ * breaking the build. Restore the real names (a no-op when not poisoned; the
+ * target's already-compiled code keeps its own wrappers). */
+#undef free
+#undef malloc
+#undef calloc
+#undef realloc
+{%- else %}
+#include "{{ include.path }}"
+{%- endif %}
+{%- endfor %}

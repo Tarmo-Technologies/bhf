@@ -3044,7 +3044,7 @@ fn run_c_direct(args: &GenerateHarnessArgs) -> Result<()> {
     let static_sequence_target_itself = args.kind == "sequence"
         && invocation_function.is_static
         && !is_c_family_header(&source_path);
-    // A non-static target whose defining TU ALSO contains `int main` — a
+    // A target whose defining TU ALSO contains `int main` — a
     // single-file legacy tool or benchmark (http-parser's bench.c defines both
     // `bench` and `main`) — cannot be LINKED beside the harness driver: two
     // `main` symbols collide at link time ("multiple definition of `main'"). Route
@@ -3052,10 +3052,7 @@ fn run_c_direct(args: &GenerateHarnessArgs) -> Result<()> {
     // renames the source's `main`; the target is then defined IN the harness TU
     // (no separate link of that source), so there is no collision. Any
     // library sources the TU needs are still added by the link-closure repair.
-    let direct_main_tu = args.kind == "direct"
-        && !invocation_function.is_static
-        && !is_c_family_header(&source_path)
-        && functions.iter().any(|f| f.name == "main");
+    let main_tu = !is_c_family_header(&source_path) && functions.iter().any(|f| f.name == "main");
     // The project headers feed type resolution (decoder/dictionary synthesis),
     // and normally also become the harness's `#include` list. But when the
     // harness `#include`s the target source `.c` itself (static targets), that
@@ -3166,8 +3163,7 @@ fn run_c_direct(args: &GenerateHarnessArgs) -> Result<()> {
         });
     let static_sequence_target =
         static_sequence_target_itself || static_in_place_sequence_lifecycle;
-    let includes_target_source_base =
-        static_direct_target || static_sequence_target || direct_main_tu;
+    let includes_target_source_base = static_direct_target || static_sequence_target || main_tu;
     // GAP #6 (tidwall/hashmap.c): a sequence harness stack-allocates + zero-fills the
     // cluster handle and drives it through `&_bhf_handle`, which is only valid when the
     // handle's struct is fully defined in a HEADER the harness includes. When the
@@ -8527,8 +8523,15 @@ fn discard_cpp_context_for_included_target(
     };
     let source = fs::read_to_string(main_cpp)
         .with_context(|| format!("read generated C++ harness {}", main_cpp.display()))?;
-    let include = format!("#include \"{file_name}\"");
-    if source.lines().any(|line| line.trim() == include) {
+    let included = [
+        file_name.to_owned(),
+        harness_gen::build_safety::make_path(target_source),
+    ]
+    .map(|name| format!("#include \"{name}\""));
+    if source
+        .lines()
+        .any(|line| included.iter().any(|include| line.trim() == include))
+    {
         let target_key = normalized_path_key(target_source);
         contexts.retain(|context| normalized_path_key(&context.source) != target_key);
     }
@@ -11401,8 +11404,16 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
         && function.is_static
         && !function.api.is_method
         && !is_c_family_header(&source_path);
+    // A source with a `main` of its own (a single-file tool) cannot be linked
+    // beside the harness driver, which has one too. As the C lane does, include
+    // it whole instead, with its `main` renamed.
+    let main_tu = !is_c_family_header(&source_path)
+        && functions
+            .iter()
+            .any(|candidate| candidate.name == "main" && candidate.qualifier_path.is_empty());
+    let includes_target_source = static_direct_target || main_tu;
     let mut target_includes = auto_detect_c_headers(&source_path, &target_dir);
-    let mut target_sources = if static_direct_target {
+    let mut target_sources = if includes_target_source {
         Vec::new()
     } else {
         target_compile_sources(&source_path)
@@ -11416,7 +11427,7 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
             &[]
         };
     for inferred in eager_context_sources {
-        if static_direct_target && inferred == &source_path {
+        if includes_target_source && inferred == &source_path {
             continue;
         }
         if !target_sources.contains(inferred) {
@@ -11464,11 +11475,11 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
             target_includes.push(header);
         }
     }
-    if static_direct_target {
+    if includes_target_source {
         let source_include = source_path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!("static C++ source path is not valid UTF-8"))?
+            .ok_or_else(|| anyhow::anyhow!("C++ source path is not valid UTF-8"))?
             .to_owned();
         if !target_includes.contains(&source_include) {
             target_includes.push(source_include);

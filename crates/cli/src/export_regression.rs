@@ -265,6 +265,37 @@ fn replace_paths(text: &str, replacements: &[(String, String)]) -> String {
     out
 }
 
+/// Give `driver` (a harness's `main.c` or `main.cpp`) the sources it includes
+/// by their path under `source_root` through macros instead, and return the
+/// Makefile lines that define those from `$(SOURCE_ROOT)`. A driver so names a
+/// source that is called `main.c` or `main.cpp` itself.
+fn include_from_source_root(driver: &str, source_root: &Path) -> (String, String) {
+    let canonical = source_root
+        .canonicalize()
+        .unwrap_or_else(|_| source_root.to_path_buf());
+    let prefixes = [source_root, &canonical]
+        .map(|root| format!("#include \"{}/", harness_gen::build_safety::make_path(root)));
+    let mut text = String::with_capacity(driver.len());
+    let mut defines = String::new();
+    let mut count = 0;
+    for line in driver.split_inclusive('\n') {
+        let relative = prefixes
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix.as_str()))
+            .and_then(|rest| rest.trim_end().strip_suffix('"'));
+        let Some(relative) = relative else {
+            text.push_str(line);
+            continue;
+        };
+        count += 1;
+        text.push_str(&format!("#include BHF_SUITE_SOURCE_{count}\n"));
+        defines.push_str(&format!(
+            "INCLUDES += \"-DBHF_SUITE_SOURCE_{count}=\\\"$(SOURCE_ROOT)/{relative}\\\"\"\n"
+        ));
+    }
+    (text, defines)
+}
+
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -307,9 +338,25 @@ fn export_c(args: &RegressionArgs, source_root: &Path) -> Result<Exported, Strin
              SUITE_DIR ?= $(abspath $(CURDIR)/../..)\n",
             source_root.display()
         );
+        let mut defines = String::new();
+        for name in ["main.c", "main.cpp"] {
+            let path = dest.join(name);
+            let Ok(driver) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (driver, lines) = include_from_source_root(&driver, source_root);
+            if !lines.is_empty() {
+                std::fs::write(&path, driver)
+                    .map_err(|error| format!("write {}: {error}", path.display()))?;
+                defines.push_str(&lines);
+            }
+        }
         std::fs::write(
             dest.join("Makefile"),
-            format!("{header}{}", replace_paths(&makefile, &replacements)),
+            format!(
+                "{header}{}\n{defines}",
+                replace_paths(&makefile, &replacements)
+            ),
         )
         .map_err(|error| format!("write {}: {error}", dest.join("Makefile").display()))?;
 
@@ -437,6 +484,27 @@ fn write_c_runner(out: &Path, source_root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_takes_a_source_named_by_its_path_from_the_source_root() {
+        let driver = "#include <stdio.h>\n#define main bhf_included_main_1\n\
+                      #include \"/w/src/tool/main.c\"\n#undef main\n#include \"/w/other/x.h\"\n";
+        let (text, defines) = include_from_source_root(driver, Path::new("/w/src"));
+        assert_eq!(
+            text,
+            "#include <stdio.h>\n#define main bhf_included_main_1\n\
+             #include BHF_SUITE_SOURCE_1\n#undef main\n#include \"/w/other/x.h\"\n"
+        );
+        assert_eq!(
+            defines,
+            "INCLUDES += \"-DBHF_SUITE_SOURCE_1=\\\"$(SOURCE_ROOT)/tool/main.c\\\"\"\n"
+        );
+        let plain = "#include \"record.c\"\n";
+        assert_eq!(
+            include_from_source_root(plain, Path::new("/w/src")),
+            (plain.to_owned(), String::new())
+        );
+    }
 
     #[test]
     fn the_longest_path_is_replaced_first() {

@@ -253,9 +253,13 @@ Records are de-duplicated by translation unit, so a compile both interceptors se
 
 A Linux lab host cannot run a VxWorks, Green Hills INTEGRITY or QNX image, so bhf fuzzes RTOS application code (parsers, protocol handlers, radar signal processing) stub-isolated on the host: it fakes the platform headers and builds the algorithmic code with sanitizers. When a host build hits a missing RTOS header (`vxWorks.h`, `taskLib.h`, `semLib.h`, `msgQLib.h`, `INTEGRITY.h`, `sys/neutrino.h`), the repair loop fills it with the platform's types and constants (`STATUS`, `SEM_ID`, `OK`/`ERROR`, INTEGRITY `Error`/`Value`, QNX kernel calls) instead of an empty placeholder. The synthesized headers are searched with `-idirafter`, so the angled `<...>` includes resolve without shadowing a real system header. Code guarded by `#ifdef __vxworks`, `__INTEGRITY` or `__QNX__` is detected and the guard is defined, so that branch compiles. Findings from a stub-isolated build are marked reduced-fidelity: the platform behavior is faked, and the fuzzing exercises the portable logic.
 
-### `static` functions
+### `static` functions and files with a `main`
 
 For a C direct harness (manual or `auto`) whose target is a `static` function defined in a `.c` file, and a C++ direct harness whose target is a `static` free function defined in a `.cpp` file, bhf includes that source file into `main.c` or `main.cpp` and leaves it out of the Makefile's separate source list. The internal-linkage function is then callable from the harness, and targets with external linkage build as before.
+
+A file that has a `main` of its own, such as a single-file tool, is included the same way for every target in it, `static` or not, with its `main` renamed: linked beside the harness, it would bring a second `main`.
+
+The file is included by its name, except one that is called `main.c` or `main.cpp` like the harness itself: that one is included by its absolute path. `bhf capsule` and `bhf export regression` replace that path, so a capsule uses the copy it ships and a suite the file in `SOURCE_ROOT`.
 
 ## How Inputs Become Arguments
 

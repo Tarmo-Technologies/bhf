@@ -120,6 +120,54 @@ fn the_c_suite_fails_on_the_finding_until_the_bug_is_fixed() {
     assert!(!log.contains("FAIL"), "{log}");
 }
 
+/// A harness names a source called `main.c`, like its own driver, by its path.
+/// The suite reads it from `SOURCE_ROOT`, not from the tree bhf scanned.
+#[test]
+fn the_c_suite_rebuilds_a_main_c_from_the_given_checkout() {
+    if !support::require_tool(
+        Command::new("clang").arg("--version").output().is_ok(),
+        "clang",
+    ) {
+        eprintln!("skipping: no clang");
+        return;
+    }
+    let root = TestDir::new("export-regression-main-c");
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("tool")).unwrap();
+    let source = std::fs::read_to_string(fixture("regression_c/tag.c"))
+        .unwrap()
+        .replace("int parse_tag(", "static int parse_tag(");
+    assert!(source.contains("static int parse_tag("), "{source}");
+    std::fs::write(src.join("tool/main.c"), &source).unwrap();
+    let seed = root.join("seed.bin");
+    std::fs::write(&seed, b"TAAAAAAAAAAA").unwrap();
+    let work = root.join("work");
+    auto(
+        &src,
+        &work,
+        &["--languages", "c", "--seed-file", seed.to_str().unwrap()],
+    );
+    let suite = root.join("suite");
+    export(&work, &suite, "c");
+    let (passed, log) = run_suite(&suite);
+    assert!(!passed, "the planted overflow fails the suite: {log}");
+    assert!(!log.contains("BUILD FAILED"), "{log}");
+
+    let checkout = root.join("fixed-checkout");
+    std::fs::create_dir_all(checkout.join("tool")).unwrap();
+    let fixed = source.replace("if (len > 0 &&", "if (len > 0 && len <= sizeof tag &&");
+    assert_ne!(fixed, source);
+    std::fs::write(checkout.join("tool/main.c"), fixed).unwrap();
+    std::fs::remove_dir_all(&src).unwrap();
+    let output = Command::new("sh")
+        .arg(suite.join("run.sh"))
+        .env("SOURCE_ROOT", &checkout)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the fixed checkout passes: {log}");
+}
+
 #[test]
 fn the_ada_suite_fails_on_the_constraint_error_input() {
     let present = ["gnatmake", "gprbuild"]

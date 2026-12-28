@@ -5,6 +5,7 @@ use crate::c_decoders::{
     select_c_decoder_with_lifecycle_with_limits, CParamEmission,
 };
 pub use crate::c_decoders::{CHandleLifecycle, DecoderLimits};
+use crate::target_include::{self, TargetInclude, C_DRIVER};
 use crate::templates;
 use crate::HarnessGenError;
 use c_parser::CFunction;
@@ -419,7 +420,7 @@ pub fn generate_c_direct_harness(
     )?;
 
     fs::create_dir_all(&args.output_dir)?;
-    let main_path = args.output_dir.join("main.c");
+    let main_path = args.output_dir.join(C_DRIVER);
     let makefile_path = args.output_dir.join("Makefile");
     fs::write(&main_path, main_c)?;
     fs::write(&makefile_path, makefile)?;
@@ -529,7 +530,7 @@ pub fn generate_c_sequence_harness(
     )?;
 
     fs::create_dir_all(&args.output_dir)?;
-    let main_path = args.output_dir.join("main.c");
+    let main_path = args.output_dir.join(C_DRIVER);
     let makefile_path = args.output_dir.join("Makefile");
     fs::write(&main_path, main_c)?;
     fs::write(&makefile_path, makefile)?;
@@ -597,7 +598,7 @@ struct CTemplateContext {
     arg_layout: crate::arg_layout::ArgLayout,
     harness_id: String,
     qualified_target_name: String,
-    target_includes: Vec<String>,
+    target_includes: Vec<TargetInclude>,
     target_includes_dirs: Vec<String>,
     target_sources: Vec<String>,
     compile_flags: Vec<String>,
@@ -676,7 +677,7 @@ struct CSequenceTemplateContext {
     #[serde(skip)]
     arg_layout: crate::arg_layout::ArgLayout,
     harness_id: String,
-    target_includes: Vec<String>,
+    target_includes: Vec<TargetInclude>,
     target_includes_dirs: Vec<String>,
     target_sources: Vec<String>,
     compile_flags: Vec<String>,
@@ -3414,7 +3415,12 @@ fn build_c_context(args: &GenerateCDirectArgs) -> Result<CTemplateContext, Harne
         arg_layout,
         harness_id: args.harness_id.clone(),
         qualified_target_name: args.target.name.clone(),
-        target_includes: args.target_includes.clone(),
+        target_includes: target_include::target_includes(
+            C_DRIVER,
+            &args.target_includes,
+            &args.source_path,
+            &args.target_includes_dirs,
+        )?,
         target_includes_dirs: recipe_paths(&args.target_includes_dirs),
         target_sources: recipe_paths(&args.target_sources),
         compile_flags,
@@ -3545,7 +3551,12 @@ fn build_c_sequence_context_untraced(
         return Ok(CSequenceTemplateContext {
             arg_layout: crate::arg_layout::ArgLayout::new("c", "sequence", Vec::new()),
             harness_id: args.harness_id.clone(),
-            target_includes,
+            target_includes: target_include::target_includes(
+                C_DRIVER,
+                &target_includes,
+                &args.source_path,
+                &args.target_includes_dirs,
+            )?,
             target_includes_dirs: recipe_paths(&args.target_includes_dirs),
             target_sources: recipe_paths(&args.target_sources),
             compile_flags,
@@ -4080,7 +4091,12 @@ fn build_c_sequence_context_untraced(
     let mut context = CSequenceTemplateContext {
         arg_layout: crate::arg_layout::ArgLayout::new("c", "sequence", Vec::new()),
         harness_id: args.harness_id.clone(),
-        target_includes: args.target_includes.clone(),
+        target_includes: target_include::target_includes(
+            C_DRIVER,
+            &args.target_includes,
+            &args.source_path,
+            &args.target_includes_dirs,
+        )?,
         target_includes_dirs: recipe_paths(&args.target_includes_dirs),
         target_sources: recipe_paths(&args.target_sources),
         compile_flags,

@@ -7,6 +7,8 @@ pub const SERVANT_DIRECT_HARNESS_TEMPLATE: &str =
 pub const GPR_TEMPLATE: &str = include_str!("templates/harness.gpr.tera");
 pub const DIRECT_HARNESS_C_TEMPLATE: &str = include_str!("templates/direct_harness.c.tera");
 pub const SEQUENCE_HARNESS_C_TEMPLATE: &str = include_str!("templates/sequence_harness.c.tera");
+/// The project files both C drivers include.
+pub const TARGET_INCLUDES_C_TEMPLATE: &str = include_str!("templates/target_includes.c.tera");
 pub const HARNESS_MAKEFILE_TEMPLATE: &str = include_str!("templates/harness.makefile.tera");
 pub const DIRECT_HARNESS_CPP_TEMPLATE: &str = include_str!("templates/direct_harness.cpp.tera");
 pub const HARNESS_MAKEFILE_CPP_TEMPLATE: &str = include_str!("templates/harness.makefile.cpp.tera");
@@ -17,6 +19,7 @@ pub fn build_tera() -> Result<tera::Tera, tera::Error> {
     tera.add_raw_template("sequence_harness", SEQUENCE_HARNESS_TEMPLATE)?;
     tera.add_raw_template("servant_direct_harness", SERVANT_DIRECT_HARNESS_TEMPLATE)?;
     tera.add_raw_template("harness_gpr", GPR_TEMPLATE)?;
+    tera.add_raw_template("target_includes_c", TARGET_INCLUDES_C_TEMPLATE)?;
     tera.add_raw_template("direct_harness_c", DIRECT_HARNESS_C_TEMPLATE)?;
     tera.add_raw_template("sequence_harness_c", SEQUENCE_HARNESS_C_TEMPLATE)?;
     tera.add_raw_template("harness_makefile", HARNESS_MAKEFILE_TEMPLATE)?;
