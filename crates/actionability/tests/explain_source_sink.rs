@@ -4,8 +4,24 @@
 // a sanitizer crash's stack. Modeled on a real C LeakSanitizer finding (nanosvg)
 // whose stack is malloc -> nsvg__createParser -> nsvgParse -> bhf harness.
 
-use actionability::{backfill_actionability, patch_hints_for_finding, RunMode, Verdict};
+use actionability::{
+    backfill_actionability, is_harness_frame, patch_hints_for_finding, RunMode, Verdict,
+};
 use serde_json::json;
+
+/// A project's own `auto/` directory is not bhf's.
+#[test]
+fn a_projects_auto_directory_is_not_the_harness() {
+    for (function, file) in [
+        ("parse_frame", "/project/auto/main.c"),
+        ("parse_frame", "/project/auto/domain.c"),
+        ("main", "/project/auto/domain.c"),
+    ] {
+        assert!(!is_harness_frame(function, Some(file)), "{function} {file}");
+    }
+    assert!(is_harness_frame("main", Some("/work/auto/H-C0001/main.c")));
+    assert!(is_harness_frame("bhf_run_one", Some("/work/auto/main.cpp")));
+}
 
 #[test]
 fn runtime_message_source_prefix_backfills_sink_and_fix_location() {

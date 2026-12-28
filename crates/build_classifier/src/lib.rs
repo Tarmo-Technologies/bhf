@@ -396,7 +396,11 @@ fn tail_is_codegen(tail: &str) -> bool {
         // generic target-build failure. Gate the broad syntax phrasings on the
         // generated file name so a genuine syntax error in the project's own source
         // stays a distinct target error.
-        || (tail_mentions_generated_harness_file(&lower) && tail_names_generated_syntax_error(&lower))
+        || (tail_names_generated_syntax_error(&lower)
+            && match diagnostic_location(tail) {
+                Some((file, _)) => is_generated_harness_file(&file),
+                None => tail_mentions_harness_driver(tail),
+            })
 }
 
 /// The file and line of the first `file:line:col: error:` (or `file:line:
@@ -420,21 +424,39 @@ pub fn diagnostic_location(tail: &str) -> Option<(String, u32)> {
 }
 
 /// Whether `file` is code bhf generated for a harness: the driver it writes
-/// (`main.c`, `main.cpp`) or a repair under the harness's `repairs/`.
+/// ([`is_harness_driver`]) or a repair under the harness's `repairs/`.
 pub fn is_generated_harness_file(file: &str) -> bool {
     let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
-    matches!(name, "main.c" | "main.cpp" | "main.cc")
+    is_harness_driver(file)
         || file.contains("/repairs/")
         || file.contains("\\repairs\\")
         || name.starts_with("auto_stubs")
         || name.starts_with("auto_types")
 }
 
-/// #105: whether a diagnostic tail is located in the GENERATED harness driver.
-/// bhf always names it `main.c` / `main.cpp`, so an error whose location is
-/// that file is bhf's own emitted code, not the project's source.
-fn tail_mentions_generated_harness_file(lower: &str) -> bool {
-    lower.contains("main.c:") || lower.contains("main.cpp:")
+/// Whether `file`, as a diagnostic names it, is the driver bhf wrote for a
+/// harness (`main.c`, `main.cpp`). bhf compiles it in the harness's own
+/// directory, so it is named without a directory, or under `harnesses/<id>/`.
+/// A project's own `main.c` is named by its path.
+pub fn is_harness_driver(file: &str) -> bool {
+    let mut parts = file.rsplit(['/', '\\']).filter(|part| *part != ".");
+    let driver = matches!(
+        parts.next(),
+        Some("main.c" | "main.cpp" | "main.cc" | "main.cxx")
+    );
+    // The harness's id, then the directory that holds every harness.
+    driver && (parts.next().is_none() || parts.next() == Some("harnesses"))
+}
+
+/// #105: whether a diagnostic tail names the GENERATED harness driver, so its
+/// error is in bhf's own emitted code, not the project's source.
+fn tail_mentions_harness_driver(tail: &str) -> bool {
+    tail.split_whitespace().any(|word| {
+        ["main.c:", "main.cpp:"].iter().any(|name| {
+            word.find(name)
+                .is_some_and(|at| is_harness_driver(&word[..at + name.len() - 1]))
+        })
+    })
 }
 
 /// #105: C/C++ front-end phrasings for a malformed DECLARATION or a bad
@@ -508,6 +530,46 @@ mod tests {
             diagnostic_location("lib.c:12: error: expected ';'"),
             Some(("lib.c".to_owned(), 12))
         );
+    }
+
+    /// A project has a `main.c` too. bhf compiles its driver in the harness's
+    /// own directory, so the driver is named without one, or under
+    /// `harnesses/<id>/`; the project's file is named by its path.
+    #[test]
+    fn a_projects_main_c_is_not_the_generated_driver() {
+        for file in [
+            "main.c",
+            "./main.cpp",
+            "/w/harnesses/H-C1/main.c",
+            "C:\\my work\\harnesses\\H-X1\\main.cpp",
+        ] {
+            assert!(is_harness_driver(file), "{file}");
+        }
+        for file in [
+            "/p/src/main.c",
+            "src/main.cpp",
+            "C:\\p\\main.c",
+            "/p/harnesses/main.c",
+            "/p/domain.c",
+            "domain.c",
+        ] {
+            assert!(!is_harness_driver(file), "{file}");
+            assert!(!is_generated_harness_file(file), "{file}");
+        }
+        for tail in [
+            "/p/src/main.c:4:45: error: expected ';' after return statement",
+            "/p/src/main.c:4:9: error: use of undeclared identifier 'limit'",
+            "/p/domain.c:4:9: error: expected ')'",
+            // The driver only includes the file the error is in.
+            "In file included from main.c:18:\n/p/src/main.c:4:9: error: expected ')'",
+        ] {
+            assert!(
+                !is_codegen_error(&BuildErrorKind::Other {
+                    tail: tail.to_owned()
+                }),
+                "{tail}"
+            );
+        }
     }
 
     #[test]

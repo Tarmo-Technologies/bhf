@@ -2608,10 +2608,12 @@ pub fn is_harness_frame(function: &str, file: Option<&str>) -> bool {
     }
     file.is_some_and(|file| {
         let lower = file.to_ascii_lowercase();
-        (lower.contains("/auto/")
-            && (lower.ends_with("main.cpp")
-                || lower.ends_with("main.cc")
-                || lower.ends_with("main.c")))
+        let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        // The driver's own `main`, by name too: a project can have an
+        // `auto/main.c` (or `auto/domain.c`) of its own.
+        (head == "main"
+            && lower.contains("/auto/")
+            && matches!(name, "main.cpp" | "main.cc" | "main.c"))
             // The copied-in decode/runtime headers (`bhf_decode.h`,
             // `bhf_cov.*`) and any `*_runtime/` tree (`c_runtime/`,
             // `rust_runtime/`, `java_runtime/`, ...) are bhf's own code.

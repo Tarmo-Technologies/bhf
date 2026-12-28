@@ -48,7 +48,8 @@ fn releases(base: &str, path: &OsStr) -> Vec<u32> {
     releases
 }
 
-fn on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
+/// The program `name` in the first directory of `path` that has it.
+pub(crate) fn on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(path)
         .map(|dir| dir.join(&file))

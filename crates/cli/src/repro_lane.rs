@@ -2931,11 +2931,13 @@ impl CFamilyLane {
         }
 
         // The repair files bhf wrote name the headers they forward to or stub
-        //    for by absolute path; each such header ships too.
+        //    for by absolute path, and a driver so names a source that is
+        //    called `main.c` or `main.cpp` as well; each such file ships too.
         let repairs = model.harness_dir.join("repairs");
+        let names_by_path = |path: &Path| path.starts_with(&repairs) || path == model.driver;
         let named: Vec<PathBuf> = files
             .iter()
-            .filter(|path| path.starts_with(&repairs))
+            .filter(|path| names_by_path(path))
             .filter_map(|path| std::fs::read_to_string(path).ok())
             .flat_map(|text| absolute_quoted_includes(&text))
             .filter(|path| path.is_file() && !is_system(path))
@@ -3087,8 +3089,9 @@ impl CFamilyLane {
                 None => warnings.push(format!("{} has no place in the capsule", path.display())),
             }
         }
-        // The repair files ship with every absolute `#include "..."` of a
-        // shipped file made relative to their own place in the capsule.
+        // The repair files and the driver ship with every absolute
+        // `#include "..."` of a shipped file made relative to their own place
+        // in the capsule.
         let shipped: BTreeSet<String> = copies.iter().map(|copy| copy.to.clone()).collect();
         let place_shipped = |path: &Path| -> Option<String> {
             let to = place(&normalize(path)).or_else(|| {
@@ -3107,9 +3110,7 @@ impl CFamilyLane {
         let mut rewritten: std::collections::BTreeMap<String, String> = Default::default();
         let mut kept = Vec::with_capacity(copies.len());
         for copy in copies {
-            let text = copy
-                .from
-                .starts_with(&repairs)
+            let text = names_by_path(&copy.from)
                 .then(|| std::fs::read_to_string(&copy.from).ok())
                 .flatten();
             let Some(text) = text else {
@@ -5641,6 +5642,47 @@ mod tests {
             .lines()
             .find(|line| line.contains("-o poc"))
             .unwrap_or_else(|| panic!("no link line in:\n{script}"))
+    }
+
+    /// The driver names a source that is called `main.c` too by its path; in
+    /// the capsule it names the shipped copy, not the tree it was found in.
+    #[test]
+    fn a_capsule_driver_includes_the_shipped_copy_of_a_source_named_like_it() {
+        for (lane, driver) in [(&C_LANE, "main.c"), (&CPP_LANE, "main.cpp")] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("proj/tool").join(driver);
+            write(&source, "static int record(void) { return 0; }\n");
+            let spelled = harness_gen::target_include::driver_include(driver, driver, &source, &[]);
+            let harness = temp.path().join("work/harnesses/H-C0001-00000001");
+            write(
+                &harness.join(driver),
+                &format!("#include \"{spelled}\"\nint main(void) {{ return record(); }}\n"),
+            );
+            write(
+                &harness.join("Makefile"),
+                &format!(
+                    "INCLUDES = -I . -iquote \"{dir}\"\nmain: {driver}\n\
+                     \t$(CC) $(CFLAGS) $(INCLUDES) -DBHF_EXTERNAL_DRIVER -o $@ {driver} $(AUTO_EXTRA_SOURCES)\n",
+                    dir = harness_gen::build_safety::make_path(source.parent().unwrap())
+                ),
+            );
+            let plan = lane.plan_capsule(&context(&harness)).unwrap();
+            let shipped: Vec<&str> = plan.files.iter().map(|file| file.to.as_str()).collect();
+            let copy = shipped
+                .iter()
+                .find(|to| to.starts_with("sources/") && to.ends_with(driver))
+                .unwrap_or_else(|| panic!("the source ships: {shipped:?}"));
+            let written = plan
+                .generated
+                .iter()
+                .find(|file| file.to == format!("harness/{driver}"))
+                .unwrap_or_else(|| panic!("the driver is rewritten: {shipped:?}"));
+            let text = String::from_utf8_lossy(&written.bytes);
+            assert!(
+                text.starts_with(&format!("#include \"../{copy}\"\n")),
+                "{text}"
+            );
+        }
     }
 
     /// Headers keep their path relative to the include root, the include

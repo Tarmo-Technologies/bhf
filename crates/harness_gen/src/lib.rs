@@ -122,6 +122,7 @@ pub mod registry;
 pub mod rust_decoders;
 pub mod rust_generate;
 pub mod stream_init;
+pub mod target_include;
 pub mod templates;
 
 /// A command running a harness a test built with `make`. On Windows the

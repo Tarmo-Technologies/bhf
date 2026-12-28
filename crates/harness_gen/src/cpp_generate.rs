@@ -5,6 +5,7 @@ pub use crate::cpp_decoders::CppDecoderLimits;
 use crate::cpp_decoders::{select_cpp_decoder, select_cpp_decoder_with_registry_limited};
 // `select_cpp_decoder` (the default-limits probe at `cpp_parameter_type_supported`)
 // is intentionally still used; the limits-aware variant drives actual emission.
+use crate::target_include::{self, TargetInclude, CPP_DRIVER};
 use crate::templates;
 use crate::HarnessGenError;
 use cpp_parser::CppFunction;
@@ -382,7 +383,7 @@ struct CppTemplateContext {
     /// declaration. Decoder emissions intentionally erase references/cv details;
     /// reusing them in a forward declaration creates a different overload.
     forward_param_types: Vec<String>,
-    target_includes: Vec<String>,
+    target_includes: Vec<TargetInclude>,
     target_includes_dirs: Vec<String>,
     target_sources: Vec<String>,
     compile_flags: Vec<String>,
@@ -1672,14 +1673,26 @@ fn build_cpp_context_common(
             .params
             .iter()
             .any(|param| param.cpp_type.contains('&') || param.cpp_type.contains("std::"));
-    let include_source = include_source_for_receiver
+    // The caller already lists the source: a static target, or a source with a
+    // `main` of its own.
+    let source_already_included = input
+        .target_includes
+        .iter()
+        .any(|include| target_include::names_source(include, input.source_path));
+    let include_source = source_already_included
+        || include_source_for_receiver
         || include_source_for_type_defs
         || include_source_for_template
         || include_source_for_reference_param;
     let mut target_includes = input.target_includes.to_vec();
     let mut target_sources = input.target_sources.to_vec();
     if include_source {
-        if let Some(file_name) = input.source_path.file_name().and_then(|name| name.to_str()) {
+        if let Some(file_name) = input
+            .source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| !source_already_included)
+        {
             target_includes.push(file_name.to_owned());
         }
         target_sources.retain(|source| source != input.source_path);
@@ -1854,7 +1867,12 @@ fn build_cpp_context_common(
             .iter()
             .map(|parameter| parameter.cpp_type.clone())
             .collect(),
-        target_includes,
+        target_includes: target_include::target_includes(
+            CPP_DRIVER,
+            &target_includes,
+            input.source_path,
+            input.target_includes_dirs,
+        )?,
         target_includes_dirs: crate::c_generate::recipe_paths(input.target_includes_dirs),
         target_sources: crate::c_generate::recipe_paths(&target_sources),
         compile_flags: cpp_compile_flags_with_stl_compat(
@@ -2500,7 +2518,7 @@ fn target_header_declares(
 /// name. A comment or string mentioning `foo(` also matches, which only costs a
 /// suppressed forward declaration on a header that is very likely to declare it
 /// anyway.
-fn declares_identifier(text: &str, name: &str) -> bool {
+pub(crate) fn declares_identifier(text: &str, name: &str) -> bool {
     let bytes = text.as_bytes();
     text.match_indices(name).any(|(start, _)| {
         let end = start + name.len();

@@ -9,9 +9,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-{%- for header in target_includes %}
-#include "{{ header }}"
-{%- endfor %}
+{%- include "target_includes_c" %}
 {%- if expert_jpeg_decompress %}
 #include <setjmp.h>
 {%- endif %}

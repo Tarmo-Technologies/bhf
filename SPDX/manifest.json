@@ -3951,6 +3951,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/source_with_its_own_main.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/stack_depth_novelty.rs",
       "license": "Apache-2.0"
     },
@@ -4611,6 +4615,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/harness_gen/src/target_include.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/harness_gen/src/templates.rs",
       "license": "Apache-2.0"
     },
@@ -4649,6 +4657,10 @@
     {
       "path": "crates/harness_gen/src/templates/servant_direct_harness.adb.tera",
       "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/harness_gen/src/templates/target_includes.c.tera",
+      "license": "Apache-2.0 -#}"
     },
     {
       "path": "crates/harness_gen/tests/ada_crash_on_finding.rs",

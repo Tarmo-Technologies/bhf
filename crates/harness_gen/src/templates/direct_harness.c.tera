@@ -10,28 +10,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-{%- for header in target_includes %}
-{%- if header is ending_with(pat=".c") or header is ending_with(pat=".cc") or header is ending_with(pat=".cpp") or header is ending_with(pat=".cxx") or header is ending_with(pat=".cu") %}
-/* Whole translation-unit include (reaches the TU's static/internal functions).
- * Rename any `main` it defines so it can't collide with the harness driver's own
- * `main` — an example/REPL TU (tinyexpr's repl.c, *example*.c, benchmark.c) ships
- * its own `int main`, which otherwise causes "redefinition of 'main'". */
-#define main bhf_included_main_{{ loop.index }}
-#include "{{ header }}"
-#undef main
-/* A whole-TU include may macro-poison the standard allocator names to force a
- * project's own wrappers (tomlc99: `#define free(x) error - forbidden - use FREE
- * instead`). That poison is still active for the harness's own free/malloc below,
- * breaking the build. Restore the real names (a no-op when not poisoned; the
- * target's already-compiled code keeps its own wrappers). */
-#undef free
-#undef malloc
-#undef calloc
-#undef realloc
-{%- else %}
-#include "{{ header }}"
-{%- endif %}
-{%- endfor %}
+{%- include "target_includes_c" %}
 #include "bhf_decode.h"
 
 /* Project headers sometimes redirect libc calls with object-like macros

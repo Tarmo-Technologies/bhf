@@ -12,6 +12,9 @@
 - The `bhf-pr` action no longer passes the job's token to the build when it installs bhf from source.
 - The `coverage` mode of the `bhf-pr` action keeps to `campaign-time`. It ignored the input, so on a tree with many targets it ran until the job was cancelled and reported nothing.
 - C and C++ line coverage works with any LLVM release (#497). bhf looked for `llvm-cov` and `llvm-profdata` under version 18 or no version only, and preferred 18 whatever the compiler, though `llvm-profdata` reads only the profiles of its own release. On a host with other versions, such as GitHub's `ubuntu-latest`, nothing was measured. It now takes the tools of the clang that builds the coverage harness.
+- C and C++ targets in a source called `main.c` or `main.cpp` build when the harness has to include that source, as it does for a `static` function (#499). The harness has the same name and included itself (`#include nested too deeply`). A compile error in such a source is also reported as the project's, where it was called a malformed harness.
+- C++ targets in a file with a `main` of its own build, and so do C `sequence` harnesses for one (#499). The file was linked beside the harness, which has a `main` too, so no function of a single-file C++ tool could be fuzzed. Its classes are targets also when no header declares them.
+- An unsymbolized sanitizer report is resolved with `addr2line` on Windows when there is no `llvm-symbolizer` (#500). bhf looked for the program without `.exe`.
 - A C or C++ harness whose line coverage could not be measured is reported with the reason and what to install, where a run said nothing. The `coverage` mode of the `bhf-pr` action gives a warning for it, and when a run measured no coverage at all.
 
 ## 0.7.0 - 2026-12-27
