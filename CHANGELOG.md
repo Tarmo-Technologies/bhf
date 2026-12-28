@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+### Changed
+- `install-offline-update.sh` looks for the activation hook at `/usr/local/sbin/bhf-activate` by default. When there is none, it still runs a hook at the default path of 0.7.0 and earlier, and prints a note with both paths. A later release will drop the earlier path: install the hook at the new one, or pass `--activate-hook`.
+
 ### Fixed
 - The example workflow for scheduled runs, `bhf-scheduled.example.yml`, grants `security-events: write`. Without it the SARIF upload failed the weekly batch run, and the prune and coverage runs after it were cancelled. Its checkouts now also set `persist-credentials: false`, so the job's token is not on the disk while fuzzed code runs. Add both to a copy you made.
 - The `bhf-pr` action no longer passes the job's token to the build when it installs bhf from source.

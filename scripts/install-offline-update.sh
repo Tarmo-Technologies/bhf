@@ -11,7 +11,10 @@ PACKAGE_DIR=""
 TRUSTED_PUBLIC_KEY="/etc/bhf/trust/publisher.pub"
 TRUST_POLICY="/etc/bhf/trust/operator-policy.json"
 PREFIX="/opt/bhf"
-DEFAULT_ACTIVATE_HOOK="/usr/local/sbin/vams-bhf-activate"
+DEFAULT_ACTIVATE_HOOK="/usr/local/sbin/bhf-activate"
+# The default up to 0.7.0. Used when nothing is at the new path; to be dropped in
+# a later release.
+FORMER_ACTIVATE_HOOK="/usr/local/sbin/vams-bhf-activate"
 ACTIVATE_HOOK=""
 ACTIVATE_HOOK_SET=0
 NO_ACTIVATE_HOOK=0
@@ -152,6 +155,8 @@ elif [[ "$ACTIVATE_HOOK_SET" -eq 1 ]]; then
   [[ -f "$ACTIVATE_HOOK" && -x "$ACTIVATE_HOOK" ]] || usage_error "--activate-hook is not an executable file: $ACTIVATE_HOOK"
 elif [[ -f "$DEFAULT_ACTIVATE_HOOK" && -x "$DEFAULT_ACTIVATE_HOOK" ]]; then
   ACTIVATE_HOOK="$DEFAULT_ACTIVATE_HOOK"
+elif [[ -f "$FORMER_ACTIVATE_HOOK" && -x "$FORMER_ACTIVATE_HOOK" ]]; then
+  ACTIVATE_HOOK="$FORMER_ACTIVATE_HOOK"
 fi
 
 PACKAGE_DIR="$(cd "${PACKAGE_DIR:-$(dirname "${BASH_SOURCE[0]}")}" && pwd -P)"
@@ -411,6 +416,10 @@ if [[ "$NO_IMAGE" -eq 0 ]]; then
 
   step "Activate image"
   if [[ -n "$ACTIVATE_HOOK" ]]; then
+    if [[ "$ACTIVATE_HOOK_SET" -eq 0 && "$ACTIVATE_HOOK" == "$FORMER_ACTIVATE_HOOK" ]]; then
+      printf 'install-offline-update.sh: note: %s is the former default path of the hook, which a later release will not look for; install the hook as %s, or pass --activate-hook\n' \
+        "$FORMER_ACTIVATE_HOOK" "$DEFAULT_ACTIVATE_HOOK" >&2
+    fi
     printf '+ '
     quote_cmd "$ACTIVATE_HOOK" "$IMAGE_TAG"
     if [[ "$DRY_RUN" -eq 0 ]]; then
