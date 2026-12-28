@@ -2303,6 +2303,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/src/llvm_tools.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/src/main.rs",
       "license": "Apache-2.0"
     },
