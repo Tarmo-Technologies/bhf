@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-28
+
 ### Changed
 - `install-offline-update.sh` looks for the activation hook at `/usr/local/sbin/bhf-activate` by default. When there is none, it still runs a hook at the default path of 0.7.0 and earlier, and prints a note with both paths. A later release will drop the earlier path: install the hook at the new one, or pass `--activate-hook`.
 
