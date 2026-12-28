@@ -71,13 +71,10 @@ fn find_in(explicit: Option<PathBuf>, path: Option<&std::ffi::OsStr>) -> Option<
     if let Some(program) = crate::llvm_tools::find_in("llvm-symbolizer", path) {
         return Some(llvm(program));
     }
-    std::env::split_paths(path)
-        .map(|dir| dir.join("addr2line"))
-        .find(|candidate| candidate.is_file())
-        .map(|program| Symbolizer {
-            kind: Kind::Addr2line,
-            program,
-        })
+    crate::llvm_tools::on_path("addr2line", path).map(|program| Symbolizer {
+        kind: Kind::Addr2line,
+        program,
+    })
 }
 
 /// One `(<module>+0x<offset>)` reference in a report line.
@@ -315,7 +312,9 @@ mod tests {
     fn the_symbolizer_search_order() {
         let dir = tempfile::tempdir().unwrap();
         let touch = |name: &str| {
-            let path = dir.path().join(name);
+            let path = dir
+                .path()
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             std::fs::write(&path, b"").unwrap();
             path
         };
