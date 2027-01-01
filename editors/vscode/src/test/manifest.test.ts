@@ -28,8 +28,8 @@ test("the documentation names the commands as the palette does", () => {
   const titles: string[] = manifest.contributes.commands.map(
     ({ title }: { title: string }) => title,
   );
-  const guide = read("../../docs/vscode-thin-client.md");
-  const windows = read("../../docs/site/windows.md");
+  const guide = read("../../docs/editors.md");
+  const windows = read("../../docs/windows.md");
   for (const text of [guide, windows]) {
     const named = [...text.matchAll(/`(BHF: [^`]+)`/g)].map(([, title]) => title);
     assert.ok(named.length > 3);

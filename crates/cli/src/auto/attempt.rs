@@ -13961,17 +13961,17 @@ mod stamp_tests {
         }
     }
 
-    /// docs/site/vulnerability-coverage.md names the lanes the shim is
-    /// preloaded into and the lanes with no sink oracles; both lists match
+    /// docs/runtime-checks.md names the lanes the shim is loaded into and the
+    /// lanes with no sink oracles; both lists match
     /// [`super::lane_sink_oracles`].
     #[test]
-    fn vulnerability_coverage_names_the_lanes_with_and_without_sink_oracles() {
+    fn the_runtime_checks_guide_names_the_lanes_with_and_without_sink_oracles() {
         use super::LaneSinkOracles;
         use clap::ValueEnum as _;
         use std::collections::BTreeSet;
         use std::path::Path;
         let doc = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/vulnerability-coverage.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runtime-checks.md"),
         )
         .unwrap();
         let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -13982,16 +13982,16 @@ mod stamp_tests {
                 .collect()
         };
         let preloaded = doc
-            .split_once("preloaded into these lanes' harnesses: ")
+            .split_once("bhf loads the shim into the harnesses of these languages: ")
             .and_then(|(_, rest)| rest.split_once('.'))
             .map(|(list, _)| names(list))
-            .expect("vulnerability-coverage.md names the lanes the shim is preloaded into");
+            .expect("runtime-checks.md names the languages the shim is loaded for");
         let without = doc
             .split_once(" have no sink oracles yet")
             .or_else(|| doc.split_once(" has no sink oracles yet"))
             .and_then(|(before, _)| before.rsplit_once(". "))
             .map(|(_, list)| names(list))
-            .expect("vulnerability-coverage.md names the lanes with no sink oracles");
+            .expect("runtime-checks.md names the languages with no sink oracles");
         let lanes_with = |want: fn(LaneSinkOracles) -> bool| -> BTreeSet<String> {
             crate::auto::candidate::LangSelector::value_variants()
                 .iter()

@@ -3,9 +3,9 @@
 This is a historical engineering plan as well as a forward roadmap. Dated
 milestones, command sketches, agent instructions, and acceptance criteria below
 record what was proposed at the time; they are not the operator reference. Use
-[`docs/site/`](docs/site/) and live `bhf <command> --help` output for current
+[`docs/`](docs/README.md) and live `bhf <command> --help` output for current
 behavior. Current optional LLM/MCP workflows are documented in
-[`docs/site/llm.md`](docs/site/llm.md).
+[`docs/llm.md`](docs/llm.md).
 
 BHF currently fuzzes sixteen languages: Ada, C, C++, Rust, Java, Python,
 Perl, Go, COBOL, Fortran, C#, JavaScript, TypeScript, Ruby, Lua, and PHP.
@@ -21,7 +21,7 @@ keyword set, built with `-gnat83`) and is discovered + statically analyzed
 
 ## Current implementation snapshot
 
-The user-facing current behavior is documented under `docs/site/`. In brief:
+The user-facing current behavior is documented under `docs/`. In brief:
 
 - `bhf auto` is the complete sixteen-lane entry point. The narrower manual
   commands intentionally differ: `scan` and `generate-harness` cover Ada/C/C++,
@@ -1213,7 +1213,7 @@ JSON (always), Markdown (always), **SARIF 2.1.0** when `--sarif`, JUnit XML when
 ## 16. Historical CLI design
 
 This section preserves the original command design. Several names and scopes
-changed during implementation; use `docs/site/cli.md` and live `--help`, not the
+changed during implementation; use `docs/cli.md` and live `--help`, not the
 sketches below, for current automation.
 
 Each command: `inputs`, `outputs`, `example`, `failure behavior`.
@@ -1451,7 +1451,7 @@ Each milestone: goal, deliverables, tasks, acceptance, example, risks, deferrabl
 - **Follow-ups**: delivered. Native Windows has coverage feedback and the
   persistent fork server, and `bhf auto` takes the build context of a library
   from its solution, compile database, CMake files or VS Code settings (see
-  `docs/site/windows.md`).
+  `docs/windows.md`).
 
 ### M18 — Daemon and IDE plug-ins (stretch)
 - **Goal**: long-running JSON-RPC daemon + thin VS Code client.
@@ -1968,7 +1968,7 @@ end Main;
 1. Raw IIOP mode (research-lab graduation).
    - Foundation started: `iiop` crate for GIOP message headers, whole-message framing, service contexts, GIOP 1.2 request headers, and CDR primitive/string decoding. **Extended (HDF-7):** a CDR/GIOP **encoder** (`encode.rs`) and an in-process request **dispatch to a fake servant** (`dispatch.rs`) now close the encode → decode → dispatch loop as a library capability. **Delivered over TCP (#315):** `bhf fuzz --protocol-profile` with a `giop` profile sends GIOP 1.2 requests to a servant. A live ORB remains.
 2. Daemon multi-tenant authentication and RBAC. **Delivered:** `bhf-daemon --security-config`
-   (viewer, operator and workspace-admin roles; see `docs/site/daemon.md`).
+   (viewer, operator and workspace-admin roles; see `docs/daemon.md`).
 3. GNAT Studio plug-in feature parity with VS Code plug-in: it does not start fuzz
    runs or delete a finding; the other finding workflows are in both (`docs/ide-parity.md`).
 4. Container/sandbox harness execution (firejail/bwrap) by default.
@@ -2022,7 +2022,7 @@ end Main;
       exact flagged line was executed without a crash or oracle hit. The latter
       is weak false-positive evidence (and lowers confidence to `low`), not proof
       that the finding is safe.
-    - Update `docs/site/auto.md` and `docs/finding-report-fields.md` to explain
+    - Update `docs/auto.md` and `docs/results.md` to explain
       that distinction, including the meaning of
       `classification: static_scan` + `confirmation: fuzz_exercised`, and add
       `fuzz_exercised` to the documented raw-provenance values.
@@ -2814,7 +2814,7 @@ fast on a warm cache.
 module (merge-base aware) reused by `list-targets`, and the composite Action
 `.github/actions/bhf-pr/` (base-ref resolve, release-binary install with source
 fallback, SARIF upload, sticky comment) with a copy-paste example workflow and
-`docs/site/ci.md`. Scoping reuses the post-discovery `target_files` filter + the
+`docs/ci.md`. Scoping reuses the post-discovery `target_files` filter + the
 discovery cache. Remaining follow-up: true incremental baseline delta (fuzz base vs
 head, report only newly-introduced findings) — diff-scoping covers the common case.
 
@@ -2863,7 +2863,7 @@ mainstream.
   needed). cobc is GPLv3 (subprocess-only), libcob LGPLv3 (links into the user
   harness, like the GNAT runtime). Validated on a 23-project / 2925-file campaign:
   0 panics, 30/38 build+fuzz, 0 crash-FPs, 2 real command-injection findings. See
-  `docs/site/cobol.md`. **Remaining:** `ACCEPT`/file-`READ` input surfaces, linking
+  `docs/languages.md`. **Remaining:** `ACCEPT`/file-`READ` input surfaces, linking
   sibling `CALL`ed programs, embedded `EXEC SQL`/`CICS`.
 - **Fortran** — **Shipped 2026-07-12.** Like COBOL, reuses the C engine: a
   `subroutine`/`function` with a `character` byte-buffer argument is compiled with
@@ -2874,7 +2874,7 @@ mainstream.
   CWE attribution — no exit-interposition needed. From-scratch scanner. libgfortran
   (LGPLv3) links into the user harness like the C runtime. Campaign: 20 projects /
   40,367 files, 0 panics, 13,406 fuzzable procedures, 6,500+ exec/s, 0 FP. See
-  `docs/site/fortran.md`. **Remaining:** numeric-array / Fortran-`READ` surfaces,
+  `docs/languages.md`. **Remaining:** numeric-array / Fortran-`READ` surfaces,
   full fixed-form (.f77) column parsing.
 - **JavaScript / Node.js** — **Shipped 2026-07-12.** Node interpreted lane (like
   Python/Perl): an exported function (CommonJS + ESM) taking a `Buffer`/`string` is
@@ -2890,14 +2890,14 @@ mainstream.
   positives; finds an uncontrolled-recursion crash end-to-end. Post-launch: a mined
   literal **dictionary** (past `==` gates), **class instance + static methods**, and
   a taint-confirmed **command-injection detector** (BHF-431/CWE-78). See
-  `docs/site/javascript.md`. **Remaining:** multi-argument synthesis; more sink
+  `docs/languages.md`. **Remaining:** multi-argument synthesis; more sink
   detectors (path traversal). Prototype pollution shipped as BHF-509.
 - **TypeScript** — **Shipped 2026-07-12.** Reuses the JS parser + Node framed
   driver: the `.ts`/`.tsx` source is discovered directly (the name-extracting
   parser strips type annotations; interfaces/type aliases/`private`/`abstract`
   members excluded), transpiled to CommonJS with esbuild (local imports bundled,
   `node_modules` external), and fuzzed by the same warm-Node driver. `.d.ts` skipped.
-  See `docs/site/javascript.md#typescript`.
+  See `docs/languages.md`.
 - **C#** — **Shipped 2026-07-12.** .NET lane over the shared fork-server engine: a
   `public` method taking a `byte[]`/`string`/`Stream` is discovered, the target is
   built via `dotnet` through a project reference (the reference pinned to the best
@@ -2912,7 +2912,7 @@ mainstream.
   69,608-file campaign: 0 panics, 3,113 fuzzable methods discovered; end-to-end on
   YamlDotNet at ~15k exec/s with 2,304 edges and 8 fuzz-confirmed
   `IndexOutOfRangeException` findings (a real empty-string edge case). See
-  `docs/site/csharp.md`. **Remaining:** widen beyond a single input parameter
+  `docs/languages.md`. **Remaining:** widen beyond a single input parameter
   (constructed options/context objects, generic methods).
 
 ### 30.4 Sequencing and evidence

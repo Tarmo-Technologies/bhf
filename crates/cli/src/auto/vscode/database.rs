@@ -750,10 +750,10 @@ mod tests {
         assert_eq!(size(&["clang"], &["z.lib"]), size(&["clang", "z.lib"], &[]));
     }
 
-    /// The example of `docs/site/windows.md`: its files give what it shows.
+    /// The example of `docs/windows.md`: its files give what it shows.
     #[test]
     fn the_example_for_windows_is_read_as_its_page_says() {
-        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/windows.md");
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/windows.md");
         let page = std::fs::read_to_string(page).unwrap();
         let mut sections = page.split("\n## ");
         let section = sections.find(|section| section.starts_with("VS Code projects"));

@@ -2345,7 +2345,7 @@ mod mcp_docs_tests {
 
     fn doc(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/site")
+            .join("../../docs")
             .join(name);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
@@ -2361,8 +2361,7 @@ mod mcp_docs_tests {
     }
 
     /// daemon.md names the tools `tools/list` advertises: the three of a
-    /// default build, and the two `--features llm` adds. index.md says the
-    /// same counts.
+    /// default build, and the two `--features llm` adds.
     #[test]
     fn the_daemon_docs_list_the_tools_tools_list_advertises() {
         let daemon = doc("daemon.md");
@@ -2390,13 +2389,6 @@ mod mcp_docs_tests {
             expected.extend(llm_tools);
         }
         assert_eq!(advertised, expected);
-
-        let index = doc("index.md");
-        let normalized_index = index.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized_index.contains("three read-only MCP tools (five with the `llm` feature)"),
-            "index.md states the daemon's tool counts"
-        );
     }
 }
 

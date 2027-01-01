@@ -837,34 +837,42 @@ mod tests {
         assert_eq!(Dialect::from_str("not-a-dialect"), None);
     }
 
-    /// The README's "Legacy code" bullet names exactly the report-only
-    /// dialects, and says they are not fuzzed.
+    /// The README's "Legacy code" bullet names every report-only dialect in the
+    /// sentence that says so, and only fuzzable ones in the others.
     #[test]
     fn the_readme_names_the_report_only_dialects() {
         let readme = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
         )
         .unwrap();
-        let start = readme
-            .find("- **Legacy code.**")
+        let bullet = readme
+            .lines()
+            .find_map(|line| line.strip_prefix("- **Legacy code.** "))
             .expect("README has a Legacy code bullet");
-        let rest = &readme[start + 2..];
-        let bullet = &rest[..rest.find("\n- ").unwrap_or(rest.len())];
-        assert!(bullet.contains("report-only"), "{bullet}");
-        for dialect in ALL {
-            // `pre-C++98 (cfront/ARM)` is `pre-C++98` in prose.
-            let name = dialect.label().split(" (").next().unwrap();
-            // As a word: `C++98` is not named by `pre-C++98`.
-            let named = bullet.match_indices(name).any(|(at, _)| {
-                !bullet[..at]
+        let (report_only, others): (Vec<&str>, Vec<&str>) = bullet
+            .split(". ")
+            .partition(|sentence| sentence.contains("report-only"));
+        assert_eq!(report_only.len(), 1, "{bullet}");
+        // As a word: `C++98` is not named by `pre-C++98`.
+        let names = |sentence: &str, name: &str| {
+            sentence.match_indices(name).any(|(at, _)| {
+                !sentence[..at]
                     .chars()
                     .next_back()
                     .is_some_and(|before| before.is_alphanumeric() || before == '-')
-            });
-            match dialect.fuzz_support() {
-                FuzzSupport::ReportOnly => assert!(named, "{name} missing: {bullet}"),
-                FuzzSupport::Fuzzable => assert!(!named, "{name} is fuzzable: {bullet}"),
-            }
+            })
+        };
+        for dialect in ALL {
+            // `pre-C++98 (cfront/ARM)` is `pre-C++98` in prose.
+            let name = dialect.label().split(" (").next().unwrap();
+            let is_report_only = dialect.fuzz_support() == FuzzSupport::ReportOnly;
+            assert_eq!(
+                names(report_only[0], name),
+                is_report_only,
+                "{name}: {bullet}"
+            );
+            let said_to_be_fuzzed = others.iter().any(|sentence| names(sentence, name));
+            assert!(!(said_to_be_fuzzed && is_report_only), "{name}: {bullet}");
         }
     }
 

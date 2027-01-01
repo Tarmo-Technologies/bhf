@@ -39,7 +39,7 @@ fn flags(help: &str) -> BTreeSet<String> {
 }
 
 fn auto_md() -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/auto.md"))
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/auto.md"))
         .unwrap()
 }
 

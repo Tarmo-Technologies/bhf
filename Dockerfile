@@ -17,7 +17,7 @@
 #                 language toolchains or validation sweep helpers.
 #
 # Fuzzing needs a few runtime privileges the image cannot grant itself; grant
-# them at `docker run` time (see docker/compose.yaml and docs/site/docker.md):
+# them at `docker run` time (see docker/compose.yaml and docs/docker.md):
 #   --cap-add=SYS_PTRACE     LeakSanitizer / ASan stop-the-world
 #   --shm-size=2g            coverage bitmaps + cmplog shared memory
 #   -v bhf_work:/work        persist findings, corpora, replay binaries
@@ -296,7 +296,7 @@ RUN source /usr/local/share/bhf/language-selection.sh; \
 # --- License compliance: third-party notices + GPL/LGPL corresponding-source offer ---
 # BHF's own license is Apache-2.0; bundled packages retain their own terms.
 # These generated notices cover OS packages. Per-package full license
-# text stays in /usr/share/doc/*/copyright. See docs/site/docker.md#licensing.
+# text stays in /usr/share/doc/*/copyright. See docs/docker.md#licensing-and-redistribution.
 COPY docker/compliance/ /usr/local/share/bhf/compliance/
 ARG BHF_VERSION=0.0.0-local
 RUN bash /usr/local/share/bhf/compliance/generate-notices.sh /usr/share/bhf/licenses \
@@ -387,7 +387,7 @@ RUN source /usr/local/share/bhf/language-selection.sh; \
 # own instrumentation dependency) plus the SDK build packages a net8.0 harness
 # restore pulls, so a self-contained C# target builds offline. A target with its
 # OWN NuGet PackageReferences still needs those staged into NUGET_PACKAGES by the
-# operator (see docs/site/docker.md), exactly like a Maven target's ~/.m2.
+# operator (see docs/docker.md), exactly like a Maven target's ~/.m2.
 RUN source /usr/local/share/bhf/language-selection.sh; \
     languages="$(cat /usr/local/share/bhf/selected-languages.txt)"; \
     if bhf_has_language "$languages" csharp; then \

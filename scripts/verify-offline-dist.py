@@ -6,7 +6,7 @@ Use --verified-copy to hand off the exact verified bytes, published without
 replacing any existing destination. Requires Python 3.8+ and an operator-trusted
 OpenSSL with Ed25519 pkeyutl support. No network access or third-party Python
 packages are used. This verifier and public key must be obtained independently
-of the unverified distribution. See docs/verified-distribution-handoff.md.
+of the unverified distribution. See docs/offline.md.
 """
 import argparse
 import hashlib

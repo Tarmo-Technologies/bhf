@@ -230,7 +230,7 @@ class GoRerunTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
-    PAGE = Path(publish.HERE).parents[1] / "docs/site/sweep-500.md"
+    PAGE = Path(publish.HERE).parents[1] / "docs/studies/sweep-500.md"
 
     def publish_to(self, page: Path, *args: str) -> None:
         with mock.patch("sys.argv", ["publish.py", "--page", str(page), *args]), \

@@ -12,7 +12,7 @@
 //! `bhf auto --engine winafl` on a tiny C project with a planted heap overflow
 //! then finds it with nonzero WinAFL coverage, and the finding replays,
 //! explains and packages into a capsule that reproduces it (see
-//! docs/site/windows.md).
+//! docs/windows.md).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -20,10 +20,10 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.classify(), "true")
 
     def test_root_markdown_and_documentation_can_skip_heavy_ci(self):
-        self.assertEqual(self.classify("README.md", "CHANGELOG.md", "docs/site/install.md"), "false")
+        self.assertEqual(self.classify("README.md", "CHANGELOG.md", "docs/toolchains.md"), "false")
 
     def test_website_builder_retains_its_existing_exemption(self):
-        self.assertEqual(self.classify("scripts/docs/build-site.py", "docs/site/install.md"), "false")
+        self.assertEqual(self.classify("scripts/docs/build-site.py", "docs/toolchains.md"), "false")
 
     def test_source_fixture_and_benchmark_markdown_runs_full_ci(self):
         for path in ("crates/demo/README.md", "tests/fixtures/case.md", "benchmarks/result.md",

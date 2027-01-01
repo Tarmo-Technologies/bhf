@@ -34,7 +34,7 @@ usage() {
 Usage: install.sh [options]
 
 Install or update a binary-only BHF distribution. The binaries, the harness
-runtimes and the documentation (README.md, RUN-BHF.md, docs/) go to --prefix.
+runtimes and the documentation (README.md, docs/) go to --prefix.
 
 On a TTY the interactive installer shows a whiptail (or dialog) boxed "popup"
 checklist — Up/Down move, Space toggles, Enter accepts, Esc/Cancel aborts. If
@@ -1006,13 +1006,12 @@ run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$TOOL_DIR/." "$NEW_PREFIX/"
 # The documentation beside the bundle's README.md, laid out as in the bundle
 # so its relative links resolve in the prefix too: the top-level guides and
 # notices, VERSION, docs/, examples/, schemas/, the benchmark write-ups under
-# benchmarks/, and the READMEs the guides link under docker/, evidence/,
-# crates/ and SPDX/. The bundle's docs/ merges with the tool's docs/; the tool
-# already carries c_runtime/.
+# benchmarks/, and the READMEs the guides link under docker/ and crates/. The
+# tool already carries c_runtime/.
 for doc in "$BUNDLE_ROOT"/*.md "$BUNDLE_ROOT/LICENSE" "$BUNDLE_ROOT/NOTICE" \
   "$BUNDLE_ROOT/VERSION" "$BUNDLE_ROOT/docs" "$BUNDLE_ROOT/examples" \
   "$BUNDLE_ROOT/schemas" "$BUNDLE_ROOT/benchmarks" "$BUNDLE_ROOT/docker" \
-  "$BUNDLE_ROOT/evidence" "$BUNDLE_ROOT/crates" "$BUNDLE_ROOT/SPDX"; do
+  "$BUNDLE_ROOT/crates"; do
   [[ -e "$doc" && ! -L "$doc" ]] || continue
   run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$doc" "$NEW_PREFIX/"
 done

@@ -10,9 +10,8 @@
 
 set -euo pipefail
 
-# The files README.md and the documentation index link, the license notices
-# a binary distribution carries, and the plan and benchmark write-ups the
-# guides cite.
+# The files README.md and the guides link, and the license notices a binary
+# distribution carries.
 DIST_DOC_FILES=(
   README.md
   INSTALL.md
@@ -24,16 +23,11 @@ DIST_DOC_FILES=(
   SECURITY.md
   CONTRIBUTING.md
   CODE_OF_CONDUCT.md
-  ROADMAP.md
-  DEVELOPMENT_PLAN.md
   docker/README.md
   docker/compliance/README.md
   docker/compliance/WRITTEN-OFFER.md
-  evidence/v0.3.0/README.md
   c_runtime/zephyr/README.md
   crates/target_transport/tests/freertos/README.md
-  crates/ada_parser/tests/golden/README.md
-  SPDX/README.md
 )
 # Every Markdown write-up under benchmarks/ (READMEs, analyses and results),
 # without the scripts and raw data beside them.
@@ -56,7 +50,7 @@ Copy the user documentation of the bhf checkout at SOURCE_ROOT into DEST_DIR,
 keeping the repository layout: README.md, INSTALL.md, RELEASE_NOTES.md,
 CHANGELOG.md, the license notices, docs/, examples/, schemas/, every
 Markdown page under benchmarks/, and the READMEs that the guides link under
-docker/, evidence/, c_runtime/, crates/ and SPDX/. Existing copies of docs/,
+docker/, c_runtime/ and crates/. Existing copies of docs/,
 examples/, schemas/ and benchmarks/ in DEST_DIR are replaced.
 EOF
 }
@@ -73,7 +67,7 @@ esac
 SOURCE_ROOT=$1
 DEST_DIR=$2
 [[ -d "$SOURCE_ROOT" ]] || die "source root is not a directory: $SOURCE_ROOT"
-[[ -d "$SOURCE_ROOT/docs/site" ]] || die "not a bhf checkout (no docs/site): $SOURCE_ROOT"
+[[ -f "$SOURCE_ROOT/docs/README.md" ]] || die "not a bhf checkout (no docs/README.md): $SOURCE_ROOT"
 
 mkdir -p "$DEST_DIR"
 for path in "${DIST_DOC_FILES[@]}"; do
@@ -98,3 +92,5 @@ for dir in "${DIST_DOC_DIRS[@]}"; do
   rm -rf "${DEST_DIR:?}/$dir"
   cp -R "$SOURCE_ROOT/$dir" "$DEST_DIR/$dir"
 done
+# Working notes that git ignores are no documentation.
+rm -rf "${DEST_DIR:?}/docs/superpowers"

@@ -51,7 +51,7 @@ fn has_built_and_fuzzed(work: &Path) -> bool {
 #[cfg_attr(
     windows,
     ignore = "the tree's build is a POSIX shell script (build.sh), which native Windows \
-              cannot run; see docs/site/windows.md"
+              cannot run; see docs/windows.md"
 )]
 fn unsafe_search_and_run_recovers_flags_from_build_sh() {
     let bin = bhf_bin();

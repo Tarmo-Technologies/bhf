@@ -25,8 +25,7 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 /// The one command that covers the usual job, shown at the end of
 /// `bhf auto --help`. Long-form help spells out how to size each flag; the
-/// same guidance lives in `docs/recommended-sweep.md` (shipped in a distribution
-/// as `RECOMMENDED-SWEEP.md`).
+/// same guidance lives in `docs/getting-started.md`.
 const RECOMMENDED_SWEEP: &str = "\
 RECOMMENDED SWEEP:
   bhf auto /path/to/source-tree \\
@@ -65,8 +64,7 @@ RECOMMENDED SWEEP:
   --debug      backtrace if bhf itself panics; adds detail
                to the bug report
 
-Read bhf_work/results/INDEX.md first. Full guide: \
-RECOMMENDED-SWEEP.md (docs/recommended-sweep.md in the repository).";
+Read bhf_work/results/INDEX.md first. Full guide: docs/getting-started.md.";
 
 fn parse_positive_mib(value: &str) -> std::result::Result<usize, String> {
     value
@@ -5653,7 +5651,7 @@ fn default_skips_note(skips: &crate::auto::discovery::DefaultSkips) -> Option<St
     }
     Some(format!(
         "bhf auto: skipped as non-library code by default: {}; keep a directory with \
-         --include-dir <name> (see docs/site/auto.md#discovery)",
+         --include-dir <name> (see docs/auto.md#discovery)",
         parts.join(", ")
     ))
 }

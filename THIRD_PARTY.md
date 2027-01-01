@@ -2,7 +2,7 @@
 
 # Third-Party Licensing
 
-This page lists the libraries bhf links and the external tools it can run, with each one's license and the tier it may be used in. [Licensing](docs/site/licensing.md) describes the `--profile` values (`strict-permissive`, `external-tools`, `research-lab`) and the `bhf license-audit` command.
+This page lists the libraries bhf links and the external tools it can run, with each one's license and the tier it may be used in. [Licensing](docs/licensing.md) describes the `--profile` values (`strict-permissive`, `external-tools`, `research-lab`) and the `bhf license-audit` command.
 
 Tiers used in the matrix:
 
@@ -83,7 +83,7 @@ The License Audit workflow runs `cargo deny check`, the per-file SPDX header che
 
 BHF generates its own fake-CORBA scaffolding and IDL-to-Ada mapping and links none of the ORB libraries above (PolyORB, TAO, omniORB, JacORB); their rows record their tier.
 
-The LD_PRELOAD runtrace shim (`bhf_runtrace_shim`) that supplies bhf's behavioral and taint oracles is bhf's own Apache-2.0 code. [Sink oracles](docs/site/sink-oracles.md) lists the lanes it loads into.
+The LD_PRELOAD runtrace shim (`bhf_runtrace_shim`) that supplies bhf's behavioral and taint oracles is bhf's own Apache-2.0 code. [Sink oracles](docs/runtime-checks.md) lists the lanes it loads into.
 
 ## Test fixtures
 

@@ -13,14 +13,12 @@ bhf_work/
 **/__pycache__/
 **/*.pyc
 
-# Heavy, non-build artifacts — benchmark corpora/results and validation dumps
+# Heavy, non-build artifacts — benchmark corpora, results and documentation
 # are not needed to compile bhf or run the image.
 benchmarks/results/
 benchmarks/campaign-*/
 benchmarks/seeds/
-docs/site/
-docs/validation/
-docs/superpowers/
+docs/
 .playwright-mcp/
 
 # Editor / IDE build outputs

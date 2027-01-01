@@ -3,13 +3,11 @@
 //! `bhf fuzz --help` called `--grammar` "a Nautilus-style grammar mutator"
 //! when the engine only generated fresh derivations from it (#329). The engine
 //! now keeps each grammar input's derivation tree and mutates the tree, and
-//! `bhf fuzz --help` and docs/site/cli.md describe generation plus tree
-//! mutation in the same words.
+//! `bhf fuzz --help` says so.
 
-use std::path::Path;
 use std::process::Command;
 
-/// What `--grammar` does, as the help and the docs say it.
+/// What `--grammar` does, as the help says it.
 const GRAMMAR: &str = "for structure-aware generation plus tree mutation: the builtin engine \
                        generates inputs from the grammar, keeps each one's derivation tree, and \
                        mutates a kept input on its tree (a subtree derived afresh, a recursion \
@@ -39,13 +37,4 @@ fn fuzz_help_describes_grammar_generation_plus_tree_mutation() {
     let entry = &help[start..];
     assert!(entry.contains(GRAMMAR), "{entry}");
     assert!(!help.contains("Nautilus-style grammar mutator"), "{help}");
-
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/cli.md");
-    let docs = words(&std::fs::read_to_string(docs).unwrap());
-    assert!(
-        docs.contains(&format!(
-            "`--grammar <PATH>` — a JSON grammar describing the target's input format, {GRAMMAR}"
-        )),
-        "docs/site/cli.md"
-    );
 }

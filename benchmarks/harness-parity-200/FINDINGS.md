@@ -71,7 +71,7 @@ The final-binary focused comparison has 16/16 expert projects entering the selec
 
 The three exact-target differences are Rust, COBOL and PHP:
 
-- zoxide: in the audit, auto harnessed only the public surface from a separate crate, while the expert runs in-package, materializes a database and calls private `Database::open_dir`. The in-crate lane (`--rust-private`) now covers that call: see the [2026-11-17 rerun](../../docs/validation/2026-11-17-zoxide-incrate-parity.md);
+- zoxide: in the audit, auto harnessed only the public surface from a separate crate, while the expert runs in-package, materializes a database and calls private `Database::open_dir`. The in-crate lane (`--rust-private`) now covers that call: see the [2026-11-17 rerun](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/validation/2026-11-17-zoxide-incrate-parity.md);
 - webbol: auto chooses the higher-ranked pure `URL-DECODE`, while the expert uses `FILE-OPS` to test file and output resource synthesis, which bhf implements and exercises separately;
 - Monolog: auto deeply covers `LogmaticFormatter::normalizeRecord`, while the expert chooses `ChromePHPFormatter::format`. Auto now constructs the `LogRecord` the expert's call needs; the two pick different targets.
 
@@ -98,7 +98,7 @@ For C/C++, the [30-project blind line comparison](../harness-parity-20/ANALYSIS.
 | Dynamic-language parser correctness | Ruby tracks RHS blocks and `class << self`; Lua rejects invented call-expression assignment targets; PHP rejects multi-required call shapes. |
 | Runtime isolation | Script/VM smoke tests run in the harness directory, and native `LD_PRELOAD` tracing is disabled for runtimes that supply language-aware coverage. |
 | Audit durability | Rows record the exact binary version/hash; timeout handling kills the entire spawned process group; interrupted negative-exit rows and partial work directories are retried. |
-| Rust private targets | After the audit, the in-crate lane (`--rust-private`) harnesses private targets in a copy of the crate and seeds a resource for path-backed openers; the [2026-11-17 rerun](../../docs/validation/2026-11-17-zoxide-incrate-parity.md) enters and covers zoxide's `Database::open_dir` with its database file. |
+| Rust private targets | After the audit, the in-crate lane (`--rust-private`) harnesses private targets in a copy of the crate and seeds a resource for path-backed openers; the [2026-11-17 rerun](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/validation/2026-11-17-zoxide-incrate-parity.md) enters and covers zoxide's `Database::open_dir` with its database file. |
 
 ## Remaining major paths
 

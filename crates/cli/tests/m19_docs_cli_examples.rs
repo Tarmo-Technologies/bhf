@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn docs_cli_flow_uses_current_command_flags() {
-    let docs = read(repo_root().join("docs/site/cli.md"));
+    let docs = read(repo_root().join("docs/cli.md"));
 
     assert!(docs.contains("bhf instrument path/to/pkg.adb --output bhf_work/src_instrumented"));
     assert!(docs.contains("bhf generate-harness bhf_work/src_instrumented/pkg.adb --target Pkg.Parse --id H-PKG-PARSE --output bhf_work/generated_harnesses"));

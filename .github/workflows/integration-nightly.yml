@@ -612,7 +612,7 @@ jobs:
           retention-days: 30
 
   # The WinAFL campaigns of winafl_engine (x64, x64 under PageHeap, x86), which
-  # need WinAFL and DynamoRIO: the pinned pair (docs/site/windows.md) built by
+  # need WinAFL and DynamoRIO: the pinned pair (docs/windows.md) built by
   # scripts/ci/build-winafl.ps1, x64 and x86, and cached under its versions
   # and the script's hash, so a cache hit skips the build.
   winafl:

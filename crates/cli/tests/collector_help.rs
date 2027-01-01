@@ -3,7 +3,7 @@
 //! `--collector`'s help said `auto` is inactive on Linux, where it selects the
 //! runtrace adapter, and the docs said otherwise. `bhf fuzz --help` and
 //! `bhf binary fuzz --help` describe `auto` in the same words, and
-//! docs/site/cli.md states the same facts.
+//! docs/cli.md states the same facts.
 
 use std::path::Path;
 use std::process::Command;
@@ -35,11 +35,11 @@ fn help(args: &[&str]) -> String {
 }
 
 fn docs() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/cli.md");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
     words(&std::fs::read_to_string(path).unwrap())
 }
 
-/// docs/site/cli.md says what `auto` selects on each platform, and that it is
+/// docs/cli.md says what `auto` selects on each platform, and that it is
 /// inactive only without the shim.
 fn assert_docs_describe_auto() {
     let docs = docs();
@@ -51,7 +51,7 @@ fn assert_docs_describe_auto() {
     ] {
         assert!(
             docs.contains(fact),
-            "docs/site/cli.md does not say {fact:?}"
+            "docs/cli.md does not say {fact:?}"
         );
     }
     assert!(!docs.contains("inactive on Linux"));

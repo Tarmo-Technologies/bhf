@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # bhf reference agent on Zephyr
 
-A Zephyr module that serves the bhf agent protocol (`c_runtime/bhf_agent.h`) on a UART, for `bhf fuzz --target-transport agent:serial:PATH`, or for `agent:tcp` through anything that exposes the UART as a socket. The agent protocol and the target-side agent are described in [`docs/site/on-target-fuzzing.md`](../../docs/site/on-target-fuzzing.md) (section 3c).
+A Zephyr module that serves the bhf agent protocol (`c_runtime/bhf_agent.h`) on a UART, for `bhf fuzz --target-transport agent:serial:PATH`, or for `agent:tcp` through anything that exposes the UART as a socket. The agent protocol and the target-side agent are described in [`docs/embedded.md`](../../docs/embedded.md#fuzz-through-an-agent-on-the-device).
 
 - `zephyr/module.yml`, `CMakeLists.txt`, `Kconfig`: the module. Add this directory to `ZEPHYR_EXTRA_MODULES` and set `CONFIG_BHF_AGENT=y`.
 - `bhf_agent_zephyr.{h,c}`: `bhf_agent_zephyr_run(entry)` serves on the UART that the devicetree's chosen `bhf,agent-uart` names, running `entry` (with `LLVMFuzzerTestOneInput`'s signature) for each input.

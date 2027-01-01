@@ -25078,6 +25078,33 @@ exit 0
         assert!(load_grammar_for_run(Some(&path)).is_err());
     }
 
+    /// The grammars that the guides give as examples load and generate input.
+    #[test]
+    fn the_grammars_in_the_guides_generate_inputs() {
+        for page in ["auto.md", "cli.md"] {
+            let text = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs")
+                    .join(page),
+            )
+            .unwrap();
+            let example = text
+                .split("```json\n")
+                .skip(1)
+                .filter_map(|block| block.split("```").next())
+                .find(|block| block.contains("\"START\""))
+                .unwrap_or_else(|| panic!("{page} has no grammar"));
+            let dir = tmpdir();
+            let path = dir.join("grammar.json");
+            std::fs::write(&path, example).unwrap();
+            let grammar = load_grammar_for_run(Some(&path)).unwrap().unwrap();
+            let out = grammar
+                .generate(16, &mut MutationRng::new(42))
+                .unwrap_or_else(|| panic!("{page}: nothing generated"));
+            assert!(!out.is_empty(), "{page}");
+        }
+    }
+
     /// A `--frame` profile of one message, lowered field by field: an enum
     /// at its width with its variants as codes, a TLV with its tag, a length
     /// over a fixed and a variable field, and a CRC-16 over the frame.

@@ -39,8 +39,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(scripts/ci/should-run-heavy-ci.sh README.md CHANGELOG.md docs/site/install.md)" = false
-          test "$(scripts/ci/should-run-heavy-ci.sh scripts/docs/build-site.py docs/site/install.md)" = false
+          test "$(scripts/ci/should-run-heavy-ci.sh README.md CHANGELOG.md docs/toolchains.md)" = false
+          test "$(scripts/ci/should-run-heavy-ci.sh scripts/docs/build-site.py docs/toolchains.md)" = false
           test "$(scripts/ci/should-run-heavy-ci.sh README.md Cargo.toml)" = true
           test "$(scripts/ci/should-run-heavy-ci.sh .github/workflows/ci.yml)" = true
           test "$(scripts/ci/should-run-heavy-ci.sh)" = true

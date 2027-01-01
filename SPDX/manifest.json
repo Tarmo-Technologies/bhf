@@ -1319,6 +1319,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/bhf_runtrace_shim/tests/before_target_entry.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/bhf_runtrace_shim/tests/clock_fake.rs",
       "license": "Apache-2.0"
     },
@@ -2915,6 +2919,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_force_confidence.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_force_keeps_manifest.rs",
       "license": "Apache-2.0"
     },
@@ -3488,6 +3496,10 @@
     },
     {
       "path": "crates/cli/tests/discovery_memory_ceiling.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/docs_commands.rs",
       "license": "Apache-2.0"
     },
     {
@@ -5975,7 +5987,31 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/ci-acceptance.md",
+      "path": "docs/ada.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/ato.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/auto.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/binaries.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/c-cpp.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/ci.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "docs/cli.md",
       "license": "Apache-2.0"
     },
     {
@@ -5983,99 +6019,35 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/daemon-json-rpc.md",
+      "path": "docs/custom-harness.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-extension-protocol.md",
+      "path": "docs/daemon.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-external-project-profiles.md",
+      "path": "docs/differential.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-private-target-integration-index.md",
+      "path": "docs/docker.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-relational-policy-fuzzing.md",
+      "path": "docs/editors.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-runtime-event-collector.md",
+      "path": "docs/embedded.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-02-stateful-protocol-sessions.md",
+      "path": "docs/extensions.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/designs/2026-10-16-ada-static-rules.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/designs/README.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/differential-fuzzing.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-container-validation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-daemon-reliability.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-engine-benchmark.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-harness-gap-plan.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-harness-protocol.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-pack-authentication.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-readiness-program.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-release-controls.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/enterprise-service-soak-plan.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/expected-gaps.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/finding-report-fields.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/fuzzing-landscape-2026-05-20.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/gnatstudio-plugin.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/high-demand-fuzzing-roadmap.md",
+      "path": "docs/getting-started.md",
       "license": "Apache-2.0"
     },
     {
@@ -6087,415 +6059,111 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/ide-parity.md",
+      "path": "docs/internals/architecture.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/libfuzzer-adapter.md",
+      "path": "docs/internals/ci-acceptance.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/open-defects-discovery-cost.md",
+      "path": "docs/internals/harness-protocol.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/open-defects-force-and-reach.md",
+      "path": "docs/internals/instrumentation.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/portability-hardening-2026-09-25.md",
+      "path": "docs/internals/pack-format.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/production-readiness-review.md",
+      "path": "docs/internals/releasing.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/recommended-sweep.md",
+      "path": "docs/internals/services.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/release-packaging.md",
+      "path": "docs/internals/target-ranking.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/report-comparison.md",
+      "path": "docs/kernel.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/review-daemon-editors.md",
+      "path": "docs/languages.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/review-feature-completeness.md",
+      "path": "docs/libfuzzer.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/review-release-ci.md",
+      "path": "docs/licensing.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/scheduler-reliability.md",
+      "path": "docs/llm.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/architecture.md",
+      "path": "docs/offline.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/ato.md",
+      "path": "docs/results.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/auto.md",
+      "path": "docs/runtime-checks.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/c-cpp.md",
+      "path": "docs/sanitizers.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/ci.md",
+      "path": "docs/sbom.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/cli.md",
+      "path": "docs/static-analysis.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/cobol.md",
+      "path": "docs/studies/README.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/comparison-2026-07.md",
+      "path": "docs/studies/comparison.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/comparison.md",
+      "path": "docs/studies/engine-comparison.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/cross-compilation.md",
+      "path": "docs/studies/harness-parity.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/csharp.md",
+      "path": "docs/studies/sast-comparison.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/custom-harness.md",
+      "path": "docs/studies/sweep-500.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/daemon.md",
+      "path": "docs/toolchains.md",
       "license": "Apache-2.0"
     },
     {
-      "path": "docs/site/docker.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/engine-parity-benchmark.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/extension-protocol.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/fake-corba.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/fake-resource-sdk.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/fortran.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/harness-parity-audit.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/index.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/install.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/instrumentation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/inventory-assurance.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/javascript.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/libfuzzer-parity.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/licensing.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/llm.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/offline-auto-runbook.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/offline-deployment.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/on-target-fuzzing.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/release-checklist.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/release-packaging.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/run-modes.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/runtime-virtualisation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/sanitizers.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/sast-comparison.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/sink-oracles.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/static-cwe-coverage.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/sweep-500.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/target-ranking.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/vulnerability-coverage.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/whitepaper-coverage.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/whitepaper.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/site/windows.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/symbolic-seed-generation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-05-12-real-codebases.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-06-08-real-code-broken-builds.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-06-15-dod-domain-recovery.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-01-fuzzer-research-dogfood.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-07-bhf512-framework-html-sweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-07-bhf544-log-injection-sweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-08-bhf545-graphql-injection-sweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-08-nextjs-static-scan-generated-pruning.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-19-expanded-legacy-breakage-matrix.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-19-legacy-breakage-matrix.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-19-legacy-c-cpp-ada-offline.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-20-llm-mcp-validation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-20-memory-scaling-benchmarks.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-20-rhel9-proxmox.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-21-current-platform-matrix.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-21-major-updates-sweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-21-rhel7-proxmox.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-07-23-zero-fuzz-remediation.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-09-24-docker-sweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-09-27-hil-emu-live-qemu.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-10-04-rtos-container-local.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-10-05-language-selection-results.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-10-05-qualification-checkpoint.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-10-05-windows-installer-results.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-16-go-resweep.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-16-go3-loose-packages.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-16-java1-collections.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-17-rust-trait-and-param-classes.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-17-zoxide-incrate-parity.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-ada3-withed-projects.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-ada4-vendored-runtime.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-c3-knr.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-freertos-agent.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-js2-browser-globals.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-py2-receivers.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-18-zephyr-agent.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-19-fullsystem-fast-snapshot.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-19-fullsystem-persistent-loop.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-11-20-rust-generic-link.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-12-22-builtin-engine-throughput.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/2026-12-25-engine-speed-and-coverage.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/validation/README.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/verified-distribution-handoff.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "docs/vscode-thin-client.md",
+      "path": "docs/windows.md",
       "license": "Apache-2.0"
     },
     {

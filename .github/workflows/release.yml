@@ -1,5 +1,5 @@
 # Based on cargo-dist generation; preserve the reviewed release gate on regeneration.
-# See docs/enterprise-release-controls.md and release workflow contract tests.
+# See docs/internals/releasing.md and release workflow contract tests.
 #
 # Copyright 2022-2024, axodotdev
 # SPDX-License-Identifier: MIT or Apache-2.0
@@ -484,10 +484,10 @@ jobs:
             extract=$(mktemp -d)
             tar -xJf "$archive" -C "$extract"
             root="$extract/$component-$DIST_TARGET"
-            for dir in docs/site examples schemas; do
+            for dir in docs examples schemas; do
               test -d "$root/$dir" || { echo "missing $dir/ from $archive" >&2; exit 1; }
             done
-            python3 scripts/check-doc-links.py --root "$root" README.md INSTALL.md docs/site/index.md
+            python3 scripts/check-doc-links.py --root "$root" README.md INSTALL.md docs/README.md
             rm -rf "$extract"
           done
       # No signed bundle carries the aarch64 binaries through an install
@@ -645,17 +645,16 @@ jobs:
           # The user documentation sits beside README.md as in the repository,
           # and every relative link in the front pages resolves offline, in the
           # extracted bundle here and in the installed prefix below.
-          for document in NOTICE THIRD_PARTY.md RUN-BHF.md README-DIST.md \
-            docs/README.md docs/site/index.md docs/site/install.md \
-            docs/site/auto.md docs/finding-report-fields.md \
-            docs/recommended-sweep.md; do
+          for document in NOTICE THIRD_PARTY.md docs/README.md \
+            docs/getting-started.md docs/auto.md docs/results.md \
+            docs/toolchains.md docs/offline.md; do
             test -f "$bundle_root/$document"
           done
-          test -d "$bundle_root/docs/site/img"
+          test -d "$bundle_root/docs/img"
           test -d "$bundle_root/examples"
           test -d "$bundle_root/schemas"
           python3 scripts/check-doc-links.py --root "$bundle_root" \
-            README.md INSTALL.md docs/README.md docs/site/index.md
+            README.md INSTALL.md docs/README.md
           test -x "$bundle_root/tool/bhf"
           test -x "$bundle_root/tool/bhf-daemon"
           test -x "$bundle_root/tool/bhf-bug-report"
@@ -678,9 +677,9 @@ jobs:
           test -f "$install_root/prefix/libbhf_runtrace_shim.so"
           test -f "$install_root/prefix/libbhf_cc_intercept.so"
           test -f "$install_root/prefix/packs/bhf-content-${safe_version}/install.json"
-          test -f "$install_root/prefix/RUN-BHF.md"
+          test -f "$install_root/prefix/docs/README.md"
           python3 scripts/check-doc-links.py --root "$install_root/prefix" \
-            README.md INSTALL.md docs/README.md docs/site/index.md
+            README.md INSTALL.md docs/README.md
       - name: Upload authenticated Linux bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

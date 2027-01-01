@@ -297,7 +297,7 @@ test("without bhf the message leads to the installation, and nothing is left in 
   assert.deepEqual(actions, ["Installation Guide", "Open Settings"]);
   const [[command, page]] = editor.executedCommands;
   assert.equal(command, "vscode.open");
-  assert.match(String(page), /install\.md$/);
+  assert.match(String(page), /\/INSTALL\.md$/);
   assert.deepEqual(editor.started, []);
   assert.ok(!existsSync(path.join(root, "bhf_work")));
 });

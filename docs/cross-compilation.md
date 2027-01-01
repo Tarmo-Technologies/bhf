@@ -1,143 +1,170 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Ada Cross-Compilation and Probe Backends
+# Cross-compilation
 
-This page covers building an Ada harness for another target with GNAT/GPRbuild, the embedded probe backends, and qemu-user replay of an Ada harness. C and C++ cross builds, wine for Windows targets, RTOS platform-stub packs (VxWorks, INTEGRITY, QNX) and whole-sweep cross targets in `bhf auto` are in [Cross-Compilation](site/cross-compilation.md). That page also lists what runs under emulation: Rust harnesses build for the host only, Java runs on the host JVM only, and the LD_PRELOAD runtrace shim (behavioral and taint oracles) and the AFL++ engine run on native targets only.
+bhf can build C, C++ and Ada harnesses for another processor or for Windows, and run them under an emulator. Rust harnesses are built for the host only, and Java runs on the host's JVM.
 
-## Build Flags
+To run on a board or a full system emulator, see [Embedded targets](embedded.md).
 
-`bhf build` takes the target, the Ada runtime and the tool prefix:
-
-```sh
-bhf build bhf_work \
-  --harness H-TEST \
-  --target aarch64-linux-gnu \
-  --runtime ravenscar-full \
-  --toolchain aarch64-linux-gnu
-```
-
-The generated `bhf_build.gpr` then contains:
-
-```gpr
-for Target use "aarch64-linux-gnu";
-for Runtime ("Ada") use "ravenscar-full";
-```
-
-`--toolchain` is the prefix of the executables on `PATH`. With the example above, bhf runs:
-
-- `aarch64-linux-gnu-gprbuild` for the project build, or the multi-target `gprbuild` when there is no prefixed one;
-- `aarch64-linux-gnu-gnatmake`, else `aarch64-linux-gnu-gnat`, for the capability canary.
-
-Without `--toolchain`, the `--target` triple is the prefix. Without `--target`, the prefix is the target.
-
-A `--toolchain` value that is a plain identifier, such as `GNAT` or `GNAT_LLVM`, is a gprconfig compiler name. bhf writes it as `for Toolchain_Name ("Ada") use "GNAT";` and does not use it as a prefix. A value with a `-` in it is always a prefix.
-
-`--ada-gprbuild` and `--ada-gnat` name the programs explicitly, and `--ada-switch` appends a compiler switch to bhf's own. The same settings can come from the `[toolchain.ada]` table of a `--config` file; see [Cross-Compilation](site/cross-compilation.md#build-flags).
-
-Before building, the capability probe compiles a small canary unit:
+## Fuzz a whole tree for another processor
 
 ```sh
-<prefix>-gnatmake -c -gnatc <dialect> canary.adb
+sudo apt-get install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+bhf auto path/to/src --work-dir bhf_work \
+  --target-triple aarch64-linux-gnu --runner qemu-aarch64
 ```
 
-When there is no prefixed `gnatmake`, it runs `<prefix>-gnat` with the same switches.
+bhf builds every C and C++ target with `aarch64-linux-gnu-gcc` and runs it under the runner. Use `--cc` and `--cxx` for a compiler with another name. If the host cannot run what the compiler builds, a runner is required.
 
-When a required prefixed tool is missing, `bhf build` exits with code `2` and prints:
+Or put it in a file and pass it with `--config`:
 
-```text
-host toolchain <prefix> for target <target> not found: missing <tool> on PATH
+```toml
+[toolchain]
+target = "aarch64-linux-gnu"
+runner = "qemu-aarch64"
+runner-args = ["-L", "/usr/aarch64-linux-gnu"]
 ```
 
-`bhf stub` takes the same `--target`, `--runtime`, `--toolchain` and `--probe-backend` flags, so stub generation from build diagnostics uses the same project attributes and compiler.
+Without `runner-args`, bhf gives a qemu-user runner `-L` with your `--sysroot`, or with `/usr/<triple>` if that directory exists.
 
-## Probe Backends
+### What is different from a native run
 
-The probe backend is the body of the `AdaFuzz.Probe` runtime package: it decides where the harness writes its coverage and testcase events. Select it with `--probe-backend` on `bhf build` or `bhf stub` (config key `toolchain.ada.probe-backend`):
+- There is no ASan, because it does not work reliably under qemu-user. Findings are crashes. To add compiler checks that trap, set `BHF_CROSS_GUARDS=1`.
+- Coverage and comparison tracking work if the cross compiler supports them.
+- The [runtime checks](runtime-checks.md) need a native run on Linux, so there are no findings such as command injection or path escape.
+- AFL++ is not used. bhf's own engine is.
+
+A bug that depends on byte order shows up only on a target with that byte order. `powerpc64-linux-gnu` with `qemu-ppc64` is a good big-endian choice.
+
+`--probe-build` and `--build-command` still run your project's build for the host. bhf takes the compile flags from it and builds the static libraries again for the target. A generated `config.h` describes the host, which can be wrong for a target with another word size.
+
+## Build one harness
 
 ```sh
-bhf build bhf_work \
-  --harness H-TEST \
-  --target arm-eabi \
-  --runtime light-cortex-m3 \
-  --toolchain arm-eabi \
-  --probe-backend memory_buffer
+bhf build bhf_work --harness H-C0001 --target aarch64-linux-gnu --runner qemu-aarch64
+bhf fuzz bhf_work --harness H-C0001 --time 10m
 ```
 
-| Backend | Where the events go | Needs |
+| Option | Effect |
+|---|---|
+| `--target <triple>` | Uses `<triple>-gcc` and `<triple>-g++`. A clang named with `--cc` gets `--target=<triple>`. |
+| `--toolchain <prefix>` | Uses `<prefix>-gcc` and `<prefix>-g++`. |
+| `--cc`, `--cxx` | Name the compilers. |
+| `--sysroot`, `--cflags`, `--ldflags`, `--define` | Complete the toolchain. |
+| `--runner`, `--runner-arg` | The emulator, and the arguments before the harness. |
+
+bhf saves the runner next to the harness. After that, `bhf fuzz`, `bhf replay` and `bhf minimize` use it without further options. `bhf build` also takes the `[toolchain]` table from `--config`. [`bhf auto`](auto.md) lists its keys.
+
+## Fuzz code for other platforms in a native run
+
+A native `bhf auto` run also finds code that is not meant for the host. It looks at the `#ifdef` around a C or C++ function and at directory names such as `arm64` or `neon`, and picks one of these lanes:
+
+| Lane | Code | Compiler | Runner |
+|---|---|---|---|
+| `mingw` | `_WIN32`, `_MSC_VER` | `x86_64-w64-mingw32-gcc` | `wine` |
+| `aarch64` | `arm64`, `aarch64`, `neon` directories | `aarch64-linux-gnu-gcc` | `qemu-aarch64` |
+| `armhf` | `arm`, `armv7` directories | `arm-linux-gnueabihf-gcc` | `qemu-arm` |
+| `ppc64le` | Directories with this name | `powerpc64le-linux-gnu-gcc` | `qemu-ppc64le` |
+| `ppc64` | `ppc64`, `powerpc64` directories | `powerpc64-linux-gnu-gcc` | `qemu-ppc64` |
+| `ppc` | `ppc`, `powerpc` directories | `powerpc-linux-gnu-gcc` | `qemu-ppc` |
+| `mipsel` | Directories with this name | `mipsel-linux-gnu-gcc` | `qemu-mipsel` |
+| `mips` | `mips` directories | `mips-linux-gnu-gcc` | `qemu-mips` |
+| `sparc64` | `sparc`, `sparc64` directories | `sparc64-linux-gnu-gcc` | `qemu-sparc64` |
+
+If a tool is missing, the target is skipped and the reason names what to install. Windows code is the exception: see below. Code for VxWorks, INTEGRITY and QNX is built for the host with [stubs](embedded.md).
+
+To use your own toolchain for a lane, add a table to the file that you pass with `--config`:
+
+```toml
+[cross.aarch64]
+cc = "/opt/arm/bin/aarch64-none-linux-gnu-gcc"
+sysroot = "/opt/arm/aarch64-none-linux-gnu/libc"
+runner = "qemu-aarch64"
+runner-args = ["-L", "/opt/arm/aarch64-none-linux-gnu/libc"]
+```
+
+The keys are `target`, `cc`, `cxx`, `sysroot`, `runner` and `runner-args`. A key that you leave out keeps its default. Leave `sysroot` out for the cross compilers of Debian and Ubuntu: `/usr/aarch64-linux-gnu` is not a sysroot, and linking fails with it. These tables have no effect with `--target-triple`.
+
+### Windows code under Wine
+
+```sh
+sudo apt-get install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine
+bhf auto path/to/src --work-dir bhf_work
+```
+
+bhf builds a Windows program and runs it under Wine, with coverage but without ASan. On first use it creates the Wine prefix, which takes about 15 seconds.
+
+If bhf uses firejail as its sandbox, set `WINEPREFIX` to a directory other than `~/.wine`. Firejail hides that one, and every input is then rejected.
+
+Without mingw or Wine, bhf builds the code for the host with a fake `windows.h`. That run has ASan, but handles do nothing and the findings are marked as reduced fidelity. Code that uses MFC or ATL is always built this way.
+
+For bhf on Windows itself, see [Windows](windows.md).
+
+## Build an Ada harness for another target
+
+For a target that runs under qemu-user:
+
+```sh
+bhf build bhf_work --harness H-TEST --target aarch64-linux-gnu --runner qemu-aarch64
+```
+
+For a bare board:
+
+```sh
+bhf build bhf_work --harness H-TEST --target arm-eabi --runtime light-cortex-m3 --probe-backend memory_buffer
+```
+
+| Option | Effect |
+|---|---|
+| `--target` | The Ada target. Also the prefix of the tools. |
+| `--runtime` | The Ada runtime, such as `light-cortex-m3` or `ravenscar-full`. |
+| `--toolchain` | The prefix, if it is not the target. bhf runs `<prefix>-gprbuild`, or plain `gprbuild` if there is none. |
+| `--ada-gprbuild`, `--ada-gnat` | Name the programs. |
+| `--ada-switch` | Adds a compiler switch. |
+| `--probe-backend` | Where the harness writes its coverage. See below. |
+
+The harness project extends your own project, so your switches still apply. Where they conflict with bhf's, bhf's win.
+
+For a whole tree, use `bhf auto` with `--ada-target`, `--ada-runtime` and `--runner`. Without them, Ada code for another platform is skipped.
+
+### Probe backends
+
+| Backend | Coverage goes to | Use it for |
 |---|---|---|
-| `host_file` (default) | A file on the host, through host file I/O (`BHF_EVENTS_PATH`) | `Ada.Streams.Stream_IO` and environment access |
-| `memory_buffer` | A 64 KiB ring buffer in target RAM | Nothing beyond the runtime |
-| `semihosting` | Host file descriptor `2`, through a semihosting call | An `adafuzz_semihosting_write` symbol from the runtime, BSP or link inputs |
-| `stub` | No event stream; the result class becomes the process exit status | `Ada.Command_Line` |
+| `host_file` (default) | A file on the host | Native runs and qemu-user |
+| `memory_buffer` | A 64 KiB ring in the target's memory | A debug probe |
+| `semihosting` | The debugger, through semihosting calls | QEMU, or a target without memory for the ring |
+| `stub` | Nowhere. The exit status is all you get. | A first test that the program runs |
 
-bhf copies the selected body into the build's runtime source directory as `adafuzz-probe.adb`, so each build compiles exactly one probe body.
+Every backend except `host_file` needs a `--target` other than the host.
 
-A backend other than `host_file` keeps the events on the target. For an Ada harness built for this host, `bhf build` refuses it with exit code `2`.
-
-### memory_buffer
-
-The `memory_buffer` body compiles the same probe API against the in-RAM ring. It uses neither `Ada.Streams.Stream_IO` nor environment variables. It exports these C symbols for a runner, emulator, JTAG probe or serial drain to read:
-
-- `adafuzz_probe_memory_buffer` (the ring)
-- `adafuzz_probe_memory_buffer_capacity`
-- `adafuzz_probe_memory_buffer_write` (the write cursor)
-- `adafuzz_probe_memory_buffer_wrapped` (set once the ring wraps)
-
-`bhf fuzz --target-transport` with `--transport-coverage-map` reads this ring over a gdb stub, qemu-system or Renode. See [Hardware-in-the-Loop Bring-Up](hil-bringup.md) and [On-Target Fuzzing](site/on-target-fuzzing.md).
-
-### semihosting
-
-The `semihosting` body is for ARM and RISC-V semihosting runs. It writes the same binary event stream to host file descriptor `2` through an imported hook:
+For `semihosting`, your runtime or board package must define this function, or linking fails:
 
 ```c
 void adafuzz_semihosting_write(uint32_t fd, const void *buf, uint32_t len);
 ```
 
-The target runtime, the BSP or your own link inputs must define this symbol. When nothing defines it, the target link fails.
+[Embedded targets](embedded.md) shows how to read the ring and the semihosting stream.
 
-### stub
-
-The `stub` body is for ROM-only smoke runs. It keeps the `AdaFuzz.Probe` API and the breadcrumb and current-testcase state for instrumented code, and writes no event stream. A top-level harness handler records a failure status, and a nonzero `End_Testcase` result class is passed to `Ada.Command_Line.Set_Exit_Status`. A runner that sees only the process return code still gets a coarse signature class.
-
-## qemu-user Replay
-
-`bhf replay` and `bhf minimize` run an ELF-Linux cross-built harness under a qemu-user emulator:
+## Replay under qemu-user
 
 ```sh
-bhf replay --finding F-0001 \
-  --harness build/H-TEST/main \
-  --qemu-user qemu-aarch64 \
-  --qemu-arg=-L \
-  --qemu-arg=/usr/aarch64-linux-gnu
+bhf replay bhf_work/results/findings/F-0000-c59b5402
 ```
 
-The command line is:
-
-```text
-<qemu-user> <qemu-args...> <harness>
-```
-
-bhf pipes the testcase bytes to the harness's stdin and sets `BHF_EVENTS_PATH`, so use the `host_file` probe backend for this path.
-
-Without `--qemu-user`, bhf uses the runner that `bhf build --runner` recorded beside the harness (`build/<id>/obj/bhf_runner.json` for an Ada harness). A harness built for another architecture with neither is refused. bhf does not ship qemu: install `qemu-<arch>` or `qemu-<arch>-static` yourself and pass any sysroot or library-path arguments the target needs.
-
-## aarch64 Acceptance Fixture
-
-`examples/swallowed_constraint_error/` is the acceptance fixture for ELF-Linux cross replay. Its generated direct harness reaches a swallowed `Constraint_Error` in `Pkg.Parse`. The test builds and runs the harness on the host, builds it again for `aarch64-linux-gnu`, replays the host finding under qemu-user and checks that the cross run produces the same finding.
-
-Run the test from a bhf source checkout:
+If bhf built the harness with a runner, this is enough. For a harness that was built without one, name the emulator:
 
 ```sh
-cargo test -p bhf --test m17_aarch64_cross_fixture swallowed_constraint_error_ -- --nocapture
+bhf replay bhf_work/results/findings/F-0000-c59b5402 \
+  --qemu-user qemu-aarch64 --qemu-arg=-L --qemu-arg=/usr/aarch64-linux-gnu
 ```
 
-The aarch64 case runs only when these tools are installed, and is skipped otherwise:
+`bhf fuzz`, `bhf minimize` and `bhf decode-args` take the same two options. The finding's `replay.py` uses the saved runner. Set `BHF_REPLAY_RUNNER` to change it.
 
-- the multi-target `gprbuild`
-- `aarch64-linux-gnu-gnat` (Ubuntu package `gnat-13-aarch64-linux-gnu`)
-- `qemu-aarch64` or `qemu-aarch64-static`
+## Run harnesses in a sandbox
 
-| Variable | Effect |
-|---|---|
-| `BHF_AARCH64_QEMU_USER` | qemu-user program to use in place of the one found on `PATH` |
-| `BHF_AARCH64_SYSROOT` | Sysroot passed to qemu-user as `-L <sysroot>`; defaults to `/usr/aarch64-linux-gnu` when that directory exists |
+`bhf fuzz`, `bhf replay`, `bhf minimize` and `bhf decode-args` run the harness in bubblewrap or firejail if one of them works on the host. In the sandbox it has no network and sees no other processes. If neither works, bhf says so and runs without one. Add `--sandbox-strict` to stop instead.
+
+`bhf auto` fuzzes in the sandbox too, but some of its other runs are outside it, with your user's access: the first try of a new harness, the minimizing and checking of findings, and the replays under other sanitizers. Use a container or a virtual machine for code that you do not trust.
+
+On Ubuntu 24.04, bubblewrap does not work for normal users while `kernel.apparmor_restrict_unprivileged_userns` is 1. Install firejail there.

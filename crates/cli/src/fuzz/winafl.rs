@@ -325,9 +325,9 @@ pub(crate) fn host_supported() -> Result<(), String> {
 const WINAFL_INSTALL_HINT: &str = "build WinAFL from https://github.com/googleprojectzero/winafl \
      with CMake against DynamoRIO (`cmake -G \"Visual Studio 17 2022\" -A x64 .. \
      -DDynamoRIO_DIR=<DynamoRIO>\\cmake`, then `cmake --build . --config Release`); see \
-     docs/site/windows.md";
+     docs/windows.md";
 const DYNAMORIO_INSTALL_HINT: &str = "download the DynamoRIO Windows package from \
-     https://github.com/DynamoRIO/dynamorio/releases and unpack it (see docs/site/windows.md \
+     https://github.com/DynamoRIO/dynamorio/releases and unpack it (see docs/windows.md \
      for the version WinAFL was built against)";
 
 fn exe(name: &str) -> String {
@@ -1543,7 +1543,7 @@ fn failure_hint(log: &str) -> &'static str {
     if log.contains("Error opening pidfile") || log.contains("pipe") {
         "\nHint: the target never connected to afl-fuzz. Check that the DynamoRIO directory \
          matches the one WinAFL was built against, and run the target once under \
-         `drrun -c winafl.dll -debug ...` (see docs/site/windows.md)."
+         `drrun -c winafl.dll -debug ...` (see docs/windows.md)."
     } else if log.contains("results in a timeout") || log.contains("All test cases time out") {
         "\nHint: the first runs under DynamoRIO timed out; raise --timeout."
     } else if log.contains("Intel PT") || log.contains("IPT") {

@@ -74,4 +74,4 @@ python3 benchmarks/harness-parity-200/compare.py
 
 `compare.py` exits with an error if a language or an expert file is missing. It reports dynamic target-entry and body evidence apart from target-selection parity, and lists the state, resource, dependency, object or ABI setup each expert driver uses. It writes `expert-parity-report.md` and `expert-harnesses.tsv` (the SHA-256 of every expert file) to the output directory. The [`expert/`](expert/README.md) directory has one real driver per language.
 
-[`FINDINGS.md`](FINDINGS.md) summarizes the measured baseline, the final focused controls, the gaps closed and the remaining expert-parity paths. `rows-2026-11-17-zoxide/` holds the rows of the zoxide in-crate rerun ([validation record](../../docs/validation/2026-11-17-zoxide-incrate-parity.md)).
+[`FINDINGS.md`](FINDINGS.md) summarizes the measured baseline, the final focused controls, the gaps closed and the remaining expert-parity paths. `rows-2026-11-17-zoxide/` holds the rows of the zoxide in-crate rerun ([validation record](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/validation/2026-11-17-zoxide-incrate-parity.md)).

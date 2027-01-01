@@ -58,6 +58,6 @@ Total wall time: bhf 12.43s, syft 349.26s, about 28x faster. The counts differ i
 | tmuxinator | ruby | 5 | 0.03s | — | — | — | — |
 | fd | rust | 7 | 0.07s | — | — | — | — |
 
-bhf runs 9x to 265x faster than cppcheck, gosec and bandit (cJSON: 2.8s against cppcheck's 740s). flawfinder, a lexical scanner, is faster than bhf on three of the four C and C++ projects. bhf reports fewer findings than any of them, for example 23 against bandit's 708 on requests: its rules favour precision, and an earlier campaign measured their false-positive rate ([`docs/site/sast-comparison.md`](../../docs/site/sast-comparison.md)). `static-scan` has no rules specific to PHP, Ruby, Lua, C#, COBOL or Fortran.
+bhf runs 9x to 265x faster than cppcheck, gosec and bandit (cJSON: 2.8s against cppcheck's 740s). flawfinder, a lexical scanner, is faster than bhf on three of the four C and C++ projects. bhf reports fewer findings than any of them, for example 23 against bandit's 708 on requests: its rules favour precision, and an earlier campaign measured their false-positive rate ([`docs/studies/sast-comparison.md`](../../docs/studies/sast-comparison.md)). `static-scan` has no rules specific to PHP, Ruby, Lua, C#, COBOL or Fortran.
 
 `compare.py` runs no other static analyser on the Java, Lua, Perl, PHP, Ruby and Rust projects, so those rows show bhf's count only.

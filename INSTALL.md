@@ -1,210 +1,156 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Installing a BHF Release
+# Installing bhf
 
-This guide installs the published release files: the full Linux bundle with its `install.sh`, the Linux component archives, and the Windows CLI. To build bhf from source, or for the toolchain each language needs, see [Installing bhf](docs/site/install.md). For the Docker image, see [Running bhf in Docker](docs/site/docker.md).
-
-Use files of one version and one target triple together. The commands below use the x86_64 GNU/Linux files. On 64-bit ARM Linux, use the component archives with `aarch64-unknown-linux-gnu` in place of `x86_64-unknown-linux-gnu`; the full bundle is built for x86_64 only.
-
-## What each package contains
-
-The full bundle, `bhf-dist-<version>-x86_64-unknown-linux-gnu.tar.gz`, extracts to a directory of the same name:
-
-| Path | Contents |
+| You want | Use |
 |---|---|
-| `install.sh` | The installer |
-| `tool/` | `bhf`, `bhf-daemon`, both Linux shims, `bhf-bug-report` and the harness runtimes |
-| `content/packs/current/` | The signed content pack: the static-analysis rule catalog, an SBOM CVE database, a binary CVE database and a seed archive. The release workflow builds the bundle without CVE data or seeds, so those three are empty; [Offline deployment](docs/site/offline-deployment.md) shows how to add them |
-| `README.md`, `RUN-BHF.md` | What bhf does, and how to run it after installing |
-| `docs/` | The user documentation; start at `docs/site/index.md` |
-| `examples/`, `schemas/` | Example projects, and the JSON schemas of bhf's output files |
-| `INSTALL.md`, `README-DIST.md` | This guide, and a summary of the bundle and installer options |
-| `RELEASE_NOTES.md`, `CHANGELOG.md` | The current release, and every change release by release |
-| `LICENSE`, `NOTICE`, `THIRD_PARTY.md` | License and third-party notices |
-| `benchmarks/` | The benchmark write-ups and their results |
-| `smoke/c/` | The C fixture the installer's smoke test fuzzes |
-| `VERSION` | Package name, version, target triple, build time and commit |
+| bhf on a Linux host that can reach GitHub | [The installer scripts](#linux-installer-scripts) |
+| A signed package with everything in it, or a host without a network (x86-64 Linux) | [The full bundle](#linux-full-bundle) |
+| bhf on Windows | [The PowerShell installers](#windows) |
+| All compilers in one image, and the target's build kept off your host | [Docker](docs/docker.md) |
+| To choose where each file goes | [The single archives](#place-the-files-yourself) |
+| To build bhf | [From source](#from-source) |
 
-Each component archive (`bhf-*.tar.xz`, `bhf-daemon-*`, `bhf_runtrace_shim-*`, `bhf_cc_intercept-*`, and the Windows `.zip` files) holds one component with `README.md`, `INSTALL.md`, `LICENSE` and `CHANGELOG.md`. Each one also holds the documentation, laid out as in the repository: `docs/`, `examples/`, `schemas/`, `benchmarks/`, `RELEASE_NOTES.md`, the license notices (`NOTICE`, `THIRD_PARTY.md`) and the project pages `README.md` links. The `bhf` archive also holds the harness runtimes and `bhf-bug-report.sh`.
+bhf runs on RHEL 7 to 10, Ubuntu 22.04 to 26.04, other 64-bit Linux systems with glibc 2.17 or newer, Windows 11 and Windows Server 2019 to 2025. You also need the compiler or interpreter of each language you fuzz. [Toolchains](docs/toolchains.md) lists them, with the extra steps for RHEL 7.
 
-## Choice 1: all-in-one `install.sh` bundle
+## Linux: installer scripts
 
-### What you need before you start
-
-The bundle is signed with the publisher's Ed25519 key. Before you run anything from it, check the signature with a verifier and key that did not come with the download. Get these three files through a separate trusted channel, such as a contact at the publisher or your organization's software administrator, and keep them outside the extracted bundle:
-
-- **The verifier**: [`scripts/verify-offline-dist.py`](https://github.com/Tarmo-Technologies/bhf/blob/main/scripts/verify-offline-dist.py) from the bhf repository. It needs Python 3.8 or newer and OpenSSL with Ed25519 support. RHEL 7's OpenSSL lacks Ed25519, so verify on a newer host or with a newer OpenSSL there.
-- **The publisher's public key**: 64 hexadecimal characters, and its key ID. Save the key as `publisher.pub`.
-- **A trust policy**: `operator-policy.json`, naming that key. Replace both placeholders with the key ID and the public key:
-
-```json
-{
-  "schema_version": "bhf.policy.v1",
-  "policy_id": "local-install",
-  "update_packs": {
-    "require_signature": true,
-    "trusted_public_keys": {
-      "REPLACE_WITH_KEY_ID": "REPLACE_WITH_64_CHARACTER_PUBLIC_KEY"
-    }
-  }
-}
-```
-
-The `.sha256` file published beside the archive detects a damaged download. The signature, checked against a key you obtained separately, identifies the publisher. `install.sh` checks the content pack's signature against the policy before it changes anything on the host.
-
-### Verify and install
-
-Download the archive, its `.sha256` file and its `.sig` file from the same release. Set `ARCHIVE` to the file name, with the version in place of `<version>`, then run from the download directory:
+These install for the current user, into `~/.cargo/bin`. They need `curl`, `tar` and `xz`.
 
 ```sh
-ARCHIVE='bhf-dist-<version>-x86_64-unknown-linux-gnu.tar.gz'
-sha256sum -c "$ARCHIVE.sha256"
-python3 /trusted/verify-offline-dist.py \
+VERSION=0.7.1
+BASE="https://github.com/Tarmo-Technologies/bhf/releases/download/${VERSION}"
+
+curl --proto '=https' --tlsv1.2 -LsSf "$BASE/bhf-installer.sh" | sh
+curl --proto '=https' --tlsv1.2 -LsSf "$BASE/bhf_runtrace_shim-installer.sh" | sh
+curl --proto '=https' --tlsv1.2 -LsSf "$BASE/bhf_cc_intercept-installer.sh" | sh
+bhf --version
+```
+
+The second script adds the [runtime checks](docs/runtime-checks.md). The third lets bhf read compiler flags from a C or C++ project's own build. For an editor or an MCP client, add `bhf-daemon-installer.sh` in the same way.
+
+To update, run the scripts of the newer version.
+
+## Linux: full bundle
+
+The all-in-one `install.sh` bundle has bhf, the daemon, both shims, the documentation and a signed content pack with the static-analysis rules. `install.sh` can also install the compilers for your languages.
+
+### Verify the download
+
+The bundle is signed. Get the verifier, the public key and the trust policy from the repository, and the bundle from the release:
+
+```sh
+VERSION=0.7.1
+REPO=https://raw.githubusercontent.com/Tarmo-Technologies/bhf/main
+BASE="https://github.com/Tarmo-Technologies/bhf/releases/download/${VERSION}"
+ARCHIVE="bhf-dist-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+
+curl --proto '=https' --tlsv1.2 -fLO "$REPO/scripts/verify-offline-dist.py"
+curl --proto '=https' --tlsv1.2 -fLO "$REPO/release-key/bhf-release-v2.pub"
+curl --proto '=https' --tlsv1.2 -fLO "$REPO/release-key/operator-policy.json"
+curl --proto '=https' --tlsv1.2 -fLO "$BASE/$ARCHIVE"
+curl --proto '=https' --tlsv1.2 -fLO "$BASE/$ARCHIVE.sig"
+
+python3 verify-offline-dist.py \
   --archive "$ARCHIVE" --signature "$ARCHIVE.sig" \
-  --trusted-public-key /trusted/publisher.pub \
+  --trusted-public-key bhf-release-v2.pub \
   --verified-copy bhf-verified.tar.gz
-tar xzf bhf-verified.tar.gz
-cd "${ARCHIVE%.tar.gz}"
-./install.sh --trust-policy /trusted/operator-policy.json
 ```
 
-`--verified-copy` writes the exact bytes the verifier checked to a new file, so you extract what was verified.
-
-The interactive installer asks which language toolchains, targets, fuzzers and extras to set up, installs the system packages they need, and runs the bundled C smoke test before it activates the new install. By default it installs to `/opt/bhf` and links `bhf`, `bhf-daemon` and `bhf-bug-report` into `/usr/local/bin`.
-
-For automation, or for an offline host whose system packages you staged separately:
-
-```sh
-./install.sh --non-interactive --trust-policy /trusted/operator-policy.json \
-  --languages c,cpp,rust \
-  --targets native \
-  --fuzzers builtin \
-  --extras build-recovery,archives
-
-# On a host that must not contact package or Rust servers, also pass:
-#   --no-system-packages --no-rustup
-```
-
-`./install.sh --help` lists every option: the prefix, the symlink directory, package-manager control, seed installation and the smoke test. A content pack built in the older checksum-only format installs only with `--allow-legacy-integrity-only` in place of `--trust-policy`; that format carries no publisher signature.
-
-### After installing
-
-The install prefix (`/opt/bhf` by default) holds:
-
-| Path | Contents |
-|---|---|
-| `bhf`, `bhf-daemon` | The CLI and the JSON-RPC/MCP daemon |
-| `libbhf_runtrace.so`, `libbhf_runtrace_shim.so`, `libbhf_cc_intercept.so` | The runtime shim (under both names) and the compiler-interception shim |
-| `bhf-bug-report` | The scrubbed support-report collector |
-| `packs/` | Installed content packs |
-| `README.md`, `RUN-BHF.md`, `docs/` | The documentation; start at `docs/site/index.md` |
-
-Run `bhf --help`, then follow `RUN-BHF.md` in the bundle or [First run](README.md#first-run) in the README.
-
-To update, run `install.sh` from the newer bundle. It replaces the binaries, runtimes and documentation, keeps `<prefix>/packs/` and `<prefix>/corpora/`, and moves the previous install to `<prefix>.backup.<timestamp>`. Work directories live outside the prefix and are left alone.
-
-## Choice 2: manually co-locate component archives
-
-Download the CLI and the two Linux shims with their `.sha256` files:
+The verifier needs Python 3.8 and an OpenSSL with Ed25519, which RHEL 7 does not have; verify on another host there. The key has the ID `bhf-release-v2` and is:
 
 ```text
-bhf-x86_64-unknown-linux-gnu.tar.xz
-bhf_runtrace_shim-x86_64-unknown-linux-gnu.tar.xz
-bhf_cc_intercept-x86_64-unknown-linux-gnu.tar.xz
+de0fc5c9098879f9985a7ef8e10ccf607aaa2193b749b0b0c87b7a5028605571
 ```
 
-The daemon archive is needed only for GNAT Studio, JSON-RPC or MCP. Verify and extract the archives in their download directory:
+The key and the bundle both come from GitHub here. If your rules ask for a second source, compare the key with a copy that reached you another way. Never take the key, the policy or the verifier from the bundle that you are checking.
+
+### Install
 
 ```sh
-sha256sum -c bhf-x86_64-unknown-linux-gnu.tar.xz.sha256
-sha256sum -c bhf_runtrace_shim-x86_64-unknown-linux-gnu.tar.xz.sha256
-sha256sum -c bhf_cc_intercept-x86_64-unknown-linux-gnu.tar.xz.sha256
-
-tar xf bhf-x86_64-unknown-linux-gnu.tar.xz
-tar xf bhf_runtrace_shim-x86_64-unknown-linux-gnu.tar.xz
-tar xf bhf_cc_intercept-x86_64-unknown-linux-gnu.tar.xz
+tar xzf bhf-verified.tar.gz
+cd "bhf-dist-${VERSION}-x86_64-unknown-linux-gnu"
+./install.sh --trust-policy ../operator-policy.json
 ```
 
-Copy both libraries into the CLI directory, where bhf finds them:
+The installer asks which languages to set up, installs their compilers with `apt-get`, `dnf` or `yum`, fuzzes a small C program as a test, and then puts bhf in `/opt/bhf` with links in `/usr/local/bin`.
+
+To run it without questions:
 
 ```sh
-CLI_DIR=bhf-x86_64-unknown-linux-gnu
-
-install -m 0755 \
-  bhf_runtrace_shim-x86_64-unknown-linux-gnu/libbhf_runtrace_shim.so \
-  "$CLI_DIR/"
-install -m 0755 \
-  bhf_cc_intercept-x86_64-unknown-linux-gnu/libbhf_cc_intercept.so \
-  "$CLI_DIR/"
-
-"./$CLI_DIR/bhf" --version
+./install.sh --non-interactive --trust-policy ../operator-policy.json \
+  --languages c,cpp,rust
 ```
 
-Run bhf from that directory, or copy the directory to a permanent prefix:
+| Option | Meaning |
+|---|---|
+| `--languages c,cpp` | Set up these languages only. The default is all sixteen |
+| `--prefix DIR`, `--bin-dir DIR` | Install somewhere else, for example without root |
+| `--fuzzers builtin,afl` | Install AFL++ too |
+| `--no-system-packages --no-rustup` | Download nothing. Use both on a host without a network, and install the compilers from your own mirror first |
+| `--dry-run` | Show what would happen |
 
-```sh
-PREFIX="${BHF_PREFIX:-$HOME/.local/share/bhf}"
-BIN_DIR="${BHF_BIN_DIR:-$HOME/.local/bin}"
+`./install.sh --help` lists the rest. The language choice decides which compilers are installed; bhf itself always supports all sixteen languages. [Hosts without a network](docs/offline.md) explains what else to bring along.
 
-mkdir -p "$PREFIX" "$BIN_DIR"
-cp -a "$CLI_DIR/." "$PREFIX/"
-ln -sfn "$PREFIX/bhf" "$BIN_DIR/bhf"
-install -m 0755 "$CLI_DIR/bhf-bug-report.sh" "$PREFIX/bhf-bug-report"
-ln -sfn "$PREFIX/bhf-bug-report" "$BIN_DIR/bhf-bug-report"
-```
+### Update or roll back
 
-To add the daemon, extract its archive, copy `bhf-daemon` into the same prefix, and link it:
-
-```sh
-tar xf bhf-daemon-x86_64-unknown-linux-gnu.tar.xz
-install -m 0755 \
-  bhf-daemon-x86_64-unknown-linux-gnu/bhf-daemon "$PREFIX/"
-ln -sfn "$PREFIX/bhf-daemon" "$BIN_DIR/bhf-daemon"
-```
-
-If the libraries must stay somewhere else, set their absolute paths instead of copying them:
-
-```sh
-export BHF_RUNTRACE_SHIM=/absolute/path/libbhf_runtrace_shim.so
-export BHF_CC_INTERCEPT=/absolute/path/libbhf_cc_intercept.so
-```
-
-The runtrace shim provides the runtime audit, the sink and behavioural oracles, and fake resources. The compiler-interception shim records the compiler commands of a C/C++ build, including compilers started by absolute path or through `posix_spawn`, for `--probe-build` and `--build-command`. bhf also finds the runtrace shim in its extracted archive directory beside the CLI directory. The compiler-interception shim must sit beside `bhf`, or `BHF_CC_INTERCEPT` must name it.
-
-Every component archive carries `README.md`, this guide and the complete documentation in `docs/`, as the full bundle does; start at `docs/site/index.md`. [Installing bhf](docs/site/install.md) lists the supported operating systems and each language's prerequisites.
+Run `install.sh` of the newer bundle. It replaces the programs and the documentation, keeps your content packs and seeds, and moves the old install to `/opt/bhf.backup.<timestamp>`. To go back, move that directory to `/opt/bhf` again. Run the same bundle again to add a language.
 
 ## Windows
 
-`bhf-installer.ps1` and `bhf-daemon-installer.ps1` install the native x64 CLI and daemon. For an offline host, verify `bhf-x86_64-pc-windows-msvc.zip` against its `.sha256` file and extract it. The [Windows guide](docs/site/windows.md) covers the Visual Studio Build Tools, LLVM and make that C and C++ fuzzing needs, and how each language lane runs on Windows.
-
-## Support reports
-
-When bhf itself fails on a tree, `bhf-bug-report` collects a scrubbed support report from the work directory. Both forms run the CLI's built-in collector:
-
-```sh
-bhf-bug-report /path/to/bhf_work
-bhf bug-report /path/to/bhf_work --stdout
-
-# Bundle the scrubbed diagnostics into an archive to share with a
-# maintainer. `--preview` first shows exactly what the archive would hold:
-bhf bug-report /path/to/bhf_work --preview
-bhf bug-report /path/to/bhf_work --bundle bhf-bug-report.tar.gz
+```powershell
+$Base = "https://github.com/Tarmo-Technologies/bhf/releases/latest/download"
+irm "$Base/bhf-installer.ps1" | iex
+irm "$Base/bhf-daemon-installer.ps1" | iex   # only for editors and MCP clients
 ```
 
-The bundle is built offline. It holds the compact support report, bhf's own internal-issue log when there is one, and a manifest describing every field. Source, corpus, finding inputs, environment values, user names, host names and absolute paths are left out, and a self-test scans the archive for the work-directory path, user name and host name and refuses to write it if any appears.
+C and C++ also need LLVM, the Visual Studio Build Tools and GNU make. The [Windows guide](docs/windows.md) has the commands.
 
-## Selected language installations
+## Release files
 
-All sixteen languages are installed by default; LLM features are a separate build option. Choosing languages at install time decides which toolchains are installed, while `bhf auto --languages` limits one run. In a source checkout, build a container image with only the Java and Python toolchains:
+| File | You need it for |
+|---|---|
+| `bhf-dist-<version>-x86_64-unknown-linux-gnu.tar.gz`, `.sig` | The full Linux bundle |
+| `bhf-installer.sh`, `bhf-installer.ps1` | Installing the command-line tool |
+| `bhf-<target>.tar.xz` or `.zip` | The same tool without an installer. It is the only file you need for basic use |
+| `bhf_runtrace_shim-*` | Runtime checks and fake resources (Linux) |
+| `bhf_cc_intercept-*` | Reading compiler flags from a C or C++ build (Linux) |
+| `bhf-daemon-*` | Editors, JSON-RPC and MCP |
+| `*.sha256`, `sha256.sum` | Checking a download for damage |
+| `source.tar.gz` | The source of the release |
+
+`<target>` is `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`. Use files of one version together.
+
+## Place the files yourself
+
+To manually co-locate component archives, download the three `.tar.xz` files and their `.sha256` files. Use `aarch64` in place of `x86_64` on ARM64.
 
 ```sh
-scripts/build-container-release.sh bhf:java-python --languages java,python
+T=x86_64-unknown-linux-gnu
+for name in bhf bhf_runtrace_shim bhf_cc_intercept; do
+  sha256sum -c "$name-$T.tar.xz.sha256" && tar xf "$name-$T.tar.xz"
+done
+
+PREFIX="$HOME/.local/share/bhf"
+mkdir -p "$PREFIX" "$HOME/.local/bin"
+cp -a "bhf-$T/." "$PREFIX/"
+cp "bhf_runtrace_shim-$T/libbhf_runtrace_shim.so" "$PREFIX/"
+cp "bhf_cc_intercept-$T/libbhf_cc_intercept.so" "$PREFIX/"
+ln -sfn "$PREFIX/bhf" "$HOME/.local/bin/bhf"
 ```
 
-From the extracted full bundle:
+bhf looks for both libraries beside its own program file. To keep them elsewhere, set `BHF_RUNTRACE_SHIM` and `BHF_CC_INTERCEPT` to their absolute paths.
+
+The `bhf` archive also has `bhf-bug-report.sh`, the same collector as `bhf bug-report`. `bhf-daemon` comes in its own archive; copy it into the same directory.
+
+## From source
+
+You need [rustup](https://rustup.rs), which installs the right Rust version on the first build, and `lld` on ARM64 Linux.
 
 ```sh
-./install.sh --non-interactive --no-content --languages java,python
+git clone https://github.com/Tarmo-Technologies/bhf.git && cd bhf
+cargo build --locked --release -p bhf -p bhf-daemon -p bhf_runtrace_shim -p bhf_cc_intercept
+./target/release/bhf --version
 ```
 
-[Installation selection versus run selection](docs/site/docker.md#installation-selection-versus-run-selection) lists the aliases, conflicts, shared dependencies and engine opt-outs.
+On an Apple Silicon Mac, see [macOS](docs/toolchains.md#macos). For the optional LLM features, see [LLM assistance](docs/llm.md).

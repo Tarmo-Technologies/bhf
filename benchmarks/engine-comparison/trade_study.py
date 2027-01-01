@@ -182,7 +182,7 @@ def bhf_provided_commands(
 ) -> tuple[list[str], list[str]]:
     """The bhf lane's commands for a provided harness (#254): wrap the
     libfuzzer.c harness every other engine builds, with the target's sources
-    and include dirs, as docs/site/custom-harness.md describes, then build it
+    and include dirs, as docs/custom-harness.md describes, then build it
     with the target's flags. Returns ``(generate, build)``."""
     generate = [
         str(bhf),

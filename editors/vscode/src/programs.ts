@@ -7,7 +7,7 @@ import path from "node:path";
 import type { UserMessage } from "./messages";
 
 export const INSTALLATION_GUIDE =
-  "https://github.com/Tarmo-Technologies/bhf/blob/main/docs/site/install.md";
+  "https://github.com/Tarmo-Technologies/bhf/blob/main/INSTALL.md";
 
 /** What the search looks at. */
 export interface System {

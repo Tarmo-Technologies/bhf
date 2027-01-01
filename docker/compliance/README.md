@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Compliance and supply-chain artifacts for the bhf image
 
-bhf source is Apache-2.0. The container images also include separately licensed toolchain and runtime packages. The container release path prepares an unsigned candidate with the tested image, the matching bhf source, the exact requested Ubuntu source packages, inventories, notices and validation evidence. Signing and publication follow the release gates in [`docs/release-packaging.md`](../../docs/release-packaging.md).
+bhf source is Apache-2.0. The container images also include separately licensed toolchain and runtime packages. The container release path prepares an unsigned candidate with the tested image, the matching bhf source, the exact requested Ubuntu source packages, inventories, notices and validation evidence. Signing and publication follow the release gates in [`docs/internals/releasing.md`](../../docs/internals/releasing.md).
 
 The inventories, notices and source downloads here are the material for a supply-chain and redistribution review. The publisher's signature is added at the release gates above.
 
@@ -31,5 +31,5 @@ All generators read only dpkg, so they run offline and give the same output on a
 
 ## See also
 
-- Licensing summary and when the offer applies: [`docs/site/docker.md`](../../docs/site/docker.md#licensing-and-redistribution)
-- ATO/RMF control crosswalk, vulnerability posture and minimal-image guidance: [`docs/site/ato.md`](../../docs/site/ato.md)
+- Licensing summary and when the offer applies: [`docs/docker.md`](../../docs/docker.md#licensing-and-redistribution)
+- ATO/RMF control crosswalk, vulnerability posture and minimal-image guidance: [`docs/ato.md`](../../docs/ato.md)

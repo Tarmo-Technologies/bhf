@@ -30,7 +30,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 STAGE = ROOT / "scripts/stage-dist-docs.sh"
 CHECKER = ROOT / "scripts/check-doc-links.py"
-FRONT_PAGES = ["README.md", "INSTALL.md", "docs/README.md", "docs/site/index.md"]
+FRONT_PAGES = ["README.md", "INSTALL.md", "docs/README.md"]
 # The packages that cargo-dist builds a component archive for, by archive
 # name, and the pages whose links must resolve inside each archive.
 COMPONENT_PACKAGES = {
@@ -39,7 +39,7 @@ COMPONENT_PACKAGES = {
     "bhf_runtrace_shim": ROOT / "crates/bhf_runtrace_shim",
     "bhf_cc_intercept": ROOT / "crates/bhf_cc_intercept",
 }
-ARCHIVE_PAGES = ["README.md", "INSTALL.md", "docs/site/index.md"]
+ARCHIVE_PAGES = ["README.md", "INSTALL.md", "docs/README.md"]
 # cargo-dist adds these to every archive without an `include` entry: the
 # package directory's copy, or the workspace root's when the package has none.
 DIST_AUTO_INCLUDES = ("README.md", "LICENSE", "CHANGELOG.md")
@@ -61,12 +61,9 @@ def check_links(root: Path, *files: str) -> subprocess.CompletedProcess:
 
 
 def guides(root: Path) -> list[Path]:
-    """The pages a reader must reach from README.md within two links."""
-    pages = sorted((root / "docs/site").glob("*.md"))
-    pages += sorted((root / "docs").glob("*.md"))
-    pages += sorted((root / "examples").glob("*/README.md"))
-    pages.append(root / "benchmarks/engine-comparison/METHODOLOGY.md")
-    return pages
+    """The pages a reader must reach from README.md within two links. The notes
+    in examples/ and benchmarks/ describe test fixtures and scripts."""
+    return sorted((root / "docs").rglob("*.md"))
 
 
 def link_depths(root: Path, start: str = "README.md") -> dict[Path, int]:
@@ -131,14 +128,16 @@ class StagedDocumentationTests(unittest.TestCase):
 
     def test_the_bundle_holds_the_user_documentation(self):
         for page in FRONT_PAGES + ["LICENSE", "NOTICE", "THIRD_PARTY.md", "RELEASE_NOTES.md",
-                                   "docs/recommended-sweep.md", "docs/finding-report-fields.md",
+                                   "docs/getting-started.md", "docs/results.md",
                                    "benchmarks/engine-comparison/METHODOLOGY.md",
                                    "schemas/bhf.findings.v1.schema.json"]:
             self.assertTrue((self.bundle / page).is_file(), page)
-        for source in (ROOT / "docs/site").glob("*.md"):
-            self.assertTrue((self.bundle / "docs/site" / source.name).is_file(), source.name)
-        for image in (ROOT / "docs/site/img").iterdir():
-            self.assertTrue((self.bundle / "docs/site/img" / image.name).is_file(), image.name)
+        for source in (ROOT / "docs").rglob("*.md"):
+            page = source.relative_to(ROOT)
+            if "superpowers" not in page.parts:
+                self.assertTrue((self.bundle / page).is_file(), page)
+        for image in (ROOT / "docs/img").iterdir():
+            self.assertTrue((self.bundle / "docs/img" / image.name).is_file(), image.name)
         for readme in (ROOT / "examples").glob("*/README.md"):
             self.assertTrue((self.bundle / readme.relative_to(ROOT)).is_file(), readme)
 
@@ -194,7 +193,6 @@ class InstalledPrefixTests(unittest.TestCase):
             fake = bundle / "tool/bhf"
             fake.write_text("#!/bin/sh\nexit 0\n")
             fake.chmod(0o755)
-            (bundle / "RUN-BHF.md").write_text("# Running BHF\n")
             (bundle / "VERSION").write_text("version=test\n")
             prefix = Path(tmp) / "prefix"
             install = subprocess.run(
@@ -205,8 +203,8 @@ class InstalledPrefixTests(unittest.TestCase):
                 cwd=bundle, capture_output=True, text=True, timeout=120,
                 env=dict(os.environ, BHF_INSTALL_NO_GUI="1"))
             self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
-            for page in FRONT_PAGES + ["RUN-BHF.md", "VERSION", "LICENSE", "NOTICE",
-                                       "docs/site/img/sast-signal.png"]:
+            for page in FRONT_PAGES + ["VERSION", "LICENSE", "NOTICE",
+                                       "docs/img/sast-signal.png"]:
                 self.assertTrue((prefix / page).is_file(), page)
             result = check_links(prefix, *FRONT_PAGES)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -228,7 +226,7 @@ class PackagingWiringTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn('python3 scripts/check-doc-links.py --root "$bundle_root"', workflow)
         self.assertIn('python3 scripts/check-doc-links.py --root "$install_root/prefix"', workflow)
-        self.assertIn('test -d "$bundle_root/docs/site/img"', workflow)
+        self.assertIn('test -d "$bundle_root/docs/img"', workflow)
 
 
 class ComponentArchiveTests(unittest.TestCase):
@@ -254,7 +252,7 @@ class ComponentArchiveTests(unittest.TestCase):
         for name, root in self.archives.items():
             with self.subTest(archive=name):
                 self.assertTrue((root / "README.md").is_file())
-                for directory in ("docs/site", "docs/site/img", "examples", "schemas"):
+                for directory in ("docs", "docs/img", "examples", "schemas"):
                     self.assertTrue((root / directory).is_dir(), directory)
                 self.assertTrue((root / "schemas/bhf.findings.v1.schema.json").is_file())
 
