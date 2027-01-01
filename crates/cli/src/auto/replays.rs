@@ -617,6 +617,11 @@ mod tests {
     #[test]
     fn an_input_that_takes_all_memory_is_cut_off_in_every_replay() {
         use crate::command_output::{greedy, set_replay_memory};
+        if !greedy::in_own_process(
+            "auto::replays::tests::an_input_that_takes_all_memory_is_cut_off_in_every_replay",
+        ) {
+            return;
+        }
         set_replay_memory(greedy::LIMIT_MB);
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path();

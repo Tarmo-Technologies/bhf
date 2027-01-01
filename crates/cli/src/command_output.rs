@@ -443,6 +443,29 @@ pub(crate) mod greedy {
         std::fs::write(path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+
+    /// Whether this process is the calling test's own. If not, the test is run in
+    /// one, and has passed there. The memory limit is set once for a process, and
+    /// `cargo test` runs every test in the same one, where another test may be the
+    /// first to ask for it and leave it at its default.
+    pub(crate) fn in_own_process(test: &str) -> bool {
+        const MARK: &str = "BHF_TEST_IN_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some_and(|name| name == test) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(MARK, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +540,10 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_replay_is_cut_off_at_the_memory_limit() {
+        if !greedy::in_own_process("command_output::tests::a_replay_is_cut_off_at_the_memory_limit")
+        {
+            return;
+        }
         set_replay_memory(greedy::LIMIT_MB);
         let dir = crate::test_support::TestDir::new("replay-memory");
         let target = dir.join("target.sh");

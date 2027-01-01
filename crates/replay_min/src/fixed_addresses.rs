@@ -9,7 +9,7 @@
 //! one of its libraries there, and the process ends before its `main`. LLVM's
 //! runtimes from release 18 on start such a process again without
 //! randomization, where nothing refuses them `personality(2)`; older ones and
-//! GCC's do not.
+//! GCC's do not. AddressSanitizer did the same with its heap before LLVM 17.
 
 use std::path::Path;
 use std::process::Command;

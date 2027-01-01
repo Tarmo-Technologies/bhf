@@ -890,7 +890,10 @@ EOF
     --root "$PACK_ROOT" --policy "$PRODUCER_CHECK_POLICY" --require-authenticated
 fi
 
-run tar -C "$OUT_ROOT" -czf "$TARBALL" "$NAME"
+# The release job stages with umask 077 under its own user id. The archive's
+# files belong to root and are readable by everyone instead.
+run tar -C "$OUT_ROOT" --owner=0 --group=0 --mode=u+rwX,go+rX,go-w \
+  -czf "$TARBALL" "$NAME"
 if [[ "$LEGACY_INTEGRITY_ONLY" -eq 0 ]]; then
   run command -v openssl
   if [[ "$DRY_RUN" -eq 0 ]]; then
