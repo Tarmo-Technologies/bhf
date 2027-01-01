@@ -10,7 +10,7 @@ use crate::templates;
 use crate::HarnessGenError;
 use c_parser::CFunction;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use type_model::{ScalarKind, TypeRegistry, TypeShape};
@@ -620,6 +620,7 @@ struct CTemplateContext {
     /// The target takes `...` after its parameters: the forward declaration
     /// keeps it (#416), and the call passes the fixed arguments only.
     variadic: bool,
+    calling_convention: DeclaredConvention,
     return_type: String,
     return_type_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -762,9 +763,77 @@ struct CSequenceTemplateContext {
     end_step: Option<CSequenceStepEmission>,
 }
 
+/// The calling convention of a function in the declaration made for it.
+#[derive(Debug, Clone, Default, Serialize)]
+struct DeclaredConvention {
+    /// In front of the name: `EFIAPI `.
+    macros: String,
+    /// Behind the parameters: ` __attribute__((ms_abi))`.
+    attributes: String,
+}
+
+/// Those of the functions that `source_path` declares or defines. `includes` are the
+/// headers the harness has too, whose macros it can name.
+fn declared_conventions(
+    source_path: &Path,
+    includes: &[String],
+    include_dirs: &[PathBuf],
+) -> BTreeMap<String, DeclaredConvention> {
+    const MAX_HEADERS: usize = 64;
+    let Ok(source) = fs::read_to_string(source_path) else {
+        return BTreeMap::new();
+    };
+    let mut macros = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let beside = source_path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut queue: Vec<(PathBuf, String)> = includes
+        .iter()
+        .map(|include| (beside.clone(), include.clone()))
+        .collect();
+    while let Some((from, include)) = queue.pop() {
+        let mut dirs = std::iter::once(&from).chain(include_dirs);
+        let header = dirs.find_map(|dir| Some(dir.join(&include)).filter(|path| path.is_file()));
+        let Some(header) = header.filter(|path| path != source_path) else {
+            continue;
+        };
+        if seen.len() >= MAX_HEADERS || !seen.insert(header.clone()) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&header) else {
+            continue;
+        };
+        macros.extend(c_parser::calling_convention_macros(&text));
+        let from = header.parent().unwrap_or(&from).to_path_buf();
+        let nested = text.lines().filter_map(|line| {
+            let include = line.trim_start().strip_prefix('#')?.trim_start();
+            let named = include.strip_prefix("include")?.trim_start();
+            let named = named.strip_prefix(['"', '<'])?.split(['"', '>']).next()?;
+            Some((from.clone(), named.to_owned()))
+        });
+        queue.extend(nested);
+    }
+    c_parser::calling_conventions(&source, &macros)
+        .into_iter()
+        .map(|(name, convention)| {
+            let macros = convention
+                .macros
+                .iter()
+                .map(|name| format!("{name} "))
+                .collect();
+            let attributes = match convention.attributes.join(", ") {
+                none if none.is_empty() => none,
+                attributes => format!(" __attribute__(({attributes}))"),
+            };
+            (name, DeclaredConvention { macros, attributes })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct CSequenceStepEmission {
     name: String,
+    /// Set for a step that the harness declares ([`declared_conventions`]).
+    calling_convention: DeclaredConvention,
     params: Vec<CParamEmission>,
     return_type: String,
     return_type_present: bool,
@@ -3443,6 +3512,17 @@ fn build_c_context(args: &GenerateCDirectArgs) -> Result<CTemplateContext, Harne
         params_after: trace.after,
         params,
         variadic: args.target.variadic,
+        calling_convention: if args.target_declared_in_header {
+            DeclaredConvention::default()
+        } else {
+            declared_conventions(
+                &args.source_path,
+                &args.target_includes,
+                &args.target_includes_dirs,
+            )
+            .remove(&args.target.name)
+            .unwrap_or_default()
+        },
         return_type: if return_type_present {
             return_type
         } else {
@@ -3502,6 +3582,24 @@ fn build_c_sequence_context(
     args: &GenerateCSequenceArgs,
 ) -> Result<CSequenceTemplateContext, HarnessGenError> {
     let mut context = build_c_sequence_context_untraced(args)?;
+    if context.emit_forward_declaration {
+        let conventions = declared_conventions(
+            &args.source_path,
+            &args.target_includes,
+            &args.target_includes_dirs,
+        );
+        let steps = context
+            .init_step
+            .iter_mut()
+            .chain(&mut context.op_steps)
+            .chain(&mut context.mined_protocol_declarations)
+            .chain(&mut context.end_step);
+        for step in steps {
+            if let Some(convention) = conventions.get(&step.name) {
+                step.calling_convention = convention.clone();
+            }
+        }
+    }
     apply_sequence_traces(
         &mut context,
         &TypeRegistry::from_defs(args.type_defs.iter()),
@@ -4778,6 +4876,7 @@ fn build_c_sequence_step_emission(
         zero_success_status && return_type_present && c_type_is_status_int(&return_type);
     Ok(CSequenceStepEmission {
         name: step.name.clone(),
+        calling_convention: DeclaredConvention::default(),
         params,
         return_type: if return_type_present {
             return_type
@@ -5266,6 +5365,7 @@ fn build_c_returning_init_emission(
     }
     Ok(CSequenceStepEmission {
         name: step.name.clone(),
+        calling_convention: DeclaredConvention::default(),
         params,
         return_type,
         return_type_present: true,
@@ -5347,6 +5447,7 @@ fn build_c_out_handle_init_emission(
     }
     Ok(CSequenceStepEmission {
         name: step.name.clone(),
+        calling_convention: DeclaredConvention::default(),
         params,
         return_type: return_type.clone(),
         return_type_present,
@@ -6579,6 +6680,107 @@ mod tests {
             decoder_limits: Default::default(),
             force: false,
             environment: None,
+        }
+    }
+
+    /// Without it the caller passes the arguments where the target does not look.
+    #[test]
+    fn the_declaration_of_a_c_target_keeps_its_calling_convention() {
+        let (_guard, out) = temp_dir("calling-convention");
+        fs::write(
+            out.join("base.h"),
+            "#define EFIAPI __attribute__((ms_abi))\n",
+        )
+        .unwrap();
+        fs::write(out.join("uefi.h"), "#include \"base.h\"\n").unwrap();
+        for (source, declaration) in [
+            (
+                "__attribute__((ms_abi)) int grade(int x) { return x; }",
+                "extern int grade(int) __attribute__((ms_abi));",
+            ),
+            (
+                "int grade(int x) __attribute__((regparm(1), ms_abi));\n\
+                 int grade(int x) { return x; }",
+                "extern int grade(int) __attribute__((ms_abi, regparm(1)));",
+            ),
+            (
+                "#include \"uefi.h\"\nint EFIAPI grade(int x) { return x; }",
+                "extern int EFIAPI grade(int);",
+            ),
+            ("int grade(int x) { return x; }", "extern int grade(int);"),
+        ] {
+            fs::write(out.join("grade.c"), source).unwrap();
+            let args = GenerateCDirectArgs {
+                source_path: out.join("grade.c"),
+                params: vec![CParameter {
+                    name: "x".to_owned(),
+                    c_type: "int".to_owned(),
+                }],
+                target_includes: vec!["uefi.h".to_owned()],
+                target_includes_dirs: vec![out.clone()],
+                ..direct_args("grade", out.join("out"))
+            };
+            let result = generate_c_direct_harness(args).unwrap();
+            let main = fs::read_to_string(&result.main_c).unwrap();
+            assert!(main.contains(declaration), "{source}\n{main}");
+        }
+    }
+
+    #[test]
+    fn the_declarations_of_a_c_sequence_keep_their_calling_conventions() {
+        let (_guard, out) = temp_dir("sequence-convention");
+        let types = "typedef struct widget_t { int total; } widget_t;\n";
+        fs::write(out.join("widget.h"), types).unwrap();
+        let open = "int __attribute__((ms_abi)) widget_open(widget_t *w) { return 0; }\n";
+        let push = "int widget_push(widget_t *w, int v) __attribute__((ms_abi));\n";
+        let close = "int widget_close(widget_t *w) { return 0; }\n";
+        fs::write(out.join("widget.c"), format!("{open}{push}{close}")).unwrap();
+        let step = |name: &str, params: Vec<CParameter>| CLifecycleStep {
+            name: name.to_owned(),
+            params,
+            return_type: "int".to_owned(),
+            role: CStepRole::Operation,
+        };
+        let value = CParameter {
+            name: "v".to_owned(),
+            c_type: "int".to_owned(),
+        };
+        let result = generate_c_sequence_harness(GenerateCSequenceArgs {
+            decoder_limits: Default::default(),
+            harness_id: "H-SEQCONV".to_owned(),
+            output_dir: out.join("out"),
+            source_path: out.join("widget.c"),
+            target: cfunction("widget_push"),
+            handle_type: "widget_t".to_owned(),
+            handle_param_type: "widget_t *".to_owned(),
+            init_returns_handle: false,
+            init_out_handle_argument: None,
+            init_success_nonzero: false,
+            handle_field_initializers: Vec::new(),
+            output_drain_protocol: None,
+            init_step: Some(step("widget_open", Vec::new())),
+            op_steps: vec![step("widget_push", vec![value])],
+            protocol_steps: Vec::new(),
+            protocol_objects: Vec::new(),
+            receiver_configuration_names: Vec::new(),
+            callback_action: None,
+            end_step: Some(step("widget_close", Vec::new())),
+            target_includes: vec!["widget.h".to_owned()],
+            target_includes_dirs: vec![out.clone()],
+            target_sources: vec![out.join("widget.c")],
+            compile_flags: Vec::new(),
+            target_declared_in_header: false,
+            c_runtime_include: PathBuf::from("/tmp/c_runtime"),
+            type_defs: vec![c_parser::parse_c_type_defs(types).unwrap()],
+        })
+        .unwrap();
+        let main = fs::read_to_string(&result.main_c).unwrap();
+        for declaration in [
+            "extern int widget_open(widget_t *) __attribute__((ms_abi));",
+            "extern int widget_push(widget_t *, int) __attribute__((ms_abi));",
+            "extern int widget_close(widget_t *);",
+        ] {
+            assert!(main.contains(declaration), "{declaration}\n{main}");
         }
     }
 

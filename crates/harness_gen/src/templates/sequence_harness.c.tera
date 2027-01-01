@@ -184,19 +184,19 @@ static BHF_NOCOV void _bhf_callback_observe(void *context) {
 {{ tag }};
 {%- endfor %}
 {%- if init_step %}
-extern {{ init_step.return_type }} {{ init_step.name }}({% if not handle_is_pointer_value %}{{ handle_param_type }}{% if init_step.params | length > 0 %}, {% endif %}{% endif %}{% for p in init_step.params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %});
+extern {{ init_step.return_type }} {{ init_step.calling_convention.macros }}{{ init_step.name }}({% if not handle_is_pointer_value %}{{ handle_param_type }}{% if init_step.params | length > 0 %}, {% endif %}{% endif %}{% for p in init_step.params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %}){{ init_step.calling_convention.attributes }};
 {%- endif %}
 {%- for step in op_steps %}
-extern {{ step.return_type }} {{ step.name }}({{ handle_param_type }}{% for p in step.params %}, {{ p.c_type }}{% endfor %});
+extern {{ step.return_type }} {{ step.calling_convention.macros }}{{ step.name }}({{ handle_param_type }}{% for p in step.params %}, {{ p.c_type }}{% endfor %}){{ step.calling_convention.attributes }};
 {%- endfor %}
 {%- for step in mined_protocol_declarations %}
-extern {{ step.return_type }} {{ step.name }}({% if step.receiver %}{{ handle_param_type }}{% if step.params | length > 0 %}, {% endif %}{% endif %}{% for p in step.params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %});
+extern {{ step.return_type }} {{ step.calling_convention.macros }}{{ step.name }}({% if step.receiver %}{{ handle_param_type }}{% if step.params | length > 0 %}, {% endif %}{% endif %}{% for p in step.params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %}){{ step.calling_convention.attributes }};
 {%- endfor %}
 {%- if expert_output_drain %}
 extern void {{ expert_output_drain.cleanup_name }}({{ expert_output_drain.cleanup_param_type }});
 {%- endif %}
 {%- if end_step %}
-extern {{ end_step.return_type }} {{ end_step.name }}({{ handle_param_type }}{% for p in end_step.params %}, {{ p.c_type }}{% endfor %});
+extern {{ end_step.return_type }} {{ end_step.calling_convention.macros }}{{ end_step.name }}({{ handle_param_type }}{% for p in end_step.params %}, {{ p.c_type }}{% endfor %}){{ end_step.calling_convention.attributes }};
 {%- endif %}
 {%- endif %}
 

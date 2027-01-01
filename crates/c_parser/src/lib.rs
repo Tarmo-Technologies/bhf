@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod calling_convention;
+pub use calling_convention::{calling_convention_macros, calling_conventions, CallingConvention};
 mod ioctl;
 pub use ioctl::{
     parse_ioctl_facts, CCall, CDispatchFunction, CInitializer, CIoctlFacts, CMacroDef, CRecordDef,
