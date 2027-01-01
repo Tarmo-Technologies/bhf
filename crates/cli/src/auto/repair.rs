@@ -2210,6 +2210,12 @@ fn known_project_function_macro(name: &str) -> Option<&'static str> {
 for ((element) = ((array) != NULL) ? (array)->child : NULL; \
      (element) != NULL; (element) = (element)->next)\n"
         }
+        // MSVC's intrinsics that end the process, which a failed check calls. One that
+        // does nothing lets the target go on.
+        "__debugbreak" => "#define __debugbreak(...) __builtin_trap()\n",
+        "__fastfail" => "#define __fastfail(...) __builtin_trap()\n",
+        "__ud2" => "#define __ud2(...) __builtin_trap()\n",
+        "DebugBreak" => "#define DebugBreak(...) __builtin_trap()\n",
         "BZALLOC" => "#define BZALLOC(nnn) (strm->bzalloc)(strm->opaque, (nnn), 1)\n",
         "BZFREE" => "#define BZFREE(ppp) (strm->bzfree)(strm->opaque, (ppp))\n",
         "BZ_INITIALISE_CRC" => "#define BZ_INITIALISE_CRC(crcVar) ((crcVar) = 0xffffffffL)\n",
@@ -5285,6 +5291,34 @@ mod tests {
         assert_eq!(kinds.len(), 1);
         assert!(plan_repair(&kinds[0], &idx).is_none(), "{kinds:?}");
         assert!(crate::auto::cli::build_error_brief(&kinds[0]).contains("-fcontracts"));
+    }
+
+    /// `(0)` for one of these is a failed check after which the target goes on.
+    #[test]
+    fn an_intrinsic_that_ends_the_process_still_ends_it() {
+        let root = tmpdir();
+        let source = root.join("g.cpp");
+        for name in ["__debugbreak", "__fastfail", "__ud2", "DebugBreak"] {
+            let text = format!("void f(int x) {{ if (x) {name}(7); }}\n");
+            fs::write(&source, &text).unwrap();
+            let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+            let cpp = BuildErrorKind::MissingMacro {
+                name: name.to_owned(),
+                as_value: true,
+            };
+            let c = BuildErrorKind::UndeclaredFunction {
+                name: name.to_owned(),
+                file: source.display().to_string(),
+                line: 1,
+            };
+            for error in [cpp, c] {
+                let repair = plan_repair(&error, &idx).expect(name);
+                let repairs = tmpdir();
+                apply_repair(&repair, &repairs, &idx).expect(name);
+                let defines = fs::read_to_string(repairs.join(AUTO_DEFINES_FILE)).unwrap();
+                assert_eq!(defines, format!("#define {name}(...) __builtin_trap()\n"));
+            }
+        }
     }
 
     #[test]

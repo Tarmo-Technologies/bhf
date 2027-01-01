@@ -2879,6 +2879,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_failed_checks.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_force_ada_alias_param.rs",
       "license": "Apache-2.0"
     },
