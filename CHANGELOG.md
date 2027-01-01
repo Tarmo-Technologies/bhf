@@ -22,6 +22,7 @@
 - `--cxx-std` applies to C++ alone. It was also given to C targets, which clang refuses to build.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 - The container images install from the 20261231T000000Z Ubuntu archive snapshot, whose sqlite has the fixes the image scan asks for, and no longer carry Ruby's bundled `debug` gem (`rdbg`), whose remote debugger has two critical advisories (#504). bhf does not use the gem.
+- The nightly integration run installs the LLVM tools of its second clang, so the test that reads a coverage profile with another clang's own tools runs there. It skipped, which fails the run (#503).
 
 ## 0.7.1 - 2026-12-28
 

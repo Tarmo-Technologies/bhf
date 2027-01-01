@@ -289,6 +289,16 @@ class IntegrationNightlyArchiveTests(unittest.TestCase):
         self.assertEqual(env["BHF_TEST_BIN"], "${{ github.workspace }}/target/release/bhf")
         self.assertNotIn("cargo build", self.job, "a shard builds nothing")
 
+    def test_the_second_clang_has_its_own_llvm_tools(self) -> None:
+        # auto_coverage_report reads the profile of another clang than the
+        # default one with that clang's own llvm-profdata, and skips, which
+        # fails the shard, when `clang-20` came without them (#503).
+        workflow = (ROOT / ".github/workflows/integration-nightly.yml").read_text()
+        packages = re.findall(r"^ {12}([a-z0-9.+-]+)(?: \\)?$", workflow, re.MULTILINE)
+        self.assertIn("clang-20", packages)
+        self.assertIn("llvm-20", packages)
+        self.assertIn("for tool in llvm-cov llvm-profdata; do\n", workflow)
+
     def test_the_tests_require_the_shim(self) -> None:
         # BHF_REQUIRE_TOOLS=1 turns a test's "runtrace shim not built" skip
         # into a failure.
