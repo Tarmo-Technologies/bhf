@@ -4335,6 +4335,7 @@ fn collect_c_declarations_for_harness(
                             .map(|param| param.c_type)
                             .collect(),
                         variadic: function.variadic,
+                        noreturn: false,
                         line: function.line,
                     }
                 }));
@@ -18264,6 +18265,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             return_type: ret.to_owned(),
             param_types: params.into_iter().map(str::to_owned).collect(),
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         let decls = vec![
@@ -18370,6 +18372,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "int".to_owned(),
                 param_types: vec!["yaml_parser_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 1,
             },
             CDeclaration {
@@ -18377,6 +18380,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "void".to_owned(),
                 param_types: vec!["yaml_parser_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 2,
             },
             CDeclaration {
@@ -18384,6 +18388,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "void".to_owned(),
                 param_types: vec!["yaml_token_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 3,
             },
         ];

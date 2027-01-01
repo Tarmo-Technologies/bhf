@@ -42,6 +42,9 @@ pub struct CDeclaration {
     pub return_type: String,
     pub param_types: Vec<String>,
     pub variadic: bool,
+    /// Declared not to return: `_Noreturn`, `[[noreturn]]`, an attribute, or a macro
+    /// for one (`ACME_NORETURN`).
+    pub noreturn: bool,
     pub line: u32,
 }
 
@@ -54,6 +57,9 @@ impl c_stub_gen::DeclarationView for CDeclaration {
     }
     fn param_types(&self) -> &[String] {
         &self.param_types
+    }
+    fn noreturn(&self) -> bool {
+        self.noreturn
     }
     fn variadic(&self) -> bool {
         self.variadic
@@ -1484,6 +1490,7 @@ fn prepare_c_declaration_source(source: &str) -> String {
 }
 
 pub fn parse_c_declarations(source: &str) -> Result<Vec<CDeclaration>, CParseError> {
+    let written = source.as_bytes();
     let source = mask_c_contract_annotations(&prepare_c_declaration_source(source));
     let mut parser = tree_sitter::Parser::new();
     parser
@@ -1491,7 +1498,7 @@ pub fn parse_c_declarations(source: &str) -> Result<Vec<CDeclaration>, CParseErr
         .map_err(|_| CParseError::Grammar)?;
     let tree = parser.parse(&source, None).ok_or(CParseError::Parse)?;
     let mut decls = Vec::new();
-    collect_declarations(tree.root_node(), source.as_bytes(), &mut decls);
+    collect_declarations(tree.root_node(), source.as_bytes(), written, &mut decls);
     Ok(decls)
 }
 
@@ -2434,7 +2441,12 @@ fn enum_members(body: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
     members
 }
 
-fn collect_declarations(node: tree_sitter::Node<'_>, source: &[u8], decls: &mut Vec<CDeclaration>) {
+fn collect_declarations(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    written: &[u8],
+    decls: &mut Vec<CDeclaration>,
+) {
     let Some(_depth_guard) = AstDepthGuard::enter() else {
         return;
     };
@@ -2457,6 +2469,7 @@ fn collect_declarations(node: tree_sitter::Node<'_>, source: &[u8], decls: &mut 
                         return_type,
                         param_types,
                         variadic: parameter_list_is_variadic(declarator),
+                        noreturn: declared_noreturn(node, declarator, source, written),
                         line: node.start_position().row as u32 + 1,
                     });
                 }
@@ -2465,8 +2478,32 @@ fn collect_declarations(node: tree_sitter::Node<'_>, source: &[u8], decls: &mut 
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_declarations(child, source, decls);
+        collect_declarations(child, source, written, decls);
     }
+}
+
+/// Whether `declaration` has a specifier or an attribute, outside of the parameters of
+/// its `declarator`, by which the function does not return. `source` can have blanks
+/// for such a word where it was `written`, and before the node then.
+fn declared_noreturn(
+    declaration: tree_sitter::Node<'_>,
+    declarator: tree_sitter::Node<'_>,
+    source: &[u8],
+    written: &[u8],
+) -> bool {
+    let start = c_stub_gen::start_with_attributes(source, declaration.start_byte());
+    let parameters = declarator
+        .child_by_field_name("parameters")
+        .map_or(declarator.byte_range(), |parameters| {
+            parameters.byte_range()
+        });
+    [
+        start..parameters.start,
+        parameters.end..declaration.end_byte(),
+    ]
+    .into_iter()
+    .filter_map(|range| std::str::from_utf8(written.get(range)?).ok())
+    .any(c_stub_gen::declares_noreturn)
 }
 
 fn find_function_declarator<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
@@ -4155,6 +4192,32 @@ mod tests {
             decls[0].param_types,
             vec!["unsigned char *".to_owned(), "int **".to_owned()]
         );
+    }
+
+    #[test]
+    fn parse_c_declarations_knows_a_function_that_does_not_return() {
+        for source in [
+            "_Noreturn void panic(const char *why);",
+            "noreturn void panic(const char *why);",
+            "[[noreturn]] void panic(const char *why);",
+            "__attribute__((noreturn)) void panic(const char *why);",
+            "extern void panic(const char *why) __attribute__((format(printf, 1, 2), __noreturn__));",
+            "__declspec(noreturn) void panic(const char *why);",
+            "ACME_NORETURN void panic(const char *why);",
+        ] {
+            let decls = parse_c_declarations(source).expect("parses");
+            let panic = decls.iter().find(|decl| decl.name == "panic").expect(source);
+            assert!(panic.noreturn, "{source}");
+            assert!(panic.return_type.ends_with("void"), "{panic:?}");
+        }
+        for source in [
+            "void panic(const char *noreturn);",
+            "void panic(void (*handler)(void) __attribute__((noreturn)));",
+            "int returns(void); _Noreturn void other(void);",
+        ] {
+            let decls = parse_c_declarations(source).expect("parses");
+            assert!(!decls[0].noreturn, "{source}");
+        }
     }
 
     #[test]

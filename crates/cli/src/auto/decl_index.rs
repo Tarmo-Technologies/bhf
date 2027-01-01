@@ -859,6 +859,7 @@ impl DeclarationIndex {
                                                 .map(|param| param.c_type)
                                                 .collect(),
                                             variadic: f.variadic,
+                                            noreturn: false,
                                             line: f.line,
                                         },
                                     );

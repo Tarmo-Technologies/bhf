@@ -3860,6 +3860,7 @@ mod tests {
             return_type: "void".to_owned(),
             param_types: vec!["utf8proc_uint8_t *".to_owned()],
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         let force_header = "#include <stdint.h>\ntypedef uint8_t utf8proc_uint8_t;\n";
@@ -3877,6 +3878,7 @@ mod tests {
             return_type: "void".to_owned(),
             param_types: vec!["FILE *".to_owned()],
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         assert!(c_prototype_types_available_in_force_header(
@@ -5319,6 +5321,27 @@ mod tests {
                 assert_eq!(defines, format!("#define {name}(...) __builtin_trap()\n"));
             }
         }
+    }
+
+    #[test]
+    fn the_stub_of_a_noreturn_handler_is_c_that_ends_the_process() {
+        let root = tmpdir();
+        fs::write(
+            root.join("g.c"),
+            "_Noreturn void acme_panic(const char *why);\n\
+             int f(int x) { if (x == 1) acme_panic(\"x\"); return x; }\n",
+        )
+        .unwrap();
+        let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+        let error = BuildErrorKind::UndefinedSymbol {
+            name: "acme_panic".to_owned(),
+        };
+        let repair = plan_repair(&error, &idx).expect("a stub");
+        let repairs = root.join("repairs");
+        apply_repair(&repair, &repairs, &idx).expect("applied");
+        let stubs = fs::read_to_string(repairs.join(AUTO_STUBS_FILE)).unwrap();
+        assert!(stubs.contains("abort();"), "{stubs}");
+        assert!(!stubs.contains("return;"), "{stubs}");
     }
 
     #[test]

@@ -131,6 +131,9 @@ pub struct CppDeclaration {
     pub return_type: String,
     pub param_types: Vec<String>,
     pub function_suffix: String,
+    /// Declared not to return: `[[noreturn]]`, an attribute, or a macro for one
+    /// (`ACME_NORETURN`).
+    pub noreturn: bool,
     pub line: u32,
 }
 
@@ -189,6 +192,9 @@ impl c_stub_gen::DeclarationView for CppDeclaration {
     }
     fn param_types(&self) -> &[String] {
         &self.param_types
+    }
+    fn noreturn(&self) -> bool {
+        self.noreturn
     }
     fn function_suffix(&self) -> &str {
         &self.function_suffix
@@ -1397,6 +1403,7 @@ fn infer_byte_input_member_template_instantiations(functions: &mut [CppFunction]
 }
 
 pub fn parse_cpp_declarations(source: &str) -> Result<Vec<CppDeclaration>, CppParseError> {
+    let written = source.as_bytes();
     let source = prepare_cpp_source(source);
     let source = source.as_str();
     let mut parser = tree_sitter::Parser::new();
@@ -1405,7 +1412,7 @@ pub fn parse_cpp_declarations(source: &str) -> Result<Vec<CppDeclaration>, CppPa
         .map_err(|_| CppParseError::Grammar)?;
     let tree = parser.parse(source, None).ok_or(CppParseError::Parse)?;
     let mut decls = Vec::new();
-    collect_declarations(tree.root_node(), source.as_bytes(), &mut decls);
+    collect_declarations(tree.root_node(), source.as_bytes(), written, &mut decls);
     Ok(decls)
 }
 
@@ -2639,6 +2646,7 @@ fn contains_kind(node: tree_sitter::Node<'_>, kind: &str) -> bool {
 fn collect_declarations(
     node: tree_sitter::Node<'_>,
     source: &[u8],
+    written: &[u8],
     decls: &mut Vec<CppDeclaration>,
 ) {
     let Some(_depth_guard) = AstDepthGuard::enter() else {
@@ -2663,6 +2671,7 @@ fn collect_declarations(
                         return_type,
                         param_types,
                         function_suffix,
+                        noreturn: declared_noreturn(node, declarator, source, written),
                         line: node.start_position().row as u32 + 1,
                     });
                 }
@@ -2671,7 +2680,7 @@ fn collect_declarations(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_declarations(child, source, decls);
+        collect_declarations(child, source, written, decls);
     }
 }
 
@@ -2691,6 +2700,30 @@ fn function_declarator_suffix(declarator: tree_sitter::Node<'_>, source: &[u8]) 
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether `declaration` has a specifier or an attribute, outside of the parameters of
+/// its `declarator`, by which the function does not return. `source` can have blanks
+/// for such a word where it was `written`, and before the node then.
+fn declared_noreturn(
+    declaration: tree_sitter::Node<'_>,
+    declarator: tree_sitter::Node<'_>,
+    source: &[u8],
+    written: &[u8],
+) -> bool {
+    let start = c_stub_gen::start_with_attributes(source, declaration.start_byte());
+    let parameters = declarator
+        .child_by_field_name("parameters")
+        .map_or(declarator.byte_range(), |parameters| {
+            parameters.byte_range()
+        });
+    [
+        start..parameters.start,
+        parameters.end..declaration.end_byte(),
+    ]
+    .into_iter()
+    .filter_map(|range| std::str::from_utf8(written.get(range)?).ok())
+    .any(c_stub_gen::declares_noreturn)
 }
 
 fn find_function_declarator<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
@@ -5290,6 +5323,26 @@ struct MappedFile {
         assert!(template("Widget::Slot"));
         assert!(!template("Widget"));
         assert!(!template("record"));
+    }
+
+    #[test]
+    fn parse_cpp_declarations_knows_a_function_that_does_not_return() {
+        for source in [
+            "namespace acme { [[noreturn]] void panic(const char *why); }",
+            "class Log { [[noreturn]] static void panic(const char *why) noexcept; };",
+            "void panic(const char *why) __attribute__((noreturn));",
+            "__declspec(noreturn) void panic(const char *why);",
+            "ACME_NORETURN void panic(const char *why);",
+        ] {
+            let decls = parse_cpp_declarations(source).expect("parses");
+            let panic = decls
+                .iter()
+                .find(|decl| decl.name.ends_with("panic"))
+                .expect(source);
+            assert!(panic.noreturn, "{source}");
+        }
+        let decls = parse_cpp_declarations("void f(int noreturn);").expect("parses");
+        assert!(!decls[0].noreturn);
     }
 
     /// C++26 function contracts, which the grammar does not have.

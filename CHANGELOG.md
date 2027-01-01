@@ -15,6 +15,7 @@
 - C++ functions with a `pre` or `post` are targets. The parser stopped at the contract, so they were missing and nothing said so.
 - An exception that escapes a `noexcept` function is told apart by the function. All of one type were a single finding without a location.
 - `__debugbreak`, `__fastfail`, `__ud2` and `DebugBreak` end the run where the compiler does not have them. The repair defined them as nothing, and the target ran on past its own check.
+- A stub for a missing function that is declared `noreturn` ends the run as a rejected input. It returned, and what the caller did next was reported as a finding.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 
 ## 0.7.1 - 2026-12-28

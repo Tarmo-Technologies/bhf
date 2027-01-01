@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What a target does after a check of its own failed stays what its source says when
-// the build is repaired: a macro for the function it calls then does not let
+// the build is repaired: a stub or a macro for the function it calls then does not let
 // it go on.
 
 use std::path::PathBuf;
@@ -54,6 +54,36 @@ fn run_with_one(work: &std::path::Path, log: &str) -> std::process::Output {
         .arg(&input)
         .output()
         .expect("run the harness")
+}
+
+/// Its caller has no code behind the call. The stub returned there, and what came next
+/// was a finding of its own.
+#[test]
+#[cfg(unix)]
+fn a_missing_handler_that_does_not_return_rejects_the_input() {
+    if !have_clang() {
+        eprintln!("skip: clang/make unavailable");
+        return;
+    }
+    let source = "#include <stdio.h>\n\
+         extern void acme_panic(const char *why) __attribute__((noreturn));\n\
+         int grade(int x) {\n\
+         \x20   if (x == 1) acme_panic(\"x is one\");\n\
+         \x20   printf(\"grade went on with %d\\n\", x);\n\
+         \x20   return x / 2;\n\
+         }\n";
+    let (log, work) = auto(
+        "noreturn",
+        ("grades.c", source),
+        &["--per-target-time", "5"],
+    );
+    let run = run_with_one(&work, &log);
+    assert!(!run.status.success(), "{run:?}");
+    let printed = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(!printed.contains("went on with 1"), "{printed}");
+    let findings = std::fs::read(work.join("results/findings.json")).expect("findings.json");
+    let findings: serde_json::Value = serde_json::from_slice(&findings).unwrap();
+    assert_eq!(findings["findings"], serde_json::json!([]), "{log}");
 }
 
 #[test]
