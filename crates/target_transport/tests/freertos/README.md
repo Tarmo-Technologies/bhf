@@ -33,7 +33,7 @@ bhf ships no RTOS image. The FreeRTOS kernel is fetched at build time at the pin
 ## Pinned versions
 
 - FreeRTOS-Kernel commit `8be86d4a24fd4091f8f4192018423ab590f408db` (`https://github.com/FreeRTOS/FreeRTOS-Kernel`), GCC `ARM_CM3` port, `heap_4`.
-- Toolchain `arm-none-eabi-gcc`; emulator `qemu-system-arm -M mps2-an385`, validated with QEMU 8.2.2 ([`docs/validation/2026-09-27-hil-emu-live-qemu.md`](../../../../docs/validation/2026-09-27-hil-emu-live-qemu.md)).
+- Toolchain `arm-none-eabi-gcc`; emulator `qemu-system-arm -M mps2-an385`, validated with QEMU 8.2.2 ([`docs/validation/2026-09-27-hil-emu-live-qemu.md`](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/validation/2026-09-27-hil-emu-live-qemu.md)).
 
 ## Build and run
 
@@ -77,4 +77,4 @@ The two commands in [Validation status](#validation-status) run the transport an
 
 ## The reference agent as a task
 
-`agent_task.c` runs the reference target-side agent (`c_runtime/bhf_agent.c`) as a FreeRTOS task serving the agent protocol over UART0, and `agent_target.c` is its code under test. `make agent.elf KERNEL=<kernel>` builds the image, and `BHF_RTOS_CLI=1 cargo test -p bhf --test transport_freertos_agent_cli` drives it through `bhf fuzz --target-transport agent:tcp` under `qemu-system-arm`. See [the validation record](../../../../docs/validation/2026-11-18-freertos-agent.md).
+`agent_task.c` runs the reference target-side agent (`c_runtime/bhf_agent.c`) as a FreeRTOS task serving the agent protocol over UART0, and `agent_target.c` is its code under test. `make agent.elf KERNEL=<kernel>` builds the image, and `BHF_RTOS_CLI=1 cargo test -p bhf --test transport_freertos_agent_cli` drives it through `bhf fuzz --target-transport agent:tcp` under `qemu-system-arm`. See [the validation record](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/validation/2026-11-18-freertos-agent.md).

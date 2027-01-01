@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fast release and documentation contract tests run on every change.
 
-These tests read README.md, INSTALL.md, docs/site/*.md and the release
+These tests read README.md, INSTALL.md, docs/*.md and the release
 workflows, and finish in seconds, but used to run only in the nightly: a
 contract broke main twice, and a documentation-only change skipped them
 entirely. build-test runs them for a code change; the doc-contracts lane runs
@@ -34,21 +34,21 @@ TESTS = ROOT / "crates/cli/tests"
 # Each fast contract and the repository file it reads, which a change to that
 # file alone must still test.
 CONTRACTS = {
-    "m19_docs_cli_examples": "docs/site/cli.md",
-    "m19_signed_releases": "docs/site/install.md",
-    "m19_docs_site": "docs/site/index.md",
-    "offline_dist_scripts": "docs/site/offline-auto-runbook.md",
+    "m19_docs_cli_examples": "docs/cli.md",
+    "m19_signed_releases": "docs/toolchains.md",
+    "m19_docs_site": "docs/README.md",
+    "offline_dist_scripts": "docs/offline.md",
     "release_bundle_manifest": "README.md",
+    "docs_commands": "INSTALL.md",
 }
 # Tests in other binaries that read a guide.
 GUIDE_TESTS = {
-    "custom_harness_flow": ("the_guides_do_not_repeat_retired_claims",
-                            "the_sanitizer_guide_says_which_emulated_children_name_each_key_once"),
+    "custom_harness_flow": ("the_guides_do_not_repeat_retired_claims",),
 }
 LIB_GUIDE_TESTS = ("the_docs_list_every_config_key", "the_help_and_docs_list_every_cross_lane")
 # Tests that pin help text the documentation repeats. They read no page; the
 # doc lane runs them with the page tests.
-HELP_CONTRACT_BINARIES = ("command_help_cli",)
+HELP_CONTRACT_BINARIES = ("command_help_cli", "fuzz_grammar_help")
 HELP_CONTRACT_LIB_TESTS = ("auto::config::tests::the_config_help_lists_every_config_key",)
 # Tests that read a page through library code, which the scan cannot see: the
 # page is named in another crate's code, and the test passes only the
@@ -196,18 +196,18 @@ RUST_TOKEN = re.compile(
     r"""|[A-Za-z_][A-Za-z0-9_]*|\s+|.""",
     re.S,
 )
-# A path naming a documentation page: a file under docs/, or a Markdown page
-# at the repository root. Relative to a crate (`../../docs/site/cli.md`,
+# A path naming a documentation page: docs/, a file under it, or a Markdown page
+# at the repository root. Relative to a crate (`../../docs/cli.md`,
 # `../../README.md`) it is the repository's page; without the `../` it counts
 # when the same function calls `repo_root()` or `workspace_root()`. That errs
 # toward running a test that only touches a fixture of the same name.
-UP_DOC_PATH = re.compile(r"^(?:\.\./)+(docs/\S*|[A-Z][A-Z0-9_]*\.md)$")
-ROOT_DOC_PATH = re.compile(r"^(docs/\S+|[A-Z][A-Z0-9_]*\.md)$")
+UP_DOC_PATH = re.compile(r"^(?:\.\./)+(docs(?:/\S*)?|[A-Z][A-Z0-9_]*\.md)$")
+ROOT_DOC_PATH = re.compile(r"^(docs(?:/\S+)?|[A-Z][A-Z0-9_]*\.md)$")
 REPO_ROOT_CALL = re.compile(r"\b(?:repo_root|workspace_root)\s*\(")
 
 
 def names_a_doc_page(path: str) -> bool:
-    return path.startswith("docs/") or (ROOT / path).is_file()
+    return path == "docs" or path.startswith("docs/") or (ROOT / path).is_file()
 
 
 def rust_code(text: str) -> tuple[str, list[str]]:
@@ -353,7 +353,7 @@ class DocContractLaneTests(unittest.TestCase):
         self.doc_filter = nextest_filter(self.docs)
 
     def test_a_change_to_only_docs_site_cli_md_selects_the_doc_contract_lane(self):
-        heavy = classify("docs/site/cli.md")
+        heavy = classify("docs/cli.md")
         self.assertEqual(heavy, "false")
         self.assertTrue(selected(self.docs, heavy))
         self.assertFalse(selected(self.build_test, heavy))
@@ -439,14 +439,14 @@ class DocReadingTestCoverageTests(unittest.TestCase):
             bhf_test("auto_exit_codes_docs", "the_exit_tables_match_the_cli"),
             bhf_test("cli_md_common_flow", "the_common_flow_runs_as_written"),
             bhf_test("collector_help", "fuzz_help_collector_text"),
-            bhf_test("fuzz_grammar_help", "fuzz_help_describes_grammar_generation_plus_tree_mutation"),
+            bhf_test("docs_commands", "every_command_in_the_guides_exists_with_its_options"),
             bhf_test("custom_harness_flow", "linux::the_guides_do_not_repeat_retired_claims"),
             bhf_test("release_bundle_manifest", "packaging_script_stages_every_mandatory_root_file"),
             lib_test("bhf", "auto::config::tests::the_docs_list_every_config_key"),
             lib_test("bhf", "auto::config::tests::the_docs_list_only_config_keys_that_exist"),
             lib_test("bhf", "auto::discovery::tests::auto_md_lists_every_default_skip"),
             lib_test("bhf", "auto::attempt::stamp_tests::"
-                            "vulnerability_coverage_names_the_lanes_with_and_without_sink_oracles"),
+                            "the_runtime_checks_guide_names_the_lanes_with_and_without_sink_oracles"),
             lib_test("bhf-daemon", "mcp_docs_tests::the_daemon_docs_list_the_tools_tools_list_advertises"),
             lib_test("lang_profile", "tests::the_readme_names_the_report_only_dialects"),
         ]:
@@ -495,7 +495,7 @@ class DocReadingScanTests(unittest.TestCase):
     def test_a_test_reading_a_page_through_a_helper_is_found(self):
         source = textwrap.dedent('''
             fn doc(name: &str) -> String {
-                let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site").join(name);
+                let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs").join(name);
                 std::fs::read_to_string(path).unwrap()
             }
             fn page() -> String { doc("cli.md") }
@@ -530,7 +530,7 @@ class DocReadingScanTests(unittest.TestCase):
         source = textwrap.dedent('''
             fn copy_at(s: &str) -> [u8; 4] { let open = '{'; let close = "}"; let _ = (open, close); [0; 4] }
             mod linux {
-                const GUIDE: &str = include_str!("../../../docs/site/sanitizers.md");
+                const GUIDE: &str = include_str!("../../../docs/sanitizers.md");
                 #[test]
                 #[ignore = "slow"]
                 fn the_guide_lists_widget() { assert!(super::GUIDE.contains("Widget")); }

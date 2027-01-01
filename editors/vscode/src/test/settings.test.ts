@@ -58,10 +58,7 @@ test("the findings directory follows the work directory unless it is set", () =>
 });
 
 test("every setting is described in the manifest and in the documentation", () => {
-  const page = readFileSync(
-    path.join(extensionRoot, "..", "..", "docs", "vscode-thin-client.md"),
-    "utf8",
-  );
+  const page = readFileSync(path.join(extensionRoot, "..", "..", "docs", "editors.md"), "utf8");
   for (const [name, { description }] of Object.entries(settings())) {
     assert.ok(description, name);
     assert.ok(page.includes(`| \`${name}\` |`), `${name} is not in the table of settings`);
@@ -69,10 +66,7 @@ test("every setting is described in the manifest and in the documentation", () =
 });
 
 test("the choices for engine and sanitizers are those of bhf auto", () => {
-  const page = readFileSync(
-    path.join(extensionRoot, "..", "..", "docs", "site", "auto.md"),
-    "utf8",
-  );
+  const page = readFileSync(path.join(extensionRoot, "..", "..", "docs", "auto.md"), "utf8");
   const documented = (flag: string) =>
     page.split("\n").find((line) => line.startsWith(`| \`${flag} `)) ?? "";
   const { "bhf.engine": engine, "bhf.sanitizers": sanitizers } = settings();

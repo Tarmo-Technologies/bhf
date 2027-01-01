@@ -1,0 +1,10 @@
+{
+  "schema_version": "bhf.policy.v1",
+  "policy_id": "local-install",
+  "update_packs": {
+    "require_signature": true,
+    "trusted_public_keys": {
+      "bhf-release-v2": "de0fc5c9098879f9985a7ef8e10ccf607aaa2193b749b0b0c87b7a5028605571"
+    }
+  }
+}

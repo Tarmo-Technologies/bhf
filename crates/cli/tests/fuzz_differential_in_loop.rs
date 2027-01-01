@@ -493,6 +493,18 @@ fn replay_runs_both_builds_of_an_in_loop_divergence() {
     let text = result.to_string();
     assert!(text.contains("main_b"), "{result:#}");
 
+    // Named by a path relative to where bhf runs, it replays the same.
+    let relative = Command::new(env!("CARGO_BIN_EXE_bhf"))
+        .current_dir(&work)
+        .arg("replay")
+        .arg(dir.strip_prefix(&work).unwrap())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(relative.status.code(), Some(0), "{}", log(&relative));
+    let result: serde_json::Value = serde_json::from_slice(&relative.stdout).unwrap();
+    assert_eq!(result["verdict"], "match", "{result:#}");
+
     fs::rename(
         root.join("peer").join("main_b"),
         root.join("peer").join("gone"),

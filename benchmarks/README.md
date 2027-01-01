@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # bhf comparison benchmarks
 
-The scripts in this directory produce the head-to-head numbers in [`docs/site/comparison.md`](../docs/site/comparison.md) and the white paper [`docs/site/whitepaper.md`](../docs/site/whitepaper.md), on the toolchains listed below. The results are the scripts' output, unedited.
+The scripts in this directory produce the head-to-head numbers in [Comparison with other fuzzers](../docs/studies/comparison.md) and the [white paper of 0.7.1](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/site/whitepaper.md), on the toolchains listed below. The results are the scripts' output, unedited.
 
 ## What is measured
 

@@ -2535,12 +2535,12 @@ fn run_attempt(
         .max(options.per_target_time.saturating_mul(10));
     const MAX_CRASHES_PER_TARGET: usize = 5;
 
-    // force-fuzz Phase 2 on a managed lane (Go, C#): what the generator had to
+    // force-fuzz Phase 2 (C, C++, Ada, Go, C#): what the generator had to
     // synthesize to make an otherwise `unsupported_params` target callable — an
-    // undrivable parameter's zero value, an unconstructible receiver. Recorded as a
+    // undrivable parameter's value, an unconstructible receiver. Recorded as a
     // `ForcedSyntheticParams` marker once the repair manifest exists, so the report
     // floors the target's findings the same way a stub-only C build is floored.
-    // Stays `None` for every non-force run and every other lane.
+    // Stays `None` for every non-force run.
     let mut forced_synthetic_params: Option<String> = None;
 
     // Step 0 (an imported OSS-Fuzz fuzzer, #435): the fuzzer `bhf project
@@ -3550,7 +3550,11 @@ fn run_attempt(
             options.force,
             archive_backed,
         ) {
-            Ok(()) => {}
+            Ok(invented) => {
+                if !invented.is_empty() {
+                    forced_synthetic_params = Some(invented.join(", "));
+                }
+            }
             Err(reason) => {
                 if generation_error_is_report_only(&reason) {
                     let outcome = crate::auto::report_only::emit_report_only(
@@ -3617,9 +3621,9 @@ fn run_attempt(
     // build (real ASan + coverage); leftover platform symbols get stubbed by the
     // repair loop. Record a PlatformStub marker so the report flags the target's
     // findings as reduced-fidelity.
-    // force-fuzz Phase 2: label a managed-lane target whose call was only possible
-    // because a parameter or receiver was synthesized. Purely a marker — the Go/C#
-    // generator already emitted the value — but it is what makes the report floor
+    // force-fuzz Phase 2: label a target whose call was only possible because a
+    // parameter or receiver was synthesized. Purely a marker — the generator
+    // already emitted the value — but it is what makes the report floor
     // this target's findings to Low with the forced caveat.
     if let Some(detail) = forced_synthetic_params.take() {
         manifest
@@ -6028,6 +6032,8 @@ fn is_scalar_integer_return(rt: &str) -> bool {
     )
 }
 
+/// Generate the harness of `c` in `dir`. Returns the arguments `--force` had to
+/// invent for it, as `type name`.
 #[allow(clippy::too_many_arguments)]
 fn generate_harness_for(
     c: &Candidate,
@@ -6039,7 +6045,7 @@ fn generate_harness_for(
     decoder_limits: &crate::generate_harness::DecoderLimitArgs,
     force: bool,
     archive_backed: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<String>, String> {
     let fallback_path = dir.join("generation-fallback.json");
     let _ = std::fs::remove_file(&fallback_path);
     // Regeneration can switch from sequence to direct. This sidecar changes
@@ -6062,6 +6068,8 @@ fn generate_harness_for(
     // ordinary target leaves the C direct harness byte-for-byte unchanged.
     let environment = hdf6_environment_model(c);
     let generate = |kind: &str, tree_type_defs| {
+        // What an attempt that failed had invented is not in this harness.
+        let _ = harness_gen::c_decoders::take_invented_arguments();
         if archive_backed {
             crate::generate_harness::generate_for_path_with_kind_archive_backed(
                 &c.source_path,
@@ -6104,7 +6112,7 @@ fn generate_harness_for(
         generate("direct", tree_type_defs.clone())
     };
     match res {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(harness_gen::c_decoders::take_invented_arguments()),
         Err(servant_error) if prefer_servant => {
             let direct = generate("direct", tree_type_defs.clone());
             match direct {
@@ -6116,7 +6124,7 @@ fn generate_harness_for(
                         "reason": format!("{servant_error:#}"),
                     });
                     let _ = std::fs::write(&fallback_path, record.to_string());
-                    Ok(())
+                    Ok(harness_gen::c_decoders::take_invented_arguments())
                 }
                 Err(direct_error) => Err(format!(
                     "{direct_error:#}; servant-direct generation also failed first: {servant_error:#}"
@@ -6134,7 +6142,7 @@ fn generate_harness_for(
                         "reason": format!("{sequence_error:#}"),
                     });
                     let _ = std::fs::write(&fallback_path, record.to_string());
-                    Ok(())
+                    Ok(harness_gen::c_decoders::take_invented_arguments())
                 }
                 Err(direct_error) => Err(format!(
                     "{direct_error:#}; sequence generation also failed first: {sequence_error:#}"
@@ -13953,17 +13961,17 @@ mod stamp_tests {
         }
     }
 
-    /// docs/site/vulnerability-coverage.md names the lanes the shim is
-    /// preloaded into and the lanes with no sink oracles; both lists match
+    /// docs/runtime-checks.md names the lanes the shim is loaded into and the
+    /// lanes with no sink oracles; both lists match
     /// [`super::lane_sink_oracles`].
     #[test]
-    fn vulnerability_coverage_names_the_lanes_with_and_without_sink_oracles() {
+    fn the_runtime_checks_guide_names_the_lanes_with_and_without_sink_oracles() {
         use super::LaneSinkOracles;
         use clap::ValueEnum as _;
         use std::collections::BTreeSet;
         use std::path::Path;
         let doc = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/vulnerability-coverage.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runtime-checks.md"),
         )
         .unwrap();
         let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -13974,16 +13982,16 @@ mod stamp_tests {
                 .collect()
         };
         let preloaded = doc
-            .split_once("preloaded into these lanes' harnesses: ")
+            .split_once("bhf loads the shim into the harnesses of these languages: ")
             .and_then(|(_, rest)| rest.split_once('.'))
             .map(|(list, _)| names(list))
-            .expect("vulnerability-coverage.md names the lanes the shim is preloaded into");
+            .expect("runtime-checks.md names the languages the shim is loaded for");
         let without = doc
             .split_once(" have no sink oracles yet")
             .or_else(|| doc.split_once(" has no sink oracles yet"))
             .and_then(|(before, _)| before.rsplit_once(". "))
             .map(|(_, list)| names(list))
-            .expect("vulnerability-coverage.md names the lanes with no sink oracles");
+            .expect("runtime-checks.md names the languages with no sink oracles");
         let lanes_with = |want: fn(LaneSinkOracles) -> bool| -> BTreeSet<String> {
             crate::auto::candidate::LangSelector::value_variants()
                 .iter()

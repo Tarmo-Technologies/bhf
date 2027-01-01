@@ -715,13 +715,17 @@ mod tests {
     /// that are done are there at once.
     #[test]
     fn a_wait_for_one_takes_what_is_done_and_no_longer_than_it_may() {
+        // The first re-run ends once all are submitted, so no submission has
+        // one that is done to return.
+        let submitted = Arc::new(std::sync::Barrier::new(2));
+        let gate = Arc::clone(&submitted);
         let mut reruns = FreshReruns::start(
-            |input: &[u8], _: &RerunContext<'_>| {
-                std::thread::sleep(Duration::from_millis(if input == b"slow" {
-                    1500
-                } else {
-                    1
-                }));
+            move |input: &[u8], _: &RerunContext<'_>| {
+                match input {
+                    b"a" => drop(gate.wait()),
+                    b"slow" => std::thread::sleep(Duration::from_millis(1500)),
+                    _ => {}
+                }
                 input.len()
             },
             1,
@@ -730,6 +734,7 @@ mod tests {
         for input in [&b"a"[..], b"b", b"slow"] {
             assert!(reruns.submit(input.to_vec()).is_empty());
         }
+        submitted.wait();
         std::thread::sleep(Duration::from_millis(300));
         let began = Instant::now();
         let done = reruns.wait_for_one(Duration::from_secs(10));

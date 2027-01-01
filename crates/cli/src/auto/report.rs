@@ -85,8 +85,8 @@ struct Summary {
     fuzzed_stub_only: usize,
     /// force-fuzz Phase 2: of the swept targets, how many ran on synthesized inputs
     /// — `--force` AND either [`StubExecution::stub_only`] (a forced build that
-    /// fuzzed synthesized stub bodies) or a forced synthetic parameter/receiver on a
-    /// managed lane ([`Repair::ForcedSyntheticParams`]). Their findings are floored
+    /// fuzzed synthesized stub bodies) or a forced synthetic parameter/receiver
+    /// ([`Repair::ForcedSyntheticParams`]). Their findings are floored
     /// to Low with the forced note, and this count is surfaced next to
     /// `built_and_fuzzed` so a forced sweep isn't read as N confirmed campaigns.
     /// 0 (omitted) for a non-force run.
@@ -1618,10 +1618,9 @@ pub fn write_reports_with_output_limit(
 
     // force-fuzz Phase 2: under `--force`, a target whose harness fuzzed only blind
     // stubs (`stub_only`) ran against synthesized bodies, so any crash is likely a
-    // stub artifact. The managed lanes (Go, C#) have no stub ledger but reach the
-    // same place through a synthesized parameter or receiver, recorded as
-    // `ForcedSyntheticParams` — a nil map or zero-valued receiver can panic on its
-    // own account. Collect both so their findings are floored to Low with the
+    // stub artifact. A synthesized parameter or receiver, recorded as
+    // `ForcedSyntheticParams`, reaches the same place — an invented handle, a nil
+    // map or a zero-valued receiver can crash on its own account. Collect both so their findings are floored to Low with the
     // forced note, and count them for the summary. Empty for a non-force run — the
     // non-force path is completely unchanged.
     let forced_harness_ids: std::collections::BTreeSet<String> = if force {
@@ -2893,7 +2892,7 @@ fn missing_package_hint(name: &str, version: Option<&str>) -> String {
         "the harness build restores only from the local NuGet package cache: on a connected \
          host, `dotnet add package {name} --version {version}` to any project and \
          `dotnet restore` it, then copy `~/.nuget/packages/{}/{version}` into this host's \
-         NUGET_PACKAGES (or ~/.nuget/packages); see docs/site/csharp.md",
+         NUGET_PACKAGES (or ~/.nuget/packages); see docs/languages.md",
         name.to_ascii_lowercase()
     )
 }

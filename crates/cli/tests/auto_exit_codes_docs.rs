@@ -11,7 +11,7 @@ use std::process::Command;
 fn docs(name: &str) -> String {
     std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/site")
+            .join("../../docs")
             .join(name),
     )
     .unwrap()

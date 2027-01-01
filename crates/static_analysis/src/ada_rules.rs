@@ -7,8 +7,7 @@
 //! source (strings, character literals and the attribute tick handled), splits it
 //! into statements, and tracks the enclosing package / subprogram / task / block
 //! frames with their declarations, parameters and exception handlers. The rules
-//! below run over that model. Rule ids, CWEs and the known false-positive
-//! patterns are listed in `docs/designs/2026-10-16-ada-static-rules.md`.
+//! below run over that model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

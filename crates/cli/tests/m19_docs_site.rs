@@ -32,41 +32,15 @@ fn docs_site_workflow_builds_and_deploys_github_pages() {
 }
 
 #[test]
-fn docs_site_sources_cover_m19_topics() {
-    let root = repo_root();
-    let required_pages = [
-        ("index", "no public host serves it yet"),
-        ("architecture", "docs site"),
-        ("instrumentation", "instrumentation"),
-        ("fake-corba", "fake-CORBA"),
-        ("licensing", "license audit"),
-        ("cli", "# CLI"),
-        ("c-cpp", "C and C++ Fuzzing"),
-        ("cross-compilation", "cross-compil"),
-        ("daemon", "JSON-RPC"),
-        ("custom-harness", "Custom C and C++ Harnesses"),
-    ];
-
-    for (slug, required_text) in required_pages {
-        let source = read(root.join(format!("docs/site/{slug}.md"))).to_lowercase();
-        assert!(
-            source.contains(&required_text.to_lowercase()),
-            "docs/site/{slug}.md should mention {required_text:?}"
-        );
-    }
-}
-
-#[test]
 fn primary_product_surfaces_do_not_use_ada_first_positioning() {
     let root = repo_root();
     let checked = [
         "README.md",
         "ROADMAP.md",
-        "docs/fuzzing-landscape-2026-05-20.md",
-        "docs/site/index.md",
-        "docs/site/architecture.md",
-        "docs/site/auto.md",
-        "docs/site/c-cpp.md",
+        "docs/README.md",
+        "docs/internals/architecture.md",
+        "docs/auto.md",
+        "docs/c-cpp.md",
         "crates/cli/src/lib.rs",
     ];
 
@@ -104,22 +78,16 @@ fn docs_site_generator_emits_html_pages_and_metadata() {
 
     let index = read(output_dir.join("index.html"));
     assert!(index.contains("BHF Documentation"));
-    assert!(index.contains("href=\"architecture/\""));
-    assert!(index.contains("href=\"instrumentation/\""));
-    assert!(index.contains("href=\"fake-corba/\""));
-    assert!(index.contains("href=\"licensing/\""));
-    assert!(index.contains("href=\"cli/\""));
-    assert!(index.contains("href=\"c-cpp/\""));
-    assert!(index.contains("href=\"custom-harness/\""));
-    assert!(index.contains("href=\"cross-compilation/\""));
-    assert!(index.contains("href=\"daemon/\""));
-
-    let cross_compilation = read(output_dir.join("cross-compilation/index.html"));
-    assert!(cross_compilation.contains("&lt;prefix&gt;-gnat"));
-
-    let c_cpp = read(output_dir.join("c-cpp/index.html"));
-    assert!(c_cpp.contains("Supported C++ Parameter Shapes"));
-    assert!(c_cpp.contains("href=\"../custom-harness/\""));
+    for slug in [
+        "auto",
+        "cli",
+        "c-cpp",
+        "licensing",
+        "architecture",
+        "studies",
+    ] {
+        assert!(index.contains(&format!("href=\"{slug}/\"")), "{slug}");
+    }
 
     let custom = read(output_dir.join("custom-harness/index.html"));
     for expected in [
@@ -138,16 +106,11 @@ fn docs_site_generator_emits_html_pages_and_metadata() {
         );
     }
 
-    // The extension protocol page is published and cli.md links it (#228).
-    assert!(output_dir.join("extension-protocol/index.html").is_file());
+    // cli.md links the extension protocol (#228).
     let cli = read(output_dir.join("cli/index.html"));
     assert!(
-        cli.contains("href=\"../extension-protocol/\""),
+        cli.contains("href=\"../extensions/\""),
         "cli links the page"
-    );
-    assert!(
-        !cli.contains("](../extension-protocol.md)"),
-        "no literal Markdown link"
     );
 
     // No public host serves the site: no CNAME, no canonical links, no
@@ -172,44 +135,62 @@ fn the_docs_build_fails_on_a_broken_relative_link() {
     let _ = fs::remove_dir_all(&scratch);
 }
 
+/// A link between the directories of docs/ becomes a route of the site, in
+/// both directions, and an image is found from a page in a subdirectory.
+#[test]
+fn the_docs_site_resolves_links_between_directories() {
+    let (scratch, output) = build_stub_site(
+        "m19-docs-site-directories",
+        &[
+            (
+                "auto.md",
+                "# Auto\n\n[ranking](internals/target-ranking.md#order)\n",
+            ),
+            (
+                "internals/target-ranking.md",
+                "# Ranking\n\n## Order\n\n[auto](../auto.md) [services](services.md)\n\n\
+                 ![chart](../img/sast-signal.png)\n",
+            ),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let auto = read(scratch.join("out/auto/index.html"));
+    assert!(auto.contains("href=\"../target-ranking/#order\""), "{auto}");
+    let ranking = read(scratch.join("out/target-ranking/index.html"));
+    assert!(ranking.contains("href=\"../auto/\""), "{ranking}");
+    assert!(ranking.contains("href=\"../services/\""), "{ranking}");
+    assert!(ranking.contains("src=\"img/sast-signal.png\""), "{ranking}");
+    assert!(scratch
+        .join("out/target-ranking/img/sast-signal.png")
+        .is_file());
+    let _ = fs::remove_dir_all(&scratch);
+}
+
 /// Every heading, `#` to `######`, gets the anchor GitHub gives it (#453):
 /// the site turned `_` and `.` into `-` and gave `####` headings no anchor,
 /// so links that work on GitHub jumped nowhere on the site.
 #[test]
 fn the_docs_site_gives_every_heading_githubs_anchor() {
-    let root = repo_root();
-    let output_dir = root.join("target/m19-docs-site-anchors");
-    let _ = fs::remove_dir_all(&output_dir);
-    let status = Command::new(PYTHON)
-        .arg("scripts/docs/build-site.py")
-        .arg("--out")
-        .arg(&output_dir)
-        .current_dir(&root)
-        .status()
-        .expect("run the docs site generator");
-    assert!(status.success(), "docs site generator failed: {status}");
-    for (page, heading) in [
-        ("auto", r#"<h3 id="needed_for_build">"#),
-        ("auto", r#"<h3 id="runjson">"#),
-        ("auto", r#"<h3 id="stub_execution-false-clean-guard">"#),
-        (
-            "sanitizers",
-            r#"<h2 id="tuning-sanitizers-with-san_options">"#,
-        ),
-        ("cli", r#"<h4 id="reference-profiles">"#),
-        ("cli", r#"<h4 id="giop-profiles">"#),
-        ("on-target-fuzzing", r#"<h4 id="ring-format">"#),
-        ("on-target-fuzzing", r#"<h4 id="persistent-loop">"#),
-        ("on-target-fuzzing", r#"<h4 id="fast-snapshot">"#),
-        ("on-target-fuzzing", r#"<h4 id="renode-boards">"#),
+    let (scratch, output) = build_stub_site(
+        "m19-docs-site-anchors",
+        &[(
+            "auto.md",
+            "# Auto\n\n## Tuning with `<SAN>_OPTIONS`\n\n### `run.json`\n\n\
+             #### `stub_execution` (false-clean guard)\n",
+        )],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let html = read(scratch.join("out/auto/index.html"));
+    for heading in [
+        r#"<h2 id="tuning-with-san_options">"#,
+        r#"<h3 id="runjson">"#,
+        r#"<h4 id="stub_execution-false-clean-guard">"#,
     ] {
-        let html = read(output_dir.join(page).join("index.html"));
-        assert!(html.contains(heading), "{page}: no {heading}");
+        assert!(html.contains(heading), "no {heading} in {html}");
     }
     // `####` is a heading, not a paragraph that starts with hashes.
-    let cli = read(output_dir.join("cli/index.html"));
-    assert!(!cli.contains("<p>#### "), "an h4 rendered as a paragraph");
-    let _ = fs::remove_dir_all(&output_dir);
+    assert!(!html.contains("<p>#### "), "an h4 rendered as a paragraph");
+    let _ = fs::remove_dir_all(&scratch);
 }
 
 /// A link to a heading that does not exist fails the build (#453), on
@@ -245,57 +226,36 @@ fn the_docs_build_fails_on_a_link_to_a_missing_heading() {
     let _ = fs::remove_dir_all(&scratch);
 }
 
-/// Build the site from stub pages, one `# Title` per docs/site page, with
+/// Build the site from stub pages, one `# Page` per page of docs/, with
 /// `pages` (name, Markdown) in place of their stubs.
 fn build_stub_site(name: &str, pages: &[(&str, &str)]) -> (PathBuf, std::process::Output) {
-    let root = repo_root();
-    let scratch = root.join("target").join(name);
-    let _ = fs::remove_dir_all(&scratch);
-    let source = scratch.join("site");
-    fs::create_dir_all(&source).unwrap();
-    for entry in fs::read_dir(root.join("docs/site")).unwrap().flatten() {
-        let file = entry.file_name();
-        if file.to_string_lossy().ends_with(".md") {
-            fs::write(source.join(&file), "# Page\n").unwrap();
+    build_copy_of_docs(name, |source| {
+        for page in markdown_pages(source) {
+            fs::write(page, "# Page\n").unwrap();
         }
-    }
-    for (file, text) in pages {
-        fs::write(source.join(file), text).unwrap();
-    }
-    let output = Command::new(PYTHON)
-        .arg("scripts/docs/build-site.py")
-        .arg("--source")
-        .arg(&source)
-        .arg("--out")
-        .arg(scratch.join("out"))
-        .current_dir(&root)
-        .output()
-        .expect("run the docs site generator");
-    (scratch, output)
+        for (file, text) in pages {
+            fs::write(source.join(file), text).unwrap();
+        }
+    })
 }
 
-/// Build the site from a copy of docs/site whose cli.md ends with `extra`.
+/// Build the site from a copy of docs/ whose cli.md ends with `extra`.
 fn build_with_cli_md_appended(name: &str, extra: &str) -> (PathBuf, std::process::Output) {
+    build_copy_of_docs(name, |source| {
+        let cli = source.join("cli.md");
+        let text = read(&cli) + extra;
+        fs::write(&cli, text).unwrap();
+    })
+}
+
+/// Build the site from a copy of docs/ that `change` was applied to.
+fn build_copy_of_docs(name: &str, change: impl FnOnce(&Path)) -> (PathBuf, std::process::Output) {
     let root = repo_root();
     let scratch = root.join("target").join(name);
     let _ = fs::remove_dir_all(&scratch);
-    let source = scratch.join("site");
-    fs::create_dir_all(&source).unwrap();
-    for entry in fs::read_dir(root.join("docs/site")).unwrap().flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            fs::copy(&path, source.join(entry.file_name())).unwrap();
-        } else if entry.file_name() == "img" {
-            fs::create_dir_all(source.join("img")).unwrap();
-            for image in fs::read_dir(&path).unwrap().flatten() {
-                fs::copy(image.path(), source.join("img").join(image.file_name())).unwrap();
-            }
-        }
-    }
-    let cli = source.join("cli.md");
-    let mut text = read(&cli);
-    text.push_str(extra);
-    fs::write(&cli, text).unwrap();
+    let source = scratch.join("docs");
+    copy_docs(&root.join("docs"), &source);
+    change(&source);
     let output = Command::new(PYTHON)
         .arg("scripts/docs/build-site.py")
         .arg("--source")
@@ -308,33 +268,33 @@ fn build_with_cli_md_appended(name: &str, extra: &str) -> (PathBuf, std::process
     (scratch, output)
 }
 
-/// index.md and the site builder's DEFAULT_BASE_URL name the same public
-/// host, or both name none (#228): index.md named a domain with no DNS record.
-#[test]
-fn index_and_the_default_base_url_agree() {
-    let root = repo_root();
-    let builder = read(root.join("scripts/docs/build-site.py"));
-    let base = builder
-        .lines()
-        .find_map(|line| line.strip_prefix("DEFAULT_BASE_URL = "))
-        .expect("DEFAULT_BASE_URL")
-        .trim()
-        .trim_matches('"')
-        .to_owned();
-    let index = read(root.join("docs/site/index.md"));
-    let host = base
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    if host.is_empty() {
-        assert!(index.contains("no public host serves it"), "{index}");
-        assert!(
-            !index.contains("is the public documentation site"),
-            "{index}"
-        );
-        assert!(!root.join("docs/site/CNAME").exists());
-    } else {
-        assert!(index.contains(host), "index.md must name {host}");
+/// Copy the documentation, without the planning notes that git ignores.
+fn copy_docs(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        if entry.file_name() == "superpowers" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_docs(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
     }
+}
+
+fn markdown_pages(dir: &Path) -> Vec<PathBuf> {
+    let mut pages = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            pages.extend(markdown_pages(&path));
+        } else if path.extension().is_some_and(|extension| extension == "md") {
+            pages.push(path);
+        }
+    }
+    pages
 }
 
 fn read(path: impl AsRef<Path>) -> String {

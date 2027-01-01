@@ -42,6 +42,30 @@ fn fuzz_driven_callbacks_enabled() -> bool {
     FUZZ_DRIVEN_CALLBACKS.with(|c| c.get())
 }
 
+thread_local! {
+    /// The arguments `--force` invented for the harness being generated.
+    static INVENTED_ARGUMENTS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note that the harness being generated passes an invented value for the
+/// parameter `name` of type `type_name`, which no decoder could make from input.
+pub(crate) fn record_invented_argument(name: &str, type_name: &str) {
+    INVENTED_ARGUMENTS.with(|invented| {
+        invented
+            .borrow_mut()
+            .push(format!("{} {}", type_name.trim(), name.trim()));
+    });
+}
+
+/// The arguments invented on this thread since the last call, as `type name`.
+/// Call it once before generating a harness to drop what an abandoned attempt
+/// left, and once after to learn what the harness passes.
+#[must_use]
+pub fn take_invented_arguments() -> Vec<String> {
+    INVENTED_ARGUMENTS.with(|invented| std::mem::take(&mut *invented.borrow_mut()))
+}
+
 /// Default recursion depth for nested struct/union/array field synthesis.
 const MAX_DECODE_DEPTH: usize = 4;
 /// Default per-array element-decode cap (a larger fixed array fuzzes its fill
@@ -3337,6 +3361,7 @@ fn mutable_void_pointer(name: &str) -> CParamEmission {
 ///   type is not representable by value in C, so those still can't appear here.
 pub fn best_effort_param_emission(c_type: &str, name: &str) -> CParamEmission {
     let trimmed = c_type.trim();
+    record_invented_argument(name, trimmed);
     // Function pointer: a `(*` declarator (`void (*)(int)`, `int (*cb)(void)`).
     if trimmed.contains("(*") {
         return CParamEmission {

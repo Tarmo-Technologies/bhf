@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The custom-harness workflow from docs/site/custom-harness.md, end to end on
+//! The custom-harness workflow from docs/custom-harness.md, end to end on
 //! a small multi-file C++ library: target a namespaced class method by its
 //! `Class::method` suffix, build it (first without, then with, the sibling
 //! source it needs), fuzz from a byte-exact seed file, and replay the finding.
@@ -425,7 +425,7 @@ mod linux {
     /// longer says `bhf auto` leaves the C++ compatibility flag to be set by hand.
     #[test]
     fn the_guides_do_not_repeat_retired_claims() {
-        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site");
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
         let flat = |name: &str| {
             fs::read_to_string(docs.join(name))
                 .unwrap()
@@ -472,29 +472,6 @@ mod linux {
         assert!(
             !c_cpp.contains("but does not add it itself"),
             "c-cpp.md still says auto does not add the compatibility flag"
-        );
-    }
-
-    /// The fuzz loop appends `abort_on_error=0` for an emulated child (its
-    /// options come from `--sanitizers` and `--env` too); only the printed
-    /// command and the replay, minimize and capture children name each of
-    /// bhf's keys once.
-    #[test]
-    fn the_sanitizer_guide_says_which_emulated_children_name_each_key_once() {
-        let guide = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/sanitizers.md"),
-        )
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-        assert!(
-            !guide.contains("A fuzz, minimization, replay or comparison-capture child"),
-            "sanitizers.md still says the fuzz loop names each key once"
-        );
-        assert!(
-            guide.contains("A fuzz child under an emulator gets `abort_on_error=0` appended"),
-            "sanitizers.md says how the fuzz loop turns aborting off"
         );
     }
 

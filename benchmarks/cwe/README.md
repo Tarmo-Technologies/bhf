@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # CWE-coverage benchmarks
 
-The scripts in this directory produce the numbers in [`docs/site/vulnerability-coverage.md`](../../docs/site/vulnerability-coverage.md) and the white paper [`docs/site/whitepaper-coverage.md`](../../docs/site/whitepaper-coverage.md) ("The bugs your fuzzer can't see"). The results in `results/` are the scripts' output, unedited.
+The scripts in this directory produce the numbers of the 0.7.1 white paper [The bugs your fuzzer can't see](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/site/whitepaper-coverage.md). [Runtime checks](../../docs/runtime-checks.md) lists what bhf detects. The results in `results/` are the scripts' output, unedited.
 
 ## What is measured
 

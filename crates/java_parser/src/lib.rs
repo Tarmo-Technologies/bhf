@@ -131,7 +131,7 @@ pub struct JavaTypeModel {
     /// Narrowing by the receiver's declared type is only correct if a method
     /// declared on a BASE class or interface still resolves — Java dispatch is
     /// virtual — and that needs a supertype closure, which could not be computed
-    /// at all without this. See docs/expected-gaps.md.
+    /// at all without this.
     pub supertypes: Vec<String>,
 }
 
@@ -1126,8 +1126,7 @@ fn node_line(node: tree_sitter::Node<'_>) -> u32 {
 /// This is the lookup correct receiver narrowing needs: `obj.method()` where
 /// `obj` is declared as `Impl` must still resolve a method declared on `Base` or
 /// on an interface, because Java dispatch is virtual. Narrowing to the declared
-/// type alone resolves to NOTHING for those calls — see docs/expected-gaps.md,
-/// where that shortcut is written up as a trap.
+/// type alone resolves to NOTHING for those calls.
 ///
 /// Inert: nothing consumes this yet. It is separated from the narrowing itself so
 /// the closure can be proven correct on its own, before any change to what the

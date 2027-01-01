@@ -35,7 +35,6 @@ include = [
     "../../SECURITY.md",
     "../../CONTRIBUTING.md",
     "../../CODE_OF_CONDUCT.md",
-    "../../ROADMAP.md",
     "../../docs",
     "../../examples",
     "../../schemas",

@@ -1263,7 +1263,7 @@ fn cpp_capsule_rebuilds_where_the_compiler_misses_the_standard_headers() {
 #[cfg_attr(
     windows,
     ignore = "gcc has no sanitizer runtime on Windows, where C harnesses build with clang or \
-              cl; see docs/site/windows.md"
+              cl; see docs/windows.md"
 )]
 fn a_gcc_built_harness_capsule_rebuilds_with_gcc() {
     if which::which("gcc").is_err() {
@@ -1362,7 +1362,7 @@ fn links_static_asan(compiler: &str, language: &str) -> bool {
 #[cfg_attr(
     windows,
     ignore = "gcc has no sanitizer runtime on Windows, where C++ harnesses build with clang or \
-              cl; see docs/site/windows.md"
+              cl; see docs/windows.md"
 )]
 fn a_gpp_built_cpp_harness_capsule_rebuilds_with_gpp() {
     if !links_static_asan("g++", "cpp") {
@@ -1457,7 +1457,7 @@ int fill(const unsigned char *d, size_t n) {
 #[cfg_attr(
     windows,
     ignore = "gcc has no sanitizer runtime on Windows, where C harnesses build with clang or \
-              cl; see docs/site/windows.md"
+              cl; see docs/windows.md"
 )]
 fn a_clang_built_heap_store_capsule_verifies_with_gcc() {
     if !clang_available() || !links_static_asan("gcc", "c") {
@@ -1521,7 +1521,7 @@ fn a_clang_built_heap_store_capsule_verifies_with_gcc() {
 #[cfg_attr(
     windows,
     ignore = "gcc has no sanitizer runtime on Windows, where C harnesses build with clang or \
-              cl; see docs/site/windows.md"
+              cl; see docs/windows.md"
 )]
 fn a_gcc_ubsan_only_capsule_rebuilds_with_ubsan_alone() {
     if !links_static_asan("gcc", "c") {
@@ -1640,7 +1640,7 @@ fn a_gcc_compiler_is_refused_for_c_on_native_windows() {
         "CC=gcc is GCC, which ships no AddressSanitizer or UBSan runtime on Windows, and the \
          harness links both: build C and C++ harnesses with clang or cl (`--cc cl`) on native \
          Windows, pass `--sanitizers none` for a crash-only gcc build, or run under WSL (see \
-         docs/site/windows.md) — discovered and statically analyzed, not fuzzed",
+         docs/windows.md) — discovered and statically analyzed, not fuzzed",
         "{outcome}"
     );
 }

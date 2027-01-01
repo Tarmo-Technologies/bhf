@@ -86,7 +86,7 @@ pub struct AutoConfig {
 /// Every `bhf auto` flag that has a config key, as `(flag, key)`. A flag that
 /// is not listed here is in [`FLAGS_WITHOUT_CONFIG_KEYS`]; a unit test holds the
 /// two lists to the real flag set, so a new flag cannot silently go missing
-/// from both. The `--help` text and `docs/site/auto.md` list these keys.
+/// from both. The `--help` text and `docs/auto.md` list these keys.
 #[cfg(test)]
 pub(crate) const FLAG_CONFIG_KEYS: &[(&str, &str)] = &[
     ("per-target-time", "per-target-time"),
@@ -655,7 +655,7 @@ mod tests {
     #[test]
     fn the_docs_list_every_config_key() {
         let docs = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/auto.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/auto.md"),
         )
         .unwrap();
         for (_, key) in FLAG_CONFIG_KEYS {
@@ -666,7 +666,7 @@ mod tests {
             };
             assert!(
                 documented(key) || documented(leaf),
-                "docs/site/auto.md does not document config key {key}"
+                "docs/auto.md does not document config key {key}"
             );
         }
         assert!(
@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn the_docs_list_only_config_keys_that_exist() {
         let docs = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/auto.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/auto.md"),
         )
         .unwrap();
         let section = docs
@@ -703,7 +703,7 @@ mod tests {
         for key in keys {
             assert!(
                 FLAG_CONFIG_KEYS.iter().any(|(_, known)| *known == key),
-                "docs/site/auto.md lists config key {key}, which the config does not read"
+                "docs/auto.md lists config key {key}, which the config does not read"
             );
         }
     }
@@ -883,7 +883,7 @@ mod tests {
             .map(|help| help.to_string())
             .unwrap_or_default();
         let docs = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/cross-compilation.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cross-compilation.md"),
         )
         .unwrap();
         for lane in crate::auto::cross_target::cross_lane_names() {

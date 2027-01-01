@@ -1,79 +1,87 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# The docs folder
+# BHF documentation
 
-The user guides are in [`site/`](site/index.md); start at the [documentation index](site/index.md). This page lists the other pages under `docs/`: reference notes the guides link to, release and CI notes, measurements, plans, and dated records.
+New to bhf? Read the [README](../README.md), then [Getting started](getting-started.md). You need the other pages only when you have the question they answer.
 
-## Reference
+## Install
 
-| Page | What it covers |
+| Page | Read it to |
 |---|---|
-| [The recommended sweep](recommended-sweep.md) | The `bhf auto` command to start with, and how to size each flag |
-| [Results reference](finding-report-fields.md) | The `results/` directory, the `bhf.findings.v1` and `bhf.finding.v1` formats, and the CSV columns |
-| [Campaign comparison and triage](report-comparison.md) | `bhf report --baseline`, carried-forward triage decisions, and the offline HTML view |
-| [Differential fuzzing](differential-fuzzing.md) | `bhf differential` and `bhf fuzz --differential-harness` |
-| [Symbolic seed generation](symbolic-seed-generation.md) | `bhf fuzz --symbolic-seed-source`: seeds mined from the guards of an Ada file |
-| [libFuzzer adapter](libfuzzer-adapter.md) | The libFuzzer-compatible binaries a generated harness builds |
-| [Builtin harness protocol resolution](enterprise-harness-protocol.md) | How the built-in engine decides how a harness binary takes its input |
-| [Typed Go data parameters](enterprise-harness-gap-plan.md) | Go targets whose parameters are plain data structs, slices and maps |
-| [Ada cross-compilation and probe backends](cross-compilation.md) | GNAT/GPRbuild cross builds, the embedded probe backends, and qemu-user replay of an Ada harness |
-| [Hardware-in-the-loop bring-up](hil-bringup.md) | Fuzzing a physical ARM board over gdb-remote; the board profiles are in [`hil-boards/`](hil-boards/) |
-| [Daemon JSON-RPC](daemon-json-rpc.md) | `bhf-daemon`'s wire format and methods |
-| [Daemon reliability](enterprise-daemon-reliability.md) | How the daemon, the continuous scheduler and the GNAT Studio client bound their memory and child processes |
-| [Scheduler reliability](scheduler-reliability.md) | The continuous scheduler's storage, job state, health reports and shutdown |
-| [VS Code thin client](vscode-thin-client.md), [GNAT Studio plugin](gnatstudio-plugin.md), [IDE parity](ide-parity.md) | The editor integrations |
-| [Authenticated offline update packs](enterprise-pack-authentication.md) | The content-pack signature format and how packs are verified |
-| [Verified distribution handoff](verified-distribution-handoff.md) | `scripts/verify-offline-dist.py`: checking a bundle's signature and handing over the verified bytes |
+| [INSTALL.md](../INSTALL.md) | Install a release, or build from source |
+| [Toolchains](toolchains.md) | Install the compilers and interpreters for your languages |
+| [Docker](docker.md) | Run bhf in a container |
+| [Windows](windows.md) | Set up bhf on Windows, with Visual Studio or VS Code projects |
+| [Hosts without a network](offline.md) | Bring everything along, and update it later |
 
-## Release and CI
+## Run
 
-| Page | What it covers |
+| Page | Read it to |
 |---|---|
-| [Release packaging](release-packaging.md) | How a release is built and verified, including the offline Linux bundle |
-| [CI acceptance](ci-acceptance.md) | How CI decides a commit passed, and how to run the policy checks yourself |
-| [Release controls](enterprise-release-controls.md) | How the release workflow ties a release to a full CI run of the same commit |
-| [Container validation sweep](enterprise-container-validation.md) | `bhf auto` in the Docker image over 32 public projects, two per language |
+| [Getting started](getting-started.md) | Do a first run, size a sweep, follow and resume it |
+| [`bhf auto`](auto.md) | Get more targets to build, choose targets, look up an option |
+| [Results](results.md) | Understand a finding, reproduce it, compare two runs |
+| [CI](ci.md) | Fuzz pull requests |
+| [Commands](cli.md) | See every command |
 
-## Measurements
+## Languages
 
-| Page | What it covers |
+| Page | Read it to |
 |---|---|
-| [Engine comparison benchmarks](enterprise-engine-benchmark.md) | The two effectiveness experiments; their [methodology](../benchmarks/engine-comparison/METHODOLOGY.md) has the schemas and offline run steps |
-| [Measured gaps](expected-gaps.md) | Each class of target bhf skipped or failed to fuzz in the 500-project sweep, with its size and cause |
-| [Discovery cost](open-defects-discovery-cost.md) | What one very large C++ file cost discovery, and the fix |
-| [`--force` reach](open-defects-force-and-reach.md) | `bhf auto --force` over 126 projects: what was fixed and what still blocks fuzzing |
+| [C and C++](c-cpp.md) | Give bhf your build, and see which parameters it can fill |
+| [Ada](ada.md) | Fuzz Ada code with GNAT |
+| [Other languages](languages.md) | See what bhf does for each of the other thirteen |
+| [Your own harness](custom-harness.md) | Use a C or C++ harness you wrote, such as a libFuzzer one |
+| [For libFuzzer users](libfuzzer.md) | Find the bhf option for a libFuzzer option |
 
-## Plans and research
+## Checks
 
-| Page | What it covers |
+| Page | Read it to |
 |---|---|
-| [Enterprise readiness program](enterprise-readiness-program.md) | The acceptance matrix for production readiness |
-| [Service durability and soak plan](enterprise-service-soak-plan.md) | The scheduler and daemon lifecycle, open items, and the soak a release should run |
-| [High-demand fuzzing roadmap](high-demand-fuzzing-roadmap.md) | The plan for RTOS, radar and other embedded targets |
-| [Fuzzing landscape, 2026-05-20](fuzzing-landscape-2026-05-20.md) | A dated memo on fuzzing tools, user pain points and the backlog bhf drew from them, with a status map |
+| [Sanitizers](sanitizers.md) | Choose and tune sanitizers |
+| [Runtime checks](runtime-checks.md) | Find injection and file-access bugs, and fake files and servers |
+| [Static analysis](static-analysis.md) | Scan without building |
+| [SBOM and CVEs](sbom.md) | List components and match them against known vulnerabilities |
+| [Differential fuzzing](differential.md) | Find inputs on which two versions behave differently |
 
-## Dated records
+## Binaries and devices
 
-These pages record one review or repair at the commit they name. The guides describe current behaviour.
-
-| Page | What it records |
+| Page | Read it to |
 |---|---|
-| [Production readiness review, 2026-09-24](production-readiness-review.md) | Documented behaviour checked against the implementation, with the fixes and release gates |
-| [Feature completeness review, 2026-09-24](review-feature-completeness.md) | Feature promises, residual gaps and the optional engine adapters |
-| [Daemon and editor hardening, 2026-09-24](review-daemon-editors.md) | Defects found in the daemon and editor integrations, and what bhf does now |
-| [Release and CI fixes](review-release-ci.md) | Defects found in the Linux bundle, installer and release workflows, and what each does now |
-| [Portability and daemon-framing repair, 2026-09-25](portability-hardening-2026-09-25.md) | Installer, portability and daemon-framing fixes, with the JSON test record |
+| [Binaries and firmware](binaries.md) | Fuzz a program without its source |
+| [Embedded targets](embedded.md) | Fuzz on a board or in an emulator |
+| [Board bring-up](hil-bringup.md) | Connect a physical board step by step |
+| [Cross-compilation](cross-compilation.md) | Build for another processor and replay under QEMU |
+| [Linux kernel](kernel.md) | Fuzz drivers and system calls |
 
-Two more indexes list dated files, one per topic:
+## Integrations
 
-- [Validation records](validation/README.md): validation runs, named `YYYY-MM-DD-topic.md`.
-- [Design notes](designs/README.md): the designs written before a feature was built, each linked to the guide that now describes it.
-
-## Elsewhere in the repository
-
-| Page | What it covers |
+| Page | Read it to |
 |---|---|
-| [Benchmarks](../benchmarks/README.md) | Every benchmark study: what it measures, its results and how to re-run it |
-| [Docker files](../docker/README.md) | The files that build the image, the Compose files, the validation sweep and the compliance notices |
-| [Changelog](../CHANGELOG.md) | Every change, release by release |
-| [Enterprise-readiness plan](../DEVELOPMENT_PLAN.md) | Phases P0 to P7: what each has delivered and what is still open |
+| [Editors](editors.md) | Use bhf from VS Code or GNAT Studio |
+| [Daemon and MCP](daemon.md) | Drive bhf over JSON-RPC or MCP |
+| [LLM assistance](llm.md) | Let a language model suggest harnesses and seeds |
+| [Extensions](extensions.md) | Add your own resources, profiles or tools |
+
+## Compliance
+
+| Page | Read it to |
+|---|---|
+| [Licensing](licensing.md) | See what is linked and what runs as a separate program |
+| [Accreditation notes](ato.md) | Answer security-review questions about bhf |
+
+## For people who change bhf
+
+[CONTRIBUTING.md](../CONTRIBUTING.md) has the build, the tests and the checks. The pages in `internals/` explain how bhf works: [architecture](internals/architecture.md), [instrumentation](internals/instrumentation.md), [target ranking](internals/target-ranking.md), [harness protocol](internals/harness-protocol.md), [daemon and scheduler](internals/services.md), [content packs](internals/pack-format.md), [releasing](internals/releasing.md) and [CI acceptance](internals/ci-acceptance.md).
+
+## Studies
+
+[Studies](studies/README.md) gives each result in one line.
+
+| Page | Read it to |
+|---|---|
+| [Other fuzzers](studies/comparison.md) | Compare bhf with libFuzzer, AFL++, cargo-fuzz and Jazzer on planted bugs |
+| [Engine benchmarks](studies/engine-comparison.md) | Compare the engines with the same harness |
+| [Expert harnesses](studies/harness-parity.md) | Compare generated harnesses with hand-written ones |
+| [500 projects](studies/sweep-500.md) | See how much builds without any setup |
+| [Static analyzers](studies/sast-comparison.md) | Compare the static analysis with other tools |

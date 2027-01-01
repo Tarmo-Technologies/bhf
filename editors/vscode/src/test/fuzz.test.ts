@@ -126,7 +126,7 @@ test("the report of a run that was cut off comes from its work directory", () =>
 });
 
 test("the default work directory is the one of bhf auto", () => {
-  const page = path.join(__dirname, "..", "..", "..", "..", "docs", "site", "auto.md");
+  const page = path.join(__dirname, "..", "..", "..", "..", "docs", "auto.md");
   const row = readFileSync(page, "utf8")
     .split("\n")
     .find((line) => line.startsWith("| `--work-dir "));

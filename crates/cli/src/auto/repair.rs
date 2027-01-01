@@ -238,13 +238,13 @@ pub enum Repair {
     PlatformStub {
         platform: String,
     },
-    /// Marker: under `--force`, a managed/compiled lane with no repair loop of its
-    /// own (Go, C#) drove a parameter or receiver the type-directed generator
-    /// REJECTS, using a synthesized zero value so the target builds instead of
-    /// ending `unsupported_params`. Records what was synthesized so the report
-    /// floors every finding on the target to Low with the forced caveat — a nil
-    /// map, nil interface or zero-valued receiver can panic on its own account,
-    /// and such a crash must never read as a confirmed defect. Applying it is a
+    /// Marker: under `--force`, the generator (C, C++, Ada, Go, C#) drove a
+    /// parameter or receiver it otherwise REJECTS, using a synthesized value so
+    /// the target builds instead of ending `unsupported_params`. Records what was
+    /// synthesized so the report floors every finding on the target to Low with
+    /// the forced caveat — an invented handle, a nil map or a zero-valued receiver
+    /// can crash on its own account, and such a crash must never read as a
+    /// confirmed defect. Applying it is a
     /// no-op (it only labels); the generator already emitted the value.
     ForcedSyntheticParams {
         detail: String,

@@ -4,7 +4,7 @@
 
   go_resweep_compare.py results-0728 results-<date>
 
-Counts only targets in `.go` sources, per expected-gaps.md's Go classes.
+Counts only targets in `.go` sources, per the Go classes of docs/expected-gaps.md at tag 0.7.1.
 """
 import collections
 import glob

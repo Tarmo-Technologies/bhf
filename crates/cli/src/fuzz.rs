@@ -14260,6 +14260,30 @@ fn a_campaign_without_seeds_starts_with_an_input_that_is_recorded() {
     }
 }
 
+/// The shim of an interpreter's process waits for the target's entry. It is
+/// told by the file the harness marks it in, which a re-run must have too, and
+/// not the one whose mark the engine reads.
+#[cfg(test)]
+#[test]
+fn a_rerun_of_an_interpreted_target_has_an_entry_mark_of_its_own() {
+    let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        let owned = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        owned.collect()
+    };
+    let entry = ("BHF_TARGET_ENTRY_SHM", "/work/H-1/target_entry.shm");
+    let gate = ("BHF_RUNTRACE_AFTER_TARGET_ENTRY", "1");
+    let coverage = ("BHF_COV_SHM", "/work/H-1/coverage.shm");
+    assert_eq!(
+        fresh_rerun_env(&env(&[coverage, entry, gate])),
+        env(&[
+            ("BHF_TARGET_ENTRY_SHM", "/work/H-1/target_entry.shm.rerun"),
+            gate
+        ])
+    );
+    // A compiled harness's shim waits for nothing.
+    assert_eq!(fresh_rerun_env(&env(&[coverage, entry])), env(&[]));
+}
+
 #[cfg(test)]
 #[test]
 fn a_short_pass_may_give_all_its_time_to_its_fresh_reruns() {
@@ -15374,10 +15398,11 @@ fn fresh_rerun_scratch(work_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// The environment of a background re-run: the run's own, without the
-/// coverage, comparison and value-profile maps and with the runtrace log sent
+/// coverage, comparison and value-profile maps, and with the runtrace log sent
 /// nowhere. Those are shared with the fork-server, which reads them after each
 /// of its inputs; a re-run running at the same time would be credited to the
-/// fork-server's next input.
+/// fork-server's next input. An interpreter's re-run marks the target's entry
+/// in a file of its own for the same reason.
 fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
     const SHARED_WITH_THE_FORK_SERVER: &[&str] = &[
         "BHF_COV_SHM",
@@ -15389,16 +15414,22 @@ fn fresh_rerun_env(extra_env: &[(String, String)]) -> Vec<(String, String)> {
         "BHF_CMP_PROGRESS_SHM",
         "BHF_CMP_SHM",
         "BHF_VP_SHM",
-        "BHF_TARGET_ENTRY_SHM",
         "BHF_CMPLOG",
         "BHF_CMP_EVIDENCE",
     ];
+    // The shim of an interpreter's process waits for the target's entry, and
+    // knows it by the file of this variable. It would fake the files that the
+    // interpreter looks for as it starts if it had none.
+    let waits = (extra_env.iter()).any(|(key, _)| key == "BHF_RUNTRACE_AFTER_TARGET_ENTRY");
     extra_env
         .iter()
+        .filter(|(key, _)| waits || key != "BHF_TARGET_ENTRY_SHM")
         .filter(|(key, _)| !SHARED_WITH_THE_FORK_SERVER.contains(&key.as_str()))
         .map(|(key, value)| {
             if key == "BHF_RUNTRACE_LOG" {
                 (key.clone(), NULL_DEVICE.to_owned())
+            } else if key == "BHF_TARGET_ENTRY_SHM" {
+                (key.clone(), format!("{value}.rerun"))
             } else {
                 (key.clone(), value.clone())
             }
@@ -16423,6 +16454,13 @@ pub(crate) fn replay_in_loop_divergence(
     runner_for: impl Fn(PathBuf) -> Result<replay_min::HarnessRunner, String>,
 ) -> Result<crate::replay::LaneReplay, String> {
     use crate::replay::{Detail, LaneReplay};
+    // Both builds run from the work directory, where a path relative to this
+    // process's directory names nothing.
+    let absolute = |path: &Path| {
+        std::path::absolute(path).map_err(|error| format!("resolve {}: {error}", path.display()))
+    };
+    let finding_dir = &absolute(finding_dir)?;
+    let harness_a = &absolute(harness_a)?;
     let path = finding_dir.join("finding.json");
     let record: serde_json::Value = fs::read(&path)
         .ok()
@@ -25038,6 +25076,33 @@ exit 0
         // A reference to an undefined non-terminal is rejected.
         std::fs::write(&path, br#"{"START": ["{MISSING}"]}"#).unwrap();
         assert!(load_grammar_for_run(Some(&path)).is_err());
+    }
+
+    /// The grammars that the guides give as examples load and generate input.
+    #[test]
+    fn the_grammars_in_the_guides_generate_inputs() {
+        for page in ["auto.md", "cli.md"] {
+            let text = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs")
+                    .join(page),
+            )
+            .unwrap();
+            let example = text
+                .split("```json\n")
+                .skip(1)
+                .filter_map(|block| block.split("```").next())
+                .find(|block| block.contains("\"START\""))
+                .unwrap_or_else(|| panic!("{page} has no grammar"));
+            let dir = tmpdir();
+            let path = dir.join("grammar.json");
+            std::fs::write(&path, example).unwrap();
+            let grammar = load_grammar_for_run(Some(&path)).unwrap().unwrap();
+            let out = grammar
+                .generate(16, &mut MutationRng::new(42))
+                .unwrap_or_else(|| panic!("{page}: nothing generated"));
+            assert!(!out.is_empty(), "{page}");
+        }
     }
 
     /// A `--frame` profile of one message, lowered field by field: an enum

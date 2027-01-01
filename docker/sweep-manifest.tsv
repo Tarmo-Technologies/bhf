@@ -6,7 +6,7 @@
 #
 # Targets are small, single-purpose parsers/decoders (prime fuzz targets) with a
 # PUBLIC, auto-harnessable entry point. Each project has been verified to build,
-# harness, and fuzz inside the container (see docs/validation).
+# harness, and fuzz inside the container.
 ada	json-ada	https://github.com/onox/json-ada.git	4a04b2106245a140b7999f14f520b9dd96dd5d7c	json/src	-
 ada	ada-yaml	https://github.com/yaml/AdaYaml.git	7fde22a1a564bbece3e97430f469717ac46e5842	src	-
 c	cjson	https://github.com/DaveGamble/cJSON.git	6d9f2443ab071f86e5d9b43025a40929ec41c46c	-	-

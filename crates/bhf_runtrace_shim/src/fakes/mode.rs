@@ -59,13 +59,21 @@ pub fn current() -> Mode {
     // Once a sanitizer is reporting, nothing is faked: the mode an unset
     // BHF_RUNTRACE_MODE selects, which only observes (see `reporting`).
     if crate::fakes::reporting::sanitizer_is_reporting() {
-        return Mode::from_env_byte_str(b"");
+        return Mode::Audit;
     }
-    *CURRENT.get_or_init(|| {
+    let mode = *CURRENT.get_or_init(|| {
         std::env::var_os("BHF_RUNTRACE_MODE")
             .map(|v| Mode::from_env_byte_str(v.as_encoded_bytes()))
             .unwrap_or(Mode::Audit)
-    })
+    });
+    // Nor is anything while an interpreter starts and loads the target (see
+    // `gate`). It looks for its files in one directory after another, and
+    // would take a fake of the first one it did not find.
+    if crate::gate::recording() {
+        mode
+    } else {
+        Mode::Audit
+    }
 }
 
 #[cfg(test)]

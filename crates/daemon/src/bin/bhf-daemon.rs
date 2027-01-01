@@ -5,7 +5,7 @@ const USAGE: &str = "Usage: bhf-daemon [--mcp | [--security-config FILE] [--jobs
 Default: deterministic JSON-RPC over stdio, local single-user (no token)
   --security-config FILE  JSON-RPC with workspace-scoped security: the tenants,
                           token files, workspace roots and roles in FILE
-                          (see docs/site/daemon.md)
+                          (see docs/daemon.md)
   --jobs-dir DIR          Run the continuous fuzzing scheduler, its jobs kept
                           in DIR, behind the submitJob, listJobs and cancelJob
                           methods

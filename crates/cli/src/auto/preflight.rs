@@ -229,7 +229,7 @@ pub(crate) fn windows_gcc_refusal(env_var: &str, compiler: &str) -> String {
         "{env_var}={compiler} is GCC, which ships no AddressSanitizer or UBSan runtime on \
          Windows, and the harness links both: build C and C++ harnesses with clang or cl \
          (`--cc cl`) on native Windows, pass `--sanitizers none` for a crash-only gcc \
-         build, or run under WSL (see docs/site/windows.md) — discovered and statically \
+         build, or run under WSL (see docs/windows.md) — discovered and statically \
          analyzed, not fuzzed"
     )
 }
@@ -435,7 +435,7 @@ mod tests {
             refusal.starts_with("CC=gcc is GCC, which ships no AddressSanitizer or UBSan runtime")
                 && refusal.contains("clang or cl (`--cc cl`)")
                 && refusal.contains("`--sanitizers none` for a crash-only gcc build")
-                && refusal.contains("WSL (see docs/site/windows.md)"),
+                && refusal.contains("WSL (see docs/windows.md)"),
             "{refusal}"
         );
     }

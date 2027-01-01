@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Common Flow blocks in `docs/site/cli.md` run as written (#229). The
+//! The Common Flow blocks in `docs/cli.md` run as written (#229). The
 //! manual Ada pipeline there used `--target Pkg.Parse` and the harness id
 //! `H-PKG-PARSE` without `--id`, and replayed `findings/F-0001` through
 //! `build/H-PKG-PARSE/main`, none of which existed. A `--finding` that names
@@ -20,7 +20,7 @@ use test_support::TestDir;
 
 /// The `sh` blocks of cli.md's Common Flow section, one command per line.
 fn common_flow_blocks() -> Vec<Vec<String>> {
-    let cli_md = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/cli.md");
+    let cli_md = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
     let text = fs::read_to_string(&cli_md).unwrap();
     let section = text
         .split("\n## Common Flow\n")

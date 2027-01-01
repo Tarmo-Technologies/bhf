@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Fill the results section of docs/site/sweep-500.md from the sweep rows.
+"""Fill the results section of docs/studies/sweep-500.md from the sweep rows.
 
 Keeping this a script rather than hand-edited prose means the published
 numbers cannot drift from `results/`: re-run the sweep, re-run this, and the
@@ -10,7 +10,7 @@ later replaced from the pool. Its wording is the page's reviewed wording, so
 re-running this over the same rows leaves the page unchanged.
 
 Usage:
-  publish.py [--results results] [--corpus corpus.tsv] [--page ../../docs/site/sweep-500.md]
+  publish.py [--results results] [--corpus corpus.tsv] [--page ../../docs/studies/sweep-500.md]
 """
 
 from __future__ import annotations
@@ -205,7 +205,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", type=Path, default=HERE / "results")
     ap.add_argument("--corpus", type=Path, default=HERE / "corpus.tsv")
-    ap.add_argument("--page", type=Path, default=HERE.parent.parent / "docs/site/sweep-500.md")
+    ap.add_argument("--page", type=Path, default=HERE.parent.parent / "docs/studies/sweep-500.md")
     args = ap.parse_args()
 
     pinned = load_corpus(args.corpus)

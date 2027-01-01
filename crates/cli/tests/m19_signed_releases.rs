@@ -27,7 +27,7 @@ fn release_workflow_disables_unavailable_github_attestations() {
 
 #[test]
 fn release_packaging_docs_explain_supported_integrity_verification() {
-    let docs = read(repo_root().join("docs/release-packaging.md"));
+    let docs = read(repo_root().join("docs/internals/releasing.md"));
     let words = docs.split_whitespace().collect::<Vec<_>>().join(" ");
 
     assert!(docs.contains("sha256sum -c <asset>.sha256"));
@@ -42,7 +42,7 @@ fn release_packaging_docs_explain_supported_integrity_verification() {
 fn release_packaging_includes_linux_runtrace_shim() {
     let root = repo_root();
     let shim_manifest = read(root.join("crates/bhf_runtrace_shim/Cargo.toml"));
-    let docs = read(root.join("docs/release-packaging.md"));
+    let docs = read(root.join("docs/internals/releasing.md"));
 
     assert!(shim_manifest.contains("[package.metadata.dist]"));
     assert!(shim_manifest.contains("dist = true"));
@@ -56,7 +56,7 @@ fn release_packaging_includes_linux_runtrace_shim() {
 fn release_targets_match_supported_cross_platform_binary_matrix() {
     let root = repo_root();
     let cargo_toml = read(root.join("Cargo.toml"));
-    let docs = read(root.join("docs/release-packaging.md"));
+    let docs = read(root.join("docs/internals/releasing.md"));
 
     assert!(cargo_toml.contains(
         "targets = [\"x86_64-unknown-linux-gnu\", \"aarch64-unknown-linux-gnu\", \"x86_64-pc-windows-msvc\"]"
@@ -110,7 +110,7 @@ fn release_workflow_augments_the_unix_installer_with_rhel7_guidance() {
     let root = repo_root();
     let workflow = read(root.join(".github/workflows/release.yml"));
     let augmenter = read(root.join("scripts/augment-release-installer.py"));
-    let readme = read(root.join("README.md"));
+    let guides = read(root.join("INSTALL.md")) + &read(root.join("docs/toolchains.md"));
 
     assert!(workflow
         .contains("python3 scripts/augment-release-installer.py target/distrib/bhf-installer.sh"));
@@ -124,7 +124,7 @@ fn release_workflow_augments_the_unix_installer_with_rhel7_guidance() {
         "bhf_cc_intercept-installer.sh",
     ] {
         assert!(augmenter.contains(required), "installer omitted {required}");
-        assert!(readme.contains(required), "README omitted {required}");
+        assert!(guides.contains(required), "the guides omit {required}");
     }
 }
 
@@ -248,9 +248,9 @@ fn ci_enforces_the_current_supported_os_matrix() {
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|line| line.strip_suffix('"'))
         .expect("current release version in workspace metadata");
-    let readme = read(root.join("README.md"));
-    let install = read(root.join("docs/site/install.md"));
-    let windows = read(root.join("docs/site/windows.md"));
+    let install = read(root.join("INSTALL.md"));
+    let toolchains = read(root.join("docs/toolchains.md"));
+    let windows = read(root.join("docs/windows.md"));
 
     for required in [
         "ubuntu-22.04",
@@ -282,7 +282,7 @@ fn ci_enforces_the_current_supported_os_matrix() {
     assert!(release.contains("RELEASE_TAG: ${{ needs.plan.outputs.tag }}"));
     assert!(release.contains("version=\"$RELEASE_TAG\""));
     assert!(release.contains("safe_version=\"$(printf '%s' \"$version\""));
-    let supported_docs = format!("{readme}\n{install}\n{windows}");
+    let supported_docs = format!("{install}\n{toolchains}\n{windows}");
     for required in [
         "RHEL 10",
         "26.04",
@@ -296,7 +296,6 @@ fn ci_enforces_the_current_supported_os_matrix() {
             "support documentation omitted {required}"
         );
     }
-    assert!(readme.contains(&format!("VERSION={release_version}")));
     assert!(install.contains(&format!("VERSION={release_version}")));
     assert!(windows.contains(&format!("$Version = \"{release_version}\"")));
 }
@@ -369,6 +368,27 @@ download_binary_and_run_installer "$@" || exit 1
         );
     }
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The publisher's key is the same in the key file, in the ready trust policy
+/// and in INSTALL.md, and the policy demands a signature.
+#[test]
+fn the_published_release_key_is_the_same_everywhere() {
+    let root = repo_root();
+    let key = read(root.join("release-key/bhf-release-v2.pub"));
+    let key = key.trim();
+    assert_eq!(key.len(), 64, "{key}");
+    assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{key}");
+    let policy: serde_json::Value =
+        serde_json::from_str(&read(root.join("release-key/operator-policy.json"))).unwrap();
+    assert_eq!(policy["update_packs"]["require_signature"], true);
+    assert_eq!(
+        policy["update_packs"]["trusted_public_keys"],
+        serde_json::json!({ "bhf-release-v2": key })
+    );
+    let install = read(root.join("INSTALL.md"));
+    assert!(install.lines().any(|line| line == key), "INSTALL.md: {key}");
+    assert!(install.contains("`bhf-release-v2`"));
 }
 
 fn read(path: impl AsRef<Path>) -> String {

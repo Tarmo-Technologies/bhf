@@ -63,7 +63,10 @@ impl Session {
             if line.is_empty() {
                 break;
             }
-            if let Some(value) = line.strip_prefix("Content-Length: ") {
+            let (name, value) = line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("not a protocol header: {line:?}"));
+            if name == "Content-Length" {
                 length = value.parse().unwrap();
             }
         }
@@ -194,6 +197,35 @@ fn jobs_are_submitted_listed_and_cancelled_and_a_viewer_cannot_submit() {
         !project.join("entered-second").exists(),
         "a cancelled job never starts"
     );
+}
+
+/// The daemon's stdout carries only protocol messages: what a job prints there
+/// goes to the daemon's stderr.
+#[test]
+fn what_a_job_prints_stays_out_of_the_protocol_stream() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, project) = deployment(root.path());
+    let bhf = root.path().join("bhf");
+    std::fs::write(
+        &bhf,
+        "#!/bin/sh\necho 'job summary'\ntouch \"$2/printed\"\n",
+    )
+    .unwrap();
+    let mut daemon = Session::start(&[
+        "--security-config".as_ref(),
+        config.as_os_str(),
+        "--jobs-dir".as_ref(),
+        root.path().join("jobs").as_os_str(),
+        "--bhf".as_ref(),
+        bhf.as_os_str(),
+    ]);
+    let job =
+        serde_json::json!({ "project_dir": project, "harness_id": "H", "time_budget_secs": 1 });
+    let submitted = daemon.call("submitJob", OPS, job);
+    assert!(submitted["result"]["job_id"].is_string(), "{submitted}");
+    wait_for("the job to print", || project.join("printed").exists());
+    let listed = daemon.call("listJobs", OPS, serde_json::json!({}));
+    assert_eq!(listed["result"]["total"], 1, "{listed}");
 }
 
 #[test]

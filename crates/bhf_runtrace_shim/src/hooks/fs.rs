@@ -17,7 +17,7 @@ use crate::dlsym::ResolvedFn;
 use crate::event_key::SinkClass;
 use crate::fd_set::FdSet;
 use crate::jsonl::Builder;
-use crate::policy::should_audit_path;
+use crate::policy::{is_code, should_audit_path};
 use crate::reentrancy::HookGuard;
 use std::ffi::CStr;
 
@@ -449,7 +449,10 @@ unsafe fn after_open(
         if let Some(_g) = HookGuard::acquire() {
             log_path_miss(api, path_bytes, result as i64, saved_errno);
         }
-        if crate::fakes::mode::current().is_faking() && should_audit_path(path_bytes) {
+        if crate::fakes::mode::current().is_faking()
+            && should_audit_path(path_bytes)
+            && !is_code(path_bytes)
+        {
             let fake_fd = crate::fakes::memfd::create_fake_file_fd(path_bytes);
             if fake_fd >= 0 {
                 if let Some(_g) = HookGuard::acquire() {

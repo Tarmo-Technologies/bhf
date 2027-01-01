@@ -104,6 +104,43 @@ fn auto_builds_fuzzes_and_finds_divide_by_zero_cwe369() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// Ruby looks for a library in each directory of its load path, and takes the
+/// first that has it. The shim faked the first file that was not there, so a
+/// target that requires one was not entered, or ended where it does.
+#[test]
+fn a_target_that_requires_a_standard_library_is_fuzzed() {
+    if !have_ruby() {
+        eprintln!("skipping: no ruby on PATH (GNAT-less rule)");
+        return;
+    }
+    let parser = std::fs::read_to_string(fixture().join("record_parser.rb")).unwrap();
+    let signature = "  def self.parse_record(text)\n";
+    assert!(parser.contains(signature));
+    for (at, source) in [
+        ("the start of the file", format!("require 'json'\n{parser}")),
+        (
+            "the target's first call",
+            parser.replace(
+                signature,
+                &format!("{signature}    require 'json'\n    JSON.generate([])\n"),
+            ),
+        ),
+    ] {
+        let src = TestDir::new("rubylane_require");
+        let file = src.join("record_parser.rb");
+        std::fs::write(&file, source).unwrap();
+        let work = src.join("work");
+        let out = Command::new(bhf_bin())
+            .args(["auto", "--per-target-time", "10", "--work-dir"])
+            .arg(&work)
+            .arg(&file)
+            .output()
+            .expect("run bhf auto");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(has_cwe(&results_doc(&work), 369), "at {at}: {stderr}");
+    }
+}
+
 fn results_doc(work: &std::path::Path) -> serde_json::Value {
     let bytes = std::fs::read(work.join("results/findings.json")).unwrap_or_default();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)

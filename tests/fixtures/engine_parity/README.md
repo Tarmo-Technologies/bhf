@@ -15,7 +15,7 @@ Run the sweep with:
 cargo test -p bhf --test engine_parity -- --ignored --nocapture
 ```
 
-It needs clang with libFuzzer and `make`, prints a TTFC table and asserts that the engine solves each fixture cold. `BHF_PARITY_SECS` sets the budget per fixture (default 8 seconds). The comparison against AFL++, libFuzzer and honggfuzz on these fixtures is in [`docs/site/engine-parity-benchmark.md`](../../../docs/site/engine-parity-benchmark.md).
+It needs clang with libFuzzer and `make`, prints a TTFC table and asserts that the engine solves each fixture cold. `BHF_PARITY_SECS` sets the budget per fixture (default 8 seconds). The comparison against AFL++, libFuzzer and honggfuzz on these fixtures is in [`docs/engine-parity-benchmark.md`](../../../docs/studies/engine-comparison.md).
 
 ## RedQueen discriminator
 

@@ -3526,7 +3526,7 @@ pub(crate) fn default_skip_reason(root: &Path, path: &Path) -> Option<String> {
 /// exact path component): tests, examples and demos, benchmarks, fuzz drivers,
 /// tools and programs, scratch and contrib code, bundled third-party
 /// dependencies, docs. Any name that CONTAINS `test` (bar a few English words)
-/// or `fuzz` is skipped too ([`is_default_non_library_dir`]). docs/site/auto.md
+/// or `fuzz` is skipped too ([`is_default_non_library_dir`]). docs/auto.md
 /// lists every one.
 pub(crate) const DEFAULT_NON_LIBRARY_DIRS: &[&str] = &[
     // The Perl/CPAN `t/` convention: a one-letter directory of `*_t.c` files
@@ -6017,7 +6017,7 @@ mod tests {
     #[test]
     fn auto_md_lists_every_default_skip() {
         let doc = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/auto.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/auto.md"),
         )
         .unwrap();
         for name in DEFAULT_NON_LIBRARY_DIRS {

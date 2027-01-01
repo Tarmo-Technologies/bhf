@@ -35,58 +35,78 @@ class Page:
     title: str
 
 
-PAGES = [
-    Page("index", "index.md", "Overview"),
-    Page("install", "install.md", "Install"),
-    Page("docker", "docker.md", "Docker"),
-    Page("architecture", "architecture.md", "Architecture"),
-    Page("cli", "cli.md", "CLI"),
-    Page("auto", "auto.md", "Auto"),
-    Page("target-ranking", "target-ranking.md", "Target Ranking"),
-    Page("run-modes", "run-modes.md", "Run Modes"),
-    Page("ci", "ci.md", "CI"),
-    Page("llm", "llm.md", "LLM and MCP"),
-    Page("comparison", "comparison.md", "Comparison"),
-    Page("comparison-2026-07", "comparison-2026-07.md", "Comparison: July 2026"),
-    Page("libfuzzer-parity", "libfuzzer-parity.md", "libFuzzer Parity"),
-    Page("engine-parity-benchmark", "engine-parity-benchmark.md", "Engine Benchmark"),
-    Page("harness-parity-audit", "harness-parity-audit.md", "Expert Harness Parity"),
-    Page("whitepaper", "whitepaper.md", "White Paper"),
-    Page("vulnerability-coverage", "vulnerability-coverage.md", "Vulnerability Coverage"),
-    Page("static-cwe-coverage", "static-cwe-coverage.md", "Static CWE Coverage"),
-    Page("sast-comparison", "sast-comparison.md", "SAST Comparison"),
-    Page("sweep-500", "sweep-500.md", "500-Project Sweep"),
-    Page("whitepaper-coverage", "whitepaper-coverage.md", "White Paper: Coverage"),
-    Page("sink-oracles", "sink-oracles.md", "Sink Oracles"),
-    Page("c-cpp", "c-cpp.md", "C and C++"),
-    Page("custom-harness", "custom-harness.md", "Custom C/C++ Harnesses"),
-    Page("csharp", "csharp.md", "C#"),
-    Page("javascript", "javascript.md", "JavaScript and TypeScript"),
-    Page("cobol", "cobol.md", "COBOL"),
-    Page("fortran", "fortran.md", "Fortran"),
-    Page("sanitizers", "sanitizers.md", "Sanitizers"),
-    Page("runtime-virtualisation", "runtime-virtualisation.md", "Runtime Virtualisation"),
-    Page("instrumentation", "instrumentation.md", "Instrumentation"),
-    Page("fake-corba", "fake-corba.md", "Fake-CORBA"),
-    Page("fake-resource-sdk", "fake-resource-sdk.md", "Fake Resource SDK"),
-    Page("cross-compilation", "cross-compilation.md", "Cross-Compilation"),
-    Page("on-target-fuzzing", "on-target-fuzzing.md", "On-Target & Embedded"),
-    Page("windows", "windows.md", "Windows"),
-    Page("daemon", "daemon.md", "Daemon"),
-    Page("extension-protocol", "extension-protocol.md", "Extension Protocol"),
-    Page("licensing", "licensing.md", "Licensing"),
-    Page("ato", "ato.md", "ATO / RMF"),
-    Page("inventory-assurance", "inventory-assurance.md", "Inventory Assurance"),
-    Page("release-packaging", "release-packaging.md", "Release Packaging"),
-    Page("release-checklist", "release-checklist.md", "Release Checklist"),
-    Page("offline-deployment", "offline-deployment.md", "Offline Deployment"),
-    Page("offline-auto-runbook", "offline-auto-runbook.md", "Offline Auto Runbook"),
-]
+# The pages by the group that the navigation shows them in, in reading order.
+NAVIGATION = {
+    "Start": [
+        Page("index", "README.md", "Overview"),
+        Page("getting-started", "getting-started.md", "Getting started"),
+        Page("auto", "auto.md", "bhf auto"),
+        Page("results", "results.md", "Results"),
+        Page("cli", "cli.md", "Commands"),
+    ],
+    "Install": [
+        Page("toolchains", "toolchains.md", "Toolchains"),
+        Page("docker", "docker.md", "Docker"),
+        Page("windows", "windows.md", "Windows"),
+        Page("offline", "offline.md", "Offline hosts"),
+    ],
+    "Languages": [
+        Page("ada", "ada.md", "Ada"),
+        Page("c-cpp", "c-cpp.md", "C and C++"),
+        Page("languages", "languages.md", "Other languages"),
+        Page("custom-harness", "custom-harness.md", "Your own C/C++ harness"),
+        Page("libfuzzer", "libfuzzer.md", "For libFuzzer users"),
+    ],
+    "Checks": [
+        Page("sanitizers", "sanitizers.md", "Sanitizers"),
+        Page("runtime-checks", "runtime-checks.md", "Runtime checks"),
+        Page("static-analysis", "static-analysis.md", "Static analysis"),
+        Page("sbom", "sbom.md", "SBOM and CVEs"),
+        Page("differential", "differential.md", "Differential fuzzing"),
+    ],
+    "Binaries and devices": [
+        Page("binaries", "binaries.md", "Binaries and firmware"),
+        Page("embedded", "embedded.md", "Embedded targets"),
+        Page("hil-bringup", "hil-bringup.md", "Board bring-up"),
+        Page("cross-compilation", "cross-compilation.md", "Cross-compilation"),
+        Page("kernel", "kernel.md", "Linux kernel"),
+    ],
+    "Integrations": [
+        Page("ci", "ci.md", "CI"),
+        Page("editors", "editors.md", "Editors"),
+        Page("daemon", "daemon.md", "Daemon and MCP"),
+        Page("llm", "llm.md", "LLM assistance"),
+        Page("extensions", "extensions.md", "Extensions"),
+    ],
+    "Compliance": [
+        Page("licensing", "licensing.md", "Licensing"),
+        Page("ato", "ato.md", "Accreditation notes"),
+    ],
+    "Internals": [
+        Page("architecture", "internals/architecture.md", "Architecture"),
+        Page("instrumentation", "internals/instrumentation.md", "Instrumentation"),
+        Page("target-ranking", "internals/target-ranking.md", "Target ranking"),
+        Page("harness-protocol", "internals/harness-protocol.md", "Harness protocol"),
+        Page("services", "internals/services.md", "Daemon and scheduler"),
+        Page("pack-format", "internals/pack-format.md", "Content packs"),
+        Page("releasing", "internals/releasing.md", "Releasing"),
+        Page("ci-acceptance", "internals/ci-acceptance.md", "CI acceptance"),
+    ],
+    "Studies": [
+        Page("studies", "studies/README.md", "All studies"),
+        Page("comparison", "studies/comparison.md", "Other fuzzers"),
+        Page("engine-comparison", "studies/engine-comparison.md", "Engine benchmarks"),
+        Page("harness-parity", "studies/harness-parity.md", "Expert harnesses"),
+        Page("sast-comparison", "studies/sast-comparison.md", "Static analyzers"),
+        Page("sweep-500", "studies/sweep-500.md", "500 projects"),
+    ],
+}
+PAGES = [page for pages in NAVIGATION.values() for page in pages]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the BHF docs site")
-    parser.add_argument("--source", default="docs/site", help="Markdown source directory")
+    parser.add_argument("--source", default="docs", help="Markdown source directory")
     parser.add_argument("--out", default="target/docs-site", help="Generated site directory")
     parser.add_argument(
         "--base-url",
@@ -130,7 +150,11 @@ def validate_manifest(source: Path) -> None:
     if len(sources) != len(set(sources)) or len(slugs) != len(set(slugs)):
         raise ValueError("docs page manifest contains a duplicate source or slug")
 
-    discovered = {path.name for path in source.glob("*.md")}
+    discovered = {
+        path.relative_to(source).as_posix()
+        for path in source.rglob("*.md")
+        if path.relative_to(source).parts[0] != "superpowers"
+    }
     configured = set(sources)
     if discovered != configured:
         omitted = ", ".join(sorted(discovered - configured)) or "none"
@@ -143,8 +167,8 @@ def validate_manifest(source: Path) -> None:
 BROKEN_SOURCE_LINKS: list[str] = []
 
 
-def rewrite_source_links(markdown: str, page: Page, source: Path = REPO_ROOT / "docs/site") -> str:
-    """Turn GitHub-friendly links to sibling Markdown files into site routes.
+def rewrite_source_links(markdown: str, page: Page, source: Path = REPO_ROOT / "docs") -> str:
+    """Turn GitHub-friendly links between the Markdown files into site routes.
 
     A link to a Markdown file the site does not publish goes to the file on
     GitHub when it exists in the repository; one to a file that exists
@@ -159,10 +183,11 @@ def rewrite_source_links(markdown: str, page: Page, source: Path = REPO_ROOT / "
             return match.group(0)
         path, marker, fragment = target.partition("#")
         suffix = f"#{fragment}" if marker else ""
-        source_name = path.removeprefix("./")
-        slug = routes.get(source_name)
+        resolved = (source / page.source).parent.joinpath(path).resolve()
+        slug = None
+        if resolved.is_relative_to(source.resolve()):
+            slug = routes.get(resolved.relative_to(source.resolve()).as_posix())
         if slug is None:
-            resolved = (source / path).resolve()
             try:
                 in_repo = resolved.relative_to(REPO_ROOT)
             except ValueError:
@@ -177,6 +202,8 @@ def rewrite_source_links(markdown: str, page: Page, source: Path = REPO_ROOT / "
             route = "../" if slug == "index" else f"../{slug}/"
         return f"[{label}]({route}{suffix})"
 
+    # Every page has a copy of img/ beside it on the site.
+    markdown = markdown.replace("](../img/", "](img/")
     return re.sub(r"\[([^\]]+)\]\(([^)]+\.md(?:#[^)]+)?)\)", replace, markdown)
 
 
@@ -222,9 +249,13 @@ def write_page(out: Path, page: Page, content: str, base_url: str) -> None:
 
 def render_shell(page: Page, content: str, base_url: str) -> str:
     nav = "\n".join(
-        f'<a class="{nav_class(page.slug, item.slug)}" href="{nav_href(page.slug, item.slug)}">'
-        f"{html.escape(item.title)}</a>"
-        for item in PAGES
+        f'<span class="group">{html.escape(group)}</span>\n'
+        + "\n".join(
+            f'<a class="{nav_class(page.slug, item.slug)}" href="{nav_href(page.slug, item.slug)}">'
+            f"{html.escape(item.title)}</a>"
+            for item in items
+        )
+        for group, items in NAVIGATION.items()
     )
     canonical = (
         f'\n  <link rel="canonical" href="{html.escape(canonical_url(base_url, page.slug), quote=True)}">'
@@ -298,10 +329,16 @@ def render_shell(page: Page, content: str, base_url: str) -> str:
       max-height: calc(100vh - 36px);
       overflow-y: auto;
     }}
+    nav .group {{
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 12px;
+      padding: 0 10px;
+    }}
     nav a {{
       color: var(--text);
       text-decoration: none;
-      padding: 8px 10px;
+      padding: 4px 10px;
       border-radius: 6px;
     }}
     nav a:hover,
@@ -333,6 +370,7 @@ def render_shell(page: Page, content: str, base_url: str) -> str:
     }}
     p, ul, ol, pre {{ margin: 0 0 16px; }}
     a {{ color: var(--accent); }}
+    img {{ max-width: 100%; }}
     table {{ border-collapse: collapse; width: 100%; margin: 0 0 16px; font-size: 0.92em; }}
     th, td {{ border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }}
     thead th {{ background: #eef2ef; }}
@@ -545,11 +583,14 @@ def render_inline(text: str) -> str:
 def render_links(text: str) -> str:
     result = []
     offset = 0
-    for match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", text):
+    for match in re.finditer(r"(!?)\[([^\]]+)\]\(([^)]+)\)", text):
         result.append(html.escape(text[offset : match.start()]))
-        label = html.escape(match.group(1))
-        url = html.escape(match.group(2), quote=True)
-        result.append(f'<a href="{url}">{label}</a>')
+        label = html.escape(match.group(2))
+        url = html.escape(match.group(3), quote=True)
+        if match.group(1):
+            result.append(f'<img src="{url}" alt="{label}">')
+        else:
+            result.append(f'<a href="{url}">{label}</a>')
         offset = match.end()
     result.append(html.escape(text[offset:]))
     return "".join(result)

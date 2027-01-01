@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Root-cause clustering on top of bhf's per-input signature.
-//! See docs/superpowers/specs/2026-05-13-crash-dedup-clustering-design.md.
 //!
 //! `signature` (from `crate::signature`) identifies a specific
 //! `(input -> behaviour)` pair and drives corpus growth.

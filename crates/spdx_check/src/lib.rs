@@ -351,10 +351,9 @@ mod tests {
     #[test]
     fn manifest_skips_ignored_internal_design_docs() {
         let (_root_guard, root) = test_root("manifest-internal-design-docs");
-        fs::create_dir_all(root.join("docs/site")).unwrap();
         fs::create_dir_all(root.join("docs/superpowers/plans")).unwrap();
         fs::write(
-            root.join("docs/site/install.md"),
+            root.join("docs/toolchains.md"),
             "<!-- SPDX-License-Identifier: Apache-2.0 -->\n",
         )
         .unwrap();
@@ -367,7 +366,7 @@ mod tests {
         let manifest = build_manifest(&root).unwrap();
 
         assert_eq!(manifest.files.len(), 1);
-        assert_eq!(manifest.files[0].path, "docs/site/install.md");
+        assert_eq!(manifest.files[0].path, "docs/toolchains.md");
     }
 
     fn test_root(name: &str) -> (tempfile::TempDir, PathBuf) {

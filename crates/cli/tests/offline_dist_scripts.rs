@@ -49,7 +49,6 @@ fn offline_dist_packager_advertises_binary_only_content_pack_flow() {
     assert!(stdout.contains("LICENSE"));
     assert!(stdout.contains("README.md"));
     assert!(stdout.contains("RELEASE_NOTES.md"));
-    assert!(stdout.contains("RUN-BHF.md"));
     assert!(stdout.contains("bhf-bug-report"));
     assert!(stdout.contains("does not include BHF source"));
 }
@@ -655,180 +654,57 @@ fn offline_dist_installer_rejects_bundle_root_as_install_prefix() {
     assert!(bundle.join("tool/bhf").is_file());
 }
 
+/// The bundle has the repository's own guides and no second copy of them:
+/// README.md and INSTALL.md at its root, and docs/ beside them.
 #[test]
-fn offline_dist_readme_documents_install_options_without_source_tree_note() {
+fn offline_dist_bundle_carries_one_set_of_guides() {
+    let output = Command::new("bash")
+        .arg(repo_root().join("scripts/package-offline-dist.sh"))
+        .args(["--dry-run", "--skip-build", "--legacy-integrity-only"])
+        .args(["--version", "test", "--out"])
+        .arg(repo_root().join("target/one-set-of-guides"))
+        .output()
+        .expect("run the packager dry-run");
+    assert_success(output.clone(), "packager dry-run");
+    let plan = String::from_utf8_lossy(&output.stdout);
+    assert!(plan.contains("stage-dist-docs.sh"), "{plan}");
     let script = fs::read_to_string(repo_root().join("scripts/package-offline-dist.sh")).unwrap();
-    let readme = extract_readme_dist_template(&script);
-
-    for expected in [
-        "--prefix DIR",
-        "--bin-dir DIR",
-        "--non-interactive",
-        "--languages LIST",
-        "c,cpp,rust,java,python,perl,go,ada,cobol,",
-        "fortran,csharp,javascript,typescript,ruby,lua,php,all",
-        "--targets LIST",
-        "native,windows,aarch64,all,none",
-        "--fuzzers LIST",
-        "builtin,afl,all,none",
-        "--extras LIST",
-        "build-recovery,sandbox,archives,all,none",
-        "--install-seeds",
-        "--package-manager NAME",
-        "--no-system-packages",
-        "--no-apt",
-        "--no-rustup",
-        "--no-content",
-        "--no-symlink",
-        "--no-smoke",
-        "--smoke-work-dir DIR",
-        "--dry-run",
-        "-h, --help",
-        "./install.sh --non-interactive",
-        "--languages c,cpp,rust",
-        "--targets native,aarch64",
-        "--fuzzers builtin,afl",
-        "--extras build-recovery,archives",
-        "--languages all",
-        "--targets all",
-        "--fuzzers all",
-        "--extras all",
-        "all-in-one Linux package",
-        "both Linux preload shims",
-        "INSTALL.md",
-        "LICENSE",
-        "README.md",
-        "RELEASE_NOTES.md",
-        "manually co-locate",
-        "bhf-bug-report",
-        "docs/site/index.md",
+    for copy in [
+        "README-DIST.md",
+        "RUN-BHF.md",
+        "RECOMMENDED-SWEEP.md",
+        "AUTO-OFFLINE-RUNBOOK.md",
     ] {
-        assert!(
-            readme.contains(expected),
-            "README-DIST template missing {expected:?}:\n{readme}"
-        );
-    }
-    // The binary-only dist README must not carry a build-from-source install
-    // instruction (it may still discuss operating bhf ON a source tree, and
-    // note that the dist "does not include BHF source").
-    let lower = readme.to_lowercase();
-    assert!(!lower.contains("build from source"));
-    assert!(!lower.contains("git clone"));
-    assert!(!lower.contains("cargo build"));
-    assert!(readme.contains("Language selections must be nonempty"));
-    assert!(readme.contains("`none` and mixing `all` with named languages are rejected"));
-}
-
-#[test]
-fn offline_dist_run_guide_is_packaged_and_documents_core_workflows() {
-    let script = fs::read_to_string(repo_root().join("scripts/package-offline-dist.sh")).unwrap();
-    let readme = extract_readme_dist_template(&script);
-    let run_guide = extract_run_guide_template(&script);
-
-    assert!(
-        script.contains("cat >\"$STAGE_ROOT/RUN-BHF.md\" <<"),
-        "packager must write RUN-BHF.md into the staged tarball root"
-    );
-    assert!(
-        readme.contains("RUN-BHF.md"),
-        "README-DIST should point installed operators at the run guide:\n{readme}"
-    );
-    assert!(
-        readme.contains("AUTO-OFFLINE-RUNBOOK.md"),
-        "README-DIST should point operators at the offline auto runbook:\n{readme}"
-    );
-    assert!(
-        script.contains(
-            "cp \"$REPO_ROOT/docs/site/offline-auto-runbook.md\" \"$STAGE_ROOT/AUTO-OFFLINE-RUNBOOK.md\""
-        ),
-        "packager must put the offline auto runbook in the distribution root"
-    );
-    assert!(
-        script.contains(
-            "cp \"$REPO_ROOT/docs/site/offline-auto-runbook.md\" \"$TOOL_DIR/docs/AUTO-OFFLINE-RUNBOOK.md\""
-        ),
-        "packager must install the offline auto runbook under the tool prefix"
-    );
-    assert!(
-        run_guide.contains("AUTO-OFFLINE-RUNBOOK.md"),
-        "RUN-BHF should point operators at the detailed offline auto runbook"
-    );
-
-    // The run guide names the results/ layout a run writes, not the 0.2.x
-    // paths (`bhf_work/findings/`, `auto/findings.csv`, `reports/last.*`).
-    for stale in [
-        "bhf_work/findings/",
-        "--findings bhf_work/findings ",
-        "auto/findings.csv",
-        "reports/last.",
-    ] {
-        assert!(
-            !run_guide.contains(stale),
-            "RUN-BHF names the stale path {stale:?}"
-        );
-    }
-    for expected in [
-        "bhf --help",
-        "VERSION",
-        "bhf auto",
-        "--work-dir",
-        "--per-target-time",
-        "30 seconds",
-        "auto/run.md",
-        "auto/run.json",
-        "bhf report",
-        "--findings bhf_work/results/findings",
-        "--csv",
-        "reports/run-last.csv",
-        "results/INDEX.md",
-        "docs/site/index.md",
-        "bhf fuzz",
-        "10 minutes",
-        "bhf replay",
-        "bhf sbom",
-        "--emit sbom,cyclonedx,vulnerabilities,openvex,csv",
-        "sbom/sbom.csv",
-        "sbom/vulnerabilities.csv",
-        "bhf-daemon",
-        "BHF_RUNTRACE_SHIM",
-        "/opt/bhf",
-        "A content pack is an offline bundle of BHF data with SHA-256 payload checks",
-        "Seeds are example input files",
-        "bhf-bug-report /path/to/bhf_work",
-    ] {
-        assert!(
-            run_guide.contains(expected),
-            "RUN-BHF template missing {expected:?}:\n{run_guide}"
-        );
+        assert!(!script.contains(copy), "the packager still writes {copy}");
     }
 }
 
+/// Every option INSTALL.md shows for install.sh is one the installer has.
 #[test]
-fn offline_auto_runbook_documents_trusted_and_forced_recovery_flows() {
-    let runbook = fs::read_to_string(repo_root().join("docs/site/offline-auto-runbook.md"))
-        .expect("read offline auto runbook");
-
-    for expected in [
-        "Known Build Command",
-        "Unknown Build Command",
-        "--run-untrusted",
-        "--build-command",
-        "--unsafe-search-and-run-build-commands",
-        "--extra-include",
-        "--extra-source",
-        "--ada-deps",
-        "IDL and Generated Source",
-        "--force",
-        "different work directory",
-        "`--install-deps` needs the network",
-        "positive coverage",
-        "Compact Scrubbed Support Report",
-        "bhf-bug-report /results/bhf-real",
-    ] {
-        assert!(
-            runbook.contains(expected),
-            "offline auto runbook missing {expected:?}:\n{runbook}"
-        );
+fn install_guide_names_only_options_the_installer_has() {
+    let guide = fs::read_to_string(repo_root().join("INSTALL.md")).unwrap();
+    let section = guide
+        .split("\n### Install\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("INSTALL.md has an Install section for the bundle");
+    let help = Command::new("bash")
+        .arg(repo_root().join("scripts/install-dist.sh"))
+        .arg("--help")
+        .output()
+        .expect("run install-dist --help");
+    let help = String::from_utf8_lossy(&help.stdout).into_owned();
+    let options: std::collections::BTreeSet<&str> = section
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|word| {
+            word.strip_prefix("--")
+                .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
+        })
+        .collect();
+    assert!(options.contains("--trust-policy"), "{options:?}");
+    assert!(options.contains("--languages"), "{options:?}");
+    for option in options {
+        assert!(help.contains(option), "install.sh has no {option}");
     }
 }
 
@@ -1469,7 +1345,7 @@ fn offline_deployment_doc_uses_copy_pasteable_generated_content_paths() {
     // dedicated offline deployment guide during the README slim-down. Wherever
     // they live, they must show real copy-pasteable generated paths, not
     // `/path/to/...` placeholders.
-    let doc = fs::read_to_string(repo_root().join("docs/site/offline-deployment.md")).unwrap();
+    let doc = fs::read_to_string(repo_root().join("docs/offline.md")).unwrap();
 
     assert!(!doc.contains("/path/to/bhf-sbom-cves.json"));
     assert!(!doc.contains("/path/to/bhf-binary-cves.json"));
@@ -1632,12 +1508,7 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
             .arg(repo_root().join("scripts/check-doc-links.py"))
             .arg("--root")
             .arg(root)
-            .args([
-                "README.md",
-                "INSTALL.md",
-                "docs/README.md",
-                "docs/site/index.md",
-            ])
+            .args(["README.md", "INSTALL.md", "docs/README.md"])
             .output()
             .unwrap()
     };
@@ -1655,12 +1526,9 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
     );
     let extracted = extracted.join("signed-fixture");
     for page in [
-        "RUN-BHF.md",
-        "README-DIST.md",
         "NOTICE",
         "docs/README.md",
-        "docs/site/index.md",
-        "docs/site/img/sast-signal.png",
+        "docs/img/sast-signal.png",
         "examples/access_param/README.md",
     ] {
         assert!(extracted.join(page).is_file(), "the archive lacks {page}");
@@ -1685,7 +1553,7 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
             .unwrap()
     };
     assert_success(install(), "signed fixture install");
-    for page in ["README.md", "RUN-BHF.md", "VERSION", "docs/site/index.md"] {
+    for page in ["README.md", "INSTALL.md", "VERSION", "docs/README.md"] {
         assert!(prefix.join(page).is_file(), "the prefix lacks {page}");
     }
     assert_success(
@@ -1931,26 +1799,4 @@ fn down_arrow(count: usize) -> String {
 
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
-
-fn extract_readme_dist_template(script: &str) -> &str {
-    let marker = "cat >\"$STAGE_ROOT/README-DIST.md\" <<";
-    let marker_start = script.find(marker).expect("README-DIST heredoc marker");
-    let after_marker = &script[marker_start..];
-    let content_start = after_marker.find('\n').unwrap() + 1;
-    let content = &after_marker[content_start..];
-    let end = content
-        .find("\nEOF")
-        .expect("README-DIST heredoc terminator");
-    &content[..end]
-}
-
-fn extract_run_guide_template(script: &str) -> &str {
-    let marker = "cat >\"$STAGE_ROOT/RUN-BHF.md\" <<";
-    let marker_start = script.find(marker).expect("RUN-BHF heredoc marker");
-    let after_marker = &script[marker_start..];
-    let content_start = after_marker.find('\n').unwrap() + 1;
-    let content = &after_marker[content_start..];
-    let end = content.find("\nEOF").expect("RUN-BHF heredoc terminator");
-    &content[..end]
 }

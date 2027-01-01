@@ -103,7 +103,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_docs_require_the_documentation_contract_lane(self):
         # The docs-only lane runs the tests that read README.md and
-        # docs/site/*.md; a documentation change must pass them.
+        # docs/*.md; a documentation change must pass them.
         self.assertEqual(GATE.DOCS_LANE_JOBS, ("doc-contracts",))
         for result in ("failure", "cancelled", "skipped"):
             with self.subTest(result=result):

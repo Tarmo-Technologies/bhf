@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # 500-project sweep (2026-07)
 
-One sweep of bhf over 500 pinned open-source projects in sixteen language lanes, run to find bugs and feature gaps in bhf. Every number below is reproducible from the files in this directory. The written comparison is [`docs/site/sweep-500.md`](../../docs/site/sweep-500.md).
+One sweep of bhf over 500 pinned open-source projects in sixteen language lanes, run to find bugs and feature gaps in bhf. Every number below is reproducible from the files in this directory. The written comparison is [`docs/studies/sweep-500.md`](../../docs/studies/sweep-500.md).
 
 ## How to reproduce
 
@@ -9,7 +9,7 @@ One sweep of bhf over 500 pinned open-source projects in sixteen language lanes,
 export BHF_BIN=/path/to/pinned/bhf  # the binary every project runs
 sh launch_full.sh                   # run the sweep in the background
 python3 aggregate.py --blockers 25  # the tables below
-python3 publish.py                  # the Results section of docs/site/sweep-500.md
+python3 publish.py                  # the Results section of docs/studies/sweep-500.md
 python3 charts.py                   # the figures
 python3 surfaces.py --project <dir> # 22 command checks against one project
 python3 compare.py sloc|static|sbom|fuzz  # against cloc/tokei, cppcheck/..., syft
@@ -17,7 +17,7 @@ python3 compare.py sloc|static|sbom|fuzz  # against cloc/tokei, cppcheck/..., sy
 
 Run the commands from this directory. Every launch script runs the binary in `BHF_BIN` and stops if it is missing; the scripts' defaults point at the copies under `/home/ubuntu/bhf-sweep-bin/` that produced the checked-in rows. Copy the binary once and point `BHF_BIN` at the copy: rebuilding during a sweep would mix bhf versions across the corpus. `compare.py` reads its clones from `--projects` (default `/home/ubuntu/bhf-corpus-500`); its results on twelve projects are in [compare-section.md](compare-section.md).
 
-`publish.py` counts only the repositories pinned in `corpus.tsv` and writes the page's reviewed wording, so run over the same rows it leaves `docs/site/sweep-500.md` unchanged. Its blocker table ranks why bhf could not drive a target and leaves out build failures (`failed_build`), which the page's reading of the table does not cover; `aggregate.py --blockers` ranks every category.
+`publish.py` counts only the repositories pinned in `corpus.tsv` and writes the page's reviewed wording, so run over the same rows it leaves `docs/studies/sweep-500.md` unchanged. Its blocker table ranks why bhf could not drive a target and leaves out build failures (`failed_build`), which the page's reading of the table does not cover; `aggregate.py --blockers` ranks every category.
 
 `python3 build_corpus.py select` rebuilds the corpus from a fresh GitHub search. It needs network access and the `gh` CLI, and it overwrites the pinned `corpus.tsv` and `pool.tsv`.
 
@@ -68,7 +68,7 @@ Each defect below was fixed in bhf and the fix was checked against the project t
 
 `sh launch_full_0727.sh` and `sh launch_full_0728.sh` (bhf 0.2.22) re-run the same corpus and budgets with newer pinned binaries, writing to `results-0727/` and `results-0728/` so that `results/` stays as the baseline. Read a re-run with `python3 aggregate.py --results results-0727`.
 
-Scored over the 500 repositories pinned in `corpus.tsv`, the basis `docs/site/sweep-500.md` publishes:
+Scored over the 500 repositories pinned in `corpus.tsv`, the basis `docs/studies/sweep-500.md` publishes:
 
 | | 2026-07-26 (`results/`) | 2026-07-27 (`results-0727/`) | 2026-07-28 (`results-0728/`) |
 |---|---:|---:|---:|
@@ -80,7 +80,7 @@ Scored over the 500 repositories pinned in `corpus.tsv`, the basis `docs/site/sw
 
 **Score a re-run against the pinned corpus.** A bare `aggregate.py` rolls up every row file in the directory, and each directory also holds rows for repositories the lane check later replaced from the pool: 35, 26 and 27 of them. On that all-rows basis the three runs read 453/463/482 projects and 28.5%/29.4%/29.4% built and fuzzed. The pinned-corpus rates above stay within half a point of each other; the all-rows rise comes from the corpus changing between runs. `aggregate.py` prints the all-rows totals, so name the basis whenever you quote a number from this directory.
 
-The 2026-07-27 re-run found four defects, each in `CHANGELOG.md`: a cyclic C++ construction recipe that used 12 GiB and got 22 projects OOM-killed during discovery, POSIX/GLib scalar typedefs misread as opaque handles, a `java.io.File` parameter that could not be driven, and the blocker histogram corrupting its own grouping key in two ways. [`docs/open-defects-discovery-cost.md`](../../docs/open-defects-discovery-cost.md) records how the discovery-cost defects were isolated and fixed.
+The 2026-07-27 re-run found four defects, each in `CHANGELOG.md`: a cyclic C++ construction recipe that used 12 GiB and got 22 projects OOM-killed during discovery, POSIX/GLib scalar typedefs misread as opaque handles, a `java.io.File` parameter that could not be driven, and the blocker histogram corrupting its own grouping key in two ways. [`docs/open-defects-discovery-cost.md`](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/open-defects-discovery-cost.md) records how the discovery-cost defects were isolated and fixed.
 
 **Re-run a blocker row before you work on it.** Half of the largest blocker rows in `results/` (`Cannot find module "X"); run "X"`, `target module "X"torch"X"`, the PHP row that read `  thrown in PATH on line N`) came from a binary older than the fix for them. The fastest check is to reproduce the row on a five-line fixture with the current binary, which takes about a minute.
 
@@ -91,7 +91,7 @@ The 2026-07-27 re-run found four defects, each in `CHANGELOG.md`: a cyclic C++ c
 | `results/` | 2026-07-26 full sweep (`launch_full.sh`) |
 | `results-0727/`, `results-0728/` | Full re-runs (`launch_full_0727.sh`, `launch_full_0728.sh`) |
 | `results-0729/`, `results-0729b/`, `results-0730/` | 48-project waves, three projects per lane |
-| `results-force/`, `results-force3/`, `results-plain2/` | The `--force` A/B over 126 projects (`launch_force_ab*.sh`, `launch_plain2.sh`); compare with `force_delta.py`, see [`docs/open-defects-force-and-reach.md`](../../docs/open-defects-force-and-reach.md) |
+| `results-force/`, `results-force3/`, `results-plain2/` | The `--force` A/B over 126 projects (`launch_force_ab*.sh`, `launch_plain2.sh`); compare with `force_delta.py`, see [`docs/open-defects-force-and-reach.md`](https://github.com/Tarmo-Technologies/bhf/blob/0.7.1/docs/open-defects-force-and-reach.md) |
 | `results-1116-*/`, `results-1117-*/`, `results-1118-*/` | `go1_rerun.py` re-runs, at the measured commits, of the targets `results-0728/` skipped for one blocker class |
 | `baseline-w0/` | The pre-fix one-project-per-language smoke wave that the before/after figure compares against |
 | `charts/` | The figures |

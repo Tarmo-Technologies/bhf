@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build the WinAFL and DynamoRIO pair bhf's WinAFL end-to-end tests run
-# against, at the versions docs/site/windows.md pins: DynamoRIO 11.91.20763
+# against, at the versions docs/windows.md pins: DynamoRIO 11.91.20763
 # (its SHA-256 checked) and WinAFL at fd85f38548, x64 (build64) and x86
 # (build32), with the Visual Studio 2022 generator.
 #

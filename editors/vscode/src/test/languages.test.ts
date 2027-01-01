@@ -15,7 +15,7 @@ function manifest(): any {
 
 /** The file extensions in the first column of the table of languages in the docs. */
 function documentedExtensions(): string[] {
-  const page = path.join(extensionRoot, "..", "..", "docs", "site", "auto.md");
+  const page = path.join(extensionRoot, "..", "..", "docs", "auto.md");
   const rows = readFileSync(page, "utf8").match(/^\| `\.\w+`[^|]*\|/gm) ?? [];
   const extensions = rows.flatMap((row) => row.match(/\.\w+/g) ?? []);
   return [...new Set(extensions.map((extension) => extension.toLowerCase()))].sort();

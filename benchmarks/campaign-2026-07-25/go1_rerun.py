@@ -42,7 +42,7 @@ from run_sweep import BHF, WORK_ROOT, distil_run
 
 
 def java_class(target):
-    """The expected-gaps.md class of a Java target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of a Java target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
@@ -57,7 +57,7 @@ def java_class(target):
 
 
 def rust_class(target):
-    """The expected-gaps.md class of a Rust target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of a Rust target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
@@ -82,7 +82,7 @@ BROWSER_GLOBALS = {"window", "self", "document", "navigator", "location", "local
 
 
 def js_class(target):
-    """The expected-gaps.md class of a JavaScript or TypeScript target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of a JavaScript or TypeScript target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
@@ -98,7 +98,7 @@ def js_class(target):
 
 
 def c_class(target):
-    """The expected-gaps.md class of a C target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of a C target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
@@ -111,7 +111,7 @@ def c_class(target):
 
 
 def python_class(target):
-    """The expected-gaps.md class of a Python target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of a Python target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
@@ -128,7 +128,7 @@ def python_class(target):
 
 
 def ada_class(target):
-    """The expected-gaps.md class of an Ada target's outcome."""
+    """The class (docs/expected-gaps.md at tag 0.7.1) of an Ada target's outcome."""
     outcome = target.get("outcome") or ""
     reason = target.get("reason") or ""
     if outcome == "built_and_fuzzed":
