@@ -7321,10 +7321,7 @@ fn try_build_c(
     // standard the ladder already proved for this exact target/build context is
     // reused; else the baked default may be overridden on a failure. A project-wide
     // cache lets one C++11 TU poison unrelated C++17 targets.
-    let explicit_std = std::env::var("BHF_CXX_STD")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let explicit_std = explicit_standard(is_cpp, std::env::var("BHF_CXX_STD").ok().as_deref());
     let cache_path = cxx_dialect_cache_path(work_dir, harness_id);
     let mut cached_std = std::fs::read_to_string(&cache_path)
         .ok()
@@ -7740,6 +7737,14 @@ fn c_harness_executable_exists(harness_dir: &Path) -> bool {
     ["main", "main.exe"]
         .iter()
         .any(|name| harness_dir.join(name).is_file())
+}
+
+/// The standard that `--cxx-std` (`BHF_CXX_STD`) asks for, which is of no use for C.
+fn explicit_standard(is_cpp: bool, cxx_std: Option<&str>) -> Option<String> {
+    cxx_std
+        .map(str::trim)
+        .filter(|standard| is_cpp && !standard.is_empty())
+        .map(str::to_owned)
 }
 
 fn cxx_dialect_cache_path(work_dir: &Path, harness_id: &str) -> PathBuf {
@@ -16024,6 +16029,18 @@ mod refused_repair_tracking_tests {
                 );
             }
         }
+    }
+
+    /// `--cxx-std` is not for C, where clang takes it for an error.
+    #[test]
+    fn an_explicit_cxx_standard_is_used_for_cxx_alone() {
+        assert_eq!(
+            explicit_standard(true, Some("c++26 ")).as_deref(),
+            Some("c++26")
+        );
+        assert_eq!(explicit_standard(true, Some(" ")), None);
+        assert_eq!(explicit_standard(true, None), None);
+        assert_eq!(explicit_standard(false, Some("c++26")), None);
     }
 
     #[test]

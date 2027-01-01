@@ -18,6 +18,7 @@
 - A stub for a missing function that is declared `noreturn` ends the run as a rejected input. It returned, and what the caller did next was reported as a finding.
 - A C++ target is never replaced by a stub of itself. When the linker did not find it, bhf stubbed the name, fuzzed the stub and reported the target as built.
 - A C target is called with its calling convention (`ms_abi`, `sysv_abi`, `regparm`, `pcs`, … or a macro such as `EFIAPI`). Without a header that declares it, the harness called it with the default one, and it read its arguments from the wrong places.
+- `--cxx-std` applies to C++ alone. It was also given to C targets, which clang refuses to build.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 
 ## 0.7.1 - 2026-12-28

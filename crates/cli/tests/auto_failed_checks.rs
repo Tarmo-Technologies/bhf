@@ -124,3 +124,19 @@ fn a_target_the_linker_misses_is_not_stubbed() {
         .collect::<String>();
     assert!(!stubs.contains("grade"), "{stubs}");
 }
+
+/// clang takes a C++ standard for an error there.
+#[test]
+fn a_cxx_standard_leaves_c_alone() {
+    if !have_clang() {
+        eprintln!("skip: clang/make unavailable");
+        return;
+    }
+    let source = "int grade(int x) { return x / 2; }\n";
+    let (log, _work) = auto(
+        "cxx-std",
+        ("grades.c", source),
+        &["--deps-only", "--cxx-std", "c++20"],
+    );
+    assert!(log.contains("built_not_fuzzed"), "{log}");
+}
