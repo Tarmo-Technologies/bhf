@@ -18,6 +18,7 @@
 - A stub for a missing function that is declared `noreturn` ends the run as a rejected input. It returned, and what the caller did next was reported as a finding.
 - A C++ target is never replaced by a stub of itself. When the linker did not find it, bhf stubbed the name, fuzzed the stub and reported the target as built.
 - A C target is called with its calling convention (`ms_abi`, `sysv_abi`, `regparm`, `pcs`, … or a macro such as `EFIAPI`). Without a header that declares it, the harness called it with the default one, and it read its arguments from the wrong places.
+- The variables that the Ada, Fortran, COBOL and PHP runtimes read for themselves (`GNAT_*`, `GFORTRAN_*`, `COB_*`, `ZEND_*`, …) are not missing dependencies of the target. bhf set them to a made-up path after the first fuzz pass, and every finding of a later pass was `lab_only` with the reason `stubbed_value`. A COBOL run listed 89 of them.
 - `--cxx-std` applies to C++ alone. It was also given to C targets, which clang refuses to build.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 

@@ -4068,7 +4068,12 @@ fn run_attempt(
                         Some(&tick),
                     );
                     let (summary, ev) = match result {
-                        Ok(p) => p,
+                        Ok((summary, mut ev)) => {
+                            if candidate.lang == crate::auto::candidate::Lang::Cobol {
+                                ev.retain(|event| !crate::auto::runtrace::is_of_libcob(event));
+                            }
+                            (summary, ev)
+                        }
                         Err(error) => {
                             last_fuzz_error = Some(error.clone());
                             bhfeprintln!(

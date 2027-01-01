@@ -3203,6 +3203,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_runtime_variables.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_runtrace.rs",
       "license": "Apache-2.0"
     },
