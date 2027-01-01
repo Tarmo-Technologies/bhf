@@ -115,6 +115,13 @@ pub enum BuildErrorKind {
         line: u32,
         member: String,
     },
+    /// The source uses a feature of the language that the compiler lacks, or has only
+    /// with an option: `name` is the keyword, `needs` what it takes. A
+    /// macro or a stub in its place would drop what it says, a check not the least.
+    MissingLanguageFeature {
+        name: String,
+        needs: String,
+    },
     Other {
         tail: String,
     },
@@ -1076,6 +1083,61 @@ main.exe : fatal error LNK1120: 4 unresolved externals\r\n";
         assert!(matches!(
             variable.as_slice(),
             [BuildErrorKind::Other { .. }]
+        ));
+    }
+
+    /// A keyword the compiler does not know reads like a call of a project's macro. In
+    /// place of a check that would be one that never fails.
+    #[test]
+    fn a_keyword_of_a_newer_language_is_no_missing_macro() {
+        let contracts = "C++26 contracts";
+        let coroutines = "C++20 coroutines";
+        for (stderr, name, feature) in [
+            (
+                "g.cpp:4:5: error: use of undeclared identifier 'contract_assert'\n\
+                 \x20   4 |     contract_assert(x != 1);\n      |     ^\n",
+                "contract_assert",
+                contracts,
+            ),
+            (
+                "g.cpp:4:5: error: \u{2018}contract_assert\u{2019} was not declared in this scope\n",
+                "contract_assert",
+                contracts,
+            ),
+            (
+                "g.cpp:1:25: error: expected function body after function declarator\n\
+                 \x20   1 | static int grade(int x) pre (x != 1) { return x; }\n\
+                 \x20     |                         ^\n",
+                "pre",
+                contracts,
+            ),
+            (
+                "g.cpp:3:3: error: expected function body after function declarator\n\
+                 \x20   3 |   post (r: r != 2)\n      |   ^\n",
+                "post",
+                contracts,
+            ),
+            (
+                "g.cpp:5:5: error: use of undeclared identifier 'co_return'\n\
+                 \x20   5 |     co_return (x);\n      |     ^\n",
+                "co_return",
+                coroutines,
+            ),
+        ] {
+            let kinds = classify(stderr);
+            let [BuildErrorKind::MissingLanguageFeature { name: found, needs }] = kinds.as_slice()
+            else {
+                panic!("{name}: {kinds:?}");
+            };
+            assert_eq!(found, name);
+            assert!(needs.starts_with(feature), "{needs}");
+        }
+        // A declarator of the project's own is still that.
+        let own = "g.c:1:12: error: expected function body after function declarator\n\
+                   \x20   1 | int f(void) PRE_INIT { }\n      |             ^\n";
+        assert!(matches!(
+            classify(own).as_slice(),
+            [BuildErrorKind::MalformedFunctionDecl { .. }]
         ));
     }
 

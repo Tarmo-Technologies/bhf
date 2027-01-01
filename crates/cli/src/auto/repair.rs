@@ -3725,6 +3725,8 @@ pub(crate) fn plan_repair_forced_with_source_policy(
         // definitions, not compile flags. The report names the flag, which the
         // operator passes through AUTO_EXTRA_INCLUDES.
         BuildErrorKind::ExtraQualification { .. } => None,
+        // Nothing can stand in for it.
+        BuildErrorKind::MissingLanguageFeature { .. } => None,
     }
 }
 
@@ -5265,6 +5267,24 @@ mod tests {
             repair,
             Some(Repair::MacroDefine { name, as_value: false, .. }) if name == "ProjectAssert"
         ));
+    }
+
+    #[test]
+    fn a_missing_language_feature_has_no_repair() {
+        let root = tmpdir();
+        fs::write(
+            root.join("g.cpp"),
+            "void f(int x) { contract_assert(x != 1); }\n",
+        )
+        .unwrap();
+        let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+        let kinds = build_classifier::classify(
+            "g.cpp:1:17: error: use of undeclared identifier 'contract_assert'\n\
+             \x20   1 | void f(int x) { contract_assert(x != 1); }\n",
+        );
+        assert_eq!(kinds.len(), 1);
+        assert!(plan_repair(&kinds[0], &idx).is_none(), "{kinds:?}");
+        assert!(crate::auto::cli::build_error_brief(&kinds[0]).contains("-fcontracts"));
     }
 
     #[test]

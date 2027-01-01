@@ -380,6 +380,8 @@ fn build_error_detail(error: &build_classifier::BuildErrorKind) -> String {
         E::MalformedFunctionDecl { .. } => "malformed function declaration".to_owned(),
         E::ConfigGuardError { .. } => "build-config #error guard".to_owned(),
         E::ExtraQualification { .. } => "extra member qualification".to_owned(),
+        // What to pass is the lever, for all of them.
+        E::MissingLanguageFeature { needs, .. } => format!("needs {needs}"),
         E::Other { tail } => normalize_detail(tail),
     }
 }

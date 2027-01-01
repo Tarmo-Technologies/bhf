@@ -484,6 +484,10 @@ A C++ harness calls the target inside `try`/`catch` when the build enables excep
 
 An exception type the API throws on purpose, to report bad input to callers that catch it, is not a finding once you list it as expected: `bhf auto --cxx-expected-exception json::parse_error` (repeatable, `*` for every type; config key `cxx-expected-exception`; `BHF_CXX_EXPECTED_EXCEPTIONS` for `bhf fuzz`). The harness then treats that input as rejected. An exception that escapes a `noexcept` function is always a finding: `std::terminate` ends the process before any `catch`, and bhf reads the C++ runtime's own message (`terminate called after throwing an instance of ...`, or libc++abi's `terminating due to uncaught exception of type ...`).
 
+### C++26 contracts
+
+A target with a `pre`, `post` or `contract_assert` takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
+
 ### Runtime oracles
 
 When `bhf auto` runs a harness with the runtrace shim, the builtin engine also checks each input against executable oracles. They turn these observations into `classification: "oracle_hit"` findings that carry the oracle name, the API and the runtime evidence:

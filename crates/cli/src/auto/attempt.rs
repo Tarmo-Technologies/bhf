@@ -7532,7 +7532,15 @@ fn try_build_c(
     // had its turn — otherwise a ladder that merely reduces the error count would
     // return before a different compiler gets to build the target outright.
     let mut ladder_best: Option<Vec<BuildErrorKind>> = None;
-    if explicit_std.is_none() && cached_std.is_none() && !is_pure_link_failure {
+    // Nor does an older standard have what a newer one brought.
+    let lacks_a_newer_language = errors
+        .iter()
+        .any(|error| matches!(error, BuildErrorKind::MissingLanguageFeature { .. }));
+    if explicit_std.is_none()
+        && cached_std.is_none()
+        && !is_pure_link_failure
+        && !lacks_a_newer_language
+    {
         let ladder: &[&'static str] = if is_cpp {
             &CXX_DIALECT_LADDER
         } else {
