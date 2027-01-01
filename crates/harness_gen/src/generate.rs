@@ -920,27 +920,32 @@ fn build_context(args: &GenerateDirectArgs<'_>) -> Result<TemplateContext, Harne
                             // it visible.
                             | TypeKind::Unknown
                     );
-                let bare_declarable = force_bare_ok
-                    || match param.mode {
-                        ParamMode::Out => receiver_kind_ok || generic_instance,
-                        // A tagged declaration performs its language-defined default
-                        // initialization; an access type has the defined null default.
-                        ParamMode::In | ParamMode::InOut => {
-                            matches!(resolved_param.type_ref.kind, TypeKind::Access { .. })
-                                || matches!(
-                                    resolved_param.type_ref.kind,
-                                    TypeKind::Tagged {
-                                        is_abstract: false,
-                                        ..
-                                    }
-                                ) && find_declared_type(args.ast, &resolved_param.type_ref)
-                                    .is_some()
-                                || (matches!(resolved_param.type_ref.kind, TypeKind::Private)
-                                    && is_constructor_like_name(&args.target_subprogram.name))
-                                || generic_instance
-                        }
-                        _ => false,
-                    };
+                let declarable_unforced = match param.mode {
+                    ParamMode::Out => receiver_kind_ok || generic_instance,
+                    // A tagged declaration performs its language-defined default
+                    // initialization; an access type has the defined null default.
+                    ParamMode::In | ParamMode::InOut => {
+                        matches!(resolved_param.type_ref.kind, TypeKind::Access { .. })
+                            || matches!(
+                                resolved_param.type_ref.kind,
+                                TypeKind::Tagged {
+                                    is_abstract: false,
+                                    ..
+                                }
+                            ) && find_declared_type(args.ast, &resolved_param.type_ref).is_some()
+                            || (matches!(resolved_param.type_ref.kind, TypeKind::Private)
+                                && is_constructor_like_name(&args.target_subprogram.name))
+                            || generic_instance
+                    }
+                    _ => false,
+                };
+                if force_bare_ok && !declarable_unforced {
+                    crate::c_decoders::record_invented_argument(
+                        &name,
+                        &ada_type_name(&resolved_param.type_ref),
+                    );
+                }
+                let bare_declarable = force_bare_ok || declarable_unforced;
                 if bare_declarable {
                     // A force-bare-declared handle is declared in the public
                     // `main.adb` harness, where a single-name type owned by another
