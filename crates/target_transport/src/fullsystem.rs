@@ -1587,6 +1587,7 @@ mod tests {
         duplex, encode_event_stream, simulate_ring, DuplexStream, MockGdbStub, MockQmpServer,
     };
     use event_log::Event;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -3573,8 +3574,13 @@ mod tests {
         // an event that comes later is waited for too.
         for event_first in [true, false] {
             let (client, mut server) = duplex();
+            let event_sent = Arc::new(AtomicBool::new(false));
+            let sent = Arc::clone(&event_sent);
             let monitor = thread::spawn(move || {
                 let mut line = |text: &str| {
+                    if text.contains("RESET") {
+                        sent.store(true, Ordering::SeqCst);
+                    }
                     server.write_all(text.as_bytes()).unwrap();
                     server.write_all(b"\n").unwrap();
                 };
@@ -3593,14 +3599,11 @@ mod tests {
             });
             let mut qmp = QmpClient::new(client);
             qmp.connect().unwrap();
-            let started = Instant::now();
             qmp.system_reset().unwrap();
-            if !event_first {
-                assert!(
-                    started.elapsed() >= Duration::from_millis(150),
-                    "system_reset returned before the RESET event"
-                );
-            }
+            assert!(
+                event_sent.load(Ordering::SeqCst),
+                "system_reset returned before the RESET event"
+            );
             // The next command's reply is not mistaken for the reset's.
             let status = qmp.execute("query-status", None).unwrap();
             assert_eq!(status["status"], "paused");
