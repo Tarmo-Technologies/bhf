@@ -16,6 +16,7 @@
 - An exception that escapes a `noexcept` function is told apart by the function. All of one type were a single finding without a location.
 - `__debugbreak`, `__fastfail`, `__ud2` and `DebugBreak` end the run where the compiler does not have them. The repair defined them as nothing, and the target ran on past its own check.
 - A stub for a missing function that is declared `noreturn` ends the run as a rejected input. It returned, and what the caller did next was reported as a finding.
+- A C++ target is never replaced by a stub of itself. When the linker did not find it, bhf stubbed the name, fuzzed the stub and reported the target as built.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 
 ## 0.7.1 - 2026-12-28

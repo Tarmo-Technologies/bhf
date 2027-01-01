@@ -5346,20 +5346,36 @@ fn repair_signals_unavailable_target(repair: &Repair, candidate: &Candidate) -> 
     match repair {
         Repair::AddSource { symbol, .. }
         | Repair::StubDeclared { symbol, .. }
-        | Repair::StubBlind { symbol } => symbol == &candidate.name,
+        | Repair::StubBlind { symbol } => names_the_target(symbol, candidate),
         _ => false,
     }
+}
+
+/// Whether `symbol` is the target's, as the linker has it: a C++ function with its
+/// parameters (`Box::get(int) const`). The candidate does not say which overload it is,
+/// so that is each of them.
+fn names_the_target(symbol: &str, candidate: &Candidate) -> bool {
+    let without_parameters = || {
+        let end = symbol.rfind(')')?;
+        let mut depth = 0_i32;
+        let open = symbol[..=end].rfind(|ch| {
+            depth += i32::from(ch == ')') - i32::from(ch == '(');
+            depth == 0
+        })?;
+        Some(symbol[..open].trim_end())
+    };
+    symbol == candidate.name || without_parameters() == Some(candidate.name.as_str())
 }
 
 fn repair_replaces_candidate_target(repair: &Repair, candidate: &Candidate) -> bool {
     match repair {
         Repair::StubDeclared { symbol, .. } | Repair::StubBlind { symbol } => {
-            symbol == &candidate.name
+            names_the_target(symbol, candidate)
         }
         Repair::AddSource {
             symbol,
             source_path,
-        } => symbol == &candidate.name || source_path == &candidate.source_path,
+        } => names_the_target(symbol, candidate) || source_path == &candidate.source_path,
         // Refuse to stub the *target's own* body (same file) — that would
         // neutralise the very subprogram being fuzzed.
         Repair::OverrideAdaBodyStub { source, .. } => {
@@ -15968,6 +15984,46 @@ mod refused_repair_tracking_tests {
         };
         assert!(!repair_replaces_candidate_target(&declaration, &cand));
         assert!(!repair_signals_unavailable_target(&declaration, &cand));
+    }
+
+    /// The linker names a C++ function with its parameters.
+    #[test]
+    fn a_stub_of_the_target_under_its_linker_name_is_refused() {
+        let mut cand = emitter_candidate();
+        for (name, symbol, is_target) in [
+            ("grade", "grade(int)", true),
+            ("acme::grade", "acme::grade(int, char const*)", true),
+            ("Box::get", "Box::get(int) const", true),
+            ("grade", "acme::grade(int)", false),
+            ("grade", "upgrade(int)", false),
+            ("acme::grade", "grade(int)", false),
+            ("Box::operator()", "Box::operator()(int)", true),
+        ] {
+            cand.name = name.to_owned();
+            let provenance = "declared at line 1".to_owned();
+            for stub in [
+                Repair::StubBlind {
+                    symbol: symbol.to_owned(),
+                },
+                Repair::StubDeclared {
+                    symbol: symbol.to_owned(),
+                    return_type: "int".to_owned(),
+                    provenance,
+                },
+            ] {
+                let what = format!("{name}: {stub:?}");
+                assert_eq!(
+                    repair_replaces_candidate_target(&stub, &cand),
+                    is_target,
+                    "{what}"
+                );
+                assert_eq!(
+                    repair_signals_unavailable_target(&stub, &cand),
+                    is_target,
+                    "{what}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //
 // What a target does after a check of its own failed stays what its source says when
 // the build is repaired: a stub or a macro for the function it calls then does not let
-// it go on.
+// it go on. Nor is the target itself stubbed.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -99,4 +99,28 @@ fn a_missing_trap_intrinsic_still_traps() {
         let run = run_with_one(&work, &log);
         assert!(!run.status.success(), "{file}: {run:?}");
     }
+}
+
+/// The linker's name for it has its parameters. The harness then fuzzed the stub.
+#[test]
+fn a_target_the_linker_misses_is_not_stubbed() {
+    if !have_clang() {
+        eprintln!("skip: clang/make unavailable");
+        return;
+    }
+    let source = "#include <cstdlib>\n\
+         int grade(int x) asm(\"grade_v2\");\n\
+         int grade(int x) {\n    if (x == 1) abort();\n    return x / 2;\n}\n";
+    let (log, work) = auto("target", ("grades.cpp", source), &["--deps-only"]);
+    assert!(!log.contains("built_not_fuzzed"), "{log}");
+    let stubs = std::fs::read_dir(work.join("harnesses"))
+        .into_iter()
+        .flatten()
+        .flat_map(|harness| std::fs::read_dir(harness.unwrap().path().join("repairs")))
+        .flatten()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("auto_stubs"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<String>();
+    assert!(!stubs.contains("grade"), "{stubs}");
 }
