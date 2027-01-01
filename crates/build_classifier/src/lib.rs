@@ -116,7 +116,7 @@ pub enum BuildErrorKind {
         member: String,
     },
     /// The source uses a feature of the language that the compiler lacks, or has only
-    /// with an option: `name` is the keyword, `needs` what it takes. A
+    /// with an option: `name` is the keyword or the symbol, `needs` what it takes. A
     /// macro or a stub in its place would drop what it says, a check not the least.
     MissingLanguageFeature {
         name: String,
@@ -1115,6 +1115,13 @@ main.exe : fatal error LNK1120: 4 unresolved externals\r\n";
                 "g.cpp:3:3: error: expected function body after function declarator\n\
                  \x20   3 |   post (r: r != 2)\n      |   ^\n",
                 "post",
+                contracts,
+            ),
+            (
+                "/usr/bin/ld: g.o: in function `__tu_has_violation_exception(std::contracts::assertion_kind)':\n\
+                 g.cpp:(.text+0x5d): undefined reference to \
+                 `handle_contract_violation(std::contracts::contract_violation const&)'\n",
+                "handle_contract_violation",
                 contracts,
             ),
             (

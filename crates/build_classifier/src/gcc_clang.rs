@@ -748,8 +748,8 @@ const CONTRACTS: &str = "C++26 contracts: g++ 16 or later, with --cxx-std c++26 
                          --cxxflags=-fcontracts";
 const COROUTINES: &str = "C++20 coroutines: --cxx-std c++20 or later";
 
-/// The keyword of a newer language that the diagnostic at `index` says is not known,
-/// and what it needs.
+/// The keyword of a newer language, or the runtime symbol its code calls, that the
+/// diagnostic at `index` says is not known, and what it needs.
 fn missing_language_feature<'a>(
     lines: &[&'a str],
     index: usize,
@@ -771,6 +771,15 @@ fn missing_language_feature<'a>(
             COROUTINES
         };
         return Some((keyword, needs));
+    }
+    // g++ 16 compiles contracts without the option that links what they call.
+    const HANDLER: &str = "handle_contract_violation";
+    if let Some(caps) = undefined_reference().captures(line) {
+        let symbol = caps.get(1)?.as_str();
+        return symbol
+            .strip_prefix(HANDLER)
+            .is_some_and(|rest| rest.starts_with('('))
+            .then(|| (&symbol[..HANDLER.len()], CONTRACTS));
     }
     // clang takes a `pre` or a `post` for the beginning of the body. The caret is on it.
     malformed_function_body().captures(line)?;
