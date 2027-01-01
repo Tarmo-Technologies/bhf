@@ -1010,6 +1010,180 @@ fn offline_dist_installer_maps_rhel_dependencies_to_dnf_packages() {
     }
 }
 
+/// Every user of the host can run what the installer installed, whatever
+/// modes the bundle was extracted with: release bundles hold `0600` and `0700`
+/// files of the build's user, and an install from one worked only for root.
+#[cfg(unix)]
+#[test]
+fn offline_dist_installer_lets_every_user_read_the_install() {
+    let bundle = temp_dir("dist-installer-modes");
+    create_minimal_bundle(&bundle);
+    fs::write(bundle.join("tool/libbhf_runtrace.so"), b"so").unwrap();
+    fs::create_dir_all(bundle.join("docs")).unwrap();
+    fs::write(bundle.join("docs/README.md"), b"# Docs\n").unwrap();
+    for (path, mode) in [
+        ("tool/bhf", 0o700),
+        ("tool/libbhf_runtrace.so", 0o600),
+        ("docs", 0o700),
+        ("docs/README.md", 0o600),
+    ] {
+        fs::set_permissions(bundle.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let prefix = bundle.join("install");
+    let output = installer_command(&bundle, &prefix)
+        .args(["--no-content", "--no-smoke"])
+        .output()
+        .expect("run the installer");
+    assert_success(output, "installer on a bundle with private modes");
+    for (path, mode) in [
+        ("bhf", 0o755),
+        ("libbhf_runtrace.so", 0o644),
+        ("docs", 0o755),
+        ("docs/README.md", 0o644),
+    ] {
+        let installed = fs::metadata(prefix.join(path)).unwrap().permissions();
+        assert_eq!(
+            installed.mode() & 0o777,
+            mode,
+            "{path} is {:o}",
+            installed.mode() & 0o777
+        );
+    }
+}
+
+/// A system-wide install belongs to root, not to the user id that built or
+/// extracted the bundle: that user could replace the `bhf` that root runs.
+#[cfg(unix)]
+#[test]
+fn offline_dist_installer_gives_a_system_install_to_root() {
+    let bundle = temp_dir("dist-installer-owner");
+    create_minimal_bundle(&bundle);
+    let plan = |prefix: &Path| {
+        let output = installer_command(&bundle, prefix)
+            .args(["--no-content", "--no-smoke", "--dry-run"])
+            .output()
+            .expect("plan an install");
+        assert_success(output.clone(), "installer dry-run");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let system = plan(Path::new("/opt/bhf-owner-test"));
+    assert!(system.contains("chown -R root:root /opt/bhf-owner-test.new."), "{system}");
+    // An install in a directory the user can write stays the user's own.
+    if !is_root() {
+        let own = plan(&bundle.join("install"));
+        assert!(!own.contains("chown"), "{own}");
+    }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    let id = Command::new("id").arg("-u").output().expect("run id");
+    id.stdout.trim_ascii() == b"0"
+}
+
+/// Runs the installer's package step for real against stand-ins for the
+/// package manager, `sudo`, `curl` and `clang` in front of PATH. The stand-in
+/// package manager logs each call and fails an `install` that names `refused`.
+/// Returns the installer's output and the packages of each `install` call.
+#[cfg(unix)]
+fn run_package_step(
+    manager: &str,
+    languages: &str,
+    refused: &str,
+    clang_works: bool,
+) -> (std::process::Output, Vec<Vec<String>>) {
+    let bundle = temp_dir("dist-installer-packages");
+    create_minimal_bundle(&bundle);
+    make_executable(&bundle.join("tool/bhf"));
+    let bin = bundle.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = bundle.join("calls.log");
+    write_executable(
+        &bin.join(manager),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1 $* \" in\n  install*' {refused} '*) exit 1 ;;\nesac\nexit 0\n",
+            log = shell_quote(&log),
+        ),
+    );
+    write_executable(&bin.join("sudo"), "#!/bin/sh\nexec \"$@\"\n");
+    // No RPM is installed yet; each one is in the repositories.
+    write_executable(&bin.join("rpm"), "#!/bin/sh\nexit 1\n");
+    write_executable(&bin.join("curl"), "#!/bin/sh\nexit 0\n");
+    let clang = if clang_works { "exit 0" } else { "exit 1" };
+    write_executable(&bin.join("clang"), &format!("#!/bin/sh\n{clang}\n"));
+    let output = Command::new("bash")
+        .arg(repo_root().join("scripts/install-dist.sh"))
+        .args(["--non-interactive", "--package-manager", manager])
+        .args(["--no-rustup", "--no-content", "--no-symlink", "--no-smoke"])
+        .args(["--languages", languages, "--targets", "none"])
+        .args(["--fuzzers", "none", "--extras", "none", "--prefix"])
+        .arg(bundle.join("install"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .current_dir(&bundle)
+        .output()
+        .expect("run the installer's package step");
+    let installs = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("install -y "))
+        .map(|packages| packages.split_whitespace().map(str::to_owned).collect())
+        .collect();
+    (output, installs)
+}
+
+/// RHEL 9 installs `curl-minimal`, which provides `curl` and conflicts with
+/// the `curl` package: asking for it made dnf refuse the whole list, clang
+/// with it.
+#[cfg(unix)]
+#[test]
+fn offline_dist_installer_asks_for_no_curl_package_when_the_host_has_curl() {
+    let (output, installs) = run_package_step("dnf", "c", "none-refused", true);
+    assert_success(output, "installer with curl on the host");
+    assert_eq!(installs.len(), 1, "{installs:?}");
+    assert!(installs[0].contains(&"clang".to_owned()), "{installs:?}");
+    assert!(!installs[0].contains(&"curl".to_owned()), "{installs:?}");
+}
+
+/// A package the manager refuses costs its own lane only: the installer asks
+/// for the others one at a time and names the one it could not install.
+#[cfg(unix)]
+#[test]
+fn offline_dist_installer_installs_the_other_packages_when_one_is_refused() {
+    for (manager, refused) in [("dnf", "gcc-gnat"), ("apt-get", "gnat")] {
+        let (output, installs) = run_package_step(manager, "c,ada", refused, true);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_success(output, manager);
+        for package in ["clang", "gprbuild"] {
+            assert!(
+                installs.contains(&vec![package.to_owned()]),
+                "{manager} was not asked for {package} alone: {installs:?}"
+            );
+        }
+        let named: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("the language or target that needs it"))
+            .collect();
+        assert_eq!(named.len(), 1, "{stderr}");
+        assert!(named[0].contains(refused), "{stderr}");
+    }
+}
+
+/// The advice for a missing clang is for the host at hand: it told every
+/// host to enable RHEL 7's Software Collections.
+#[cfg(unix)]
+#[test]
+fn offline_dist_installer_names_the_clang_package_when_clang_is_missing() {
+    let (output, _) = run_package_step("apt-get", "c", "clang", false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("needs clang"), "{stderr}");
+    assert!(stderr.contains("apt-get install clang"), "{stderr}");
+    assert!(!stderr.contains("RHEL 7"), "{stderr}");
+}
+
 #[test]
 fn offline_dist_installer_dry_run_maps_choices_to_dependency_groups() {
     let root = repo_root();
@@ -1347,7 +1521,9 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
     )
     .unwrap();
 
+    // As the release job does: a private umask must not reach the archive.
     let package_output = Command::new("bash")
+        .args(["-c", "umask 077; exec bash \"$0\" \"$@\""])
         .arg(repo_root().join("scripts/package-offline-dist.sh"))
         .arg("--artifact-dir")
         .arg(&artifacts)
@@ -1391,6 +1567,19 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
     assert_success(tar_listing.clone(), "list signed fixture archive");
     assert!(!String::from_utf8_lossy(&tar_listing.stdout).contains("signing-key.der"));
     let archive = out.join("signed-fixture.tar.gz");
+    let members = Command::new("tar")
+        .arg("-tvzf")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    for member in String::from_utf8_lossy(&members.stdout).lines() {
+        let (mode, rest) = member.split_once(' ').unwrap();
+        assert!(
+            ["drwxr-xr-x", "-rwxr-xr-x", "-rw-r--r--", "lrwxrwxrwx"].contains(&mode)
+                && rest.starts_with("root/root "),
+            "{member}"
+        );
+    }
     let signature = out.join("signed-fixture.tar.gz.sig");
     let signature_sidecar = out.join("signed-fixture.tar.gz.sig.sha256");
     assert_eq!(fs::metadata(&signature).unwrap().len(), 64);

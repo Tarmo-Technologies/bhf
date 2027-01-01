@@ -828,6 +828,19 @@ if [[ "$NO_SYSTEM_PACKAGES" -eq 1 ]]; then
   PACKAGE_MANAGER="none"
 fi
 
+# install_packages PACKAGE...: install them together, or one at a time when the
+# package manager refuses the set, so one missing or conflicting package does
+# not keep the others (clang, make) off the host.
+install_packages() {
+  local package
+  run_with_optional_prefix "$SUDO_PACKAGES_WORD" "$PACKAGE_MANAGER" install -y "$@" && return 0
+  warn "$PACKAGE_MANAGER could not install these packages together; trying them one at a time."
+  for package in "$@"; do
+    run_with_optional_prefix "$SUDO_PACKAGES_WORD" "$PACKAGE_MANAGER" install -y "$package" \
+      || warn "could not install $package; the language or target that needs it may not work."
+  done
+}
+
 case "$PACKAGE_MANAGER" in
   apt-get)
     # Best-effort: an offline update may already have every required package.
@@ -835,8 +848,8 @@ case "$PACKAGE_MANAGER" in
     # binaries and runtimes can still be installed.
     if ! run_with_optional_prefix "$SUDO_PACKAGES_WORD" apt-get update; then
       warn "apt-get update failed (no network?); skipping dependency installation. Stage missing toolchains through your offline mirror and rerun, or use --no-system-packages. Continuing."
-    elif ! run_with_optional_prefix "$SUDO_PACKAGES_WORD" apt-get install -y "${APT_PACKAGES[@]}"; then
-      warn "apt-get install failed; some optional system toolchains may be missing. Continuing."
+    else
+      install_packages "${APT_PACKAGES[@]}"
     fi
     ;;
   dnf|yum)
@@ -850,6 +863,10 @@ case "$PACKAGE_MANAGER" in
       # one absent optional lane (for example GNAT or Wine) cannot block C/C++.
       AVAILABLE_RPM_PACKAGES=()
       for package in "${RPM_PACKAGES[@]}"; do
+        # RHEL 9 installs curl-minimal, which conflicts with the curl package.
+        if [[ "$package" == curl ]] && command -v curl >/dev/null 2>&1; then
+          continue
+        fi
         if rpm -q "$package" >/dev/null 2>&1 \
           || "$PACKAGE_MANAGER" -q list --available "$package" >/dev/null 2>&1; then
           add_unique AVAILABLE_RPM_PACKAGES "$package"
@@ -857,9 +874,8 @@ case "$PACKAGE_MANAGER" in
           warn "$package is unavailable in the enabled $PACKAGE_MANAGER repositories; its language/target lane may remain unavailable"
         fi
       done
-      if [[ "${#AVAILABLE_RPM_PACKAGES[@]}" -gt 0 ]] \
-        && ! run_with_optional_prefix "$SUDO_PACKAGES_WORD" "$PACKAGE_MANAGER" install -y "${AVAILABLE_RPM_PACKAGES[@]}"; then
-        warn "$PACKAGE_MANAGER install failed; some optional system toolchains may be missing. Continuing."
+      if [[ "${#AVAILABLE_RPM_PACKAGES[@]}" -gt 0 ]]; then
+        install_packages "${AVAILABLE_RPM_PACKAGES[@]}"
       fi
     fi
     ;;
@@ -900,7 +916,14 @@ if [[ "$DRY_RUN" -eq 0 ]] \
     done
   fi
   if [[ "$COVERAGE_CLANG_OK" -ne 1 ]]; then
-    die "C/C++ fuzzing requires Clang with -fsanitize-coverage=trace-pc-guard,trace-cmp. On RHEL 7, enable the Red Hat Software Collections repository (rhel-server-rhscl-7-rpms), install llvm-toolset-7.0-clang and llvm-toolset-7.0-compiler-rt, then rerun this installer"
+    case "${RPM_PLATFORM_VERSION:-}:$PACKAGE_MANAGER" in
+      7:*|7.*:*)
+        die "C, C++ and Rust fuzzing needs clang with SanitizerCoverage. On RHEL 7, enable the Red Hat Software Collections repository (rhel-server-rhscl-7-rpms), install llvm-toolset-7.0-clang and llvm-toolset-7.0-compiler-rt, then run this installer again" ;;
+      *:none)
+        die "C, C++ and Rust fuzzing needs clang with SanitizerCoverage, and this host has none. Install clang, llvm, lld and make, then run this installer again. To install without them, pass --no-smoke and leave c, cpp and rust out of --languages" ;;
+      *)
+        die "C, C++ and Rust fuzzing needs clang with SanitizerCoverage, and this host has none. Fix the $PACKAGE_MANAGER errors above or run '$PACKAGE_MANAGER install clang llvm lld make', then run this installer again" ;;
+    esac
   fi
 fi
 
@@ -993,6 +1016,14 @@ for doc in "$BUNDLE_ROOT"/*.md "$BUNDLE_ROOT/LICENSE" "$BUNDLE_ROOT/NOTICE" \
   [[ -e "$doc" && ! -L "$doc" ]] || continue
   run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$doc" "$NEW_PREFIX/"
 done
+
+# Every user of the host may run bhf, and only the installing account may
+# change it. An extracted bundle has the modes and the owner it was extracted
+# with, which can be a user id that belongs to someone else on this host.
+run_with_optional_prefix "$SUDO_INSTALL_WORD" chmod -R u+rwX,go+rX,go-w "$NEW_PREFIX"
+if [[ -n "$SUDO_INSTALL_WORD" || "${EUID:-$(id -u)}" -eq 0 ]]; then
+  run_with_optional_prefix "$SUDO_INSTALL_WORD" chown -R root:root "$NEW_PREFIX"
+fi
 
 if [[ -d "$PREFIX/packs" ]]; then
   run_with_optional_prefix "$SUDO_INSTALL_WORD" rm -rf "$NEW_PREFIX/packs"
