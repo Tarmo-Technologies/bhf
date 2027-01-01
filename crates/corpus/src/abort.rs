@@ -177,7 +177,8 @@ const OLDER_GLIBC: &str = "*** Error in `";
 
 /// The words in `stderr` in which the C or the C++ runtime says why it ends the
 /// process: `free(): invalid pointer`, `*** buffer overflow detected ***:
-/// terminated`. It aborts right after them, so what the process wrote last is asked.
+/// terminated`, a failed check of the standard library. It aborts right after them, so
+/// what the process wrote last is asked.
 pub fn runtime_words(stderr: &str) -> Option<&str> {
     let said = Abort::find(stderr).map_or(stderr, |abort| abort.before);
     let lines = || said.lines().map(str::trim_end);
@@ -188,6 +189,25 @@ pub fn runtime_words(stderr: &str) -> Option<&str> {
     let words = words_of_a_runtime(last.next()?)?;
     let before = last.next().filter(|line| line.ends_with(VIRTUAL_CALL));
     Some(before.and_then(words_of_a_runtime).unwrap_or(words))
+}
+
+/// Whether `line` is what a hardened C++ standard library says of a call that would
+/// have been undefined, as `_GLIBCXX_ASSERTIONS` and `_LIBCPP_HARDENING_MODE` have it:
+/// `<header>:1147: <function>: Assertion '__n < this->size()' failed.`,
+/// `<header>:412: libc++ Hardening assertion __n < size() failed: <why>`. A header of
+/// that library says it, or it is an assertion of the target.
+fn is_of_the_standard_library(line: &str) -> bool {
+    let Some((place, said)) = line.split_once(": ") else {
+        return false;
+    };
+    let in_header = place.rsplit_once(':').is_some_and(|(file, line)| {
+        line.bytes().all(|byte| byte.is_ascii_digit())
+            && actionability::is_cpp_stdlib_frame("", Some(file))
+    });
+    in_header
+        && ((said.contains(": Assertion '") && said.ends_with("' failed."))
+            || (said.starts_with("libc++ Hardening assertion ") || said.starts_with("assertion "))
+                && said.contains(" failed: "))
 }
 
 /// Whether `line` is empty, or came after the words of the process: with what a
@@ -206,6 +226,9 @@ fn is_about_the_abort(line: &str) -> bool {
 
 /// Those `line` ends with. The target may have printed some of a line before.
 fn words_of_a_runtime(line: &str) -> Option<&str> {
+    if is_of_the_standard_library(line) {
+        return Some(line);
+    }
     let at = RUNTIME_WORDS
         .iter()
         .find_map(|words| line.find(words))

@@ -7,6 +7,7 @@
 ### Changed
 - A C++26 contract that does not hold (`pre`, `post`, `contract_assert`; GCC 16 with `-fcontracts`) is a BHF-415 finding with the contract, its function and its line. It was a BHF-210 abort without a place, so all contracts of a function were one finding, and an input that violated one replayed as a match for another. A contract finding of an earlier release replays as UNVERIFIED; fuzz the target again to record it by its contract. A `pre` of the function that the harness calls itself is `lab_only`, since its caller is the harness, and so is an Ada `Pre`.
 - A harness is built with `-fcontract-evaluation-semantic=enforce` when the project's flags say `observe` or `quick_enforce`, and bhf says so. An observed violation ended no run and was not seen, and one under `quick_enforce` did not name the contract. `ignore` stays.
+- A failed check of a hardened C++ standard library (`_GLIBCXX_ASSERTIONS`, `_LIBCPP_HARDENING_MODE`) is a finding. bhf took its message for an assertion of the target, which rejects the input.
 - A C++ function whose declaration the harness cannot repeat is included with its source file, unless a header declares it: one with a contract, C linkage, `inline`, `constexpr`, a computed `noexcept` or a deduced return type.
 
 ### Fixed

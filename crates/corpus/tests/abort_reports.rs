@@ -547,3 +547,49 @@ fn an_exception_that_ended_the_process_has_the_stack_of_the_abort() {
         );
     }
 }
+
+/// The standard library has found a memory error of the target then, which is not
+/// what an assertion of the target says.
+#[test]
+fn a_failed_check_of_the_standard_library_is_a_crash() {
+    for (words, frame) in [
+        (
+            "/usr/include/c++/13/bits/stl_vector.h:1147: std::vector<_Tp, _Alloc>::const_reference \
+             std::vector<_Tp, _Alloc>::operator[](size_type) const [with _Tp = int]: \
+             Assertion '__n < this->size()' failed.",
+            "std::__glibcxx_assert_fail(char const*, int, char const*, char const*) \
+             (/lib/x86_64-linux-gnu/libstdc++.so.6+0xdf90c)",
+        ),
+        (
+            "/usr/lib/llvm-22/bin/../include/c++/v1/__vector/vector.h:412: libc++ Hardening \
+             assertion __n < size() failed: vector[] index out of bounds",
+            "std::__1::__libcpp_verbose_abort(char const*, ...) (/lib/libc++.so.1+0x5a1c4)",
+        ),
+        (
+            "/usr/lib/llvm-18/bin/../include/c++/v1/vector:1395: assertion __n < size() failed: \
+             vector[] index out of bounds",
+            "std::__1::__libcpp_verbose_abort(char const*, ...) (/lib/libc++.so.1+0x5a1c4)",
+        ),
+    ] {
+        let in_library = [
+            frame,
+            "std::vector<int, std::allocator<int> >::operator[](unsigned long) const \
+             /usr/include/c++/13/bits/stl_vector.h:1147",
+        ];
+        let said = format!("{words}\n");
+        let caller = "pick(unsigned int) /src/widget/pick.cpp:3";
+        let stderr = aborted("AddressSanitizer", &said, &in_library, caller);
+        assert!(!corpus::abort::is_rejection(&stderr), "{words}");
+        assert!(!corpus::abort::is_rejection(&said), "{words}");
+        let report = parse_sanitizer_report(&stderr).expect(words);
+        assert_eq!(report.kind, "fatal-signal");
+        assert_eq!(report.message, format!("harness crashed with SIGABRT: {words}"));
+        let key = corpus::cluster::cluster_for_sanitizer(&report);
+        assert_eq!(key.frames[0], "pick", "{:?}", key.frames);
+    }
+    // The macros of a project that print the same form.
+    let own = "/src/c++/records.cpp:13: void check(int): Assertion 'size == 5' failed.\n";
+    let caller = "check(int) /src/c++/records.cpp:13";
+    let stderr = aborted("AddressSanitizer", own, &[], caller);
+    assert_eq!(parse_sanitizer_report(&stderr), None);
+}
