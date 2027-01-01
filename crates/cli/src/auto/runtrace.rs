@@ -378,9 +378,11 @@ pub(crate) fn is_of_libcob(event: &RuntraceEvent) -> bool {
         "DB_HOME",
         "LOCALEDIR",
         "LOGICAL_CANCELS",
+        "LOGNAME",
         "MOUSE_FLAGS",
         "OSTYPE",
         "STRIP_TRAILING_SPACES",
+        "TERM",
         "USERNAME",
         "default_cancel_mode",
     ];

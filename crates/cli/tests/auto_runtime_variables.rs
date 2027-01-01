@@ -40,11 +40,15 @@ fn missing_variables(tag: &str, files: &[(&str, &str)]) -> Vec<String> {
         std::fs::write(src.join(name), text).unwrap();
     }
     let work = TestDir::new(&format!("runtime-variables-{tag}-work"));
-    let output = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_bhf")))
-        .args(["auto", src.to_str().unwrap(), "--per-target-time", "4"])
-        .args(["--work-dir", work.to_str().unwrap()])
-        .output()
-        .expect("run bhf auto");
+    let mut bhf = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_bhf")));
+    bhf.args(["auto", src.to_str().unwrap(), "--per-target-time", "4"])
+        .args(["--work-dir", work.to_str().unwrap()]);
+    // What a login session sets, and a service or a CI job does not: a runtime that
+    // asks for one of these finds it here, and finds nothing there.
+    for name in ["TERM", "LOGNAME", "USER", "USERNAME", "SHELL", "TMPDIR"] {
+        bhf.env_remove(name);
+    }
+    let output = bhf.output().expect("run bhf auto");
     let log = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(log.contains("built+fuzzed"), "{log}");
