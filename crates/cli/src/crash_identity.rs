@@ -5,7 +5,8 @@
 //! frame, chosen by the same selector the finding's `actionability.sink`
 //! uses) or, for a report without frames (or a UBSan report), the site the
 //! sanitizer printed (`file:line:col: runtime error:`), the identity the
-//! finding signature uses for such reports.
+//! finding signature uses for such reports. A violated C++ contract is also told
+//! by which it was: a line can have two.
 //!
 //! A fatal signal without a sanitizer report is also identified by its signal
 //! and, when bhf's driver printed one, the faulting pc offset in the
@@ -54,6 +55,8 @@ pub(crate) enum NotCompared {
     Unlocated,
     /// The replay printed no pc offset.
     NoPcOffset,
+    /// The finding has the abort that an earlier release made of a violated contract.
+    UnnamedContract,
     /// A pc offset is compared in the recorded build only; whether the
     /// harness is that build (`Some(false)`: its sha256 differs; `None`: no
     /// recorded sha256 to check it against).
@@ -65,6 +68,7 @@ impl NotCompared {
         match self {
             Self::Unlocated => "the replay names no function or source position",
             Self::NoPcOffset => "the replay printed no pc offset",
+            Self::UnnamedContract => "the finding does not say which contract it was",
             Self::OtherBuild(Some(_)) => "the harness's sha256 differs from the recorded build",
             Self::OtherBuild(None) => "no build sha256 to check the harness against",
         }
@@ -324,7 +328,11 @@ struct Identity {
     kind: Option<String>,
     sink: Option<SinkSite>,
     site: Option<Position>,
-    ubsan: bool,
+    /// Whether that is a check that failed, which its site tells from others of the
+    /// function: one of UBSan, or a contract.
+    failed_check: bool,
+    /// The violated contract: `pre(x != 1)`.
+    contract: Option<String>,
     /// The fatal signal of a crash with no sanitizer report (`SIGSEGV`).
     signal: Option<String>,
     /// Where such a crash faulted: the pc offset in the executable.
@@ -439,6 +447,8 @@ fn recorded_identity(raw: &Value) -> Identity {
                 .as_deref()
                 .and_then(message_signal)
         });
+    let contract = text(exception.and_then(|e| e.get("check")))
+        .filter(|_| kind.as_deref() == Some(corpus::contract::KIND));
     Identity {
         // A crash `bhf auto` filed as the format-string bug keeps the rule
         // its sanitizer report gave it.
@@ -447,8 +457,10 @@ fn recorded_identity(raw: &Value) -> Identity {
         kind,
         sink: actionability::sink_for_finding(raw).and_then(SinkSite::from_sink),
         site,
-        ubsan: sanitizer.as_deref() == Some("ubsan")
+        failed_check: contract.is_some()
+            || sanitizer.as_deref() == Some("ubsan")
             || name.as_deref().is_some_and(|n| n.starts_with("UBSAN_")),
+        contract,
         signal,
         pc_offset: text(exception.and_then(|e| e.get("pc_offset")))
             .as_deref()
@@ -476,21 +488,28 @@ fn replayed_identity(report: &SanitizerReport) -> Identity {
         )
     });
     let fatal = report.sanitizer.is_none() && reported_by_signal(&normalize_kind(&report.kind));
+    let contract = report
+        .check
+        .clone()
+        .filter(|_| report.kind == corpus::contract::KIND);
     Identity {
         rule: Some(report.rule_id.to_owned()),
         kind: Some(normalize_kind(&report.kind)),
         sink: actionability::sink_for_finding(&report_record(report)).and_then(SinkSite::from_sink),
         site,
-        ubsan: report.is_ubsan_check(),
-        signal: fatal
+        failed_check: report.is_failed_check(),
+        signal: (fatal || contract.is_some())
             .then(|| {
                 report
                     .check
                     .clone()
                     .filter(|check| check.starts_with("SIG"))
                     .or_else(|| message_signal(&report.message))
+                    // What follows the violation.
+                    .or_else(|| contract.as_ref().map(|_| corpus::abort::SIGNAL.to_owned()))
             })
             .flatten(),
+        contract,
         pc_offset: report.pc_offset,
     }
 }
@@ -637,9 +656,37 @@ fn check_pc(recorded: &Identity, replayed: &Identity, same_binary: Option<bool>)
     }
 }
 
+/// Which contract was violated, when either says one was.
+fn check_contract(recorded: &Identity, replayed: &Identity) -> Option<Check> {
+    let contract = replayed.contract.as_ref()?;
+    let (outcome, why) = match &recorded.contract {
+        Some(recorded) if recorded == contract => (Outcome::Equal, None),
+        Some(_) => (Outcome::Differs, None),
+        None if is_unnamed_contract(recorded, replayed) => {
+            (Outcome::NotComparable, Some(NotCompared::UnnamedContract))
+        }
+        // The kind says that it differs.
+        None => return None,
+    };
+    Some(Check {
+        field: "contract",
+        recorded: recorded.contract.clone(),
+        replayed: Some(contract.clone()),
+        outcome,
+        why,
+    })
+}
+
+/// Whether `recorded` can be the abort that an earlier release made of the contract
+/// violated in `replayed`. Its frames have the line g++ gives all checks of a function.
+fn is_unnamed_contract(recorded: &Identity, replayed: &Identity) -> bool {
+    replayed.contract.is_some()
+        && recorded.kind.as_deref() == Some(corpus::sanitizer::FATAL_SIGNAL_KIND)
+}
+
 /// The sink when the finding names a function; the reported site when it
-/// records none (a UBSan report recorded without frames), or for UBSan, whose
-/// signature keys on the site; the faulting pc offset for a fatal signal
+/// records none (a UBSan report recorded without frames), or for a check that
+/// failed, whose signature keys on the site; the faulting pc offset for a fatal signal
 /// recorded with neither. A replay that names neither a function nor a
 /// position (an unsymbolized report) is not comparable, which is not a
 /// difference: missing information is not another crash site.
@@ -657,6 +704,11 @@ fn check_location(
     if let Some(sink) = &recorded.sink {
         let outcome = match &replayed.sink {
             Some(other) if sink.same(other) => Outcome::Equal,
+            Some(other)
+                if is_unnamed_contract(recorded, replayed) && sink.function == other.function =>
+            {
+                Outcome::Equal
+            }
             _ if replay_has_nothing => Outcome::NotComparable,
             // A replay without a frame naming a function still has the site.
             None => match (&sink.position, &replayed.site) {
@@ -677,7 +729,7 @@ fn check_location(
             why: (outcome == Outcome::NotComparable).then_some(NotCompared::Unlocated),
         });
     }
-    if recorded.sink.is_none() || recorded.ubsan {
+    if recorded.sink.is_none() || recorded.failed_check {
         let outcome = match (&recorded.site, &replayed.site) {
             (None, _) if recorded.sink.is_some() => return checks,
             (None, _) => Outcome::NotRecorded,
@@ -718,6 +770,7 @@ pub(crate) fn compare_with(
     ];
     checks.extend(check_signal(&recorded, &replayed));
     checks.extend(check_location(&recorded, &replayed, same_binary));
+    checks.extend(check_contract(&recorded, &replayed));
     Comparison {
         checks,
         same_binary,
@@ -999,6 +1052,81 @@ mod tests {
             let comparison = compare(&by_asan, &replayed(name));
             assert_eq!(comparison.differing_fields(), "sink", "{comparison:?}");
         }
+    }
+
+    /// g++ 16.2 gives the checks of `grade` one frame line, and libstdc++ says which
+    /// it was. `None` is the abort of a build whose handler says nothing.
+    fn violated(contract: Option<(&str, u32, &str)>) -> SanitizerReport {
+        let said = contract.map_or_else(String::new, |(kind, line, predicate)| {
+            format!(
+                "contract violation in function int grade(int) at grades.cpp:{line}: {predicate}\n\
+                 [assertion_kind: {kind}, semantic: enforce, mode: predicate_false, \
+                 terminating: yes]\n"
+            )
+        });
+        corpus::parse_sanitizer_report(&format!(
+            "{said}terminate called without an active exception\n\
+             ==9==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8 (pc 0x7f)\n\
+             \x20   #0 0x1 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x284ab)\n\
+             \x20   #1 0x2 in std::terminate() (/usr/local/lib64/libstdc++.so.6+0xaa88c)\n\
+             \x20   #2 0x3 in __tu_terminate_wrapper /src/grades.cpp:11\n\
+             \x20   #3 0x4 in __tu_has_violation /src/grades.cpp:11\n\
+             \x20   #4 0x5 in grade(int) /src/grades.cpp:7\n\
+             \x20   #5 0x6 in score(unsigned int) /src/grades.cpp:10\n\n"
+        ))
+        .expect("a report")
+    }
+
+    #[test]
+    fn a_violated_contract_reproduces_only_itself() {
+        let post = violated(Some(("post", 3, "r != 2")));
+        let mut finding = recorded_from(&post);
+        finding["exception"]["name"] = json!("CONTRACT_VIOLATION");
+        finding["exception"]["check"] = json!(post.check);
+        finding["exception"]["location"] = json!(post.location);
+        let same = compare_with(&finding, &post, Some(true));
+        assert_eq!(same.verdict(), Verdict::Match, "{same:?}");
+        assert!(same_crash(&post, &post));
+        for (other, differing) in [
+            (("assert", 5, "x != 1"), "sink,site,contract"),
+            // On the line of that one.
+            (("post", 3, "r != 4"), "contract"),
+            (("pre", 3, "r != 2"), "contract"),
+        ] {
+            let other = violated(Some(other));
+            let comparison = compare_with(&finding, &other, Some(true));
+            assert_eq!(comparison.verdict(), Verdict::Mismatch, "{comparison:?}");
+            assert_eq!(comparison.differing_fields(), differing);
+            assert!(!same_crash(&post, &other));
+        }
+        let abort = compare_with(&finding, &violated(None), Some(true));
+        assert_eq!(abort.verdict(), Verdict::Mismatch, "{abort:?}");
+    }
+
+    /// Until 0.7.1 a violated contract was recorded as the abort it ends with. The
+    /// record does not say which it was, so it cannot be said to have come back.
+    #[test]
+    fn a_contract_recorded_as_an_abort_is_not_verified_by_any_contract() {
+        let finding = json!({
+            "rule_id": "BHF-210",
+            "exception": {
+                "name": "FATAL_SIGNAL", "signal": "SIGABRT", "check": "SIGABRT",
+                "message": "harness crashed with SIGABRT: terminate called without an active exception",
+                "stack": [
+                    {"function": "std::terminate()"},
+                    {"function": "__tu_terminate_wrapper", "file": "/src/grades.cpp", "line": 11},
+                    {"function": "grade(int)", "file": "/src/grades.cpp", "line": 7},
+                ],
+            },
+        });
+        let post = violated(Some(("post", 3, "r != 2")));
+        let comparison = compare_with(&finding, &post, Some(true));
+        assert_eq!(comparison.verdict(), Verdict::Unverified, "{comparison:?}");
+        assert_eq!(comparison.not_compared_fields(), "contract");
+        let mut elsewhere = finding;
+        elsewhere["exception"]["stack"][2]["function"] = json!("rank(int)");
+        let comparison = compare_with(&elsewhere, &post, Some(true));
+        assert_eq!(comparison.verdict(), Verdict::Mismatch, "{comparison:?}");
     }
 
     /// A record holding only a rule (written by hand or by an old release)

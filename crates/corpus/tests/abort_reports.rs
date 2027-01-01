@@ -395,6 +395,117 @@ fn the_stack_of_a_hang_is_whole() {
     assert_eq!(hang_frames(&format!("{FAILED}{stderr}")).len(), 3);
 }
 
+/// The frames of libstdc++ and of the file itself that lead from a contract of
+/// `grades.cpp`, which has 11 lines, to the abort (g++ 16.2).
+const IN_CONTRACT: &[&str] = &[
+    "std::terminate() (/usr/local/lib64/libstdc++.so.6+0xaa88c)",
+    "__tu_terminate_wrapper /src/widget/grades.cpp:11",
+    "__tu_has_violation /src/widget/grades.cpp:11",
+];
+
+/// What libstdc++ prints of a contract in `grade`, on `line` of `grades.cpp`.
+fn violation(kind: &str, line: u32, predicate: &str, terminating: bool) -> String {
+    let (semantic, terminating) = match terminating {
+        true => ("enforce", "yes"),
+        false => ("observe", "no"),
+    };
+    format!(
+        "contract violation in function int grade(int) at grades.cpp:{line}: {predicate}\n\
+         [assertion_kind: {kind}, semantic: {semantic}, mode: predicate_false, \
+         terminating: {terminating}]\n"
+    )
+}
+
+const TERMINATED: &str = "terminate called without an active exception\n";
+
+/// The whole report of one that ends the process. The compiler gives every check of
+/// a function the same line, that of its end.
+fn violated(kind: &str, line: u32, predicate: &str) -> String {
+    let said = violation(kind, line, predicate, true) + TERMINATED;
+    let caller = "grade(int) /src/widget/grades.cpp:7";
+    aborted("AddressSanitizer", &said, IN_CONTRACT, caller)
+}
+
+#[test]
+fn a_violated_contract_is_the_finding_at_its_own_line() {
+    for (kind, line, predicate, check) in [
+        ("pre", 2, "x >= 0", "pre(x >= 0)"),
+        ("post", 3, "r != 2", "post(r != 2)"),
+        ("assert", 5, "x != 1", "contract_assert(x != 1)"),
+        // The words of a rejection, in the source of the target.
+        (
+            "assert",
+            5,
+            "!assertion.failed(\"at a:1: \")",
+            "contract_assert(!assertion.failed(\"at a:1: \"))",
+        ),
+    ] {
+        let stderr = violated(kind, line, predicate);
+        assert!(!corpus::abort::is_rejection(&stderr), "{check}");
+        let report = parse_sanitizer_report(&stderr).expect(check);
+        assert_eq!(report.kind, "contract-violation");
+        assert_eq!(report.rule_id, "BHF-415");
+        assert_eq!(report.sanitizer, None);
+        assert_eq!(report.check.as_deref(), Some(check));
+        assert_eq!(
+            report.message,
+            format!("contract violation in int grade(int): {check}")
+        );
+        let location = report.location.as_ref().expect("the place of the contract");
+        assert_eq!(
+            (location.file.as_str(), location.line),
+            ("grades.cpp", line)
+        );
+        assert_eq!(report.stack[0].function, "grade(int)");
+        assert_eq!(report.stack[0].line, Some(line));
+        assert_eq!(report.stack[1].function, "parse_record");
+        // The process may have no sanitizer to report the abort.
+        let said = violation(kind, line, predicate, true) + TERMINATED;
+        let alone = parse_sanitizer_report(&said).expect(check);
+        assert_eq!(
+            (alone.check, alone.location),
+            (report.check, report.location)
+        );
+        assert!(alone.stack.is_empty());
+    }
+}
+
+#[test]
+fn contracts_of_one_function_are_told_apart() {
+    let contracts = [
+        violated("pre", 2, "x >= 0"),
+        violated("post", 3, "r != 2"),
+        violated("assert", 5, "x != 1"),
+        // On the line of another one.
+        violated("pre", 3, "x != 2"),
+        violated("post", 3, "r != 4"),
+    ]
+    .map(|stderr| parse_sanitizer_report(&stderr).expect("a violation"));
+    let mut signatures: Vec<String> = contracts.iter().map(sanitizer_signature).collect();
+    let mut keys: Vec<String> = contracts
+        .iter()
+        .map(|report| sanitizer_dedupe_key_scoped(report, "H-1"))
+        .collect();
+    for ids in [&mut signatures, &mut keys] {
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), contracts.len());
+    }
+}
+
+/// With `observe` the process goes on, and what ends it later is something else.
+#[test]
+fn a_contract_that_was_only_observed_did_not_end_the_process() {
+    let observed = violation("pre", 2, "x >= 0", false);
+    let caller = "read_blob /src/widget/records.c:7:47";
+    let report = parse_sanitizer_report(&aborted("AddressSanitizer", &observed, &[], caller));
+    assert_eq!(report.expect("an abort").kind, "fatal-signal");
+    assert_eq!(parse_sanitizer_report(&observed), None);
+    let both = observed + &violated("post", 3, "r != 2");
+    let report = parse_sanitizer_report(&both).expect("a violation");
+    assert_eq!(report.check.as_deref(), Some("post(r != 2)"));
+}
+
 /// An exception that leaves a `noexcept` function is found where that was, by the
 /// stack of the abort. clang calls a function of its own there, gcc unwinds first.
 #[test]

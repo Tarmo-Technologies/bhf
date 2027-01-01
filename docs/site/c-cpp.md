@@ -488,7 +488,7 @@ Exceptions that escape two `noexcept` functions are two findings, each with the 
 
 ### C++26 contracts
 
-A target with a `pre`, `post` or `contract_assert` takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
+A `pre`, `post` or `contract_assert` that does not hold is a BHF-415 finding of its own, with the contract, its function and its line. It takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
 
 ### Runtime oracles
 

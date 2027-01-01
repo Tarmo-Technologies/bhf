@@ -114,7 +114,7 @@ fn is_fuzz_finding(raw: &Value) -> bool {
 }
 
 /// Whether `raw` is a crash a C/C++ sanitizer (or an undiagnosed fatal
-/// signal) reported, which a backfill can reproduce.
+/// signal, or a violated C++ contract) reported, which a backfill can reproduce.
 fn is_sanitizer_crash(raw: &Value) -> bool {
     let kind_ok = raw
         .get("finding_kind")
@@ -127,7 +127,7 @@ fn is_sanitizer_crash(raw: &Value) -> bool {
     let sanitizer_name = corpus::sanitizer::EXCEPTION_NAME_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-        || name == "FATAL_SIGNAL";
+        || matches!(name, "FATAL_SIGNAL" | "CONTRACT_VIOLATION");
     kind_ok
         && sanitizer_name
         && raw.get("rule_id").and_then(Value::as_str).is_some()
@@ -446,6 +446,8 @@ mod tests {
         assert!(is_sanitizer_crash(&asan));
         let fatal = json!({"rule_id": "BHF-210", "finding_kind": "fuzz", "exception": {"name": "FATAL_SIGNAL"}});
         assert!(is_sanitizer_crash(&fatal));
+        let contract = json!({"rule_id": "BHF-415", "exception": {"name": "CONTRACT_VIOLATION"}});
+        assert!(is_sanitizer_crash(&contract));
         let ada = json!({"rule_id": "BHF-101", "exception": {"name": "CONSTRAINT_ERROR"}});
         assert!(!is_sanitizer_crash(&ada));
         let oracle = json!({"rule_id": "BHF-405", "oracle": {}, "exception": {"name": "ASAN_X"}});

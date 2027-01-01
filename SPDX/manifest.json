@@ -4171,6 +4171,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/corpus/src/contract.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/corpus/src/decoded_args.rs",
       "license": "Apache-2.0"
     },

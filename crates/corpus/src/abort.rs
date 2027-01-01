@@ -7,12 +7,13 @@
 //! the process said before, if at all:
 //!
 //! * A runtime that reports a failure of its own and then aborts (a Rust panic,
-//!   an uncaught C++ exception) has said what the finding is. Where it was, the C++
-//!   runtime leaves to the stack of the abort.
+//!   an uncaught C++ exception, a violated C++ contract) has said what the finding
+//!   is. Where it was, the C++ runtime leaves to the stack of the abort.
 //! * With an assertion that fails, or a panic of its own, the target rejects its
 //!   input, and there is no finding.
 //! * Any other abort is a crash by SIGABRT, and its stack tells one from another.
 
+use crate::contract;
 use crate::sanitizer::{
     asan_crash_stack, parse_runtime_report, SanitizerReport, StackFrame, CPP_EXCEPTION_KIND,
     FATAL_SIGNAL_KIND,
@@ -61,11 +62,14 @@ impl<'a> Abort<'a> {
     /// The report it is judged to be, `None` when the target rejected its input.
     pub(crate) fn judged(&self) -> Option<SanitizerReport> {
         if let Some(mut report) = parse_runtime_report(self.before) {
-            if report.kind == CPP_EXCEPTION_KIND {
+            if matches!(report.kind.as_str(), CPP_EXCEPTION_KIND | contract::KIND) {
                 report.stack = self.stack_from(|frame| {
                     leads_to_the_signal(frame)
                         || actionability::is_cpp_runtime_frame(&frame.function)
                 });
+            }
+            if let (contract::KIND, Some(location)) = (report.kind.as_str(), &report.location) {
+                contract::place_on_stack(location, &mut report.stack);
             }
             return Some(report);
         }

@@ -1449,16 +1449,18 @@ pub fn is_runtime_noise_frame(function: &str, file: Option<&str>) -> bool {
 }
 
 /// What a C++ compiler or its runtime puts between the code that failed and
-/// `std::terminate()`: a `noexcept` function calls `__clang_call_terminate` or is found
-/// by the unwinder.
+/// `std::terminate()`: g++'s contract checks have a wrapper in each file
+/// (`__tu_terminate_wrapper`), whose line is the file's last, a `noexcept` function
+/// calls `__clang_call_terminate` or is found by the unwinder.
 pub fn is_cpp_runtime_frame(function: &str) -> bool {
     let head = function_head(function);
-    ["__cxa_", "_Unwind_", "__cxxabiv1::"]
+    ["__tu_has_violation", "__cxa_", "_Unwind_", "__cxxabiv1::"]
         .iter()
         .any(|prefix| head.starts_with(prefix))
         || matches!(
             head.as_str(),
-            "__clang_call_terminate"
+            "__tu_terminate_wrapper"
+                | "__clang_call_terminate"
                 | "__gxx_personality_v0"
                 | "__gnu_cxx::__verbose_terminate_handler"
                 | "std::terminate"

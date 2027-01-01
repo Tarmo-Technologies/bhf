@@ -568,11 +568,11 @@ fn recursion_frames(input: &[InputFrame]) -> Vec<String> {
     cycle
 }
 
-/// The reported site that identifies `report`'s root cause: always for UBSan
-/// (its location is the check that failed), otherwise only when no
+/// The reported site that identifies `report`'s root cause: always when it is the
+/// check that failed ([`SanitizerReport::is_failed_check`]), otherwise only when no
 /// informative frame survived normalization.
 pub fn sanitizer_site(report: &SanitizerReport, normalized_frames: &[String]) -> Option<String> {
-    if report.is_ubsan_check() || normalized_frames.is_empty() {
+    if report.is_failed_check() || normalized_frames.is_empty() {
         report.site()
     } else {
         None

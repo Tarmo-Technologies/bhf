@@ -5,6 +5,7 @@ pub mod assertion;
 pub mod bridge;
 pub mod classify;
 pub mod cluster;
+pub mod contract;
 pub mod decoded_args;
 pub mod finding;
 pub mod layout;

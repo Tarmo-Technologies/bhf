@@ -1015,6 +1015,9 @@ fn each_demoting_rule_has_its_own_reason_code() {
 #[test]
 fn a_frame_of_the_cpp_runtime_is_no_sink() {
     for function in [
+        "__tu_terminate_wrapper",
+        "__tu_has_violation",
+        "__tu_has_violation_exception(std::contracts::assertion_kind)",
         "__clang_call_terminate",
         "std::terminate()",
         "__cxxabiv1::__terminate(void (*)())",
