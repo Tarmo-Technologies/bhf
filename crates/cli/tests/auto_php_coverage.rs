@@ -120,16 +120,22 @@ fn a_string_gated_division_by_zero_is_found_within_twenty_thousand_inputs() {
         eprintln!("skipping: no php with pcov on PATH");
         return;
     }
-    let root = TestDir::new("php-coverage-gated");
-    let (work, log) = auto(
-        &root,
-        "tlv_ratio",
-        &["--iterations", "20000", "--per-target-time", "120"],
-    );
-
-    let findings = std::fs::read_to_string(work.join("results/findings.json")).unwrap_or_default();
-    assert!(
-        findings.contains("tlv_ratio") && findings.contains("DivisionByZeroError"),
-        "coverage through the RT and cmd: gates must reach the division:\n{findings}\n{log}"
-    );
+    // A search that sees the first gate open misses the division about once in 40 times,
+    // and one that does not finds it about once in 100: three in a row tell them apart.
+    let mut logs = String::new();
+    for attempt in 1..=3 {
+        let root = TestDir::new(&format!("php-coverage-gated-{attempt}"));
+        let (work, log) = auto(
+            &root,
+            "tlv_ratio",
+            &["--iterations", "20000", "--per-target-time", "120"],
+        );
+        let findings =
+            std::fs::read_to_string(work.join("results/findings.json")).unwrap_or_default();
+        if findings.contains("tlv_ratio") && findings.contains("DivisionByZeroError") {
+            return;
+        }
+        logs += &format!("search {attempt}:\n{findings}\n{log}\n");
+    }
+    panic!("coverage through the RT and cmd: gates must reach the division:\n{logs}");
 }
