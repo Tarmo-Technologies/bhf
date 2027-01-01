@@ -892,19 +892,31 @@ pub(crate) fn run_c_harness(
     let mut attempt = 1;
     loop {
         let run = run_c_harness_once(runner, input, testcase_path, timeout, env, rss_limit_mb)?;
-        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS || !never_started(&run.stderr) {
+        if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
+            || !never_started(runner, run.status, &run.stderr)
+        {
             return Ok(run);
         }
         attempt += 1;
     }
 }
 
-/// Whether a run ended before its harness started, by what it wrote: MSan's
-/// runtime found its memory taken
-/// ([`crate::auto::msan::msan_could_not_start`]), or firejail gave up. The next
-/// try may do better.
-pub(crate) fn never_started(stderr: &[u8]) -> bool {
-    crate::auto::msan::msan_could_not_start(stderr) || replay_min::firejail_gave_up(stderr)
+/// Whether a run of `runner`'s harness ended before the harness started, by its
+/// `status` and what it wrote: MSan's runtime found its memory taken
+/// ([`crate::auto::msan::msan_could_not_start`]), or an old ASan's did, which ends
+/// in a fault without a word, or firejail gave up. The next try may do better.
+pub(crate) fn never_started(
+    runner: &HarnessRunner,
+    status: Option<std::process::ExitStatus>,
+    stderr: &[u8],
+) -> bool {
+    /// SIGSEGV, as the number of the signal and as a shell's exit status.
+    const FAULT: [(Option<i32>, Option<i32>); 2] = [(None, Some(11)), (Some(139), None)];
+    crate::auto::msan::msan_could_not_start(stderr)
+        || replay_min::firejail_gave_up(stderr)
+        || stderr.is_empty()
+            && FAULT.contains(&exit_parts(status))
+            && runner.may_fault_before_main()
 }
 
 /// One run of [`run_c_harness`].
@@ -2871,6 +2883,46 @@ mod silent_abort_tests {
         let crashed = run_in(root, &crash.with_sandbox(sandbox));
         assert!(root.join("gave-up").is_dir());
         assert_eq!(super::exit_parts(crashed.status), (None, Some(11)));
+    }
+
+    /// AddressSanitizer before LLVM 17 can find its heap's addresses taken. The
+    /// process then ends in a segmentation fault before `main`, without a word,
+    /// which says nothing of the testcase. A fault without a word of any other
+    /// harness is the target's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_harness_whose_asan_runtime_did_not_start_is_run_again() {
+        let root = tempdir().expect("tempdir");
+        let root = root.path();
+        let harness = |name: &str, built_by: &str| {
+            let source = root.join(format!("{name}.c"));
+            let program = format!(
+                "#include <signal.h>\n#include <stdio.h>\n#include <sys/stat.h>\n\
+                 const char *const held[] = {{\"__asan_init\", \"{built_by}\"}};\n\
+                 int main(void) {{\n\
+                 if (mkdir(\"{}\", 0755) == 0) raise(SIGSEGV);\n\
+                 fprintf(stderr, \"%s ran\\n\", held[0]);\n\
+                 return 0;\n}}\n",
+                root.join(format!("{name}.started")).display()
+            );
+            fs::write(&source, program).expect("source");
+            let binary = root.join(name);
+            let built = std::process::Command::new("cc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .expect("run cc");
+            assert!(built.status.success(), "{built:?}");
+            HarnessRunner::direct(binary)
+        };
+        let old = run_in(root, &harness("old", "Ubuntu clang version 14.0.0-1ubuntu1.1"));
+        assert_eq!(super::exit_parts(old.status), (Some(0), None));
+        assert_eq!(String::from_utf8_lossy(&old.stderr), "__asan_init ran\n");
+
+        let new = run_in(root, &harness("new", "Ubuntu clang version 18.1.3"));
+        assert_eq!(super::exit_parts(new.status), (None, Some(11)));
+        assert!(new.report().is_some());
     }
 }
 

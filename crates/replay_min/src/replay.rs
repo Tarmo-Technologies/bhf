@@ -351,6 +351,14 @@ impl HarnessRunner {
         self.sandbox.sandbox(self.runtime())
     }
 
+    /// Whether the harness can end in a segmentation fault before its `main`,
+    /// without a word: its AddressSanitizer needs addresses of its own, and a
+    /// container's seccomp profile keeps bhf from turning randomization off.
+    pub fn may_fault_before_main(&self) -> bool {
+        let runtime = self.runtime();
+        runtime.fixed_addresses && runtime.finds_leaks
+    }
+
     /// The sanitizer's runtime in the harness. An emulator runs one of another
     /// machine's in a memory of its own.
     fn runtime(&self) -> SanitizerRuntime {

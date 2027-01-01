@@ -11113,7 +11113,7 @@ fn run_and_time(
             }
         };
         if attempt == crate::auto::msan::MSAN_START_ATTEMPTS
-            || !crate::replay::never_started(&ran.0.stderr)
+            || !crate::replay::never_started(runner, Some(ran.0.status), &ran.0.stderr)
         {
             return Ok(ran);
         }
