@@ -973,7 +973,9 @@ fn run_one_job(
         .arg("--harness")
         .arg(&job.harness_id)
         // The daemon records and rebuilds results/ itself; see results_refresh.
-        .env(corpus::layout::RESULTS_DEFER_ENV, "1");
+        .env(corpus::layout::RESULTS_DEFER_ENV, "1")
+        // `bhf-daemon` answers its clients on stdout.
+        .stdout(std::io::stderr());
     cmd.arg("--time");
     match job.time_budget_secs {
         0 => cmd.arg(UNTIL_CANCELLED),
