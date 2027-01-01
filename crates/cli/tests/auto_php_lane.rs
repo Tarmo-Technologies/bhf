@@ -100,6 +100,39 @@ fn auto_builds_fuzzes_and_finds_divide_by_zero_cwe369() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// The configuration of Fedora and RHEL names extensions without `.so`, and PHP
+/// tries the name as a file first. The shim gave it a library that was not
+/// there, and PHP died before the target in every process, also in the one an
+/// input is run again in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_php_that_names_its_extensions_without_a_suffix_is_fuzzed() {
+    if !have_php() {
+        eprintln!("skipping: no php on PATH (GNAT-less rule)");
+        return;
+    }
+    let root = TestDir::new("phplane_extension");
+    let (src, ini) = (root.join("src"), root.join("ini"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&ini).unwrap();
+    std::fs::copy(fixture().join("parser.php"), src.join("parser.php")).unwrap();
+    std::fs::write(ini.join("99-probe.ini"), "extension=bhf_probe\n").unwrap();
+    let work = root.join("work");
+    let out = Command::new(bhf_bin())
+        .args(["auto", "--per-target-time", "10", "--work-dir"])
+        .arg(&work)
+        .arg(&src)
+        // The directory PHP was built with, and this one.
+        .env("PHP_INI_SCAN_DIR", format!(":{}", ini.display()))
+        .output()
+        .expect("run bhf auto");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let doc = results_doc(&work);
+    assert!(has_cwe(&doc, 369), "{stderr}");
+    let mut findings = doc["findings"].as_array().into_iter().flatten();
+    assert!(findings.all(|f| f["rule"]["id"] != "BHF-210"), "{doc:#}");
+}
+
 fn results_doc(work: &std::path::Path) -> serde_json::Value {
     let bytes = std::fs::read(work.join("results/findings.json")).unwrap_or_default();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)

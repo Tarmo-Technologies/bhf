@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Recording only once the target is entered (#300).
+//! Recording and faking only once the target is entered (#300).
 //!
 //! An interpreter launcher's process runs the interpreter's own start-up
 //! before its harness reaches the target: imports, locale and configuration
 //! probes, and its own string comparisons, megabytes of them for CPython.
 //! None of it is the target's. With `BHF_RUNTRACE_AFTER_TARGET_ENTRY=1` the
-//! shim records no event until the process opens the file
+//! shim records no event and fakes nothing until the process opens the file
 //! `BHF_TARGET_ENTRY_SHM` names, which the harness does right before it first
-//! calls the target to mark that it got there. From then on it records as
-//! usual. Without the variable it records from the start, as before.
+//! calls the target to mark that it got there. From then on it does as usual.
+//! Without the variable it does so from the start.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;

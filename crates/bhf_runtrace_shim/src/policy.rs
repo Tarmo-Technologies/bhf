@@ -139,6 +139,13 @@ fn should_audit_path_inner(path: &[u8], owned_dir: Option<&[u8]>) -> bool {
     true
 }
 
+/// Whether `path` names code: a Ruby file or a shared library. Ruby opens
+/// each name that `require` could mean until one is there, and would take an
+/// empty fake of the first. An open of such a file is recorded, and no more.
+pub fn is_code(path: &[u8]) -> bool {
+    path.ends_with(b".rb") || path.ends_with(b".so")
+}
+
 /// Returns true when a failed connect()/gethostbyname() should be
 /// recorded. AF_UNIX paths inside /tmp or the work dir are
 /// audit-worthy; loopback (127.0.0.1 / ::1) is too noisy. Caller
@@ -187,6 +194,19 @@ mod tests {
     #[test]
     fn real_missing_path_audited() {
         assert!(should_audit_path(b"/etc/myconfig.conf"));
+    }
+
+    #[test]
+    fn code_that_is_looked_for_is_told_from_a_file_that_is_read() {
+        for code in [
+            b"/usr/local/lib/site_ruby/3.2.0/json.rb".as_slice(),
+            b"/usr/lib/ruby/json/ext/parser.so",
+        ] {
+            assert!(is_code(code), "{}", String::from_utf8_lossy(code));
+        }
+        for data in [b"/etc/app.conf".as_slice(), b"/srv/herb", b"rb", b"/a.rb/b"] {
+            assert!(!is_code(data), "{}", String::from_utf8_lossy(data));
+        }
     }
 
     /// The C driver has the input file of a target that takes a path there: what the
