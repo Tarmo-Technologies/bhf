@@ -892,7 +892,7 @@ fi
 
 # The release job stages with umask 077 under its own user id. The archive's
 # files belong to root and are readable by everyone instead.
-run tar -C "$OUT_ROOT" --owner=root:0 --group=root:0 --mode=u+rwX,go+rX,go-w \
+run tar -C "$OUT_ROOT" --owner=0 --group=0 --mode=u+rwX,go+rX,go-w \
   -czf "$TARBALL" "$NAME"
 if [[ "$LEGACY_INTEGRITY_ONLY" -eq 0 ]]; then
   run command -v openssl

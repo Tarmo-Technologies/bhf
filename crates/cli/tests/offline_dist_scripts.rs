@@ -1188,8 +1188,14 @@ fn offline_dist_installer_names_the_clang_package_when_clang_is_missing() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("needs clang"), "{stderr}");
-    assert!(stderr.contains("apt-get install clang"), "{stderr}");
-    assert!(!stderr.contains("RHEL 7"), "{stderr}");
+    // CI runs this on the RHEL 7 image too.
+    let rhel7 = fs::read_to_string("/etc/os-release")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("VERSION_ID="))
+        .any(|version| version.trim_matches('"').split('.').next() == Some("7"));
+    assert_eq!(stderr.contains("RHEL 7"), rhel7, "{stderr}");
+    assert_eq!(stderr.contains("apt-get install clang"), !rhel7, "{stderr}");
 }
 
 #[test]
