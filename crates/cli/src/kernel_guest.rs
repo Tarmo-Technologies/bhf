@@ -1416,6 +1416,11 @@ pub(crate) fn reply_wait(timeout: Duration) -> Duration {
     timeout.min(MAX_WAIT) * 2 + Duration::from_secs(10)
 }
 
+/// How many times a guest whose kernel went down before it ran /init is
+/// booted again.
+#[cfg(unix)]
+const MAX_BOOTS_AGAIN: usize = 4;
+
 /// How to boot a guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuestSetup {
@@ -1560,6 +1565,13 @@ impl Console {
         all[all.len().saturating_sub(lines)..].join("\n")
     }
 
+    /// Whether the kernel came as far as running /init: it says so, and the
+    /// executor, which is /init, writes its notes here.
+    fn ran_init(&self) -> bool {
+        let text = self.since(0);
+        text.contains(" as init process") || text.contains("bhf-executor: ")
+    }
+
     /// Wait until the guest's output ended (QEMU closed it), at most
     /// `timeout`; whether it did.
     pub(crate) fn wait_closed(&self, timeout: Duration) -> bool {
@@ -1632,8 +1644,44 @@ fn socket_dir() -> anyhow::Result<tempfile::TempDir> {
 #[cfg(unix)]
 impl Guest {
     /// Boot `setup`, its console appended to `console_log` when given, and
-    /// wait for the executor's HELLO.
+    /// wait for the executor's HELLO. A guest whose kernel goes down before it
+    /// runs /init is booted again, within `setup`'s boot timeout: nothing of
+    /// bhf's or of the user's ran in it, and on some hosts a stray interrupt
+    /// does it to one boot in fifteen.
     pub(crate) fn boot(setup: &GuestSetup, console_log: Option<&Path>) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + setup.boot_timeout.min(MAX_WAIT);
+        let mut again = 0;
+        loop {
+            let mut before_init = false;
+            let error = match Self::boot_once(setup, console_log, deadline, &mut before_init) {
+                Ok(guest) => return Ok(guest),
+                Err(error) => error,
+            };
+            if before_init && again < MAX_BOOTS_AGAIN && std::time::Instant::now() < deadline {
+                again += 1;
+                bhfeprintln!(
+                    "bhf kernel: the guest's kernel went down before it ran /init; booting it \
+                     again ({again} of {MAX_BOOTS_AGAIN})"
+                );
+                continue;
+            }
+            return Err(if again == 0 {
+                error
+            } else {
+                error.context(format!("the guest was booted {} times", again + 1))
+            });
+        }
+    }
+
+    /// One boot of [`Guest::boot`], given until `deadline`. Sets
+    /// `before_init` when it failed because the guest's kernel went down
+    /// before it ran /init.
+    fn boot_once(
+        setup: &GuestSetup,
+        console_log: Option<&Path>,
+        deadline: std::time::Instant,
+        before_init: &mut bool,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context;
         use std::os::unix::net::UnixListener;
         use std::process::{Command, Stdio};
@@ -1706,8 +1754,6 @@ impl Guest {
             readers,
             stderr,
         };
-        let boot_timeout = setup.boot_timeout.min(MAX_WAIT);
-        let deadline = Instant::now() + boot_timeout;
         // QEMU connects as it starts; the executor speaks once the kernel
         // has booted and run it.
         let stream = loop {
@@ -1735,12 +1781,14 @@ impl Guest {
             Err(ProtocolError::Timeout) => {
                 return Err(guest.failure(&format!(
                     "the executor did not say HELLO within {}s of the boot",
-                    boot_timeout.as_secs()
+                    setup.boot_timeout.min(MAX_WAIT).as_secs()
                 )))
             }
             Err(error) => {
-                let _ = wait_timeout(guest.child(), Duration::from_secs(5));
-                return Err(guest.failure(&format!("the executor's HELLO: {error}")));
+                let exited = wait_timeout(guest.child(), Duration::from_secs(5)).is_some();
+                let failure = guest.failure(&format!("the executor's HELLO: {error}"));
+                *before_init = exited && !guest.console.ran_init();
+                return Err(failure);
             }
         };
         Ok(Self {
@@ -3882,7 +3930,9 @@ mod tests {
 
     /// A qemu-system stand-in (a Python script) for the host's half of the
     /// guest: launch `n` takes `steps[n]`, the last step repeating. `fail`
-    /// exits 1 at once, as a qemu that cannot start does. `serve` connects
+    /// exits 1 at once, as a qemu that cannot start does. `crash` connects,
+    /// then prints a kernel crash and exits, as a guest whose kernel goes down
+    /// before it runs /init does; with `init-crash` it ran /init. `serve` connects
     /// to the executor's socket, says `hello` and reads EXECs until the host
     /// closes the channel. `panic` says `hello` too, then at the first EXEC
     /// prints `console` on the serial console and exits, as a guest whose
@@ -3916,6 +3966,11 @@ if step == "fail":
 chardev = next(arg for arg in sys.argv if arg.startswith("socket,id=bhfexec,"))
 channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 channel.connect(chardev.split("path=", 1)[1])
+if step.endswith("crash"):
+    if step == "init-crash":
+        print("[    1.904511] Run /init as init process")
+    print("[    2.018844] BUG: KASAN: null-ptr-deref in _raw_spin_lock+0x71/0xe0")
+    sys.exit(0)
 channel.sendall(open(os.path.join(state, "hello.bin"), "rb").read())
 
 def take(size):
@@ -3999,6 +4054,54 @@ while True:
         let run = guest.run(&open_then(b"/dev/null\0", 1).finish(), Duration::MAX);
         assert!(matches!(run.end, RunEnd::Stopped(_)), "{:?}", run.end);
         assert_eq!(stub_launches(dir.path()), 2);
+    }
+
+    /// A kernel that goes down before it runs /init has run nothing of bhf's
+    /// or of the user's: on some hosts a stray interrupt does it to one boot
+    /// in fifteen. The guest is booted again, a limited number of times.
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_whose_kernel_goes_down_before_init_is_booted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = ["crash", "crash", "serve"];
+        let Some(setup) = stub_qemu(dir.path(), &hello(true), &steps, "") else {
+            return;
+        };
+        let log = dir.path().join("guest-console.log");
+        if let Err(error) = Guest::boot(&setup, Some(&log)) {
+            panic!("{error:#}");
+        }
+        assert_eq!(stub_launches(dir.path()), 3);
+        // The log keeps the boots that failed.
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_eq!(log.matches("BUG: KASAN").count(), 2, "{log}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let setup = stub_qemu(dir.path(), &hello(true), &["crash"], "").unwrap();
+        let error = match Guest::boot(&setup, None) {
+            Ok(_) => panic!("a guest that always goes down booted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(stub_launches(dir.path()), 1 + MAX_BOOTS_AGAIN);
+        assert!(error.contains("booted 5 times"), "{error}");
+        assert!(error.contains("BUG: KASAN: null-ptr-deref"), "{error}");
+    }
+
+    /// What happens once /init ran is the guest's doing, such as a `--module`
+    /// that crashes the kernel as it is loaded: it is said at the first boot.
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_that_goes_down_after_init_ran_is_not_booted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(setup) = stub_qemu(dir.path(), &hello(true), &["init-crash", "serve"], "") else {
+            return;
+        };
+        let error = match Guest::boot(&setup, None) {
+            Ok(_) => panic!("the guest was booted again"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(stub_launches(dir.path()), 1);
+        assert!(error.contains("BUG: KASAN: null-ptr-deref"), "{error}");
     }
 
     /// A campaign in `dir/work` against the stand-in in `dir/stub`, with one
