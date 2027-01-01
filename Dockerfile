@@ -40,7 +40,7 @@ FROM ubuntu:24.04@sha256:ac3a3d13e90c660a1cb3e89ec695533399f7378dc1ae5fbdc28eb57
 COPY --from=certificates /certificates/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 ARG TARGETARCH
 COPY docker/toolchain-platform.sh /usr/local/share/bhf/toolchain-platform.sh
-ARG UBUNTU_SNAPSHOT=20261226T000000Z
+ARG UBUNTU_SNAPSHOT=20261231T000000Z
 # The snapshot service answers 503 under load; retry each fetch with backoff
 # instead of failing the whole build on one busy response.
 RUN printf 'APT::Snapshot "%s";\nAPT::Update::Error-Mode "any";\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/apt.conf.d/50snapshot \
@@ -256,6 +256,8 @@ RUN source /usr/local/share/bhf/language-selection.sh; \
 # Pin reviewed Ruby component versions and remove superseded installed copies,
 # including default-gem files and specifications. Keep the patched components
 # usable by the interpreter and retain their licenses and source in the image.
+# The bundled `debug` gem (rdbg) is removed: bhf does not use it, and its remote
+# debugger has critical advisories (#504).
 RUN source /usr/local/share/bhf/language-selection.sh; \
     languages="$(cat /usr/local/share/bhf/selected-languages.txt)"; \
     if bhf_has_language "$languages" ruby; then \
@@ -271,6 +273,9 @@ RUN source /usr/local/share/bhf/language-selection.sh; \
           "$defdir"/cgi-*.gemspec "$defdir"/resolv-*.gemspec "$defdir"/zlib-*.gemspec; \
     rm -rf "$rubylib/cgi" "$rubyarch/cgi" /usr/lib/ruby/gems/3.2.0/gems/cgi-0.3.6 \
            /usr/lib/ruby/gems/3.2.0/gems/resolv-0.2.2 /usr/lib/ruby/gems/3.2.0/gems/zlib-3.0.0; \
+    rm -rf /usr/bin/rdbg* /usr/lib/ruby/gems/3.2.0/specifications/debug-*.gemspec \
+           /usr/lib/ruby/gems/3.2.0/gems/debug-* /usr/lib/ruby/gems/3.2.0/extensions/*/3.2.0/debug-*; \
+    ruby -e 'abort("debug gem still installed") if Gem::Specification.any? { |gem| gem.name == "debug" }'; \
     ruby -e 'require "erb"; require "json"; require "net/imap"; require "zlib"; abort("erb not patched") unless Gem::Version.new(ERB.version) >= Gem::Version.new("6")' \
     && ruby -e 'require "cgi"; require "resolv"; require "zlib"; {"cgi"=>"0.5.2", "resolv"=>"0.7.2", "zlib"=>"3.2.3"}.each { |n,v| abort("incorrect loaded gem: " + n) unless Gem.loaded_specs[n].version.to_s == v }' \
     && echo "erb runtime $(ruby -e 'require "erb"; puts ERB.version')" ; \

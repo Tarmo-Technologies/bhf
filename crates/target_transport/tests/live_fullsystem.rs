@@ -862,6 +862,56 @@ fn run_for(
     }
 }
 
+/// How many times the runs of a `loadvm` per input `reset=persistent` must do.
+/// Local runs measure 3.7x to 4.9x and the scheduled runners 2.5x to 4.8x,
+/// depending on the machine: 8 of 15 runs were under 3x, on commits that also
+/// passed. 2x is below all of them, and a loop that restores the guest for
+/// every input still fails it.
+const PERSISTENT_MIN_SPEEDUP: f64 = 2.0;
+
+/// The measured speedup of `persistent` runs over `loadvm` runs in the same
+/// time, or the benchmark's failure message when it is under
+/// [`PERSISTENT_MIN_SPEEDUP`].
+fn persistent_speedup(loadvm: usize, persistent: usize) -> Result<f64, String> {
+    let ratio = persistent as f64 / loadvm.max(1) as f64;
+    if ratio >= PERSISTENT_MIN_SPEEDUP {
+        Ok(ratio)
+    } else {
+        Err(format!(
+            "reset=persistent ran {persistent} inputs, a loadvm per input {loadvm} in the same \
+             time: {ratio:.2}x, under the {PERSISTENT_MIN_SPEEDUP}x required"
+        ))
+    }
+}
+
+/// The threshold passes every count pair the scheduled runners have measured
+/// under 3x, and fails a persistent loop that is hardly faster than a `loadvm`.
+#[test]
+fn the_persistent_threshold_passes_what_runners_measure_and_fails_parity() {
+    for (loadvm, persistent) in [
+        (808, 2017),
+        (797, 2049),
+        (1214, 3132),
+        (781, 2083),
+        (732, 1965),
+        (778, 2139),
+        (1106, 3165),
+        (1133, 3281),
+        (588, 2817),
+    ] {
+        persistent_speedup(loadvm, persistent).unwrap_or_else(|failure| panic!("{failure}"));
+    }
+    for (loadvm, persistent, ratio) in [
+        (800, 400, "0.50x"),
+        (800, 800, "1.00x"),
+        (800, 1592, "1.99x"),
+    ] {
+        let failure = persistent_speedup(loadvm, persistent)
+            .expect_err("a speedup under the threshold fails");
+        assert!(failure.contains(ratio), "{failure}");
+    }
+}
+
 /// The throughput the persistent loop buys over a `loadvm` per input, both
 /// measured here on the same image (run nightly by scripts/hil-emu.sh).
 #[test]
@@ -923,11 +973,9 @@ fn live_fullsystem_persistent_loop_outruns_a_loadvm_per_input() {
         loadvm_runs as f64 / secs,
         persistent_runs as f64 / secs,
     );
-    assert!(
-        persistent_runs >= 3 * loadvm_runs,
-        "reset=persistent ran {persistent_runs} inputs in {secs}s, loadvm per input \
-         {loadvm_runs}: under 3x"
-    );
+    if let Err(failure) = persistent_speedup(loadvm_runs, persistent_runs) {
+        panic!("{failure}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,10 +1065,10 @@ fn live_fullsystem_fast_snapshot_brings_a_fault_back_without_a_loadvm() {
 }
 
 /// How many times lower `reset=fast`'s mean reset must be than a `loadvm`'s.
-/// Local runs measure 12.4x to 20.8x and a loaded scheduled runner has
-/// measured 9.5x (#452), so 5x stays clear of the runners' timing noise and
-/// still fails a fast snapshot that regresses toward a `loadvm`'s cost.
-const FAST_RESET_MIN_SPEEDUP: f64 = 5.0;
+/// Local runs measure 12.4x to 20.8x and the scheduled runners 4.5x to 9.5x,
+/// so 3x stays clear of the differences between runners and still fails a
+/// fast snapshot that regresses toward a `loadvm`'s cost.
+const FAST_RESET_MIN_SPEEDUP: f64 = 3.0;
 
 /// The measured speedup of `fast_mean` over `loadvm_mean`, or the benchmark's
 /// failure message when it is under [`FAST_RESET_MIN_SPEEDUP`].
@@ -1036,12 +1084,12 @@ fn fast_reset_speedup(loadvm_mean: Duration, fast_mean: Duration) -> Result<f64,
     }
 }
 
-/// The threshold passes the slowest speedup a scheduled runner has measured
-/// (9.5x) and fails a fast snapshot that is no faster than a `loadvm`.
+/// The threshold passes what scheduled runners have measured (4.5x to 9.5x)
+/// and local runs, and fails a fast snapshot that is no faster than a `loadvm`.
 #[test]
 fn the_fast_reset_threshold_passes_runner_noise_and_fails_parity() {
     let loadvm = Duration::from_micros(5_700);
-    for measured in [9.5, 12.4, 20.8] {
+    for measured in [4.5, 4.8, 5.0, 8.1, 9.5, 12.4, 20.8] {
         let ratio = fast_reset_speedup(loadvm, loadvm.div_f64(measured))
             .unwrap_or_else(|failure| panic!("{measured}x: {failure}"));
         assert!(
@@ -1049,7 +1097,7 @@ fn the_fast_reset_threshold_passes_runner_noise_and_fails_parity() {
             "{measured}x read as {ratio}x"
         );
     }
-    for measured in [0.5, 1.0, 2.0, 4.9] {
+    for measured in [0.5, 1.0, 2.0, 2.9] {
         let failure = fast_reset_speedup(loadvm, loadvm.div_f64(measured))
             .expect_err("a speedup under the threshold fails");
         assert!(
@@ -1064,9 +1112,9 @@ fn the_fast_reset_threshold_passes_runner_noise_and_fails_parity() {
 /// by scripts/hil-emu.sh).
 #[test]
 #[ignore = "benchmark: run with --ignored (nightly, live QEMU)"]
-fn live_fullsystem_fast_snapshot_resets_five_times_faster_than_loadvm() {
+fn live_fullsystem_fast_snapshot_resets_three_times_faster_than_loadvm() {
     if let Err(reason) = gate(
-        "live_fullsystem_fast_snapshot_resets_five_times_faster_than_loadvm",
+        "live_fullsystem_fast_snapshot_resets_three_times_faster_than_loadvm",
         &FAST_TOOLS,
     ) {
         eprintln!("{reason}");

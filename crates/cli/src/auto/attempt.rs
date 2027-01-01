@@ -3297,6 +3297,15 @@ fn run_attempt(
             }
         }
     }
+    // A `consteval` function has no code to call, which no stub and no `--force` changes.
+    if !is_prebuilt
+        && matches!(candidate.lang, crate::auto::candidate::Lang::Cpp)
+        && cpp_target_function(candidate)
+            .is_some_and(|function| cpp_parser::is_consteval(&function))
+    {
+        let reason = crate::generate_harness::consteval_reason(&candidate.name);
+        return report_only_attempt(candidate, work_dir, decl_index, reason);
+    }
     // Pre-skip the DOOMED compile when a C++ target's RETURN type is a bare
     // identifier undefined anywhere in the scanned tree and not a primitive/std
     // type — an external framework type like MFC `CString`. The harness captures
@@ -4059,7 +4068,12 @@ fn run_attempt(
                         Some(&tick),
                     );
                     let (summary, ev) = match result {
-                        Ok(p) => p,
+                        Ok((summary, mut ev)) => {
+                            if candidate.lang == crate::auto::candidate::Lang::Cobol {
+                                ev.retain(|event| !crate::auto::runtrace::is_of_libcob(event));
+                            }
+                            (summary, ev)
+                        }
                         Err(error) => {
                             last_fuzz_error = Some(error.clone());
                             bhfeprintln!(
@@ -5337,20 +5351,36 @@ fn repair_signals_unavailable_target(repair: &Repair, candidate: &Candidate) -> 
     match repair {
         Repair::AddSource { symbol, .. }
         | Repair::StubDeclared { symbol, .. }
-        | Repair::StubBlind { symbol } => symbol == &candidate.name,
+        | Repair::StubBlind { symbol } => names_the_target(symbol, candidate),
         _ => false,
     }
+}
+
+/// Whether `symbol` is the target's, as the linker has it: a C++ function with its
+/// parameters (`Box::get(int) const`). The candidate does not say which overload it is,
+/// so that is each of them.
+fn names_the_target(symbol: &str, candidate: &Candidate) -> bool {
+    let without_parameters = || {
+        let end = symbol.rfind(')')?;
+        let mut depth = 0_i32;
+        let open = symbol[..=end].rfind(|ch| {
+            depth += i32::from(ch == ')') - i32::from(ch == '(');
+            depth == 0
+        })?;
+        Some(symbol[..open].trim_end())
+    };
+    symbol == candidate.name || without_parameters() == Some(candidate.name.as_str())
 }
 
 fn repair_replaces_candidate_target(repair: &Repair, candidate: &Candidate) -> bool {
     match repair {
         Repair::StubDeclared { symbol, .. } | Repair::StubBlind { symbol } => {
-            symbol == &candidate.name
+            names_the_target(symbol, candidate)
         }
         Repair::AddSource {
             symbol,
             source_path,
-        } => symbol == &candidate.name || source_path == &candidate.source_path,
+        } => names_the_target(symbol, candidate) || source_path == &candidate.source_path,
         // Refuse to stub the *target's own* body (same file) — that would
         // neutralise the very subprogram being fuzzed.
         Repair::OverrideAdaBodyStub { source, .. } => {
@@ -6821,6 +6851,18 @@ fn cpp_candidate_name_matches(function: &cpp_parser::CppFunction, requested: &st
     function.name == requested_base || cpp_qualified_name(function) == requested_base
 }
 
+/// The function that `candidate` is, by its line where several have its name.
+fn cpp_target_function(candidate: &Candidate) -> Option<cpp_parser::CppFunction> {
+    let source = crate::source_text::read_source_text(&candidate.source_path).ok()?;
+    let mut functions = cpp_parser::parse_cpp_functions(&source).ok()?;
+    functions.retain(|function| cpp_candidate_name_matches(function, &candidate.name));
+    let index = functions
+        .iter()
+        .position(|function| function.line == candidate.line)
+        .unwrap_or(0);
+    functions.into_iter().nth(index)
+}
+
 /// See the pre-skip site in `run_attempt`: a C++ target whose RETURN type is a
 /// bare identifier undefined anywhere in the scanned tree (and not a primitive/std
 /// type) — MFC `CString`, a vendor SDK class. CONSERVATIVE: only a SINGLE
@@ -6831,16 +6873,7 @@ fn cpp_target_undefined_return_type(
     candidate: &Candidate,
     decl_index: &DeclarationIndex,
 ) -> Option<String> {
-    let source = crate::source_text::read_source_text(&candidate.source_path).ok()?;
-    let functions = cpp_parser::parse_cpp_functions(&source).ok()?;
-    let target = functions
-        .iter()
-        .find(|f| cpp_candidate_name_matches(f, &candidate.name) && f.line == candidate.line)
-        .or_else(|| {
-            functions
-                .iter()
-                .find(|f| cpp_candidate_name_matches(f, &candidate.name))
-        })?;
+    let target = cpp_target_function(candidate)?;
     // Apply the call-site template instantiation (`T` -> `int`) so an INSTANTIATED
     // template's return type is judged as its concrete type. Without this, a
     // `template<typename T> T fold_as(..)` called `fold_as<int>(..)` — which
@@ -7293,10 +7326,7 @@ fn try_build_c(
     // standard the ladder already proved for this exact target/build context is
     // reused; else the baked default may be overridden on a failure. A project-wide
     // cache lets one C++11 TU poison unrelated C++17 targets.
-    let explicit_std = std::env::var("BHF_CXX_STD")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let explicit_std = explicit_standard(is_cpp, std::env::var("BHF_CXX_STD").ok().as_deref());
     let cache_path = cxx_dialect_cache_path(work_dir, harness_id);
     let mut cached_std = std::fs::read_to_string(&cache_path)
         .ok()
@@ -7532,7 +7562,15 @@ fn try_build_c(
     // had its turn — otherwise a ladder that merely reduces the error count would
     // return before a different compiler gets to build the target outright.
     let mut ladder_best: Option<Vec<BuildErrorKind>> = None;
-    if explicit_std.is_none() && cached_std.is_none() && !is_pure_link_failure {
+    // Nor does an older standard have what a newer one brought.
+    let lacks_a_newer_language = errors
+        .iter()
+        .any(|error| matches!(error, BuildErrorKind::MissingLanguageFeature { .. }));
+    if explicit_std.is_none()
+        && cached_std.is_none()
+        && !is_pure_link_failure
+        && !lacks_a_newer_language
+    {
         let ladder: &[&'static str] = if is_cpp {
             &CXX_DIALECT_LADDER
         } else {
@@ -7704,6 +7742,14 @@ fn c_harness_executable_exists(harness_dir: &Path) -> bool {
     ["main", "main.exe"]
         .iter()
         .any(|name| harness_dir.join(name).is_file())
+}
+
+/// The standard that `--cxx-std` (`BHF_CXX_STD`) asks for, which is of no use for C.
+fn explicit_standard(is_cpp: bool, cxx_std: Option<&str>) -> Option<String> {
+    cxx_std
+        .map(str::trim)
+        .filter(|standard| is_cpp && !standard.is_empty())
+        .map(str::to_owned)
 }
 
 fn cxx_dialect_cache_path(work_dir: &Path, harness_id: &str) -> PathBuf {
@@ -15948,6 +15994,58 @@ mod refused_repair_tracking_tests {
         };
         assert!(!repair_replaces_candidate_target(&declaration, &cand));
         assert!(!repair_signals_unavailable_target(&declaration, &cand));
+    }
+
+    /// The linker names a C++ function with its parameters.
+    #[test]
+    fn a_stub_of_the_target_under_its_linker_name_is_refused() {
+        let mut cand = emitter_candidate();
+        for (name, symbol, is_target) in [
+            ("grade", "grade(int)", true),
+            ("acme::grade", "acme::grade(int, char const*)", true),
+            ("Box::get", "Box::get(int) const", true),
+            ("grade", "acme::grade(int)", false),
+            ("grade", "upgrade(int)", false),
+            ("acme::grade", "grade(int)", false),
+            ("Box::operator()", "Box::operator()(int)", true),
+        ] {
+            cand.name = name.to_owned();
+            let provenance = "declared at line 1".to_owned();
+            for stub in [
+                Repair::StubBlind {
+                    symbol: symbol.to_owned(),
+                },
+                Repair::StubDeclared {
+                    symbol: symbol.to_owned(),
+                    return_type: "int".to_owned(),
+                    provenance,
+                },
+            ] {
+                let what = format!("{name}: {stub:?}");
+                assert_eq!(
+                    repair_replaces_candidate_target(&stub, &cand),
+                    is_target,
+                    "{what}"
+                );
+                assert_eq!(
+                    repair_signals_unavailable_target(&stub, &cand),
+                    is_target,
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// `--cxx-std` is not for C, where clang takes it for an error.
+    #[test]
+    fn an_explicit_cxx_standard_is_used_for_cxx_alone() {
+        assert_eq!(
+            explicit_standard(true, Some("c++26 ")).as_deref(),
+            Some("c++26")
+        );
+        assert_eq!(explicit_standard(true, Some(" ")), None);
+        assert_eq!(explicit_standard(true, None), None);
+        assert_eq!(explicit_standard(false, Some("c++26")), None);
     }
 
     #[test]

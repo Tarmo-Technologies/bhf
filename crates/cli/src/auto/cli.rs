@@ -6313,6 +6313,9 @@ pub(super) fn build_error_brief(err: &build_classifier::BuildErrorKind) -> Strin
         ExtraQualification { file, line, member } => {
             format!("extra class qualification on member '{member}' at {file}:{line}")
         }
+        MissingLanguageFeature { name, needs } => {
+            format!("'{name}' is not known to the compiler, or not linked: it needs {needs}")
+        }
         Other { tail } => {
             // The tail is the last few lines of build output. GNAT prints
             // warnings before the fatal error, so the first tail line is often

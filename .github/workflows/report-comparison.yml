@@ -34,7 +34,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
       - name: Test comparison model, identity, and rendering
         run: cargo test --locked -p bhf --lib report::comparison -- --nocapture
       - name: Test the native report command and backward-compatible exports

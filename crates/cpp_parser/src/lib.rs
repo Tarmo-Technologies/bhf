@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod contracts;
+
 use c_parser::{push_located_token, LocatedToken};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -44,6 +46,13 @@ pub struct CppFunction {
     /// `template_type_params`. The presence of args is what lifts the template
     /// out of the ranker's "unsupported" filter and drives a turbofish call.
     pub instantiation_args: Vec<String>,
+    /// A declaration made of the return type, the name and the parameter types is not
+    /// this function's: it, or an earlier declaration in the source, has a contract, C
+    /// linkage, `inline`, `constexpr`, `consteval`, a computed `noexcept`, or a return
+    /// type that is deduced or trails. A caller has to see the source.
+    pub needs_own_declaration: bool,
+    /// `noexcept` or `noexcept(true)`, which a redeclaration has to repeat.
+    pub is_noexcept: bool,
 }
 
 impl CppFunction {
@@ -122,6 +131,9 @@ pub struct CppDeclaration {
     pub return_type: String,
     pub param_types: Vec<String>,
     pub function_suffix: String,
+    /// Declared not to return: `[[noreturn]]`, an attribute, or a macro for one
+    /// (`ACME_NORETURN`).
+    pub noreturn: bool,
     pub line: u32,
 }
 
@@ -180,6 +192,9 @@ impl c_stub_gen::DeclarationView for CppDeclaration {
     }
     fn param_types(&self) -> &[String] {
         &self.param_types
+    }
+    fn noreturn(&self) -> bool {
+        self.noreturn
     }
     fn function_suffix(&self) -> &str {
         &self.function_suffix
@@ -877,13 +892,15 @@ fn blank_namespace_delimiter_macros(source: &str) -> String {
 }
 
 /// Run every offset-preserving source pre-pass tree-sitter needs before a parse:
-/// blank namespace-delimiter macros, class-modifier macros, then function-decoration
-/// macros. Each is brace-neutral and length-preserving, so byte offsets reported by
+/// blank contracts, namespace-delimiter macros, class-modifier macros, then
+/// function-decoration macros. Each is brace-neutral and length-preserving, so byte offsets reported by
 /// tree-sitter still index the ORIGINAL source.
 fn prepare_cpp_source(source: &str) -> String {
     blank_function_decoration_macros(&blank_function_like_decoration_macros(
         &blank_class_modifier_macros(&blank_class_template_declaration_macros(
-            &normalize_macro_access_specifiers(&blank_namespace_delimiter_macros(source)),
+            &normalize_macro_access_specifiers(&blank_namespace_delimiter_macros(
+                &contracts::blank(source),
+            )),
         )),
     ))
 }
@@ -964,6 +981,11 @@ fn collect_cpp_functions_raw(source: &str) -> Result<(Vec<CppFunction>, bool), C
         false,
         &mut functions,
     );
+    let mut own = std::collections::BTreeSet::new();
+    collect_functions_needing_own_declaration(tree.root_node(), source.as_bytes(), false, &mut own);
+    for function in &mut functions {
+        function.needs_own_declaration = own.contains(&function.name);
+    }
     Ok((functions, error_count > 0))
 }
 
@@ -991,6 +1013,10 @@ pub fn parse_cpp_functions(source: &str) -> Result<Vec<CppFunction>, CppParseErr
             &mut functions,
             recover_macro_template_class_functions(source),
         );
+    }
+    let with_contract = contracts::functions(source);
+    for function in &mut functions {
+        function.needs_own_declaration |= with_contract.contains(&function.name);
     }
     annotate_overload_sets(&mut functions);
     annotate_template_instantiations(&mut functions, source);
@@ -1377,6 +1403,7 @@ fn infer_byte_input_member_template_instantiations(functions: &mut [CppFunction]
 }
 
 pub fn parse_cpp_declarations(source: &str) -> Result<Vec<CppDeclaration>, CppParseError> {
+    let written = source.as_bytes();
     let source = prepare_cpp_source(source);
     let source = source.as_str();
     let mut parser = tree_sitter::Parser::new();
@@ -1385,7 +1412,7 @@ pub fn parse_cpp_declarations(source: &str) -> Result<Vec<CppDeclaration>, CppPa
         .map_err(|_| CppParseError::Grammar)?;
     let tree = parser.parse(source, None).ok_or(CppParseError::Parse)?;
     let mut decls = Vec::new();
-    collect_declarations(tree.root_node(), source.as_bytes(), &mut decls);
+    collect_declarations(tree.root_node(), source.as_bytes(), written, &mut decls);
     Ok(decls)
 }
 
@@ -2619,6 +2646,7 @@ fn contains_kind(node: tree_sitter::Node<'_>, kind: &str) -> bool {
 fn collect_declarations(
     node: tree_sitter::Node<'_>,
     source: &[u8],
+    written: &[u8],
     decls: &mut Vec<CppDeclaration>,
 ) {
     let Some(_depth_guard) = AstDepthGuard::enter() else {
@@ -2643,6 +2671,7 @@ fn collect_declarations(
                         return_type,
                         param_types,
                         function_suffix,
+                        noreturn: declared_noreturn(node, declarator, source, written),
                         line: node.start_position().row as u32 + 1,
                     });
                 }
@@ -2651,7 +2680,7 @@ fn collect_declarations(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_declarations(child, source, decls);
+        collect_declarations(child, source, written, decls);
     }
 }
 
@@ -2671,6 +2700,30 @@ fn function_declarator_suffix(declarator: tree_sitter::Node<'_>, source: &[u8]) 
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether `declaration` has a specifier or an attribute, outside of the parameters of
+/// its `declarator`, by which the function does not return. `source` can have blanks
+/// for such a word where it was `written`, and before the node then.
+fn declared_noreturn(
+    declaration: tree_sitter::Node<'_>,
+    declarator: tree_sitter::Node<'_>,
+    source: &[u8],
+    written: &[u8],
+) -> bool {
+    let start = c_stub_gen::start_with_attributes(source, declaration.start_byte());
+    let parameters = declarator
+        .child_by_field_name("parameters")
+        .map_or(declarator.byte_range(), |parameters| {
+            parameters.byte_range()
+        });
+    [
+        start..parameters.start,
+        parameters.end..declaration.end_byte(),
+    ]
+    .into_iter()
+    .filter_map(|range| std::str::from_utf8(written.get(range)?).ok())
+    .any(c_stub_gen::declares_noreturn)
 }
 
 fn find_function_declarator<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
@@ -3103,6 +3156,18 @@ fn collect_functions(
                             api.unsupported.push("non_public_member".to_owned());
                         }
                     }
+                    let specifiers = &source[node.start_byte()..declarator.start_byte()];
+                    if specifiers
+                        .split(|byte| byte.is_ascii_whitespace())
+                        .any(|word| word == b"consteval")
+                    {
+                        api.unsupported.push("consteval".to_owned());
+                    }
+                    let is_noexcept = find_function_declarator(declarator)
+                        .and_then(|declarator| noexcept_of(declarator, source))
+                        .is_some_and(|specifier| {
+                            matches!(specifier.as_str(), "noexcept" | "noexcept(true)")
+                        });
                     functions.push(CppFunction {
                         name,
                         line: node.start_position().row as u32 + 1,
@@ -3114,6 +3179,8 @@ fn collect_functions(
                         foreign_guard: guard.map(str::to_owned),
                         template_type_params: template_params.to_vec(),
                         instantiation_args: Vec::new(),
+                        needs_own_declaration: false,
+                        is_noexcept,
                     });
                 }
             }
@@ -3614,6 +3681,119 @@ fn member_access_key(qualifier_path: &[String], name: &str, param_types: &[Strin
     )
 }
 
+/// The names of the free functions with a declaration that one made of the return type,
+/// the name and the parameter types does not stand for, but for contracts
+/// ([`contracts::functions`]). By name, since what an earlier declaration says holds for
+/// the definition.
+fn collect_functions_needing_own_declaration(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    has_c_linkage: bool,
+    names: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(_depth_guard) = AstDepthGuard::enter() else {
+        return;
+    };
+    let text = |node: tree_sitter::Node<'_>| node.utf8_text(source).unwrap_or_default();
+    match node.kind() {
+        "declaration" | "function_definition" => {
+            let Some(declarator) = node
+                .child_by_field_name("declarator")
+                .and_then(find_function_declarator)
+            else {
+                return;
+            };
+            let specifiers = source.get(node.start_byte()..declarator.start_byte());
+            let has_specifier = specifiers
+                .and_then(|specifiers| std::str::from_utf8(specifiers).ok())
+                .unwrap_or_default()
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| {
+                    matches!(
+                        word,
+                        "inline"
+                            | "__inline"
+                            | "__inline__"
+                            | "__forceinline"
+                            | "constexpr"
+                            | "consteval"
+                            | "auto"
+                    )
+                });
+            let is_computed = noexcept_of(declarator, source).is_some_and(|condition| {
+                !matches!(
+                    condition.as_str(),
+                    "noexcept" | "noexcept(true)" | "noexcept(false)"
+                )
+            });
+            if has_c_linkage || has_specifier || is_computed {
+                names.extend(declarator_name_text(declarator, source));
+            }
+        }
+        // Its members are called through an object, for which the source is included.
+        "field_declaration_list" => {}
+        kind => {
+            let has_c_linkage = match node.child_by_field_name("value") {
+                Some(value) if kind == "linkage_specification" => text(value) == "\"C\"",
+                _ => has_c_linkage,
+            };
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_functions_needing_own_declaration(child, source, has_c_linkage, names);
+            }
+        }
+    }
+}
+
+/// The `noexcept`, or `noexcept(...)`, of a function's declarator, without blanks.
+fn noexcept_of(declarator: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut cursor = declarator.walk();
+    let specifier = declarator
+        .children(&mut cursor)
+        .find(|child| child.kind() == "noexcept")?;
+    Some(
+        specifier
+            .utf8_text(source)
+            .ok()?
+            .split_whitespace()
+            .collect(),
+    )
+}
+
+/// Whether a function whose type is deduced has none: it returns no value, or `-> void`.
+fn is_deduced_void(def: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(declarator) = def
+        .child_by_field_name("declarator")
+        .and_then(find_function_declarator)
+    else {
+        return false;
+    };
+    let mut cursor = declarator.walk();
+    let trailing = declarator
+        .children(&mut cursor)
+        .find(|child| child.kind() == "trailing_return_type");
+    if let Some(trailing) = trailing {
+        let named = trailing.utf8_text(source).unwrap_or_default();
+        return named.trim_start_matches("->").trim() == "void";
+    }
+    def.child_by_field_name("body")
+        .is_some_and(|body| !body.has_error() && !returns_a_value(body))
+}
+
+fn returns_a_value(node: tree_sitter::Node<'_>) -> bool {
+    let Some(_depth_guard) = AstDepthGuard::enter() else {
+        return true;
+    };
+    let mut cursor = node.walk();
+    match node.kind() {
+        "return_statement" => node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() != "comment"),
+        "lambda_expression" | "field_declaration_list" => false,
+        _ => node.children(&mut cursor).any(returns_a_value),
+    }
+}
+
 fn cpp_api_metadata(
     name: &str,
     qualifier_path: &[String],
@@ -3669,6 +3849,15 @@ fn cpp_api_metadata(
     }
 }
 
+/// Whether each call of `function` is evaluated at compile time, with a constant.
+pub fn is_consteval(function: &CppFunction) -> bool {
+    function
+        .api
+        .unsupported
+        .iter()
+        .any(|item| item == "consteval")
+}
+
 fn annotate_overload_sets(functions: &mut [CppFunction]) {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for function in functions.iter() {
@@ -3716,7 +3905,14 @@ fn function_return_type(def: tree_sitter::Node<'_>, source: &[u8]) -> String {
         .filter(|token| {
             !matches!(
                 *token,
-                "static" | "inline" | "virtual" | "explicit" | "constexpr" | "friend" | "extern"
+                "static"
+                    | "inline"
+                    | "virtual"
+                    | "explicit"
+                    | "constexpr"
+                    | "consteval"
+                    | "friend"
+                    | "extern"
             )
         })
         .collect::<Vec<_>>()
@@ -3731,6 +3927,9 @@ fn function_return_type(def: tree_sitter::Node<'_>, source: &[u8]) -> String {
         })
         .unwrap_or_default();
     if stars.is_empty() {
+        if matches!(base.as_str(), "auto" | "decltype(auto)") && is_deduced_void(def, source) {
+            return "void".to_owned();
+        }
         normalize_type(&base)
     } else {
         normalize_type(&format!("{base} {stars}"))
@@ -5127,6 +5326,182 @@ struct MappedFile {
     }
 
     #[test]
+    fn parse_cpp_declarations_knows_a_function_that_does_not_return() {
+        for source in [
+            "namespace acme { [[noreturn]] void panic(const char *why); }",
+            "class Log { [[noreturn]] static void panic(const char *why) noexcept; };",
+            "void panic(const char *why) __attribute__((noreturn));",
+            "__declspec(noreturn) void panic(const char *why);",
+            "ACME_NORETURN void panic(const char *why);",
+        ] {
+            let decls = parse_cpp_declarations(source).expect("parses");
+            let panic = decls
+                .iter()
+                .find(|decl| decl.name.ends_with("panic"))
+                .expect(source);
+            assert!(panic.noreturn, "{source}");
+        }
+        let decls = parse_cpp_declarations("void f(int noreturn);").expect("parses");
+        assert!(!decls[0].noreturn);
+    }
+
+    /// C++26 function contracts, which the grammar does not have.
+    #[test]
+    fn functions_with_contracts_are_found() {
+        let source = "int with_pre(int x) pre(x > 0) { return x; }\n\
+             int with_both(int x)\n\
+             \x20 pre (x > 0)\n\
+             \x20 post [[likely]] (r: r > 0) // pre (\n\
+             {\n\
+             \x20 return x;\n\
+             }\n\
+             int with_noexcept(int x) noexcept(true) pre(x > 0) { return x; }\n\
+             auto trailing(int x) -> std::vector<int> pre(x > ')') { return {x}; }\n\
+             template <class T> T constrained(T x) requires Number<T> pre(x > 0) { return x; }\n\
+             namespace ns { int nested(int x) pre(x > 0) { return x; } }\n\
+             struct Box {\n\
+             \x20 int v;\n\
+             \x20 explicit Box(int a) pre(a > 0) : v(a) {}\n\
+             \x20 int inside(int x) const pre(x > v) { return x; }\n\
+             \x20 int outside(int x) const pre(x > v);\n\
+             \x20 bool operator()(int x) const & pre(x > v) { return x; }\n\
+             };\n\
+             int Box::outside(int x) const pre(x > v) { return x; }\n\
+             int plain(int x) { return x; }\n";
+        let found = parse_cpp_functions(source).unwrap();
+        let found: Vec<(&str, u32)> = found
+            .iter()
+            .map(|function| (function.name.as_str(), function.line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("with_pre", 1),
+                ("with_both", 2),
+                ("with_noexcept", 8),
+                ("trailing", 9),
+                ("constrained", 10),
+                ("nested", 11),
+                ("Box", 14),
+                ("inside", 15),
+                ("operator()", 17),
+                ("outside", 19),
+                ("plain", 20),
+            ]
+        );
+        let prepared = prepare_cpp_source(source);
+        assert_eq!(prepared.len(), source.len());
+        assert_eq!(prepared.lines().count(), source.lines().count());
+        assert!(!prepared.contains("post"), "{prepared}");
+        let declared = parse_cpp_declarations("int f(int x) pre(x > 0) post(r: r > x);").unwrap();
+        assert_eq!(declared[0].name, "f");
+        assert_eq!(declared[0].param_types, ["int"]);
+    }
+
+    /// `pre` and `post` are names elsewhere.
+    #[test]
+    fn what_is_named_like_a_contract_is_kept() {
+        for source in [
+            "int pre(int x) { return x; }",
+            "int pre(int x) { return post(x); } int post(int x);",
+            "static const Box pre(1);",
+            "Box const pre(1);",
+            "std::vector<int> post(3);",
+            "CJSON_PUBLIC(int) pre(int x) { return x; }",
+            "static CJSON_PUBLIC(int) pre(int x) { return x; }",
+            "extern \"C\" __declspec(dllexport) int pre(int x) { return x; }",
+            "void f(int x) { if (x) pre(x); while (x) post(x); for (;;) pre(x); }",
+            "void f(int x) { if constexpr (true) pre(x); else post(x); }",
+            "int f(int x) { return g(x) & pre(x); }",
+            "int f(int x) { int y = g(x) && pre(x); return y * pre(x); }",
+            "void f(int x) { UNUSED(x) pre(x); }",
+            "void f(int x) { g(x); pre(x); node.pre(x); node->post(x); }",
+            "#define CHECKED(f) f(x) pre(x > 0)\nint y;",
+            "// int f(int x) pre(x > 0);\nconst char *s = \"int f(int x) pre(x > 0);\";",
+            "const char *s = R\"(\nint f(int x) pre(x > 0) {\n)\";",
+            "int f(int x) pre(x > 0",
+        ] {
+            assert_eq!(contracts::blank(source), source);
+        }
+        let named = "int pre(int x) post(r: r > 0) { return x; }";
+        let blanked = contracts::blank(named);
+        assert_eq!(blanked, "int pre(int x)                { return x; }");
+    }
+
+    /// A caller made of the return type, the name and the parameter types would declare
+    /// another function, or one that does not link.
+    #[test]
+    fn a_function_whose_declaration_cannot_be_made_from_its_parts_is_marked() {
+        for (source, marked) in [
+            ("int f(int x) { return x; }", false),
+            ("static int f(int x) { return x; }", false),
+            ("extern int f(int x) { return x; }", false),
+            ("extern \"C++\" int f(int x) { return x; }", false),
+            ("int f(int x) noexcept { return x; }", false),
+            (
+                "extern \"C\" int g(int x); int f(int x) { return x; }",
+                false,
+            ),
+            ("int g(int x) pre(x > 0); int f(int x) { return x; }", false),
+            ("int f(int x) post(r: r > 0) { return x; }", true),
+            ("int f(int x) pre(x > 0); int f(int x) { return x; }", true),
+            ("extern \"C\" int f(int x) { return x; }", true),
+            (
+                "extern \"C\" { int g(int); int f(int x) { return x; } }",
+                true,
+            ),
+            ("extern \"C\" int f(int); int f(int x) { return x; }", true),
+            ("inline int f(int x) { return x; }", true),
+            ("inline int f(int x); int f(int x) { return x; }", true),
+            ("namespace n { constexpr int f(int x) { return x; } }", true),
+            ("consteval int f(int x) { return x; }", true),
+            ("auto f(int x) { return x; }", true),
+            ("auto f(int x) -> int { return x; }", true),
+            ("decltype(auto) f(int x) { return x; }", true),
+            ("int f(int x) noexcept(sizeof(x) > 2) { return x; }", true),
+        ] {
+            let functions = parse_cpp_functions(source).unwrap();
+            let f = functions
+                .iter()
+                .find(|function| function.name == "f")
+                .expect(source);
+            assert_eq!(f.needs_own_declaration, marked, "{source}");
+        }
+    }
+
+    #[test]
+    fn noexcept_and_consteval_are_recorded() {
+        let of = |source: &str| parse_cpp_functions(source).unwrap().remove(0);
+        assert!(of("int f(int x) noexcept { return x; }").is_noexcept);
+        assert!(of("int f(int x) noexcept(true) { return x; }").is_noexcept);
+        assert!(!of("int f(int x) noexcept(false) { return x; }").is_noexcept);
+        assert!(!of("int f(int x) { return noexcept(x); }").is_noexcept);
+        let consteval = |source: &str| is_consteval(&of(source));
+        assert!(consteval("consteval int f(int x) { return x; }"));
+        assert!(!consteval("constexpr int f(int x) { return x; }"));
+    }
+
+    /// `auto R = f(x);` does not compile for it.
+    #[test]
+    fn a_function_of_deduced_type_that_returns_nothing_returns_void() {
+        for (source, return_type) in [
+            ("auto f(int x) -> void { g(x); }", "void"),
+            ("auto f(int x) { g(x); }", "void"),
+            (
+                "auto f(int x) { if (x) return; g([] { return 1; }); }",
+                "void",
+            ),
+            ("auto f(int x) { if (x) { return 1; } return 2; }", "auto"),
+            ("auto f(int x) -> int { return x; }", "auto"),
+            ("auto f(int x) -> void * { return g(x); }", "auto"),
+            ("auto *f(int x) { return g(x); }", "auto *"),
+        ] {
+            let f = parse_cpp_functions(source).unwrap().remove(0);
+            assert_eq!(f.return_type, return_type, "{source}");
+        }
+    }
+
+    #[test]
     fn parse_cpp_declarations_preserves_const_return_qualifier() {
         let decls =
             parse_cpp_declarations("extern const std::string get_name();\n").expect("parses");
@@ -6114,6 +6489,8 @@ LIB_NAMESPACE_END
             foreign_guard: None,
             template_type_params: Vec::new(),
             instantiation_args: Vec::new(),
+            needs_own_declaration: false,
+            is_noexcept: false,
         }
     }
 

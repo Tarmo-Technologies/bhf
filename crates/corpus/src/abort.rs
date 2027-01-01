@@ -7,13 +7,16 @@
 //! the process said before, if at all:
 //!
 //! * A runtime that reports a failure of its own and then aborts (a Rust panic,
-//!   an uncaught C++ exception) has said what the finding is.
+//!   an uncaught C++ exception, a violated C++ contract) has said what the finding
+//!   is. Where it was, the C++ runtime leaves to the stack of the abort.
 //! * With an assertion that fails, or a panic of its own, the target rejects its
 //!   input, and there is no finding.
 //! * Any other abort is a crash by SIGABRT, and its stack tells one from another.
 
+use crate::contract;
 use crate::sanitizer::{
-    asan_crash_stack, parse_runtime_report, SanitizerReport, StackFrame, FATAL_SIGNAL_KIND,
+    asan_crash_stack, parse_runtime_report, SanitizerReport, StackFrame, CPP_EXCEPTION_KIND,
+    FATAL_SIGNAL_KIND,
 };
 
 /// The signal of an `abort()`.
@@ -48,21 +51,35 @@ impl<'a> Abort<'a> {
         asan_crash_stack(self.report)
     }
 
+    /// Its stack without the frames on top that are not the target's.
+    fn stack_from(&self, not_the_targets: impl Fn(&StackFrame) -> bool) -> Vec<StackFrame> {
+        let mut stack = self.stack();
+        let own = stack.iter().position(|frame| !not_the_targets(frame));
+        stack.drain(..own.unwrap_or(stack.len()));
+        stack
+    }
+
     /// The report it is judged to be, `None` when the target rejected its input.
     pub(crate) fn judged(&self) -> Option<SanitizerReport> {
-        if let Some(report) = parse_runtime_report(self.before) {
+        if let Some(mut report) = parse_runtime_report(self.before) {
+            if matches!(report.kind.as_str(), CPP_EXCEPTION_KIND | contract::KIND) {
+                report.stack = self.stack_from(|frame| {
+                    leads_to_the_signal(frame)
+                        || actionability::is_cpp_runtime_frame(&frame.function)
+                });
+            }
+            if let (contract::KIND, Some(location)) = (report.kind.as_str(), &report.location) {
+                contract::place_on_stack(location, &mut report.stack);
+            }
             return Some(report);
         }
         if is_rejection(self.before) {
             return None;
         }
-        let mut stack = self.stack();
-        let own = stack.iter().position(|frame| !leads_to_the_signal(frame));
-        stack.drain(..own.unwrap_or(stack.len()));
         Some(SanitizerReport {
             kind: FATAL_SIGNAL_KIND.to_owned(),
             rule_id: "BHF-210",
-            stack,
+            stack: self.stack_from(leads_to_the_signal),
             message: match runtime_words(self.before) {
                 Some(words) => format!("harness crashed with {SIGNAL}: {words}"),
                 None => format!("harness crashed with {SIGNAL} — a reachable crash"),
@@ -160,7 +177,8 @@ const OLDER_GLIBC: &str = "*** Error in `";
 
 /// The words in `stderr` in which the C or the C++ runtime says why it ends the
 /// process: `free(): invalid pointer`, `*** buffer overflow detected ***:
-/// terminated`. It aborts right after them, so what the process wrote last is asked.
+/// terminated`, a failed check of the standard library. It aborts right after them, so
+/// what the process wrote last is asked.
 pub fn runtime_words(stderr: &str) -> Option<&str> {
     let said = Abort::find(stderr).map_or(stderr, |abort| abort.before);
     let lines = || said.lines().map(str::trim_end);
@@ -171,6 +189,25 @@ pub fn runtime_words(stderr: &str) -> Option<&str> {
     let words = words_of_a_runtime(last.next()?)?;
     let before = last.next().filter(|line| line.ends_with(VIRTUAL_CALL));
     Some(before.and_then(words_of_a_runtime).unwrap_or(words))
+}
+
+/// Whether `line` is what a hardened C++ standard library says of a call that would
+/// have been undefined, as `_GLIBCXX_ASSERTIONS` and `_LIBCPP_HARDENING_MODE` have it:
+/// `<header>:1147: <function>: Assertion '__n < this->size()' failed.`,
+/// `<header>:412: libc++ Hardening assertion __n < size() failed: <why>`. A header of
+/// that library says it, or it is an assertion of the target.
+fn is_of_the_standard_library(line: &str) -> bool {
+    let Some((place, said)) = line.split_once(": ") else {
+        return false;
+    };
+    let in_header = place.rsplit_once(':').is_some_and(|(file, line)| {
+        line.bytes().all(|byte| byte.is_ascii_digit())
+            && actionability::is_cpp_stdlib_frame("", Some(file))
+    });
+    in_header
+        && ((said.contains(": Assertion '") && said.ends_with("' failed."))
+            || (said.starts_with("libc++ Hardening assertion ") || said.starts_with("assertion "))
+                && said.contains(" failed: "))
 }
 
 /// Whether `line` is empty, or came after the words of the process: with what a
@@ -189,6 +226,9 @@ fn is_about_the_abort(line: &str) -> bool {
 
 /// Those `line` ends with. The target may have printed some of a line before.
 fn words_of_a_runtime(line: &str) -> Option<&str> {
+    if is_of_the_standard_library(line) {
+        return Some(line);
+    }
     let at = RUNTIME_WORDS
         .iter()
         .find_map(|words| line.find(words))

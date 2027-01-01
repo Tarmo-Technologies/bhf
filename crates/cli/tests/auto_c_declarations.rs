@@ -97,6 +97,42 @@ fn a_variadic_target_is_declared_with_its_ellipsis() {
     assert!(finds_in(&findings, "report"), "{findings:#}\n{log}");
 }
 
+/// The harness passed the argument where a System V function takes it, and the target
+/// read another register.
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn a_target_is_called_with_its_calling_convention() {
+    let src = TestDir::new("c-decl-convention-src");
+    std::fs::write(
+        src.join("grades.c"),
+        "#include <stdio.h>\n\
+         __attribute__((ms_abi)) int grade(int x) {\n\
+         \x20   printf(\"grade received %d\\n\", x);\n\
+         \x20   return x / 2;\n\
+         }\n",
+    )
+    .unwrap();
+    let work = TestDir::new("c-decl-convention-work");
+    let out = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_bhf")))
+        .args(["auto", src.to_str().unwrap(), "--target", "grade"])
+        .args(["--work-dir", work.to_str().unwrap(), "--deps-only"])
+        .output()
+        .expect("run bhf auto");
+    let harness = std::fs::read_dir(work.join("harnesses"))
+        .expect("harnesses")
+        .map(|entry| entry.unwrap().path().join("main"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| panic!("no harness: {}", String::from_utf8_lossy(&out.stderr)));
+    let input = work.join("seven.bin");
+    std::fs::write(&input, [7, 0, 0, 0]).unwrap();
+    let run = Command::new(harness)
+        .arg(&input)
+        .output()
+        .expect("run the harness");
+    let printed = String::from_utf8_lossy(&run.stdout);
+    assert!(printed.contains("grade received 7\n"), "{printed}");
+}
+
 /// zlib's spelling: `local` is `static`, defined in a header the source
 /// includes, behind `#ifndef local`.
 const ZUTIL_H: &str =

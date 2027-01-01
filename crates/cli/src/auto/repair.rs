@@ -2210,6 +2210,12 @@ fn known_project_function_macro(name: &str) -> Option<&'static str> {
 for ((element) = ((array) != NULL) ? (array)->child : NULL; \
      (element) != NULL; (element) = (element)->next)\n"
         }
+        // MSVC's intrinsics that end the process, which a failed check calls. One that
+        // does nothing lets the target go on.
+        "__debugbreak" => "#define __debugbreak(...) __builtin_trap()\n",
+        "__fastfail" => "#define __fastfail(...) __builtin_trap()\n",
+        "__ud2" => "#define __ud2(...) __builtin_trap()\n",
+        "DebugBreak" => "#define DebugBreak(...) __builtin_trap()\n",
         "BZALLOC" => "#define BZALLOC(nnn) (strm->bzalloc)(strm->opaque, (nnn), 1)\n",
         "BZFREE" => "#define BZFREE(ppp) (strm->bzfree)(strm->opaque, (ppp))\n",
         "BZ_INITIALISE_CRC" => "#define BZ_INITIALISE_CRC(crcVar) ((crcVar) = 0xffffffffL)\n",
@@ -3725,6 +3731,8 @@ pub(crate) fn plan_repair_forced_with_source_policy(
         // definitions, not compile flags. The report names the flag, which the
         // operator passes through AUTO_EXTRA_INCLUDES.
         BuildErrorKind::ExtraQualification { .. } => None,
+        // Nothing can stand in for it.
+        BuildErrorKind::MissingLanguageFeature { .. } => None,
     }
 }
 
@@ -3852,6 +3860,7 @@ mod tests {
             return_type: "void".to_owned(),
             param_types: vec!["utf8proc_uint8_t *".to_owned()],
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         let force_header = "#include <stdint.h>\ntypedef uint8_t utf8proc_uint8_t;\n";
@@ -3869,6 +3878,7 @@ mod tests {
             return_type: "void".to_owned(),
             param_types: vec!["FILE *".to_owned()],
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         assert!(c_prototype_types_available_in_force_header(
@@ -5265,6 +5275,73 @@ mod tests {
             repair,
             Some(Repair::MacroDefine { name, as_value: false, .. }) if name == "ProjectAssert"
         ));
+    }
+
+    #[test]
+    fn a_missing_language_feature_has_no_repair() {
+        let root = tmpdir();
+        fs::write(
+            root.join("g.cpp"),
+            "void f(int x) { contract_assert(x != 1); }\n",
+        )
+        .unwrap();
+        let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+        let kinds = build_classifier::classify(
+            "g.cpp:1:17: error: use of undeclared identifier 'contract_assert'\n\
+             \x20   1 | void f(int x) { contract_assert(x != 1); }\n",
+        );
+        assert_eq!(kinds.len(), 1);
+        assert!(plan_repair(&kinds[0], &idx).is_none(), "{kinds:?}");
+        assert!(crate::auto::cli::build_error_brief(&kinds[0]).contains("-fcontracts"));
+    }
+
+    /// `(0)` for one of these is a failed check after which the target goes on.
+    #[test]
+    fn an_intrinsic_that_ends_the_process_still_ends_it() {
+        let root = tmpdir();
+        let source = root.join("g.cpp");
+        for name in ["__debugbreak", "__fastfail", "__ud2", "DebugBreak"] {
+            let text = format!("void f(int x) {{ if (x) {name}(7); }}\n");
+            fs::write(&source, &text).unwrap();
+            let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+            let cpp = BuildErrorKind::MissingMacro {
+                name: name.to_owned(),
+                as_value: true,
+            };
+            let c = BuildErrorKind::UndeclaredFunction {
+                name: name.to_owned(),
+                file: source.display().to_string(),
+                line: 1,
+            };
+            for error in [cpp, c] {
+                let repair = plan_repair(&error, &idx).expect(name);
+                let repairs = tmpdir();
+                apply_repair(&repair, &repairs, &idx).expect(name);
+                let defines = fs::read_to_string(repairs.join(AUTO_DEFINES_FILE)).unwrap();
+                assert_eq!(defines, format!("#define {name}(...) __builtin_trap()\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_stub_of_a_noreturn_handler_is_c_that_ends_the_process() {
+        let root = tmpdir();
+        fs::write(
+            root.join("g.c"),
+            "_Noreturn void acme_panic(const char *why);\n\
+             int f(int x) { if (x == 1) acme_panic(\"x\"); return x; }\n",
+        )
+        .unwrap();
+        let idx = crate::auto::decl_index::DeclarationIndex::build(&root).unwrap();
+        let error = BuildErrorKind::UndefinedSymbol {
+            name: "acme_panic".to_owned(),
+        };
+        let repair = plan_repair(&error, &idx).expect("a stub");
+        let repairs = root.join("repairs");
+        apply_repair(&repair, &repairs, &idx).expect("applied");
+        let stubs = fs::read_to_string(repairs.join(AUTO_STUBS_FILE)).unwrap();
+        assert!(stubs.contains("abort();"), "{stubs}");
+        assert!(!stubs.contains("return;"), "{stubs}");
     }
 
     #[test]

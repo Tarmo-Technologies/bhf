@@ -201,13 +201,12 @@ fn an_abort_after_a_failed_assertion_is_no_report() {
 }
 
 /// A runtime that reports a failure of its own and then aborts has said what
-/// the finding is; it is the one found without the abort's report.
+/// the finding is; it is the one found without the abort's report. (That of C++ has
+/// no stack to say it with, and takes that of the abort.)
 #[test]
 fn the_report_of_a_runtime_before_the_abort_is_the_finding() {
     let reports = [
         "thread 'main' panicked at src/lib.rs:9:5:\nindex out of bounds: the len is 1 but the index is 5\n",
-        "terminate called after throwing an instance of 'std::runtime_error'\n  what():  bad header\n",
-        "libc++abi: terminating due to uncaught exception of type std::out_of_range: vector\n",
         "== bhf python finding: KeyError: 'name'\n",
     ];
     for said in reports {
@@ -394,4 +393,203 @@ fn the_stack_of_a_hang_is_whole() {
     );
     // One that printed a message with the words of an assertion too.
     assert_eq!(hang_frames(&format!("{FAILED}{stderr}")).len(), 3);
+}
+
+/// The frames of libstdc++ and of the file itself that lead from a contract of
+/// `grades.cpp`, which has 11 lines, to the abort (g++ 16.2).
+const IN_CONTRACT: &[&str] = &[
+    "std::terminate() (/usr/local/lib64/libstdc++.so.6+0xaa88c)",
+    "__tu_terminate_wrapper /src/widget/grades.cpp:11",
+    "__tu_has_violation /src/widget/grades.cpp:11",
+];
+
+/// What libstdc++ prints of a contract in `grade`, on `line` of `grades.cpp`.
+fn violation(kind: &str, line: u32, predicate: &str, terminating: bool) -> String {
+    let (semantic, terminating) = match terminating {
+        true => ("enforce", "yes"),
+        false => ("observe", "no"),
+    };
+    format!(
+        "contract violation in function int grade(int) at grades.cpp:{line}: {predicate}\n\
+         [assertion_kind: {kind}, semantic: {semantic}, mode: predicate_false, \
+         terminating: {terminating}]\n"
+    )
+}
+
+const TERMINATED: &str = "terminate called without an active exception\n";
+
+/// The whole report of one that ends the process. The compiler gives every check of
+/// a function the same line, that of its end.
+fn violated(kind: &str, line: u32, predicate: &str) -> String {
+    let said = violation(kind, line, predicate, true) + TERMINATED;
+    let caller = "grade(int) /src/widget/grades.cpp:7";
+    aborted("AddressSanitizer", &said, IN_CONTRACT, caller)
+}
+
+#[test]
+fn a_violated_contract_is_the_finding_at_its_own_line() {
+    for (kind, line, predicate, check) in [
+        ("pre", 2, "x >= 0", "pre(x >= 0)"),
+        ("post", 3, "r != 2", "post(r != 2)"),
+        ("assert", 5, "x != 1", "contract_assert(x != 1)"),
+        // The words of a rejection, in the source of the target.
+        (
+            "assert",
+            5,
+            "!assertion.failed(\"at a:1: \")",
+            "contract_assert(!assertion.failed(\"at a:1: \"))",
+        ),
+    ] {
+        let stderr = violated(kind, line, predicate);
+        assert!(!corpus::abort::is_rejection(&stderr), "{check}");
+        let report = parse_sanitizer_report(&stderr).expect(check);
+        assert_eq!(report.kind, "contract-violation");
+        assert_eq!(report.rule_id, "BHF-415");
+        assert_eq!(report.sanitizer, None);
+        assert_eq!(report.check.as_deref(), Some(check));
+        assert_eq!(
+            report.message,
+            format!("contract violation in int grade(int): {check}")
+        );
+        let location = report.location.as_ref().expect("the place of the contract");
+        assert_eq!(
+            (location.file.as_str(), location.line),
+            ("grades.cpp", line)
+        );
+        assert_eq!(report.stack[0].function, "grade(int)");
+        assert_eq!(report.stack[0].line, Some(line));
+        assert_eq!(report.stack[1].function, "parse_record");
+        // The process may have no sanitizer to report the abort.
+        let said = violation(kind, line, predicate, true) + TERMINATED;
+        let alone = parse_sanitizer_report(&said).expect(check);
+        assert_eq!(
+            (alone.check, alone.location),
+            (report.check, report.location)
+        );
+        assert!(alone.stack.is_empty());
+    }
+}
+
+#[test]
+fn contracts_of_one_function_are_told_apart() {
+    let contracts = [
+        violated("pre", 2, "x >= 0"),
+        violated("post", 3, "r != 2"),
+        violated("assert", 5, "x != 1"),
+        // On the line of another one.
+        violated("pre", 3, "x != 2"),
+        violated("post", 3, "r != 4"),
+    ]
+    .map(|stderr| parse_sanitizer_report(&stderr).expect("a violation"));
+    let mut signatures: Vec<String> = contracts.iter().map(sanitizer_signature).collect();
+    let mut keys: Vec<String> = contracts
+        .iter()
+        .map(|report| sanitizer_dedupe_key_scoped(report, "H-1"))
+        .collect();
+    for ids in [&mut signatures, &mut keys] {
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), contracts.len());
+    }
+}
+
+/// With `observe` the process goes on, and what ends it later is something else.
+#[test]
+fn a_contract_that_was_only_observed_did_not_end_the_process() {
+    let observed = violation("pre", 2, "x >= 0", false);
+    let caller = "read_blob /src/widget/records.c:7:47";
+    let report = parse_sanitizer_report(&aborted("AddressSanitizer", &observed, &[], caller));
+    assert_eq!(report.expect("an abort").kind, "fatal-signal");
+    assert_eq!(parse_sanitizer_report(&observed), None);
+    let both = observed + &violated("post", 3, "r != 2");
+    let report = parse_sanitizer_report(&both).expect("a violation");
+    assert_eq!(report.check.as_deref(), Some("post(r != 2)"));
+}
+
+/// An exception that leaves a `noexcept` function is found where that was, by the
+/// stack of the abort. clang calls a function of its own there, gcc unwinds first.
+#[test]
+fn an_exception_that_ended_the_process_has_the_stack_of_the_abort() {
+    let clang: &[&str] = &[
+        "std::terminate() (/lib/x86_64-linux-gnu/libstdc++.so.6+0xa5a54)",
+        "__clang_call_terminate (/w/main+0xfedbd)",
+    ];
+    let gcc: &[&str] = &[
+        "__cxa_call_terminate (/lib/x86_64-linux-gnu/libstdc++.so.6+0xa58e5)",
+        "__gxx_personality_v0 (/lib/x86_64-linux-gnu/libstdc++.so.6+0xba8b9)",
+        "_Unwind_RaiseException (/lib/x86_64-linux-gnu/libgcc_s.so.1+0x231f0)",
+        "__cxa_throw (/lib/x86_64-linux-gnu/libstdc++.so.6+0xbb383)",
+    ];
+    let libcxx: &[&str] = &[
+        "abort_message /llvm/libcxxabi/src/abort_message.cpp:78:5",
+        "demangling_terminate_handler() /llvm/libcxxabi/src/cxa_default_handlers.cpp:72:17",
+        "std::__terminate(void (*)()) /llvm/libcxxabi/src/cxa_handlers.cpp:59:5",
+        "__cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*) /llvm/libcxxabi/src/cxa_exception.cpp:152:5",
+        "__cxa_throw /llvm/libcxxabi/src/cxa_exception.cpp:299:5",
+    ];
+    let libstdcxx = "terminate called after throwing an instance of 'int'\n";
+    let libcxxabi = "libc++abi: terminating due to uncaught exception of type int\n";
+    for (said, frames) in [(libstdcxx, clang), (libstdcxx, gcc), (libcxxabi, libcxx)] {
+        let thrown = |by: &str| {
+            let caller = format!("{by}(int) /src/widget/grades.cpp:3");
+            let report = aborted("AddressSanitizer", said, frames, &caller);
+            parse_sanitizer_report(&report).expect(by)
+        };
+        let first = thrown("first");
+        assert_eq!(first.kind, "cpp-uncaught-exception");
+        assert_eq!(first.stack[0].function, "first(int)", "{frames:?}");
+        assert_eq!(first.stack[1].function, "parse_record");
+        let second = thrown("second");
+        assert_ne!(sanitizer_signature(&first), sanitizer_signature(&second));
+        assert_ne!(
+            sanitizer_dedupe_key_scoped(&first, "H-1"),
+            sanitizer_dedupe_key_scoped(&second, "H-1")
+        );
+    }
+}
+
+/// The standard library has found a memory error of the target then, which is not
+/// what an assertion of the target says.
+#[test]
+fn a_failed_check_of_the_standard_library_is_a_crash() {
+    for (words, frame) in [
+        (
+            "/usr/include/c++/13/bits/stl_vector.h:1147: std::vector<_Tp, _Alloc>::const_reference \
+             std::vector<_Tp, _Alloc>::operator[](size_type) const [with _Tp = int]: \
+             Assertion '__n < this->size()' failed.",
+            "std::__glibcxx_assert_fail(char const*, int, char const*, char const*) \
+             (/lib/x86_64-linux-gnu/libstdc++.so.6+0xdf90c)",
+        ),
+        (
+            "/usr/lib/llvm-22/bin/../include/c++/v1/__vector/vector.h:412: libc++ Hardening \
+             assertion __n < size() failed: vector[] index out of bounds",
+            "std::__1::__libcpp_verbose_abort(char const*, ...) (/lib/libc++.so.1+0x5a1c4)",
+        ),
+        (
+            "/usr/lib/llvm-18/bin/../include/c++/v1/vector:1395: assertion __n < size() failed: \
+             vector[] index out of bounds",
+            "std::__1::__libcpp_verbose_abort(char const*, ...) (/lib/libc++.so.1+0x5a1c4)",
+        ),
+    ] {
+        let in_library = [
+            frame,
+            "std::vector<int, std::allocator<int> >::operator[](unsigned long) const \
+             /usr/include/c++/13/bits/stl_vector.h:1147",
+        ];
+        let said = format!("{words}\n");
+        let caller = "pick(unsigned int) /src/widget/pick.cpp:3";
+        let stderr = aborted("AddressSanitizer", &said, &in_library, caller);
+        assert!(!corpus::abort::is_rejection(&stderr), "{words}");
+        assert!(!corpus::abort::is_rejection(&said), "{words}");
+        let report = parse_sanitizer_report(&stderr).expect(words);
+        assert_eq!(report.kind, "fatal-signal");
+        assert_eq!(report.message, format!("harness crashed with SIGABRT: {words}"));
+        let key = corpus::cluster::cluster_for_sanitizer(&report);
+        assert_eq!(key.frames[0], "pick", "{:?}", key.frames);
+    }
+    // The macros of a project that print the same form.
+    let own = "/src/c++/records.cpp:13: void check(int): Assertion 'size == 5' failed.\n";
+    let caller = "check(int) /src/c++/records.cpp:13";
+    let stderr = aborted("AddressSanitizer", own, &[], caller);
+    assert_eq!(parse_sanitizer_report(&stderr), None);
 }

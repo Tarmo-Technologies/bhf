@@ -4,6 +4,28 @@
 
 ## Unreleased
 
+### Changed
+- A C++26 contract that does not hold (`pre`, `post`, `contract_assert`; GCC 16 with `-fcontracts`) is a BHF-415 finding with the contract, its function and its line. It was a BHF-210 abort without a place, so all contracts of a function were one finding, and an input that violated one replayed as a match for another. A contract finding of an earlier release replays as UNVERIFIED; fuzz the target again to record it by its contract. A `pre` of the function that the harness calls itself is `lab_only`, since its caller is the harness, and so is an Ada `Pre`.
+- A harness is built with `-fcontract-evaluation-semantic=enforce` when the project's flags say `observe` or `quick_enforce`, and bhf says so. An observed violation ended no run and was not seen, and one under `quick_enforce` did not name the contract. `ignore` stays.
+- A failed check of a hardened C++ standard library (`_GLIBCXX_ASSERTIONS`, `_LIBCPP_HARDENING_MODE`) is a finding. bhf took its message for an assertion of the target, which rejects the input.
+- A C++ function whose declaration the harness cannot repeat is included with its source file, unless a header declares it: one with a contract, C linkage, `inline`, `constexpr`, a computed `noexcept` or a deduced return type.
+
+### Fixed
+- `contract_assert` is no longer defined away as an unknown macro when the build lacks contracts. The target fails to build, and the reason names what it needs (GCC 16 or later with `--cxx-std c++26 --cxxflags=-fcontracts`), also when only the violation handler is missing at link time. C++20 coroutines are reported the same way.
+- C++ functions with a `pre` or `post` are targets. The parser stopped at the contract, so they were missing and nothing said so.
+- An exception that escapes a `noexcept` function is told apart by the function. All of one type were a single finding without a location.
+- `__debugbreak`, `__fastfail`, `__ud2` and `DebugBreak` end the run where the compiler does not have them. The repair defined them as nothing, and the target ran on past its own check.
+- A stub for a missing function that is declared `noreturn` ends the run as a rejected input. It returned, and what the caller did next was reported as a finding.
+- `bhf kernel run`, `fuzz` and `replay` boot the guest with `no5lvl`. On a CPU with five-level page tables, a timer interrupt early in the boot could make KASAN report a valid access and stop the guest. About one boot in twenty ended so on GitHub's runners with a Xeon Platinum 8573C, and ended the campaign or the replay with it. A guest whose kernel goes down before it runs `/init` is also booted again, at most four times, and a failed boot names the kernel's report.
+- A C++ target is never replaced by a stub of itself. When the linker did not find it, bhf stubbed the name, fuzzed the stub and reported the target as built.
+- A C target is called with its calling convention (`ms_abi`, `sysv_abi`, `regparm`, `pcs`, … or a macro such as `EFIAPI`). Without a header that declares it, the harness called it with the default one, and it read its arguments from the wrong places.
+- The variables that the Ada, Fortran, COBOL and PHP runtimes read for themselves (`GNAT_*`, `GFORTRAN_*`, `COB_*`, `ZEND_*`, …) are not missing dependencies of the target. bhf set them to a made-up path after the first fuzz pass, and every finding of a later pass was `lab_only` with the reason `stubbed_value`. A COBOL run listed 89 of them.
+- `--cxx-std` applies to C++ alone. It was also given to C targets, which clang refuses to build.
+- A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
+- The container images install from the 20261231T000000Z Ubuntu archive snapshot, whose sqlite has the fixes the image scan asks for, and no longer carry Ruby's bundled `debug` gem (`rdbg`), whose remote debugger has two critical advisories (#504). bhf does not use the gem.
+- The nightly integration run installs the LLVM tools of its second clang, so the test that reads a coverage profile with another clang's own tools runs there. It skipped, which fails the run (#503).
+- The scheduled `reset=persistent` and `reset=fast` benchmarks require 2x the runs and a third of the reset time of a `loadvm` (they required 3x and a fifth). Eight of fifteen scheduled runs measured the first under 3x, on commits that also passed.
+
 ## 0.7.1 - 2026-12-28
 
 ### Changed

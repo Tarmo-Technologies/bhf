@@ -208,7 +208,7 @@ __attribute__((constructor)) BHF_NOCOV static void _bhf_mmio_probe(void) {
 {%- for tag in forward_tags %}
 {{ tag }};
 {%- endfor %}
-extern {{ return_type }} {{ qualified_target_name }}({% for p in params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %}{% if variadic %}{% if params | length > 0 %}, {% endif %}...{% endif %});
+extern {{ return_type }} {{ calling_convention.macros }}{{ qualified_target_name }}({% for p in params %}{{ p.c_type }}{% if not loop.last %}, {% endif %}{% endfor %}{% if variadic %}{% if params | length > 0 %}, {% endif %}...{% endif %}){{ calling_convention.attributes }};
 {%- endif %}
 
 {#- #93: forward-declare bhf's own generated entry points BEFORE their

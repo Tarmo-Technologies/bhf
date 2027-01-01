@@ -357,6 +357,11 @@ fn a_planted_kasan_bug_in_a_guest_module_is_found_and_replays() {
         .write_to(&control, "testcase.bin");
     let replayed = replay(&control);
     let stdout = String::from_utf8_lossy(&replayed.stdout);
-    assert_eq!(replayed.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        replayed.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
     assert!(stdout.starts_with("NOT REPRODUCED: "), "{stdout}");
 }

@@ -1459,6 +1459,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/c_parser/src/calling_convention.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/c_parser/src/ioctl.rs",
       "license": "Apache-2.0"
     },
@@ -2803,6 +2807,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_cpp_declarations.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_cpp_destructor_repair.rs",
       "license": "Apache-2.0"
     },
@@ -2872,6 +2880,10 @@
     },
     {
       "path": "crates/cli/tests/auto_exit_codes_docs.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_failed_checks.rs",
       "license": "Apache-2.0"
     },
     {
@@ -3188,6 +3200,10 @@
     },
     {
       "path": "crates/cli/tests/auto_runtime_failure.rs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cli/tests/auto_runtime_variables.rs",
       "license": "Apache-2.0"
     },
     {
@@ -4171,6 +4187,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/corpus/src/contract.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/corpus/src/decoded_args.rs",
       "license": "Apache-2.0"
     },
@@ -4244,6 +4264,10 @@
     },
     {
       "path": "crates/cpp_parser/Cargo.toml",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "crates/cpp_parser/src/contracts.rs",
       "license": "Apache-2.0"
     },
     {

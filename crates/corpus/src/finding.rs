@@ -139,7 +139,7 @@ pub fn run_dedupe_key(record: &serde_json::Value) -> Option<RunDedupeKey> {
 }
 
 /// The signature of a sanitizer crash: sha256 over the rule, the crash kind,
-/// the sanitizer's check name, the reported site (for a UBSan report, or any
+/// the sanitizer's check name, the reported site (for a check that failed, or any
 /// report without a crash stack; for a crash with no sanitizer report, the
 /// faulting pc offset bhf's driver printed) and the crash-stack function
 /// names. The allocation and free stacks describe the object, not the crash,
@@ -156,7 +156,7 @@ pub fn sanitizer_signature(report: &crate::sanitizer::SanitizerReport) -> String
     }
     if let Some(site) = report
         .fault_site()
-        .filter(|_| report.is_ubsan_check() || report.stack.is_empty())
+        .filter(|_| report.is_failed_check() || report.stack.is_empty())
     {
         hasher.update(b"|site=");
         hasher.update(site.as_bytes());

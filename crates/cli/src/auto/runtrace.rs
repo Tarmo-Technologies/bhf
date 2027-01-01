@@ -324,6 +324,18 @@ pub(crate) fn is_internal_env_name(name: &str) -> bool {
         // dependency, and must not be fabricated/injected (#33).
         "RUST_BACKTRACE",
         "RUST_LIB_BACKTRACE",
+        // GnuCOBOL's, as COB_ below.
+        "COBPRINTER",
+        // glibc's, for the message of an abort, and libxml2's.
+        "LIBC_FATAL_STDERR_",
+        "XML_MEM_BREAKPOINT",
+        "XML_MEM_TRACE",
+        // PHP's, as ZEND_ below.
+        "PHPRC",
+        "PHP_INI_SCAN_DIR",
+        "USE_TRACKED_ALLOC",
+        "USE_ZEND_ALLOC",
+        "USE_ZEND_ALLOC_HUGE_PAGES",
     ];
     const PREFIXES: &[&str] = &[
         "BHF_",
@@ -336,6 +348,12 @@ pub(crate) fn is_internal_env_name(name: &str) -> bool {
         "PYTHON",
         "PERL5",
         "PERL_",
+        // libgnat, libgfortran and libcob: their own settings.
+        "GNAT_",
+        "GFORTRAN_",
+        "COB_",
+        // The PHP interpreter's: it reads ZEND_DONT_UNLOAD_MODULES as it ends.
+        "ZEND_",
         "LC_",
         // Belt-and-suspenders for the ASan crash symbolizer (llvm-symbolizer /
         // addr2line / debuginfod), which inherits our LD_PRELOAD + runtrace log
@@ -351,6 +369,28 @@ pub(crate) fn is_internal_env_name(name: &str) -> bool {
         "P11_KIT_",
     ];
     EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `event` is libcob looking for one of its settings in a variable without its
+/// own prefix. In a target of another language it would be the target's.
+pub(crate) fn is_of_libcob(event: &RuntraceEvent) -> bool {
+    const SETTINGS: &[&str] = &[
+        "DB_HOME",
+        "LOCALEDIR",
+        "LOGICAL_CANCELS",
+        "LOGNAME",
+        "MOUSE_FLAGS",
+        "OSTYPE",
+        "STRIP_TRAILING_SPACES",
+        "TERM",
+        "USERNAME",
+        "default_cancel_mode",
+    ];
+    matches!(
+        event,
+        RuntraceEvent::EnvVarMissing { name, .. } | RuntraceEvent::EnvVarAccess { name, .. }
+            if SETTINGS.contains(&name.as_str())
+    )
 }
 
 /// A filesystem path owned by the ASan crash symbolizer / debuginfod client
@@ -1889,6 +1929,30 @@ mod tests {
         // target env dependency.
         assert!(is_internal_env_name("RUST_BACKTRACE"));
         assert!(is_internal_env_name("RUST_LIB_BACKTRACE"));
+    }
+
+    /// Also when the runtime asks for it while the target runs.
+    #[test]
+    fn the_variables_of_the_runtimes_of_other_languages_are_dropped() {
+        for name in [
+            "GNAT_FILE_NAME_CASE_SENSITIVE",
+            "GFORTRAN_UNBUFFERED_ALL",
+            "COB_LIBRARY_PATH",
+            "COBPRINTER",
+            "ZEND_DONT_UNLOAD_MODULES",
+            "USE_ZEND_ALLOC",
+        ] {
+            assert!(is_internal_env_name(name), "{name}");
+        }
+        for name in [
+            "GNATS_URL",
+            "COBALT_HOME",
+            "ACME_COB_HOME",
+            "ZENDESK_URL",
+            "PHP_ENV",
+        ] {
+            assert!(!is_internal_env_name(name), "{name}");
+        }
     }
 
     #[test]

@@ -1009,3 +1009,156 @@ fn each_demoting_rule_has_its_own_reason_code() {
         .collect();
     assert_eq!(covered, listed, "a listed reason code no case demotes to");
 }
+
+/// A finding of a call into the C++ standard library is fixed where the project
+/// made the call, as its cluster key has it.
+#[test]
+fn a_frame_of_the_cpp_standard_library_is_no_sink_when_the_project_called_it() {
+    let library = json!({
+        "function": "void std::vector<int, std::allocator<int> >::_M_assign_aux<int*>(int*, int*)",
+        "file": "/usr/include/c++/13/bits/stl_vector.h", "line": 1147
+    });
+    let entry = json!({ "function": "bhf_run_one", "file": "/w/auto/H-X1/main.cpp", "line": 207 });
+    let mut raw = json!({
+        "id": "F-0020-0a0b0c0d", "rule_id": "BHF-210", "harness_id": "H-X0020",
+        "exception": {
+            "name": "FATAL_SIGNAL", "message": "harness crashed with SIGABRT",
+            "stack": [
+                library,
+                { "function": "pick(unsigned int)", "file": "/src/pick.cpp", "line": 3 },
+                entry
+            ]
+        }
+    });
+    let record = backfill_actionability(RunMode::Reporting, &raw, None);
+    let sink = record.sink.expect("a sink");
+    assert_eq!((sink.function.as_str(), sink.line), ("pick", Some(3)));
+    let fix = record.fix_location.expect("a place to fix");
+    assert_eq!((fix.path.as_str(), fix.line), ("/src/pick.cpp", Some(3)));
+    // With no other frame it is still better than none.
+    raw["exception"]["stack"] = json!([library, entry]);
+    let record = backfill_actionability(RunMode::Reporting, &raw, None);
+    assert_eq!(record.sink.expect("a sink").line, Some(1147));
+    assert_eq!(record.fix_location.expect("a place").line, Some(1147));
+}
+
+/// What g++ and the C++ runtime call on the way to `std::terminate()`, in findings
+/// recorded with those frames too.
+#[test]
+fn a_frame_of_the_cpp_runtime_is_no_sink() {
+    for function in [
+        "__tu_terminate_wrapper",
+        "__tu_has_violation",
+        "__tu_has_violation_exception(std::contracts::assertion_kind)",
+        "__clang_call_terminate",
+        "std::terminate()",
+        "__cxxabiv1::__terminate(void (*)())",
+        "_Unwind_RaiseException",
+        "__cxa_throw",
+    ] {
+        let raw = json!({
+            "id": "F-0021-0a0b0c0d", "rule_id": "BHF-210", "harness_id": "H-X0021",
+            "exception": {
+                "name": "FATAL_SIGNAL", "message": "harness crashed with SIGABRT",
+                "stack": [
+                    { "function": function, "file": "/src/grades.cpp", "line": 11 },
+                    { "function": "grade(int)", "file": "/src/grades.cpp", "line": 7 }
+                ]
+            }
+        });
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        assert_eq!(record.sink.expect(function).function, "grade", "{function}");
+        assert_eq!(
+            record.fix_location.expect(function).line,
+            Some(7),
+            "{function}"
+        );
+    }
+}
+
+fn violated_contract(check: &str, callers: &[(&str, &str)]) -> serde_json::Value {
+    let stack: Vec<serde_json::Value> = callers
+        .iter()
+        .map(|(function, file)| json!({ "function": function, "file": file, "line": 3 }))
+        .collect();
+    json!({
+        "id": "F-0022-0a0b0c0d", "rule_id": "BHF-415", "harness_id": "H-X0022",
+        "input_reachability": "attacker_reachable",
+        "exception": {
+            "name": "CONTRACT_VIOLATION", "check": check, "stack": stack,
+            "message": format!("contract violation in int grade(int): {check}"),
+            "location": { "file": "grades.cpp", "line": 3 }
+        }
+    })
+}
+
+/// The caller answers for a precondition. Of the target it is the harness, which
+/// calls it with any value; of what the target calls, the target.
+#[test]
+fn a_precondition_that_the_harness_violated_is_lab_only() {
+    let harness = ("bhf_run_one", "/w/auto/H-X0022/main.cpp");
+    let (grade, score) = (
+        ("grade(int)", "/src/grades.cpp"),
+        ("score(unsigned)", "/src/grades.cpp"),
+    );
+    let judged = |check: &str, callers: &[(&str, &str)]| {
+        let raw = violated_contract(check, callers);
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        (record.verdict, record.verdict_reason)
+    };
+    let by_the_harness = (Verdict::LabOnly, Some("contract_assertion".to_owned()));
+    let by_the_target = (Verdict::LikelyReachable, None);
+    assert_eq!(judged("pre(x != 1)", &[grade, harness]), by_the_harness);
+    assert_eq!(
+        judged("pre(x != 1)", &[grade, score, harness]),
+        by_the_target
+    );
+    assert_eq!(judged("post(r != 2)", &[grade, harness]), by_the_target);
+    assert_eq!(
+        judged("contract_assert(x != 1)", &[grade, harness]),
+        by_the_target
+    );
+    // Without a stack nothing says who called.
+    assert_eq!(judged("pre(x != 1)", &[]), by_the_target);
+}
+
+/// An Ada `Pre` is checked before the target's first statement, which is its first
+/// breadcrumb. One of a subprogram it calls is not.
+#[test]
+fn an_ada_precondition_that_the_harness_violated_is_lab_only() {
+    let judged = |message: &str, breadcrumb: u32| {
+        let raw = json!({
+            "id": "F-0023-0a0b0c0d", "rule_id": "BHF-557", "harness_id": "H-A0023",
+            "input_reachability": "attacker_reachable",
+            "last_breadcrumb": breadcrumb,
+            "exception": {
+                "name": "ADA.ASSERTIONS.ASSERTION_ERROR", "message": message,
+                "source_file": "/src/grades.ads", "source_line": 3
+            },
+            "target": { "source_path": "/src/grades.ads", "line": 2, "subprogram": "grade" }
+        });
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        (record.verdict, record.verdict_reason)
+    };
+    let by_the_target = (Verdict::LikelyReachable, None);
+    assert_eq!(
+        judged("failed precondition from grades.ads:3", 0),
+        (Verdict::LabOnly, Some("contract_assertion".to_owned()))
+    );
+    assert_eq!(
+        judged("failed precondition from grades.ads:3", 2),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed precondition from other.ads:3", 0),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed precondition from grades.ads:1", 0),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed postcondition from grades.ads:3", 0),
+        by_the_target
+    );
+}

@@ -401,9 +401,10 @@ pub fn classify_verdict_with_reason(
     // (byteorder-style documented length precondition, #467). Reproducible in the
     // lab but not an attacker-reachable bug — demote so they don't read as real
     // findings (still surfaced, not dropped).
-    let demoting: [DemotingRule; 8] = [
+    let demoting: [DemotingRule; 9] = [
         (is_rust_alloc_only_leak, "allocator_only_leak"),
         (is_relational_contract_panic, "contract_assertion"),
+        (is_precondition_of_the_entry, "contract_assertion"),
         (is_fixed_width_slice_read_panic, "short_slice_precondition"),
         (is_harness_cleanup_artifact, "harness_cleanup"),
         (is_go_must_panic, "must_panic"),
@@ -1143,6 +1144,8 @@ fn location_at(raw: &Value, path: &[&str], reason: &str) -> Option<FixLocation> 
 
 fn sanitizer_stack_location(raw: &Value) -> Option<FixLocation> {
     let frames = raw.pointer("/exception/stack").and_then(Value::as_array)?;
+    // In the C++ standard library, when nothing of the project called it.
+    let mut in_library = None;
     for frame in frames {
         let function = string_at(frame, &["function"]).unwrap_or_default();
         if is_runtime_frame(&function) || is_allocator_frame(&function) {
@@ -1174,14 +1177,19 @@ fn sanitizer_stack_location(raw: &Value) -> Option<FixLocation> {
         if is_harness_frame(&function, Some(&file)) {
             continue;
         }
-        return Some(FixLocation {
+        let of_the_library = is_cpp_stdlib_frame(&function_head(&function), Some(&file));
+        let location = FixLocation {
             path: file,
             line: frame.get("line").and_then(Value::as_u64),
             col: None,
             reason: "sanitizer_top_non_runtime_frame".to_owned(),
-        });
+        };
+        if !of_the_library {
+            return Some(location);
+        }
+        in_library.get_or_insert(location);
     }
-    None
+    in_library
 }
 
 /// The original-source fault site of an escaped exception, populated by the
@@ -1336,7 +1344,7 @@ fn is_runtime_frame(function: &str) -> bool {
     {
         return true;
     }
-    is_libc_runtime_function(&function_head(function))
+    is_cpp_runtime_frame(function) || is_libc_runtime_function(&function_head(function))
 }
 
 /// libc / system primitives that surface as a stack frame but are never the
@@ -1442,9 +1450,76 @@ fn is_sanitizer_runtime_file(file: Option<&str>) -> bool {
 pub fn is_runtime_noise_frame(function: &str, file: Option<&str>) -> bool {
     let head = function_head(function);
     is_libc_runtime_function(&head)
+        || is_cpp_runtime_frame(&head)
         || is_sanitizer_interceptor(&head)
         || is_libc_frame(function, file)
         || is_sanitizer_runtime_file(file)
+}
+
+/// Namespaces of the C++ standard library and its runtime: libstdc++'s
+/// `std::` and `__gnu_cxx::` (libc++'s `std::__1::` is under `std::`), and
+/// the C++ ABI runtime.
+const CPP_STDLIB_NAMESPACES: &[&str] = &["std::", "__gnu_cxx::", "__gnu_debug::", "__cxxabiv1::"];
+
+/// Whether a frame (its function with the argument list stripped) is C++
+/// standard-library code: a function in one of [`CPP_STDLIB_NAMESPACES`],
+/// also when the demangler printed a template's return type first
+/// (`void std::vector<...>::_M_realloc_append<...>`), or any frame in a
+/// standard-library header (libstdc++'s and libc++'s `include/c++/`, MSVC's
+/// `VC/Tools/MSVC/<version>/include/`).
+pub fn is_cpp_stdlib_frame(function: &str, file: Option<&str>) -> bool {
+    let name = without_return_type(function);
+    if CPP_STDLIB_NAMESPACES
+        .iter()
+        .any(|namespace| name.starts_with(namespace))
+    {
+        return true;
+    }
+    file.is_some_and(|file| {
+        let path = file.replace('\\', "/").to_ascii_lowercase();
+        path.contains("/include/c++/")
+            || (path.contains("/vc/tools/msvc/") && path.contains("/include/"))
+    })
+}
+
+/// A demangled function name without the return type the demangler prints
+/// before a template function's name: the text after the last space outside
+/// `<...>` and `(...)`.
+fn without_return_type(function: &str) -> &str {
+    let mut depth = 0_i32;
+    let mut start = 0;
+    for (index, ch) in function.char_indices() {
+        match ch {
+            '<' | '(' => depth += 1,
+            // `operator->` closes nothing.
+            '>' | ')' => depth = (depth - 1).max(0),
+            ' ' if depth == 0 => start = index + 1,
+            _ => {}
+        }
+    }
+    &function[start..]
+}
+
+/// What a C++ compiler or its runtime puts between the code that failed and
+/// `std::terminate()`: g++'s contract checks have a wrapper in each file
+/// (`__tu_terminate_wrapper`), whose line is the file's last, a `noexcept` function
+/// calls `__clang_call_terminate` or is found by the unwinder.
+pub fn is_cpp_runtime_frame(function: &str) -> bool {
+    let head = function_head(function);
+    ["__tu_has_violation", "__cxa_", "_Unwind_", "__cxxabiv1::"]
+        .iter()
+        .any(|prefix| head.starts_with(prefix))
+        || matches!(
+            head.as_str(),
+            "__tu_terminate_wrapper"
+                | "__clang_call_terminate"
+                | "__gxx_personality_v0"
+                | "__gnu_cxx::__verbose_terminate_handler"
+                | "std::terminate"
+                | "std::__terminate"
+                | "abort_message"
+                | "demangling_terminate_handler"
+        )
 }
 
 /// glibc component dirs no project names its own source dirs after, so a
@@ -2037,6 +2112,46 @@ fn is_named_enum_constant(s: &str) -> bool {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
         && s.chars().any(|c| c.is_ascii_uppercase())
+}
+
+/// A precondition (a C++26 `pre`, an Ada `Pre`) of the function that the harness
+/// calls. The caller has to meet it, and the harness calls with any value; when the
+/// target's own code is the caller, that is a bug of the target.
+fn is_precondition_of_the_entry(raw: &Value) -> bool {
+    let exception = |field: &str| string_at(raw, &["exception", field]).unwrap_or_default();
+    if exception("name") == "CONTRACT_VIOLATION" {
+        let frames = raw.pointer("/exception/stack").and_then(Value::as_array);
+        let mut frames = frames.into_iter().flatten().filter_map(|frame| {
+            let function = string_at(frame, &["function"])?;
+            let file = string_at(frame, &["file"]);
+            (!is_runtime_frame(&function)).then_some((function, file))
+        });
+        let mut in_harness = || {
+            frames
+                .next()
+                .map(|(function, file)| is_harness_frame(&function, file.as_deref()))
+        };
+        return exception("check").starts_with("pre(")
+            && in_harness() == Some(false)
+            && in_harness() == Some(true);
+    }
+    // Ada checks one before the first statement, and with it the first breadcrumb.
+    let message = exception("message");
+    let Some((file, line)) = message
+        .strip_prefix("failed precondition from ")
+        .and_then(|place| place.split_once(':'))
+    else {
+        return false;
+    };
+    let line = line.split(|c: char| !c.is_ascii_digit()).next();
+    let line = line.and_then(|line| line.parse::<u64>().ok());
+    let declared = raw.pointer("/target/line").and_then(Value::as_u64);
+    raw.get("last_breadcrumb").and_then(Value::as_u64) == Some(0)
+        && string_at(raw, &["target", "source_path"])
+            .is_some_and(|path| path.rsplit(['/', '\\']).next() == Some(file))
+        && declared
+            .zip(line)
+            .is_some_and(|(declared, line)| declared <= line)
 }
 
 /// A Rust `assert!`-style RELATIONAL contract panic: the panic message ties two
@@ -2632,7 +2747,8 @@ pub fn sink_for_finding(raw: &Value) -> Option<Sink> {
 }
 
 /// Where execution goes wrong: the top project frame on the crash stack. Skips
-/// sanitizer-runtime frames, allocator primitives, and the bhf harness.
+/// sanitizer-runtime frames, allocator primitives, and the bhf harness, and the C++
+/// standard library when the project called it.
 /// Prefers the topmost frame that resolved to a source file (`Sink.file`/`line`
 /// populated); falls back to the topmost meaningful frame even when it carries
 /// only a function name.
@@ -2646,6 +2762,7 @@ fn sink_from(raw: &Value) -> Option<Sink> {
             .or_else(|| exception_message_sink(raw));
     };
     let mut fallback: Option<Sink> = None;
+    let mut in_library: Option<Sink> = None;
     for frame in frames {
         let function = string_at(frame, &["function"]).unwrap_or_default();
         if function.is_empty() || is_runtime_frame(&function) || is_allocator_frame(&function) {
@@ -2666,14 +2783,16 @@ fn sink_from(raw: &Value) -> Option<Sink> {
             line: frame.get("line").and_then(Value::as_u64),
             function: function_head(&function),
         };
-        if sink.file.is_some() {
+        if is_cpp_stdlib_frame(&sink.function, sink.file.as_deref()) {
+            in_library.get_or_insert(sink);
+        } else if sink.file.is_some() {
             return Some(sink);
-        }
-        if fallback.is_none() {
-            fallback = Some(sink);
+        } else {
+            fallback.get_or_insert(sink);
         }
     }
     fallback
+        .or(in_library)
         .or_else(|| oracle_sink(raw))
         .or_else(|| exception_source_sink(raw))
         .or_else(|| exception_message_sink(raw))

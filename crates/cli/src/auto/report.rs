@@ -2100,6 +2100,7 @@ pub fn write_reports_with_output_limit(
             E::MalformedFunctionDecl { file, line } => {
                 format!("malformed declarator at {file}:{line}")
             }
+            E::MissingLanguageFeature { name, needs } => format!("'{name}' needs {needs}"),
             E::Other { tail } => first_error_line(tail),
             // Ada/library kinds (MissingSharedLib, MissingAdaWith, …): a Debug
             // rendering carries the name/unit, which is what the maintainer needs.
@@ -2648,6 +2649,13 @@ fn record_failed_build_blockers(
                     vec![id.clone()],
                     false,
                     Some(EXTRA_QUALIFICATION_HINT.to_owned()),
+                ),
+                E::MissingLanguageFeature { name, needs } => manifest.push_merge_with_hint(
+                    DepKind::Other,
+                    format!("a compiler that knows '{name}'"),
+                    vec![id.clone()],
+                    false,
+                    Some(format!("this target uses {needs}")),
                 ),
                 E::Other { tail } => manifest.push_merge_with_hint(
                     DepKind::Other,

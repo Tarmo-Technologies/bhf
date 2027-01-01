@@ -259,6 +259,8 @@ For a C direct harness (manual or `auto`) whose target is a `static` function de
 
 A file that has a `main` of its own, such as a single-file tool, is included the same way for every target in it, `static` or not, with its `main` renamed: linked beside the harness, it would bring a second `main`.
 
+A C++ function is also included with its file when the harness cannot repeat its declaration and no header has one: a function with a contract, C linkage, `inline`, `constexpr`, a computed `noexcept`, or a deduced or trailing return type. A `consteval` function runs only in the compiler, so it is report-only.
+
 The file is included by its name, except one that is called `main.c` or `main.cpp` like the harness itself: that one is included by its absolute path. `bhf capsule` and `bhf export regression` replace that path, so a capsule uses the copy it ships and a suite the file in `SOURCE_ROOT`.
 
 ## How Inputs Become Arguments
@@ -483,6 +485,15 @@ When every afl-fuzz instance of a pass has exited, bhf kills any `main_afl` or `
 A C++ harness calls the target inside `try`/`catch` when the build enables exceptions (under `-fno-exceptions` it runs unguarded). An exception that leaves the target is an uncaught-exception finding, BHF-231 (CWE-248, low severity), named by the exception's demangled type and its `what()`: a program that calls the target the way the harness does would terminate on it, as it would on `std::out_of_range` from `vector::at` or `std::invalid_argument` from `stoi` on unvalidated input.
 
 An exception type the API throws on purpose, to report bad input to callers that catch it, is not a finding once you list it as expected: `bhf auto --cxx-expected-exception json::parse_error` (repeatable, `*` for every type; config key `cxx-expected-exception`; `BHF_CXX_EXPECTED_EXCEPTIONS` for `bhf fuzz`). The harness then treats that input as rejected. An exception that escapes a `noexcept` function is always a finding: `std::terminate` ends the process before any `catch`, and bhf reads the C++ runtime's own message (`terminate called after throwing an instance of ...`, or libc++abi's `terminating due to uncaught exception of type ...`).
+
+Exceptions that escape two `noexcept` functions are two findings, each with the stack of its own. When the compiler inlines both functions into one caller, it gives them one call of `std::terminate`, and they are one finding.
+
+### C++26 contracts
+
+A `pre`, `post` or `contract_assert` that does not hold is a BHF-415 finding of its own, with the contract, its function and its line. It takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
+
+- **Semantics.** With `-fcontract-evaluation-semantic=observe` a violation is printed and the program goes on, and with `quick_enforce` it ends without naming the contract. bhf builds the harness with `enforce` in place of either and says so. `ignore` stays as it is: the contracts are not checked.
+- **Preconditions of the target.** The harness calls the target with any value the input gives, also one that its own `pre` rules out. Such a finding is `lab_only` with the reason `contract_assertion`. A `pre` that the target's own code violates in a call is a finding like any other.
 
 ### Runtime oracles
 

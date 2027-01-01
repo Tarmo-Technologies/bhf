@@ -4335,6 +4335,7 @@ fn collect_c_declarations_for_harness(
                             .map(|param| param.c_type)
                             .collect(),
                         variadic: function.variadic,
+                        noreturn: false,
                         line: function.line,
                     }
                 }));
@@ -8739,13 +8740,31 @@ fn write_per_tu_context(
             // BHF_SANITIZED_NO_FORTIFY in the Makefile), outside the span a
             // capsule reads as the row's flags.
             let no_fortify = format!(" $(call BHF_SANITIZED_NO_FORTIFY,{variant_flags})");
+            let contracts = if cpp && *operator_lane && !c_row_of_cpp {
+                // Not a value that make would read as more than a word.
+                let mut semantics = context.flags.iter().filter(|flag| {
+                    let value = flag.strip_prefix(CONTRACT_SEMANTIC_FLAG);
+                    value.is_some_and(|value| {
+                        matches!(value, "ignore" | "observe" | "enforce" | "quick_enforce")
+                    })
+                });
+                let semantic = semantics
+                    .next_back()
+                    .map_or_else(String::new, |last| format!("{last} "));
+                format!(
+                    " $(call BHF_ENFORCED_CONTRACTS,{variant_flags} {semantic}\
+                     $(BHF_TOOLCHAIN_CXXFLAGS))"
+                )
+            } else {
+                String::new()
+            };
             let driver_define = if *external_driver {
                 " -DBHF_EXTERNAL_DRIVER"
             } else {
                 ""
             };
             fragment.push_str(&format!(
-                "{object}: FORCE_CONTEXT_OBJECTS | {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{driver_define} -c {} -o {object}\n\n",
+                "{object}: FORCE_CONTEXT_OBJECTS | {object_dir}\n\t{compiler} {variant_flags} $(SECTION_FLAGS){compat} {flags} $(INCLUDES) $(AUTO_EXTRA_INCLUDES){cxx_compat}{toolchain}{language_cppflags} $(BHF_FUZZING_BUILD_MODE_FLAGS){no_fortify}{contracts}{driver_define} -c {} -o {object}\n\n",
                 sources[index]
             ));
         }
@@ -11327,6 +11346,36 @@ fn quoted_local_includes(source: &str) -> Vec<String> {
     includes
 }
 
+/// What selects how a violated C++26 contract is dealt with.
+const CONTRACT_SEMANTIC_FLAG: &str = "-fcontract-evaluation-semantic=";
+
+/// What to say when contracts are enforced that `flags` let pass, which the Makefile
+/// does (`BHF_ENFORCED_CONTRACTS`).
+fn enforced_contracts_note<'a>(flags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let given = flags
+        .into_iter()
+        .filter(|flag| flag.starts_with(CONTRACT_SEMANTIC_FLAG))
+        .last()?;
+    let lets_pass = matches!(
+        &given[CONTRACT_SEMANTIC_FLAG.len()..],
+        "observe" | "quick_enforce"
+    );
+    lets_pass.then(|| {
+        format!(
+            "the build's {given} is built as {CONTRACT_SEMANTIC_FLAG}enforce, so that a violated \
+             contract is found and named"
+        )
+    })
+}
+
+/// Why there is no harness for `target`.
+pub(crate) fn consteval_reason(target: &str) -> String {
+    format!(
+        "C++ target '{target}' is consteval: it runs at compile time only, with a constant, \
+         and cannot be fuzzed. Fuzz a function that it shares its code with"
+    )
+}
+
 fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
     if !matches!(args.kind.as_str(), "direct" | "sequence") {
         bail!("C++ harness emitter supports --kind direct or --kind sequence");
@@ -11350,6 +11399,9 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
     )?;
     if let Some(warning) = warning {
         bhfeprintln!("{warning}");
+    }
+    if cpp_parser::is_consteval(&function) {
+        bail!("{}", consteval_reason(target_name));
     }
 
     // §27.5 phase 3: steer a templated target with no call-site-detected
@@ -11710,6 +11762,20 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
         if let Some(search_path) = crate::build::detect_libstdcxx_search_path() {
             compile_flags.push(format!("{BUILD_CONTEXT_LDFLAG_PREFIX}-L{search_path}"));
         }
+    }
+    let of_toolchain = ["CXXFLAGS", crate::toolchain::ENV_CXXFLAGS]
+        .map(|variable| std::env::var(variable).unwrap_or_default());
+    let of_units = per_tu_contexts.iter().flat_map(|unit| &unit.flags);
+    let flags = of_units.chain(&compile_flags).map(String::as_str);
+    let flags = flags.chain(
+        of_toolchain
+            .iter()
+            .flat_map(|flags| flags.split_whitespace()),
+    );
+    if let Some(note) = enforced_contracts_note(flags) {
+        // Once, not for each target.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| bhfeprintln!("bhf: {note}"));
     }
     let common = CppHarnessGenerationCommon {
         harness_id: id,
@@ -15122,6 +15188,7 @@ mod tests {
     }
 
     use super::c_step_role_of;
+    use super::enforced_contracts_note;
     use super::{
         auto_detect_c_headers, auto_detect_c_result_cleanup, auto_detect_project_includes,
         bare_library_resolves, build_harness_ast, c_build_flags_for_source,
@@ -18198,6 +18265,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
             return_type: ret.to_owned(),
             param_types: params.into_iter().map(str::to_owned).collect(),
             variadic: false,
+            noreturn: false,
             line: 1,
         };
         let decls = vec![
@@ -18304,6 +18372,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "int".to_owned(),
                 param_types: vec!["yaml_parser_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 1,
             },
             CDeclaration {
@@ -18311,6 +18380,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "void".to_owned(),
                 param_types: vec!["yaml_parser_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 2,
             },
             CDeclaration {
@@ -18318,6 +18388,7 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
                 return_type: "void".to_owned(),
                 param_types: vec!["yaml_token_t *".to_owned()],
                 variadic: false,
+                noreturn: false,
                 line: 3,
             },
         ];
@@ -20999,6 +21070,61 @@ Codec *make_codec(int variant) { (void)variant; return nullptr; }
         assert_eq!(cov_unit[0], "$(COV_CXX)");
         assert!(cov_unit.contains(&"$(CXX_COMPAT_FLAGS_CLANG)".to_owned()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A unit with its own flags has its contracts enforced too. What make is given to
+    /// look at is the unit's last semantic alone: a comma in a flag would end the call.
+    #[test]
+    fn a_unit_with_its_own_flags_has_its_contracts_enforced() {
+        let dir = temp_dir("per-tu-contracts");
+        let unit = |name: &str, semantics: &[&str]| PerTuCompileContext {
+            source: PathBuf::from(format!("/proj/lib/{name}.cpp")),
+            compiler: Some("/usr/bin/g++".to_owned()),
+            flags: std::iter::once("-Wp,-DX".to_owned())
+                .chain(
+                    semantics
+                        .iter()
+                        .map(|value| format!("-fcontract-evaluation-semantic={value}")),
+                )
+                .collect(),
+        };
+        let units = [
+            unit("observed", &["ignore", "observe"]),
+            unit("plain", &[]),
+            unit("odd", &["observe,)"]),
+        ];
+        write_cpp_per_tu_context(&dir, &units).unwrap();
+        let fragment = fs::read_to_string(dir.join("build_context_objects.mk")).unwrap();
+        let line = |object: &str| {
+            let rule = |line: &&str| line.starts_with('\t') && line.contains(object);
+            fragment.lines().find(rule).expect(object).to_owned()
+        };
+        let observed = "$(call BHF_ENFORCED_CONTRACTS,$(BHF_CXXFLAGS) $(CXXFLAGS) \
+                        -fcontract-evaluation-semantic=observe $(BHF_TOOLCHAIN_CXXFLAGS))";
+        assert!(line("main_0.o").contains(observed), "{}", line("main_0.o"));
+        let plain = "$(call BHF_ENFORCED_CONTRACTS,$(BHF_CXXFLAGS) $(CXXFLAGS) \
+                     $(BHF_TOOLCHAIN_CXXFLAGS))";
+        for unit in ["main_1.o", "main_2.o"] {
+            assert!(line(unit).contains(plain), "{}", line(unit));
+        }
+        // Built by a compiler without contracts.
+        assert!(!line("cov_0.o").contains("BHF_ENFORCED_CONTRACTS"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforcing_contracts_that_the_build_lets_pass_is_said() {
+        let of = |flags: &[&str]| enforced_contracts_note(flags.iter().copied());
+        let observe = "-fcontract-evaluation-semantic=observe";
+        let note = of(&["-fcontracts", observe]).expect("a note");
+        assert!(note.contains(observe) && note.contains("enforce"), "{note}");
+        assert!(of(&["-fcontract-evaluation-semantic=quick_enforce"]).is_some());
+        assert_eq!(
+            of(&[observe, "-fcontract-evaluation-semantic=ignore"]),
+            None
+        );
+        assert_eq!(of(&["-fcontract-evaluation-semantic=enforce"]), None);
+        assert_eq!(of(&["-fcontracts"]), None);
     }
 
     /// The extra sources and include dirs a C or C++ harness was generated

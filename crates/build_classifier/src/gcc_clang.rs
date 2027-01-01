@@ -18,6 +18,13 @@ pub fn classify_into(stderr: &str, hits: &mut Vec<BuildErrorKind>) {
             });
             continue;
         }
+        if let Some((name, needs)) = missing_language_feature(&lines, line_index) {
+            hits.push(BuildErrorKind::MissingLanguageFeature {
+                name: name.to_owned(),
+                needs: needs.to_owned(),
+            });
+            continue;
+        }
         // A `#error` directive a build-config guard reached. clang renders the
         // directive's text verbatim (`error: "no strtoull function found"`), gcc
         // prefixes it (`error: #error "..."`). Recognized ahead of the generic
@@ -735,6 +742,52 @@ fn identifier_used_as_call(lines: &[&str], diagnostic_index: usize, name: &str) 
         line.match_indices(name)
             .any(|(offset, _)| line[offset + name.len()..].trim_start().starts_with('('))
     })
+}
+
+const CONTRACTS: &str = "C++26 contracts: g++ 16 or later, with --cxx-std c++26 and \
+                         --cxxflags=-fcontracts";
+const COROUTINES: &str = "C++20 coroutines: --cxx-std c++20 or later";
+
+/// The keyword of a newer language, or the runtime symbol its code calls, that the
+/// diagnostic at `index` says is not known, and what it needs.
+fn missing_language_feature<'a>(
+    lines: &[&'a str],
+    index: usize,
+) -> Option<(&'a str, &'static str)> {
+    static UNDECLARED: OnceLock<Regex> = OnceLock::new();
+    let line = lines[index];
+    let undeclared = UNDECLARED.get_or_init(|| {
+        Regex::new(
+            "error: (?:use of undeclared identifier )?['\u{2018}]\
+             (contract_assert|co_await|co_yield|co_return)['\u{2019}]",
+        )
+        .expect("regex")
+    });
+    if let Some(caps) = undeclared.captures(line) {
+        let keyword = caps.get(1)?.as_str();
+        let needs = if keyword == "contract_assert" {
+            CONTRACTS
+        } else {
+            COROUTINES
+        };
+        return Some((keyword, needs));
+    }
+    // g++ 16 compiles contracts without the option that links what they call.
+    const HANDLER: &str = "handle_contract_violation";
+    if let Some(caps) = undefined_reference().captures(line) {
+        let symbol = caps.get(1)?.as_str();
+        return symbol
+            .strip_prefix(HANDLER)
+            .is_some_and(|rest| rest.starts_with('('))
+            .then(|| (&symbol[..HANDLER.len()], CONTRACTS));
+    }
+    // clang takes a `pre` or a `post` for the beginning of the body. The caret is on it.
+    malformed_function_body().captures(line)?;
+    let caret = lines.get(index + 2)?.find('^')?;
+    let specifier = lines.get(index + 1)?.get(caret..)?;
+    let name = &specifier[..specifier.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?];
+    let is_call = specifier[name.len()..].trim_start().starts_with(['(', '[']);
+    (matches!(name, "pre" | "post") && is_call).then_some((name, CONTRACTS))
 }
 
 fn malformed_function_body() -> &'static Regex {

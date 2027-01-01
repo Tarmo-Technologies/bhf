@@ -9,6 +9,7 @@
 // frames so the caller can attach them to the finding.
 
 use crate::abort::{self, Abort};
+use crate::contract;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SanitizerReport {
@@ -135,6 +136,12 @@ impl SanitizerReport {
         self.sanitizer == Some(Sanitizer::UndefinedBehaviorSanitizer)
             && !self.message.starts_with(UBSAN_ERROR_MARKER)
     }
+
+    /// Whether it is told by the place it names, that of the check which failed: a
+    /// function can have more than one, and its stack is that of each.
+    pub fn is_failed_check(&self) -> bool {
+        self.is_ubsan_check() || self.kind == contract::KIND
+    }
 }
 
 /// The direction of a faulting memory access, read as a token from the report.
@@ -260,6 +267,9 @@ impl Sanitizer {
 /// The kind of a crash by a signal that no sanitizer reports as an error.
 pub const FATAL_SIGNAL_KIND: &str = "fatal-signal";
 
+/// The kind of an exception that nothing in a C++ target caught.
+pub(crate) const CPP_EXCEPTION_KIND: &str = "cpp-uncaught-exception";
+
 /// The report in `stderr`: a sanitizer's, or that of a language's runtime or of
 /// bhf's driver for it. An `abort()` that a sanitizer's runtime reported is what
 /// [`crate::abort`] makes of it.
@@ -331,7 +341,9 @@ pub(crate) fn parse_runtime_report(stderr: &str) -> Option<SanitizerReport> {
         // An uncaught C++ exception: the bhf C++ harness reports one that left
         // the target (`== bhf cpp finding: CWE-248: <type>: <what>`), and the
         // C++ runtime prints its own line when one escaped a noexcept
-        // function and std::terminate ended the process.
+        // function and std::terminate ended the process. The predicate of a
+        // contract can be what threw.
+        .or_else(|| contract::parse_violation(stderr))
         .or_else(|| parse_cpp_exception(stderr))
 }
 
@@ -373,7 +385,7 @@ fn parse_cpp_exception(stderr: &str) -> Option<SanitizerReport> {
     };
     Some(SanitizerReport {
         sanitizer: Some(Sanitizer::AddressSanitizer),
-        kind: "cpp-uncaught-exception".to_owned(),
+        kind: CPP_EXCEPTION_KIND.to_owned(),
         rule_id: "BHF-231",
         message: if what.is_empty() {
             format!("uncaught C++ exception {exception}")
@@ -1953,11 +1965,13 @@ fn faults_in_null_page(access: &MemoryAccess) -> bool {
 /// Windows access violation or in-page error, a stack overflow, an arithmetic
 /// exception or other deadly signal, an overlapping copy, a refused
 /// allocation, ...) the catch-all heap-overflow rule BHF-201
-/// ([`earlier_asan_catch_all`]), an `abort()` that ASan reported among them.
+/// ([`earlier_asan_catch_all`]), an `abort()` that ASan reported among them. A
+/// violated C++ contract was the abort that followed it, BHF-210.
 /// `None` when the rule did not change.
 pub fn legacy_rule_id(report: &SanitizerReport) -> Option<&'static str> {
     let legacy = match report.sanitizer {
         None if abort::is_abort(report) => "BHF-201",
+        None if report.kind == contract::KIND => "BHF-210",
         Some(Sanitizer::UndefinedBehaviorSanitizer) if report.is_ubsan_check() => {
             let after = report
                 .message
@@ -2013,6 +2027,9 @@ fn earlier_asan_catch_all(kind: &str) -> bool {
 pub fn legacy_kind(report: &SanitizerReport) -> Option<String> {
     if abort::is_abort(report) {
         return Some(abort::REPORTED_KIND.to_owned());
+    }
+    if report.kind == contract::KIND {
+        return Some(FATAL_SIGNAL_KIND.to_owned());
     }
     if !is_asan_banner(report) {
         return None;

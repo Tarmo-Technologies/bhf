@@ -285,6 +285,58 @@ pub trait DeclarationView {
     fn function_suffix(&self) -> &str {
         ""
     }
+    /// Whether it is declared not to return ([`declares_noreturn`]).
+    fn noreturn(&self) -> bool {
+        false
+    }
+}
+
+/// Where the declaration that a grammar has at `start` of `source` begins with the
+/// attributes in front of it (`[[noreturn]]`, `__declspec(noreturn)`), which it can take
+/// for something else, and with the blanks before those.
+pub fn start_with_attributes(source: &[u8], start: usize) -> usize {
+    let mut start = start;
+    loop {
+        let before = source[..start].trim_ascii_end();
+        start = before.len();
+        let opened = if before.ends_with(b"]]") {
+            before.windows(2).rposition(|pair| pair == b"[[")
+        } else if before.ends_with(b")") {
+            ["__declspec", "__attribute__"].iter().find_map(|word| {
+                let at = before
+                    .windows(word.len())
+                    .rposition(|text| text == word.as_bytes())?;
+                // Nothing but it, up to its last parenthesis.
+                let (mut depth, arguments) = (0_i32, &before[at + word.len()..]);
+                let closes = arguments.trim_ascii_start().starts_with(b"(")
+                    && arguments.iter().enumerate().all(|(index, byte)| {
+                        depth += i32::from(*byte == b'(') - i32::from(*byte == b')');
+                        depth > 0 || byte.is_ascii_whitespace() || index + 1 == arguments.len()
+                    });
+                closes.then_some(at)
+            })
+        } else {
+            None
+        };
+        let in_comment = |at: &usize| {
+            let line = before[..*at].rsplit(|byte| *byte == b'\n').next();
+            line.is_some_and(|line| line.windows(2).any(|pair| pair == b"//"))
+        };
+        match opened.filter(|opened| !in_comment(opened)) {
+            Some(opened) => start = opened,
+            None => return start,
+        }
+    }
+}
+
+/// Whether the text of a declaration, without its parameters, says that the function
+/// does not return: a keyword or an attribute, or a macro that is one by its name.
+pub fn declares_noreturn(declaration: &str) -> bool {
+    declaration
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|word| {
+            word.trim_matches('_').eq_ignore_ascii_case("noreturn") || word.ends_with("_NORETURN")
+        })
 }
 
 /// Unwrap a function-like export-macro return type to its inner type:
@@ -572,6 +624,16 @@ pub fn synth_header_backed_c_stub_fuzz_driven<D: DeclarationView>(
     synth_c_stub_impl(decl, Some(resolved_return_type), true, true)
 }
 
+/// The body of a stub for `name`, which does not return: a project's own handler for a
+/// check that failed. Its caller is compiled to have nothing after the call. It ends
+/// the process in the words by which a target rejects its input.
+fn ending_stub_body(name: &str) -> String {
+    format!(
+        "fputs(\"assertion failed: {name} was called, which does not return (stub)\\n\", stderr);\n    \
+         abort();"
+    )
+}
+
 fn synth_c_stub_impl<D: DeclarationView>(
     decl: &D,
     body_return_type: Option<&str>,
@@ -585,7 +647,11 @@ fn synth_c_stub_impl<D: DeclarationView>(
     let body_return = body_return_type
         .map(unwrap_export_macro)
         .unwrap_or_else(|| rt_unwrapped.clone());
-    let ordinary_body = stub_body_for_declaration(decl, &body_return);
+    let ordinary_body = if decl.noreturn() {
+        Some(ending_stub_body(decl.name()))
+    } else {
+        stub_body_for_declaration(decl, &body_return)
+    };
     // A struct/union returned by value has no scalar neutral answer, so
     // `stub_body_for_declaration` declines and the containing target used to end
     // `failed_build` on an undefined symbol even under `--force`. When the stub
@@ -681,8 +747,14 @@ fn synth_c_stub_impl<D: DeclarationView>(
             expr = expr,
         ));
     }
+    // The file it goes into has <stdlib.h> at its top.
+    let include = if decl.noreturn() {
+        "#include <stdio.h>\n"
+    } else {
+        ""
+    };
     Some(format!(
-        "__attribute__((weak)) {rt} {name}({params}){suffix} {{\n    {body}\n}}\n",
+        "{include}__attribute__((weak)) {rt} {name}({params}){suffix} {{\n    {body}\n}}\n",
         rt = rt,
         name = decl.name(),
         params = params,
@@ -2179,6 +2251,85 @@ mod synth_tests {
         return_type: &'static str,
         params: Vec<String>,
     }
+
+    /// `void panic(const char *)`, declared not to return.
+    struct Panic(Vec<String>);
+    impl DeclarationView for Panic {
+        fn name(&self) -> &str {
+            "acme_panic"
+        }
+        fn return_type(&self) -> &str {
+            "void"
+        }
+        fn param_types(&self) -> &[String] {
+            &self.0
+        }
+        fn noreturn(&self) -> bool {
+            true
+        }
+    }
+
+    /// The compiler puts nothing after a call to it, and what comes next is any code.
+    #[test]
+    fn the_stub_of_a_function_that_does_not_return_ends_the_process() {
+        let decl = Panic(vec!["const char *".to_owned()]);
+        for stub in [
+            synth_c_stub(&decl).unwrap(),
+            synth_c_stub_fuzz_driven(&decl).unwrap(),
+            synth_header_backed_c_stub(&decl, "void").unwrap(),
+        ] {
+            assert!(
+                stub.contains("void acme_panic(const char * _bhf_p0)"),
+                "{stub}"
+            );
+            assert!(stub.contains("abort();"), "{stub}");
+            assert!(stub.starts_with("#include <stdio.h>\n"), "{stub}");
+            assert!(!stub.contains("return;"), "{stub}");
+            // In the words of a target that rejects its input, as its own handler
+            // for a failed check would.
+            assert!(stub.contains("assertion failed: acme_panic"), "{stub}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_begins_with_its_attributes() {
+        for (before, attributes) in [
+            ("int g(int);", ""),
+            ("int g(int);", "\n[[noreturn]]\n"),
+            ("int g(int);", " __declspec(noreturn) "),
+            (
+                "}",
+                " __attribute__((format(printf, 1, 2), noreturn)) [[gnu::cold]] ",
+            ),
+            // That of the function before it.
+            ("int g(int) __attribute__((cold)) { return h(1); }", " "),
+            ("X(__attribute__((cold)), 1)", " "),
+            // A comment.
+            ("int g(int); // [[noreturn]]", "\n"),
+            ("// __attribute__((noreturn))", "\n"),
+        ] {
+            let source = format!("{before}{attributes}void f(void);");
+            let start = start_with_attributes(source.as_bytes(), before.len() + attributes.len());
+            assert_eq!(&source[..start], before, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_noreturn_specifier_is_read_whatever_its_spelling() {
+        for text in [
+            "_Noreturn void f",
+            "[[noreturn]] void f",
+            "[[ gnu::cold, noreturn ]] void f",
+            "void f __attribute__((__noreturn__))",
+            "LIB_NORETURN void f",
+        ] {
+            assert!(declares_noreturn(text), "{text}");
+        }
+        for text in ["void f", "int noreturns", "void set_noreturn_flag"] {
+            assert!(!declares_noreturn(text), "{text}");
+        }
+    }
+
     impl DeclarationView for FakeDecl {
         fn name(&self) -> &str {
             self.name

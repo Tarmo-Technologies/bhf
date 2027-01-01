@@ -68,7 +68,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Cache the cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -133,7 +134,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       # The lane tests skip, and pass, when their toolchain is missing; these
       # steps install the interpreter, JVM, TypeScript, Rust-nightly, C#, Ada,
@@ -198,6 +200,7 @@ jobs:
             libz3-dev \
             clang-20 \
             libclang-rt-20-dev \
+            llvm-20 \
             cmake \
             ninja-build \
             libglib2.0-dev \
@@ -344,6 +347,11 @@ jobs:
                       symcc sym++; do
             command -v "$tool" >/dev/null || { echo "missing $tool after install" >&2; exit 1; }
           done
+          # A profile can be read by the tools of the clang that wrote it only,
+          # and the coverage test needs a second clang that has them (#503).
+          for tool in llvm-cov llvm-profdata; do
+            [ -x "$(clang-20 -print-prog-name="$tool")" ] || { echo "clang-20 has no $tool" >&2; exit 1; }
+          done
           # The runner image's PHP ships the pcov module disabled; enable it for
           # every installed PHP version and SAPI.
           sudo phpenmod -v ALL -s ALL pcov 2>/dev/null || true
@@ -471,7 +479,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Install a JDK 25 for Ghidra
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -552,7 +561,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Install bubblewrap and firejail, and give bubblewrap its namespaces
         run: |
@@ -621,6 +631,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Restore the WinAFL and DynamoRIO build
         id: winafl-build
