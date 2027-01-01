@@ -46,6 +46,10 @@ pub struct CppFunction {
     /// `template_type_params`. The presence of args is what lifts the template
     /// out of the ranker's "unsupported" filter and drives a turbofish call.
     pub instantiation_args: Vec<String>,
+    /// A declaration made of the return type, the name and the parameter types is not
+    /// this function's: it, or an earlier declaration in the source, has a
+    /// contract. A caller has to see the source.
+    pub needs_own_declaration: bool,
 }
 
 impl CppFunction {
@@ -995,6 +999,10 @@ pub fn parse_cpp_functions(source: &str) -> Result<Vec<CppFunction>, CppParseErr
             &mut functions,
             recover_macro_template_class_functions(source),
         );
+    }
+    let with_contract = contracts::functions(source);
+    for function in &mut functions {
+        function.needs_own_declaration |= with_contract.contains(&function.name);
     }
     annotate_overload_sets(&mut functions);
     annotate_template_instantiations(&mut functions, source);
@@ -3118,6 +3126,7 @@ fn collect_functions(
                         foreign_guard: guard.map(str::to_owned),
                         template_type_params: template_params.to_vec(),
                         instantiation_args: Vec::new(),
+                        needs_own_declaration: false,
                     });
                 }
             }
@@ -5213,6 +5222,33 @@ struct MappedFile {
         assert_eq!(blanked, "int pre(int x)                { return x; }");
     }
 
+    /// A caller made of the return type, the name and the parameter types would declare
+    /// another function, or one that does not link.
+    #[test]
+    fn a_function_whose_declaration_cannot_be_made_from_its_parts_is_marked() {
+        for (source, marked) in [
+            ("int f(int x) { return x; }", false),
+            ("static int f(int x) { return x; }", false),
+            ("extern int f(int x) { return x; }", false),
+            ("extern \"C++\" int f(int x) { return x; }", false),
+            ("int f(int x) noexcept { return x; }", false),
+            (
+                "extern \"C\" int g(int x); int f(int x) { return x; }",
+                false,
+            ),
+            ("int g(int x) pre(x > 0); int f(int x) { return x; }", false),
+            ("int f(int x) post(r: r > 0) { return x; }", true),
+            ("int f(int x) pre(x > 0); int f(int x) { return x; }", true),
+        ] {
+            let functions = parse_cpp_functions(source).unwrap();
+            let f = functions
+                .iter()
+                .find(|function| function.name == "f")
+                .expect(source);
+            assert_eq!(f.needs_own_declaration, marked, "{source}");
+        }
+    }
+
     #[test]
     fn parse_cpp_declarations_preserves_const_return_qualifier() {
         let decls =
@@ -6201,6 +6237,7 @@ LIB_NAMESPACE_END
             foreign_guard: None,
             template_type_params: Vec::new(),
             instantiation_args: Vec::new(),
+            needs_own_declaration: false,
         }
     }
 

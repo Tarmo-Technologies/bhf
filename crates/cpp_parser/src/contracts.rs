@@ -5,6 +5,7 @@
 //! function. `pre` and `post` are keywords only behind a function's declarator, so
 //! that is what decides: a function, a variable or a call of that name stays.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// `source` with each contract blanked. No byte moves and no line changes.
@@ -18,6 +19,13 @@ pub(crate) fn blank(source: &str) -> String {
         }
     }
     String::from_utf8(bytes).unwrap_or_else(|_| source.to_owned())
+}
+
+/// The functions that a declaration in `source` gives a contract, without their
+/// namespace or class.
+pub(crate) fn functions(source: &str) -> BTreeSet<String> {
+    let named = contracts(source).into_iter().map(|found| found.function);
+    named.filter(|name| !name.is_empty()).collect()
 }
 
 struct Contract {

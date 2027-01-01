@@ -259,6 +259,8 @@ For a C direct harness (manual or `auto`) whose target is a `static` function de
 
 A file that has a `main` of its own, such as a single-file tool, is included the same way for every target in it, `static` or not, with its `main` renamed: linked beside the harness, it would bring a second `main`.
 
+A C++ function with a contract is also included with its file when no header declares it, since the harness cannot repeat its declaration.
+
 The file is included by its name, except one that is called `main.c` or `main.cpp` like the harness itself: that one is included by its absolute path. `bhf capsule` and `bhf export regression` replace that path, so a capsule uses the copy it ships and a suite the file in `SOURCE_ROOT`.
 
 ## How Inputs Become Arguments

@@ -442,6 +442,9 @@ struct CppTemplateContext {
     /// identifier`, the third-largest residual build-error class in the forced
     /// sweep.
     has_target_header: bool,
+    /// Whether to declare it even so: one in a namespace, which the header that names it
+    /// need not declare. Not when the declaration made here is not the function's.
+    redeclares_target: bool,
     using_namespaces: Vec<String>,
     uses_array: bool,
     uses_bitset: bool,
@@ -1673,6 +1676,17 @@ fn build_cpp_context_common(
             .params
             .iter()
             .any(|param| param.cpp_type.contains('&') || param.cpp_type.contains("std::"));
+    // A free function that a declaration made here would not stand for, for it has a
+    // contract. Unless a header declares it.
+    let include_source_for_declaration = input.target.needs_own_declaration
+        && !input.target.api.is_method
+        && is_cpp_implementation_file(input.source_path)
+        && !target_header_declares(
+            input.target_includes,
+            input.target_includes_dirs,
+            input.source_path,
+            &input.target.name,
+        );
     // The caller already lists the source: a static target, or a source with a
     // `main` of its own.
     let source_already_included = input
@@ -1683,7 +1697,8 @@ fn build_cpp_context_common(
         || include_source_for_receiver
         || include_source_for_type_defs
         || include_source_for_template
-        || include_source_for_reference_param;
+        || include_source_for_reference_param
+        || include_source_for_declaration;
     let mut target_includes = input.target_includes.to_vec();
     let mut target_sources = input.target_sources.to_vec();
     if include_source {
@@ -1908,6 +1923,8 @@ fn build_cpp_context_common(
         target_is_constructor,
         target_is_method: input.target.api.is_method,
         has_target_header,
+        redeclares_target: !input.target.qualifier_path.is_empty()
+            && !input.target.needs_own_declaration,
         using_namespaces,
         uses_array,
         uses_bitset,
@@ -3309,6 +3326,88 @@ mod tests {
         assert_eq!(composed("JNIEXPORT jstring"), "jstring");
         assert_eq!(composed("static inline const char *"), "const char *");
         assert_eq!(composed("int"), "int");
+    }
+
+    /// `int grade(int)` of `source`, with `headers` (name and text) beside it. The text of
+    /// the harness and of its Makefile.
+    fn harness_of_grade(name: &str, source: &str, headers: &[(&str, &str)]) -> (String, String) {
+        let (_guard, out) = temp_dir(name);
+        let target = cpp_parser::parse_cpp_functions(source)
+            .unwrap()
+            .into_iter()
+            .find(|function| function.name == "grade")
+            .unwrap();
+        let args = grade_args(&out, source, target, headers);
+        let result = generate_cpp_direct_harness(args).unwrap();
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        (
+            read(&result.main_cpp),
+            read(&result.main_cpp.with_file_name("Makefile")),
+        )
+    }
+
+    /// For `target`, `int grade(int)` of `source` in `grade.cpp`, to generate in `out`.
+    fn grade_args(
+        out: &Path,
+        source: &str,
+        target: CppFunction,
+        headers: &[(&str, &str)],
+    ) -> GenerateCppDirectArgs {
+        let source_path = out.join("grade.cpp");
+        fs::write(&source_path, source).unwrap();
+        for (header, text) in headers {
+            fs::write(out.join(header), text).unwrap();
+        }
+        GenerateCppDirectArgs {
+            decoder_limits: Default::default(),
+            force: false,
+            harness_id: "H-GRADE001".to_owned(),
+            output_dir: out.join("out"),
+            source_path: source_path.clone(),
+            return_type: target.return_type.clone(),
+            target,
+            params: vec![CppParameter {
+                name: "x".to_owned(),
+                cpp_type: "int".to_owned(),
+            }],
+            target_includes: headers
+                .iter()
+                .map(|(header, _)| (*header).to_owned())
+                .collect(),
+            target_includes_dirs: vec![out.to_path_buf()],
+            target_sources: vec![source_path],
+            compile_flags: Vec::new(),
+            c_runtime_include: runtime_dir(),
+            using_namespaces: Vec::new(),
+            result_cleanup: None,
+            constructor_params: Vec::new(),
+            type_defs: Vec::new(),
+            default_constructible_classes: Vec::new(),
+            parameter_constructions: Vec::new(),
+            receiver_class_override: None,
+            factory_plan: None,
+        }
+    }
+
+    /// What the caller would declare is not the function, or does not have its contract.
+    #[test]
+    fn a_function_that_needs_its_own_declaration_is_included_with_its_source() {
+        for source in [
+            "int grade(int x) post(r: r >= 0) { return x / 2; }",
+            "int grade(int x) pre(x > 0); int grade(int x) { return x / 2; }",
+        ] {
+            for headers in [&[][..], &[("other.h", "int other(int x);\n")][..]] {
+                let (main, makefile) = harness_of_grade("own-declaration", source, headers);
+                assert!(main.contains("grade.cpp\""), "{source}\n{main}");
+                assert!(!main.contains("grade(int);"), "{source}\n{main}");
+                assert!(!makefile.contains("grade.cpp"), "{source}\n{makefile}");
+            }
+        }
+        let (main, makefile) =
+            harness_of_grade("made-up", "int grade(int x) { return x / 2; }", &[]);
+        assert!(main.contains("int grade(int);"), "{main}");
+        assert!(!main.contains("grade.cpp\""), "{main}");
+        assert!(makefile.contains("grade.cpp"), "{makefile}");
     }
 
     #[test]
