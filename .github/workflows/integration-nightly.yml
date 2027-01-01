@@ -68,7 +68,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Cache the cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -133,7 +134,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       # The lane tests skip, and pass, when their toolchain is missing; these
       # steps install the interpreter, JVM, TypeScript, Rust-nightly, C#, Ada,
@@ -477,7 +479,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Install a JDK 25 for Ghidra
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -558,7 +561,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Install bubblewrap and firejail, and give bubblewrap its namespaces
         run: |
@@ -627,6 +631,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Restore the WinAFL and DynamoRIO build
         id: winafl-build

@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -297,6 +298,33 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_no_continue_on_error_is_added(self):
         self.assertNotIn("continue-on-error:", self.source)
+
+
+class PinnedToolchainTests(unittest.TestCase):
+    """What a job leaves out of rust-toolchain.toml's toolchain, rustup installs
+    when a command first runs rustc or cargo. pip runs `rustc --version` and
+    kills it after half a second: the install it cut off failed the next cargo."""
+
+    MINIMUM = "1.88.0"
+
+    def test_every_job_installs_the_pinned_toolchain_with_its_components(self):
+        pinned = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]
+        found = 0
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            source = workflow.read_text()
+            steps = re.findall(
+                r"uses: dtolnay/rust-toolchain@[^\n]*\n +with:\n((?: +[a-z]+: [^\n]*\n)+)", source)
+            self.assertEqual(len(steps), source.count("dtolnay/rust-toolchain@"), workflow.name)
+            for step in steps:
+                inputs = dict(re.findall(r"^ +([a-z]+): (.*)$", step, re.M))
+                if inputs["toolchain"] == self.MINIMUM:
+                    continue
+                found += 1
+                with self.subTest(workflow=workflow.name, inputs=inputs):
+                    self.assertEqual(inputs["toolchain"], pinned["channel"])
+                    self.assertEqual(
+                        set(inputs.get("components", "").split(", ")), set(pinned["components"]))
+        self.assertGreater(found, 10)
 
 
 class ClassificationStepTests(unittest.TestCase):

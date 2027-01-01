@@ -107,7 +107,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
-          components: clippy
+          components: clippy, rustfmt
 
       # The crates the lockfile names, downloaded once rather than on every run.
       - name: Cache the cargo registry
@@ -273,6 +273,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Cache the cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -331,6 +332,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Cache the cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -382,6 +384,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       - name: Install cargo-nextest
         run: bash scripts/ci/install-nextest.sh
@@ -783,6 +786,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.99.0
+          components: clippy, rustfmt
 
       # Every crate's unit tests, the daemon's included: a test that only
       # holds on Unix is cfg-gated in the source, so nothing is filtered here.
