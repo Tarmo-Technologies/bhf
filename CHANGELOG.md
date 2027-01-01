@@ -9,6 +9,7 @@
 
 ### Fixed
 - `contract_assert` is no longer defined away as an unknown macro when the build lacks contracts. The target fails to build, and the reason names what it needs (GCC 16 or later with `--cxx-std c++26 --cxxflags=-fcontracts`), also when only the violation handler is missing at link time. C++20 coroutines are reported the same way.
+- C++ functions with a `pre` or `post` are targets. The parser stopped at the contract, so they were missing and nothing said so.
 - An exception that escapes a `noexcept` function is told apart by the function. All of one type were a single finding without a location.
 
 ## 0.7.1 - 2026-12-28

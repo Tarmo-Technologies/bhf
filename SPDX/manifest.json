@@ -4251,6 +4251,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cpp_parser/src/contracts.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cpp_parser/src/lib.rs",
       "license": "Apache-2.0"
     },

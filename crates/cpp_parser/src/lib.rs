@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod contracts;
+
 use c_parser::{push_located_token, LocatedToken};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -877,13 +879,15 @@ fn blank_namespace_delimiter_macros(source: &str) -> String {
 }
 
 /// Run every offset-preserving source pre-pass tree-sitter needs before a parse:
-/// blank namespace-delimiter macros, class-modifier macros, then function-decoration
-/// macros. Each is brace-neutral and length-preserving, so byte offsets reported by
+/// blank contracts, namespace-delimiter macros, class-modifier macros, then
+/// function-decoration macros. Each is brace-neutral and length-preserving, so byte offsets reported by
 /// tree-sitter still index the ORIGINAL source.
 fn prepare_cpp_source(source: &str) -> String {
     blank_function_decoration_macros(&blank_function_like_decoration_macros(
         &blank_class_modifier_macros(&blank_class_template_declaration_macros(
-            &normalize_macro_access_specifiers(&blank_namespace_delimiter_macros(source)),
+            &normalize_macro_access_specifiers(&blank_namespace_delimiter_macros(
+                &contracts::blank(source),
+            )),
         )),
     ))
 }
@@ -5124,6 +5128,89 @@ struct MappedFile {
         assert!(template("Widget::Slot"));
         assert!(!template("Widget"));
         assert!(!template("record"));
+    }
+
+    /// C++26 function contracts, which the grammar does not have.
+    #[test]
+    fn functions_with_contracts_are_found() {
+        let source = "int with_pre(int x) pre(x > 0) { return x; }\n\
+             int with_both(int x)\n\
+             \x20 pre (x > 0)\n\
+             \x20 post [[likely]] (r: r > 0) // pre (\n\
+             {\n\
+             \x20 return x;\n\
+             }\n\
+             int with_noexcept(int x) noexcept(true) pre(x > 0) { return x; }\n\
+             auto trailing(int x) -> std::vector<int> pre(x > ')') { return {x}; }\n\
+             template <class T> T constrained(T x) requires Number<T> pre(x > 0) { return x; }\n\
+             namespace ns { int nested(int x) pre(x > 0) { return x; } }\n\
+             struct Box {\n\
+             \x20 int v;\n\
+             \x20 explicit Box(int a) pre(a > 0) : v(a) {}\n\
+             \x20 int inside(int x) const pre(x > v) { return x; }\n\
+             \x20 int outside(int x) const pre(x > v);\n\
+             \x20 bool operator()(int x) const & pre(x > v) { return x; }\n\
+             };\n\
+             int Box::outside(int x) const pre(x > v) { return x; }\n\
+             int plain(int x) { return x; }\n";
+        let found = parse_cpp_functions(source).unwrap();
+        let found: Vec<(&str, u32)> = found
+            .iter()
+            .map(|function| (function.name.as_str(), function.line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("with_pre", 1),
+                ("with_both", 2),
+                ("with_noexcept", 8),
+                ("trailing", 9),
+                ("constrained", 10),
+                ("nested", 11),
+                ("Box", 14),
+                ("inside", 15),
+                ("operator()", 17),
+                ("outside", 19),
+                ("plain", 20),
+            ]
+        );
+        let prepared = prepare_cpp_source(source);
+        assert_eq!(prepared.len(), source.len());
+        assert_eq!(prepared.lines().count(), source.lines().count());
+        assert!(!prepared.contains("post"), "{prepared}");
+        let declared = parse_cpp_declarations("int f(int x) pre(x > 0) post(r: r > x);").unwrap();
+        assert_eq!(declared[0].name, "f");
+        assert_eq!(declared[0].param_types, ["int"]);
+    }
+
+    /// `pre` and `post` are names elsewhere.
+    #[test]
+    fn what_is_named_like_a_contract_is_kept() {
+        for source in [
+            "int pre(int x) { return x; }",
+            "int pre(int x) { return post(x); } int post(int x);",
+            "static const Box pre(1);",
+            "Box const pre(1);",
+            "std::vector<int> post(3);",
+            "CJSON_PUBLIC(int) pre(int x) { return x; }",
+            "static CJSON_PUBLIC(int) pre(int x) { return x; }",
+            "extern \"C\" __declspec(dllexport) int pre(int x) { return x; }",
+            "void f(int x) { if (x) pre(x); while (x) post(x); for (;;) pre(x); }",
+            "void f(int x) { if constexpr (true) pre(x); else post(x); }",
+            "int f(int x) { return g(x) & pre(x); }",
+            "int f(int x) { int y = g(x) && pre(x); return y * pre(x); }",
+            "void f(int x) { UNUSED(x) pre(x); }",
+            "void f(int x) { g(x); pre(x); node.pre(x); node->post(x); }",
+            "#define CHECKED(f) f(x) pre(x > 0)\nint y;",
+            "// int f(int x) pre(x > 0);\nconst char *s = \"int f(int x) pre(x > 0);\";",
+            "const char *s = R\"(\nint f(int x) pre(x > 0) {\n)\";",
+            "int f(int x) pre(x > 0",
+        ] {
+            assert_eq!(contracts::blank(source), source);
+        }
+        let named = "int pre(int x) post(r: r > 0) { return x; }";
+        let blanked = contracts::blank(named);
+        assert_eq!(blanked, "int pre(int x)                { return x; }");
     }
 
     #[test]
