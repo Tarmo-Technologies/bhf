@@ -1025,10 +1025,6 @@ if [[ -n "$SUDO_INSTALL_WORD" || "${EUID:-$(id -u)}" -eq 0 ]]; then
   run_with_optional_prefix "$SUDO_INSTALL_WORD" chown -R root:root "$NEW_PREFIX"
 fi
 
-if [[ -d "$PREFIX/packs" ]]; then
-  run_with_optional_prefix "$SUDO_INSTALL_WORD" rm -rf "$NEW_PREFIX/packs"
-  run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$PREFIX/packs" "$NEW_PREFIX/packs"
-fi
 if [[ -d "$PREFIX/corpora" ]]; then
   run_with_optional_prefix "$SUDO_INSTALL_WORD" rm -rf "$NEW_PREFIX/corpora"
   run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$PREFIX/corpora" "$NEW_PREFIX/corpora"
@@ -1047,6 +1043,13 @@ if [[ "$NO_CONTENT" -eq 0 ]]; then
 else
   printf 'Skipping content pack installation.\n'
 fi
+# Keep the packs that are installed already. This bundle's own pack takes the
+# place of one with its name, which an earlier install of the same version left.
+for pack in "$PREFIX/packs"/*; do
+  [[ -e "$pack" && ! -e "$NEW_PREFIX/packs/${pack##*/}" ]] || continue
+  run_with_optional_prefix "$SUDO_INSTALL_WORD" mkdir -p "$NEW_PREFIX/packs"
+  run_with_optional_prefix "$SUDO_INSTALL_WORD" cp -a "$pack" "$NEW_PREFIX/packs/"
+done
 
 SEED_TAR="$PACK_ROOT/corpus/seeds.tar.gz"
 if [[ "$INSTALL_SEEDS" -eq 1 && "$NO_CONTENT" -eq 0 && "$DRY_RUN" -eq 0 ]]; then

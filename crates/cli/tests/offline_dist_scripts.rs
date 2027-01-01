@@ -1689,6 +1689,14 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
         prefix.join("packs").join(pack_id).to_str().unwrap()
     );
     assert!(!receipt["install_dir"].as_str().unwrap().contains(".new."));
+    // The same bundle installs again, to repair an install or add a language,
+    // and the packs of others stay.
+    let own_pack = prefix.join("packs/site/keep.txt");
+    fs::create_dir_all(own_pack.parent().unwrap()).unwrap();
+    fs::write(&own_pack, "site").unwrap();
+    assert_success(install(), "second install of the same bundle");
+    assert_eq!(fs::read_to_string(&own_pack).unwrap(), "site");
+    assert!(prefix.join("packs").join(pack_id).join("install.json").is_file());
     let active_binary = fs::read(prefix.join("bhf")).unwrap();
     let active_link = fs::read_link(bin_dir.join("bhf")).unwrap();
     let rule_path = bundle.join("content/packs/current/rules/static.json");
