@@ -21,6 +21,7 @@
 - The variables that the Ada, Fortran, COBOL and PHP runtimes read for themselves (`GNAT_*`, `GFORTRAN_*`, `COB_*`, `ZEND_*`, …) are not missing dependencies of the target. bhf set them to a made-up path after the first fuzz pass, and every finding of a later pass was `lab_only` with the reason `stubbed_value`. A COBOL run listed 89 of them.
 - `--cxx-std` applies to C++ alone. It was also given to C targets, which clang refuses to build.
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
+- The container images install from the 20261231T000000Z Ubuntu archive snapshot, whose sqlite has the fixes the image scan asks for, and no longer carry Ruby's bundled `debug` gem (`rdbg`), whose remote debugger has two critical advisories (#504). bhf does not use the gem.
 
 ## 0.7.1 - 2026-12-28
 
