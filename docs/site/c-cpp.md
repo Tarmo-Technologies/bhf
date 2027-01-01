@@ -492,6 +492,7 @@ Exceptions that escape two `noexcept` functions are two findings, each with the 
 
 A `pre`, `post` or `contract_assert` that does not hold is a BHF-415 finding of its own, with the contract, its function and its line. It takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
 
+- **Semantics.** With `-fcontract-evaluation-semantic=observe` a violation is printed and the program goes on, and with `quick_enforce` it ends without naming the contract. bhf builds the harness with `enforce` in place of either and says so. `ignore` stays as it is: the contracts are not checked.
 - **Preconditions of the target.** The harness calls the target with any value the input gives, also one that its own `pre` rules out. Such a finding is `lab_only` with the reason `contract_assertion`. A `pre` that the target's own code violates in a call is a finding like any other.
 
 ### Runtime oracles

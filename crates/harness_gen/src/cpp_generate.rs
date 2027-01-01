@@ -4051,6 +4051,58 @@ mod tests {
         assert!(main.contains("_bhf_receiver.read("), "{main}");
     }
 
+    /// The process ends well after a violation that is `observe`d, and `quick_enforce`
+    /// does not say which contract it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_contract_the_build_lets_pass_is_enforced() {
+        if !std::process::Command::new("make")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skip: make unavailable");
+            return;
+        }
+        let (_out_guard, out) = temp_dir("cpp-contracts");
+        let source = "int grade(int x) { return x; }";
+        let target = cpp_parser::parse_cpp_functions(source).unwrap().remove(0);
+        let semantic = |value: &str| format!("-fcontract-evaluation-semantic={value}");
+        let mut args = grade_args(&out, source, target, &[]);
+        args.output_dir = out.clone();
+        args.compile_flags = vec!["-fcontracts".to_owned(), semantic("observe")];
+        generate_cpp_direct_harness(args).unwrap();
+        let last_semantic = |toolchain: Option<&str>| -> Option<String> {
+            let mut command = std::process::Command::new("make");
+            command.arg("-C").arg(&out).args(["-n", "main", "CXX=g++"]);
+            command
+                .env_remove("CXXFLAGS")
+                .env_remove("BHF_TOOLCHAIN_CXXFLAGS");
+            if let Some(value) = toolchain {
+                command.env("BHF_TOOLCHAIN_CXXFLAGS", semantic(value));
+            }
+            let output = command.output().expect("run make -n");
+            assert!(output.status.success(), "{output:?}");
+            let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+            let link = printed
+                .lines()
+                .find(|line| line.contains("-o main main.cpp"))
+                .unwrap_or_else(|| panic!("the link of main in:\n{printed}"));
+            link.split_whitespace()
+                .filter_map(|word| word.strip_prefix("-fcontract-evaluation-semantic="))
+                .next_back()
+                .map(str::to_owned)
+        };
+        assert_eq!(last_semantic(None).as_deref(), Some("enforce"));
+        assert_eq!(
+            last_semantic(Some("quick_enforce")).as_deref(),
+            Some("enforce")
+        );
+        // The one given last is in force, and one that skips the checks is a choice.
+        assert_eq!(last_semantic(Some("ignore")).as_deref(), Some("ignore"));
+        assert_eq!(last_semantic(Some("enforce")).as_deref(), Some("enforce"));
+    }
+
     /// The C++ Makefile names its binaries with `.exe` on Windows, as the C one
     /// does, and keeps the goal names bhf uses (`make main`, `make cov`).
     #[cfg(unix)]
