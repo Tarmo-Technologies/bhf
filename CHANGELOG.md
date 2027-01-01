@@ -28,6 +28,7 @@
 - `install.sh` can install the same bundle again, for example to add a language. It refused because its content pack was installed already, and left a `/opt/bhf.new.*` directory behind.
 - C and C++ targets built with clang 14, 15 or 16 (Ubuntu 22.04, Debian 12) no longer get a false BHF-210 finding on a host whose kernel uses 32 bits of mmap randomization, the default of Ubuntu 24.04 and of containers on it. AddressSanitizer before LLVM 17 ends about one start in four there before `main`. bhf starts such a harness without randomization, and where a container refuses that, runs the input again.
 - A C, C++ or Ada target that fuzzed only because `--force` invented an argument is marked as forced, and its findings are low in severity and confidence, as `--help` says and as Go and C# did. One such crash could be reported as critical.
+- `bhf replay` of a finding that `bhf fuzz --differential-harness` made works with a relative path and with the finding's ID. It did not find the harness.
 - The nightly integration run installs the LLVM tools of its second clang, so the test that reads a coverage profile with another clang's own tools runs there. It skipped, which fails the run (#503).
 - The scheduled `reset=persistent` and `reset=fast` benchmarks require 2x the runs and a third of the reset time of a `loadvm` (they required 3x and a fifth). Eight of fifteen scheduled runs measured the first under 3x, on commits that also passed.
 

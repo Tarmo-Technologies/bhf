@@ -16423,6 +16423,13 @@ pub(crate) fn replay_in_loop_divergence(
     runner_for: impl Fn(PathBuf) -> Result<replay_min::HarnessRunner, String>,
 ) -> Result<crate::replay::LaneReplay, String> {
     use crate::replay::{Detail, LaneReplay};
+    // Both builds run from the work directory, where a path relative to this
+    // process's directory names nothing.
+    let absolute = |path: &Path| {
+        std::path::absolute(path).map_err(|error| format!("resolve {}: {error}", path.display()))
+    };
+    let finding_dir = &absolute(finding_dir)?;
+    let harness_a = &absolute(harness_a)?;
     let path = finding_dir.join("finding.json");
     let record: serde_json::Value = fs::read(&path)
         .ok()
