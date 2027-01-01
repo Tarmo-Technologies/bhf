@@ -1066,9 +1066,14 @@ fn offline_dist_installer_gives_a_system_install_to_root() {
         assert_success(output.clone(), "installer dry-run");
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    let system = plan(Path::new("/opt/bhf-owner-test"));
+    // A directory that only root can write, as `/opt` is on most systems.
+    let parent = bundle.join("opt");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let prefix = parent.join("bhf");
+    let system = plan(&prefix);
     assert!(
-        system.contains("chown -R root:root /opt/bhf-owner-test.new."),
+        system.contains(&format!("chown -R root:root {}.new.", prefix.display())),
         "{system}"
     );
     // An install in a directory the user can write stays the user's own.
