@@ -11327,6 +11327,14 @@ fn quoted_local_includes(source: &str) -> Vec<String> {
     includes
 }
 
+/// Why there is no harness for `target`.
+pub(crate) fn consteval_reason(target: &str) -> String {
+    format!(
+        "C++ target '{target}' is consteval: it runs at compile time only, with a constant, \
+         and cannot be fuzzed. Fuzz a function that it shares its code with"
+    )
+}
+
 fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
     if !matches!(args.kind.as_str(), "direct" | "sequence") {
         bail!("C++ harness emitter supports --kind direct or --kind sequence");
@@ -11350,6 +11358,9 @@ fn run_cpp_direct(args: &GenerateHarnessArgs) -> Result<()> {
     )?;
     if let Some(warning) = warning {
         bhfeprintln!("{warning}");
+    }
+    if cpp_parser::is_consteval(&function) {
+        bail!("{}", consteval_reason(target_name));
     }
 
     // §27.5 phase 3: steer a templated target with no call-site-detected

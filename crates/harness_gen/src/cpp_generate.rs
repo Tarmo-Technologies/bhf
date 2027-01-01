@@ -445,6 +445,8 @@ struct CppTemplateContext {
     /// Whether to declare it even so: one in a namespace, which the header that names it
     /// need not declare. Not when the declaration made here is not the function's.
     redeclares_target: bool,
+    /// The forward declaration has to say so when the header's does.
+    is_noexcept: bool,
     using_namespaces: Vec<String>,
     uses_array: bool,
     uses_bitset: bool,
@@ -1676,9 +1678,12 @@ fn build_cpp_context_common(
             .params
             .iter()
             .any(|param| param.cpp_type.contains('&') || param.cpp_type.contains("std::"));
-    // A free function that a declaration made here would not stand for, for it has a
-    // contract. Unless a header declares it.
+    // A free function that a declaration made here would not stand for: one with a
+    // contract, C linkage, `inline`, a deduced type. Unless a header declares it, or it
+    // is libFuzzer's entry point, whose declaration is always the same and which
+    // libFuzzer's own `main` has to find in a file of its own.
     let include_source_for_declaration = input.target.needs_own_declaration
+        && input.target.name != "LLVMFuzzerTestOneInput"
         && !input.target.api.is_method
         && is_cpp_implementation_file(input.source_path)
         && !target_header_declares(
@@ -1925,6 +1930,7 @@ fn build_cpp_context_common(
         has_target_header,
         redeclares_target: !input.target.qualifier_path.is_empty()
             && !input.target.needs_own_declaration,
+        is_noexcept: input.target.is_noexcept,
         using_namespaces,
         uses_array,
         uses_bitset,
@@ -3395,6 +3401,10 @@ mod tests {
         for source in [
             "int grade(int x) post(r: r >= 0) { return x / 2; }",
             "int grade(int x) pre(x > 0); int grade(int x) { return x / 2; }",
+            "extern \"C\" int grade(int x) { return x / 2; }",
+            "inline int grade(int x) { return x / 2; }",
+            "auto grade(int x) -> int { return x / 2; }",
+            "namespace school { constexpr int grade(int x) { return x / 2; } }",
         ] {
             for headers in [&[][..], &[("other.h", "int other(int x);\n")][..]] {
                 let (main, makefile) = harness_of_grade("own-declaration", source, headers);
@@ -3408,6 +3418,27 @@ mod tests {
         assert!(main.contains("int grade(int);"), "{main}");
         assert!(!main.contains("grade.cpp\""), "{main}");
         assert!(makefile.contains("grade.cpp"), "{makefile}");
+    }
+
+    /// Its header has the declaration, which another one may not agree with.
+    #[test]
+    fn a_header_that_declares_the_function_is_enough() {
+        let header = [(
+            "grade.h",
+            "namespace school { constexpr int grade(int x) noexcept; }\n",
+        )];
+        let own = "namespace school { constexpr int grade(int x) noexcept { return x / 2; } }";
+        let (main, _) = harness_of_grade("own-in-header", own, &header);
+        assert!(!main.contains("grade(int)"), "{main}");
+        assert!(!main.contains("grade.cpp\""), "{main}");
+
+        let header = [(
+            "grade.h",
+            "namespace school { int grade(int x) noexcept; }\n",
+        )];
+        let plain = "namespace school { int grade(int x) noexcept { return x / 2; } }";
+        let (main, _) = harness_of_grade("noexcept-in-header", plain, &header);
+        assert!(main.contains("int grade(int) noexcept;"), "{main}");
     }
 
     #[test]

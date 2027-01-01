@@ -259,7 +259,7 @@ For a C direct harness (manual or `auto`) whose target is a `static` function de
 
 A file that has a `main` of its own, such as a single-file tool, is included the same way for every target in it, `static` or not, with its `main` renamed: linked beside the harness, it would bring a second `main`.
 
-A C++ function with a contract is also included with its file when no header declares it, since the harness cannot repeat its declaration.
+A C++ function is also included with its file when the harness cannot repeat its declaration and no header has one: a function with a contract, C linkage, `inline`, `constexpr`, a computed `noexcept`, or a deduced or trailing return type. A `consteval` function runs only in the compiler, so it is report-only.
 
 The file is included by its name, except one that is called `main.c` or `main.cpp` like the harness itself: that one is included by its absolute path. `bhf capsule` and `bhf export regression` replace that path, so a capsule uses the copy it ships and a suite the file in `SOURCE_ROOT`.
 

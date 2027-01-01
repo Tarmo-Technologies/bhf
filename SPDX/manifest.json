@@ -2803,6 +2803,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "crates/cli/tests/auto_cpp_declarations.rs",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "crates/cli/tests/auto_cpp_destructor_repair.rs",
       "license": "Apache-2.0"
     },

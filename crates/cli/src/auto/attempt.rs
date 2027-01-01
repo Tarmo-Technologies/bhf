@@ -3297,6 +3297,15 @@ fn run_attempt(
             }
         }
     }
+    // A `consteval` function has no code to call, which no stub and no `--force` changes.
+    if !is_prebuilt
+        && matches!(candidate.lang, crate::auto::candidate::Lang::Cpp)
+        && cpp_target_function(candidate)
+            .is_some_and(|function| cpp_parser::is_consteval(&function))
+    {
+        let reason = crate::generate_harness::consteval_reason(&candidate.name);
+        return report_only_attempt(candidate, work_dir, decl_index, reason);
+    }
     // Pre-skip the DOOMED compile when a C++ target's RETURN type is a bare
     // identifier undefined anywhere in the scanned tree and not a primitive/std
     // type — an external framework type like MFC `CString`. The harness captures
@@ -6821,6 +6830,18 @@ fn cpp_candidate_name_matches(function: &cpp_parser::CppFunction, requested: &st
     function.name == requested_base || cpp_qualified_name(function) == requested_base
 }
 
+/// The function that `candidate` is, by its line where several have its name.
+fn cpp_target_function(candidate: &Candidate) -> Option<cpp_parser::CppFunction> {
+    let source = crate::source_text::read_source_text(&candidate.source_path).ok()?;
+    let mut functions = cpp_parser::parse_cpp_functions(&source).ok()?;
+    functions.retain(|function| cpp_candidate_name_matches(function, &candidate.name));
+    let index = functions
+        .iter()
+        .position(|function| function.line == candidate.line)
+        .unwrap_or(0);
+    functions.into_iter().nth(index)
+}
+
 /// See the pre-skip site in `run_attempt`: a C++ target whose RETURN type is a
 /// bare identifier undefined anywhere in the scanned tree (and not a primitive/std
 /// type) — MFC `CString`, a vendor SDK class. CONSERVATIVE: only a SINGLE
@@ -6831,16 +6852,7 @@ fn cpp_target_undefined_return_type(
     candidate: &Candidate,
     decl_index: &DeclarationIndex,
 ) -> Option<String> {
-    let source = crate::source_text::read_source_text(&candidate.source_path).ok()?;
-    let functions = cpp_parser::parse_cpp_functions(&source).ok()?;
-    let target = functions
-        .iter()
-        .find(|f| cpp_candidate_name_matches(f, &candidate.name) && f.line == candidate.line)
-        .or_else(|| {
-            functions
-                .iter()
-                .find(|f| cpp_candidate_name_matches(f, &candidate.name))
-        })?;
+    let target = cpp_target_function(candidate)?;
     // Apply the call-site template instantiation (`T` -> `int`) so an INSTANTIATED
     // template's return type is judged as its concrete type. Without this, a
     // `template<typename T> T fold_as(..)` called `fold_as<int>(..)` — which

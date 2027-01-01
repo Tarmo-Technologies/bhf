@@ -47,9 +47,12 @@ pub struct CppFunction {
     /// out of the ranker's "unsupported" filter and drives a turbofish call.
     pub instantiation_args: Vec<String>,
     /// A declaration made of the return type, the name and the parameter types is not
-    /// this function's: it, or an earlier declaration in the source, has a
-    /// contract. A caller has to see the source.
+    /// this function's: it, or an earlier declaration in the source, has a contract, C
+    /// linkage, `inline`, `constexpr`, `consteval`, a computed `noexcept`, or a return
+    /// type that is deduced or trails. A caller has to see the source.
     pub needs_own_declaration: bool,
+    /// `noexcept` or `noexcept(true)`, which a redeclaration has to repeat.
+    pub is_noexcept: bool,
 }
 
 impl CppFunction {
@@ -972,6 +975,11 @@ fn collect_cpp_functions_raw(source: &str) -> Result<(Vec<CppFunction>, bool), C
         false,
         &mut functions,
     );
+    let mut own = std::collections::BTreeSet::new();
+    collect_functions_needing_own_declaration(tree.root_node(), source.as_bytes(), false, &mut own);
+    for function in &mut functions {
+        function.needs_own_declaration = own.contains(&function.name);
+    }
     Ok((functions, error_count > 0))
 }
 
@@ -3115,6 +3123,18 @@ fn collect_functions(
                             api.unsupported.push("non_public_member".to_owned());
                         }
                     }
+                    let specifiers = &source[node.start_byte()..declarator.start_byte()];
+                    if specifiers
+                        .split(|byte| byte.is_ascii_whitespace())
+                        .any(|word| word == b"consteval")
+                    {
+                        api.unsupported.push("consteval".to_owned());
+                    }
+                    let is_noexcept = find_function_declarator(declarator)
+                        .and_then(|declarator| noexcept_of(declarator, source))
+                        .is_some_and(|specifier| {
+                            matches!(specifier.as_str(), "noexcept" | "noexcept(true)")
+                        });
                     functions.push(CppFunction {
                         name,
                         line: node.start_position().row as u32 + 1,
@@ -3127,6 +3147,7 @@ fn collect_functions(
                         template_type_params: template_params.to_vec(),
                         instantiation_args: Vec::new(),
                         needs_own_declaration: false,
+                        is_noexcept,
                     });
                 }
             }
@@ -3627,6 +3648,119 @@ fn member_access_key(qualifier_path: &[String], name: &str, param_types: &[Strin
     )
 }
 
+/// The names of the free functions with a declaration that one made of the return type,
+/// the name and the parameter types does not stand for, but for contracts
+/// ([`contracts::functions`]). By name, since what an earlier declaration says holds for
+/// the definition.
+fn collect_functions_needing_own_declaration(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    has_c_linkage: bool,
+    names: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(_depth_guard) = AstDepthGuard::enter() else {
+        return;
+    };
+    let text = |node: tree_sitter::Node<'_>| node.utf8_text(source).unwrap_or_default();
+    match node.kind() {
+        "declaration" | "function_definition" => {
+            let Some(declarator) = node
+                .child_by_field_name("declarator")
+                .and_then(find_function_declarator)
+            else {
+                return;
+            };
+            let specifiers = source.get(node.start_byte()..declarator.start_byte());
+            let has_specifier = specifiers
+                .and_then(|specifiers| std::str::from_utf8(specifiers).ok())
+                .unwrap_or_default()
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| {
+                    matches!(
+                        word,
+                        "inline"
+                            | "__inline"
+                            | "__inline__"
+                            | "__forceinline"
+                            | "constexpr"
+                            | "consteval"
+                            | "auto"
+                    )
+                });
+            let is_computed = noexcept_of(declarator, source).is_some_and(|condition| {
+                !matches!(
+                    condition.as_str(),
+                    "noexcept" | "noexcept(true)" | "noexcept(false)"
+                )
+            });
+            if has_c_linkage || has_specifier || is_computed {
+                names.extend(declarator_name_text(declarator, source));
+            }
+        }
+        // Its members are called through an object, for which the source is included.
+        "field_declaration_list" => {}
+        kind => {
+            let has_c_linkage = match node.child_by_field_name("value") {
+                Some(value) if kind == "linkage_specification" => text(value) == "\"C\"",
+                _ => has_c_linkage,
+            };
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_functions_needing_own_declaration(child, source, has_c_linkage, names);
+            }
+        }
+    }
+}
+
+/// The `noexcept`, or `noexcept(...)`, of a function's declarator, without blanks.
+fn noexcept_of(declarator: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut cursor = declarator.walk();
+    let specifier = declarator
+        .children(&mut cursor)
+        .find(|child| child.kind() == "noexcept")?;
+    Some(
+        specifier
+            .utf8_text(source)
+            .ok()?
+            .split_whitespace()
+            .collect(),
+    )
+}
+
+/// Whether a function whose type is deduced has none: it returns no value, or `-> void`.
+fn is_deduced_void(def: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(declarator) = def
+        .child_by_field_name("declarator")
+        .and_then(find_function_declarator)
+    else {
+        return false;
+    };
+    let mut cursor = declarator.walk();
+    let trailing = declarator
+        .children(&mut cursor)
+        .find(|child| child.kind() == "trailing_return_type");
+    if let Some(trailing) = trailing {
+        let named = trailing.utf8_text(source).unwrap_or_default();
+        return named.trim_start_matches("->").trim() == "void";
+    }
+    def.child_by_field_name("body")
+        .is_some_and(|body| !body.has_error() && !returns_a_value(body))
+}
+
+fn returns_a_value(node: tree_sitter::Node<'_>) -> bool {
+    let Some(_depth_guard) = AstDepthGuard::enter() else {
+        return true;
+    };
+    let mut cursor = node.walk();
+    match node.kind() {
+        "return_statement" => node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() != "comment"),
+        "lambda_expression" | "field_declaration_list" => false,
+        _ => node.children(&mut cursor).any(returns_a_value),
+    }
+}
+
 fn cpp_api_metadata(
     name: &str,
     qualifier_path: &[String],
@@ -3682,6 +3816,15 @@ fn cpp_api_metadata(
     }
 }
 
+/// Whether each call of `function` is evaluated at compile time, with a constant.
+pub fn is_consteval(function: &CppFunction) -> bool {
+    function
+        .api
+        .unsupported
+        .iter()
+        .any(|item| item == "consteval")
+}
+
 fn annotate_overload_sets(functions: &mut [CppFunction]) {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for function in functions.iter() {
@@ -3729,7 +3872,14 @@ fn function_return_type(def: tree_sitter::Node<'_>, source: &[u8]) -> String {
         .filter(|token| {
             !matches!(
                 *token,
-                "static" | "inline" | "virtual" | "explicit" | "constexpr" | "friend" | "extern"
+                "static"
+                    | "inline"
+                    | "virtual"
+                    | "explicit"
+                    | "constexpr"
+                    | "consteval"
+                    | "friend"
+                    | "extern"
             )
         })
         .collect::<Vec<_>>()
@@ -3744,6 +3894,9 @@ fn function_return_type(def: tree_sitter::Node<'_>, source: &[u8]) -> String {
         })
         .unwrap_or_default();
     if stars.is_empty() {
+        if matches!(base.as_str(), "auto" | "decltype(auto)") && is_deduced_void(def, source) {
+            return "void".to_owned();
+        }
         normalize_type(&base)
     } else {
         normalize_type(&format!("{base} {stars}"))
@@ -5239,6 +5392,20 @@ struct MappedFile {
             ("int g(int x) pre(x > 0); int f(int x) { return x; }", false),
             ("int f(int x) post(r: r > 0) { return x; }", true),
             ("int f(int x) pre(x > 0); int f(int x) { return x; }", true),
+            ("extern \"C\" int f(int x) { return x; }", true),
+            (
+                "extern \"C\" { int g(int); int f(int x) { return x; } }",
+                true,
+            ),
+            ("extern \"C\" int f(int); int f(int x) { return x; }", true),
+            ("inline int f(int x) { return x; }", true),
+            ("inline int f(int x); int f(int x) { return x; }", true),
+            ("namespace n { constexpr int f(int x) { return x; } }", true),
+            ("consteval int f(int x) { return x; }", true),
+            ("auto f(int x) { return x; }", true),
+            ("auto f(int x) -> int { return x; }", true),
+            ("decltype(auto) f(int x) { return x; }", true),
+            ("int f(int x) noexcept(sizeof(x) > 2) { return x; }", true),
         ] {
             let functions = parse_cpp_functions(source).unwrap();
             let f = functions
@@ -5246,6 +5413,38 @@ struct MappedFile {
                 .find(|function| function.name == "f")
                 .expect(source);
             assert_eq!(f.needs_own_declaration, marked, "{source}");
+        }
+    }
+
+    #[test]
+    fn noexcept_and_consteval_are_recorded() {
+        let of = |source: &str| parse_cpp_functions(source).unwrap().remove(0);
+        assert!(of("int f(int x) noexcept { return x; }").is_noexcept);
+        assert!(of("int f(int x) noexcept(true) { return x; }").is_noexcept);
+        assert!(!of("int f(int x) noexcept(false) { return x; }").is_noexcept);
+        assert!(!of("int f(int x) { return noexcept(x); }").is_noexcept);
+        let consteval = |source: &str| is_consteval(&of(source));
+        assert!(consteval("consteval int f(int x) { return x; }"));
+        assert!(!consteval("constexpr int f(int x) { return x; }"));
+    }
+
+    /// `auto R = f(x);` does not compile for it.
+    #[test]
+    fn a_function_of_deduced_type_that_returns_nothing_returns_void() {
+        for (source, return_type) in [
+            ("auto f(int x) -> void { g(x); }", "void"),
+            ("auto f(int x) { g(x); }", "void"),
+            (
+                "auto f(int x) { if (x) return; g([] { return 1; }); }",
+                "void",
+            ),
+            ("auto f(int x) { if (x) { return 1; } return 2; }", "auto"),
+            ("auto f(int x) -> int { return x; }", "auto"),
+            ("auto f(int x) -> void * { return g(x); }", "auto"),
+            ("auto *f(int x) { return g(x); }", "auto *"),
+        ] {
+            let f = parse_cpp_functions(source).unwrap().remove(0);
+            assert_eq!(f.return_type, return_type, "{source}");
         }
     }
 
@@ -6238,6 +6437,7 @@ LIB_NAMESPACE_END
             template_type_params: Vec::new(),
             instantiation_args: Vec::new(),
             needs_own_declaration: false,
+            is_noexcept: false,
         }
     }
 
