@@ -2916,7 +2916,10 @@ mod silent_abort_tests {
             assert!(built.status.success(), "{built:?}");
             HarnessRunner::direct(binary)
         };
-        let old = run_in(root, &harness("old", "Ubuntu clang version 14.0.0-1ubuntu1.1"));
+        let old = run_in(
+            root,
+            &harness("old", "Ubuntu clang version 14.0.0-1ubuntu1.1"),
+        );
         assert_eq!(super::exit_parts(old.status), (Some(0), None));
         assert_eq!(String::from_utf8_lossy(&old.stderr), "__asan_init ran\n");
 

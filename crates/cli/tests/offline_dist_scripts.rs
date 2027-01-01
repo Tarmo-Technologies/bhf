@@ -1067,7 +1067,10 @@ fn offline_dist_installer_gives_a_system_install_to_root() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
     let system = plan(Path::new("/opt/bhf-owner-test"));
-    assert!(system.contains("chown -R root:root /opt/bhf-owner-test.new."), "{system}");
+    assert!(
+        system.contains("chown -R root:root /opt/bhf-owner-test.new."),
+        "{system}"
+    );
     // An install in a directory the user can write stays the user's own.
     if !is_root() {
         let own = plan(&bundle.join("install"));
@@ -1696,7 +1699,11 @@ fn signed_offline_package_install_and_tamper_rejection_with_external_trust() {
     fs::write(&own_pack, "site").unwrap();
     assert_success(install(), "second install of the same bundle");
     assert_eq!(fs::read_to_string(&own_pack).unwrap(), "site");
-    assert!(prefix.join("packs").join(pack_id).join("install.json").is_file());
+    assert!(prefix
+        .join("packs")
+        .join(pack_id)
+        .join("install.json")
+        .is_file());
     let active_binary = fs::read(prefix.join("bhf")).unwrap();
     let active_link = fs::read_link(bin_dir.join("bhf")).unwrap();
     let rule_path = bundle.join("content/packs/current/rules/static.json");
