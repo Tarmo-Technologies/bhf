@@ -12,7 +12,9 @@ The `qemu-system:` lane restored its `savevm` baseline with a QMP `stop` plus HM
 
 ## Throughput
 
-`live_fullsystem_persistent_loop_outruns_a_loadvm_per_input` (`#[ignore]`, run by `scripts/hil-emu.sh` on the nightly schedule, a manual dispatch or a local run; the script skips it on a pull request or a push) boots two guests from the same image, one per mode, and gives each 3 s in six 500 ms slices taken in turn, so a change in the host's load meets both alike. It runs alternating clean inputs (`0x42`, `0x00`), checks every run's exit and coverage, and requires the persistent count to be at least 3x the `loadvm` count.
+`live_fullsystem_persistent_loop_outruns_a_loadvm_per_input` (`#[ignore]`, run by `scripts/hil-emu.sh` on the nightly schedule, a manual dispatch or a local run; the script skips it on a pull request or a push) boots two guests from the same image, one per mode, and gives each 3 s in six 500 ms slices taken in turn, so a change in the host's load meets both alike. It runs alternating clean inputs (`0x42`, `0x00`), checks every run's exit and coverage, and requires the persistent count to be at least 2x the `loadvm` count.
+
+When this record was taken the test required 3x. Fifteen scheduled runs on GitHub runners from 2026-11-21 to 2026-12-28 measured 2.50x to 4.79x, eight of them under 3x and several of those on a commit that passed on another day, so the threshold is now 2x: below every ratio measured here and on the runners, and still a failure for a loop that restores the guest for every input.
 
 ```sh
 cargo test -p target_transport --test live_fullsystem -- --ignored --nocapture

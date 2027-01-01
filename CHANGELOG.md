@@ -23,6 +23,7 @@
 - A `consteval` function is report-only, with the reason. The harness tried to call it at run time and failed to build.
 - The container images install from the 20261231T000000Z Ubuntu archive snapshot, whose sqlite has the fixes the image scan asks for, and no longer carry Ruby's bundled `debug` gem (`rdbg`), whose remote debugger has two critical advisories (#504). bhf does not use the gem.
 - The nightly integration run installs the LLVM tools of its second clang, so the test that reads a coverage profile with another clang's own tools runs there. It skipped, which fails the run (#503).
+- The scheduled `reset=persistent` and `reset=fast` benchmarks require 2x the runs and a third of the reset time of a `loadvm` (they required 3x and a fifth). Eight of fifteen scheduled runs measured the first under 3x, on commits that also passed.
 
 ## 0.7.1 - 2026-12-28
 
