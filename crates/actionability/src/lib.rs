@@ -1336,7 +1336,7 @@ fn is_runtime_frame(function: &str) -> bool {
     {
         return true;
     }
-    is_libc_runtime_function(&function_head(function))
+    is_cpp_runtime_frame(function) || is_libc_runtime_function(&function_head(function))
 }
 
 /// libc / system primitives that surface as a stack frame but are never the
@@ -1442,9 +1442,30 @@ fn is_sanitizer_runtime_file(file: Option<&str>) -> bool {
 pub fn is_runtime_noise_frame(function: &str, file: Option<&str>) -> bool {
     let head = function_head(function);
     is_libc_runtime_function(&head)
+        || is_cpp_runtime_frame(&head)
         || is_sanitizer_interceptor(&head)
         || is_libc_frame(function, file)
         || is_sanitizer_runtime_file(file)
+}
+
+/// What a C++ compiler or its runtime puts between the code that failed and
+/// `std::terminate()`: a `noexcept` function calls `__clang_call_terminate` or is found
+/// by the unwinder.
+pub fn is_cpp_runtime_frame(function: &str) -> bool {
+    let head = function_head(function);
+    ["__cxa_", "_Unwind_", "__cxxabiv1::"]
+        .iter()
+        .any(|prefix| head.starts_with(prefix))
+        || matches!(
+            head.as_str(),
+            "__clang_call_terminate"
+                | "__gxx_personality_v0"
+                | "__gnu_cxx::__verbose_terminate_handler"
+                | "std::terminate"
+                | "std::__terminate"
+                | "abort_message"
+                | "demangling_terminate_handler"
+        )
 }
 
 /// glibc component dirs no project names its own source dirs after, so a

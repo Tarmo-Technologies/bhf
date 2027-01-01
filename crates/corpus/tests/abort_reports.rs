@@ -201,13 +201,12 @@ fn an_abort_after_a_failed_assertion_is_no_report() {
 }
 
 /// A runtime that reports a failure of its own and then aborts has said what
-/// the finding is; it is the one found without the abort's report.
+/// the finding is; it is the one found without the abort's report. (That of C++ has
+/// no stack to say it with, and takes that of the abort.)
 #[test]
 fn the_report_of_a_runtime_before_the_abort_is_the_finding() {
     let reports = [
         "thread 'main' panicked at src/lib.rs:9:5:\nindex out of bounds: the len is 1 but the index is 5\n",
-        "terminate called after throwing an instance of 'std::runtime_error'\n  what():  bad header\n",
-        "libc++abi: terminating due to uncaught exception of type std::out_of_range: vector\n",
         "== bhf python finding: KeyError: 'name'\n",
     ];
     for said in reports {
@@ -394,4 +393,46 @@ fn the_stack_of_a_hang_is_whole() {
     );
     // One that printed a message with the words of an assertion too.
     assert_eq!(hang_frames(&format!("{FAILED}{stderr}")).len(), 3);
+}
+
+/// An exception that leaves a `noexcept` function is found where that was, by the
+/// stack of the abort. clang calls a function of its own there, gcc unwinds first.
+#[test]
+fn an_exception_that_ended_the_process_has_the_stack_of_the_abort() {
+    let clang: &[&str] = &[
+        "std::terminate() (/lib/x86_64-linux-gnu/libstdc++.so.6+0xa5a54)",
+        "__clang_call_terminate (/w/main+0xfedbd)",
+    ];
+    let gcc: &[&str] = &[
+        "__cxa_call_terminate (/lib/x86_64-linux-gnu/libstdc++.so.6+0xa58e5)",
+        "__gxx_personality_v0 (/lib/x86_64-linux-gnu/libstdc++.so.6+0xba8b9)",
+        "_Unwind_RaiseException (/lib/x86_64-linux-gnu/libgcc_s.so.1+0x231f0)",
+        "__cxa_throw (/lib/x86_64-linux-gnu/libstdc++.so.6+0xbb383)",
+    ];
+    let libcxx: &[&str] = &[
+        "abort_message /llvm/libcxxabi/src/abort_message.cpp:78:5",
+        "demangling_terminate_handler() /llvm/libcxxabi/src/cxa_default_handlers.cpp:72:17",
+        "std::__terminate(void (*)()) /llvm/libcxxabi/src/cxa_handlers.cpp:59:5",
+        "__cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*) /llvm/libcxxabi/src/cxa_exception.cpp:152:5",
+        "__cxa_throw /llvm/libcxxabi/src/cxa_exception.cpp:299:5",
+    ];
+    let libstdcxx = "terminate called after throwing an instance of 'int'\n";
+    let libcxxabi = "libc++abi: terminating due to uncaught exception of type int\n";
+    for (said, frames) in [(libstdcxx, clang), (libstdcxx, gcc), (libcxxabi, libcxx)] {
+        let thrown = |by: &str| {
+            let caller = format!("{by}(int) /src/widget/grades.cpp:3");
+            let report = aborted("AddressSanitizer", said, frames, &caller);
+            parse_sanitizer_report(&report).expect(by)
+        };
+        let first = thrown("first");
+        assert_eq!(first.kind, "cpp-uncaught-exception");
+        assert_eq!(first.stack[0].function, "first(int)", "{frames:?}");
+        assert_eq!(first.stack[1].function, "parse_record");
+        let second = thrown("second");
+        assert_ne!(sanitizer_signature(&first), sanitizer_signature(&second));
+        assert_ne!(
+            sanitizer_dedupe_key_scoped(&first, "H-1"),
+            sanitizer_dedupe_key_scoped(&second, "H-1")
+        );
+    }
 }

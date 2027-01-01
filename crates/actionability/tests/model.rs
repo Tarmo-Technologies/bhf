@@ -1009,3 +1009,34 @@ fn each_demoting_rule_has_its_own_reason_code() {
         .collect();
     assert_eq!(covered, listed, "a listed reason code no case demotes to");
 }
+
+/// What g++ and the C++ runtime call on the way to `std::terminate()`, in findings
+/// recorded with those frames too.
+#[test]
+fn a_frame_of_the_cpp_runtime_is_no_sink() {
+    for function in [
+        "__clang_call_terminate",
+        "std::terminate()",
+        "__cxxabiv1::__terminate(void (*)())",
+        "_Unwind_RaiseException",
+        "__cxa_throw",
+    ] {
+        let raw = json!({
+            "id": "F-0021-0a0b0c0d", "rule_id": "BHF-210", "harness_id": "H-X0021",
+            "exception": {
+                "name": "FATAL_SIGNAL", "message": "harness crashed with SIGABRT",
+                "stack": [
+                    { "function": function, "file": "/src/grades.cpp", "line": 11 },
+                    { "function": "grade(int)", "file": "/src/grades.cpp", "line": 7 }
+                ]
+            }
+        });
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        assert_eq!(record.sink.expect(function).function, "grade", "{function}");
+        assert_eq!(
+            record.fix_location.expect(function).line,
+            Some(7),
+            "{function}"
+        );
+    }
+}

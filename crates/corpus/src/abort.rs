@@ -7,13 +7,15 @@
 //! the process said before, if at all:
 //!
 //! * A runtime that reports a failure of its own and then aborts (a Rust panic,
-//!   an uncaught C++ exception) has said what the finding is.
+//!   an uncaught C++ exception) has said what the finding is. Where it was, the C++
+//!   runtime leaves to the stack of the abort.
 //! * With an assertion that fails, or a panic of its own, the target rejects its
 //!   input, and there is no finding.
 //! * Any other abort is a crash by SIGABRT, and its stack tells one from another.
 
 use crate::sanitizer::{
-    asan_crash_stack, parse_runtime_report, SanitizerReport, StackFrame, FATAL_SIGNAL_KIND,
+    asan_crash_stack, parse_runtime_report, SanitizerReport, StackFrame, CPP_EXCEPTION_KIND,
+    FATAL_SIGNAL_KIND,
 };
 
 /// The signal of an `abort()`.
@@ -48,21 +50,32 @@ impl<'a> Abort<'a> {
         asan_crash_stack(self.report)
     }
 
+    /// Its stack without the frames on top that are not the target's.
+    fn stack_from(&self, not_the_targets: impl Fn(&StackFrame) -> bool) -> Vec<StackFrame> {
+        let mut stack = self.stack();
+        let own = stack.iter().position(|frame| !not_the_targets(frame));
+        stack.drain(..own.unwrap_or(stack.len()));
+        stack
+    }
+
     /// The report it is judged to be, `None` when the target rejected its input.
     pub(crate) fn judged(&self) -> Option<SanitizerReport> {
-        if let Some(report) = parse_runtime_report(self.before) {
+        if let Some(mut report) = parse_runtime_report(self.before) {
+            if report.kind == CPP_EXCEPTION_KIND {
+                report.stack = self.stack_from(|frame| {
+                    leads_to_the_signal(frame)
+                        || actionability::is_cpp_runtime_frame(&frame.function)
+                });
+            }
             return Some(report);
         }
         if is_rejection(self.before) {
             return None;
         }
-        let mut stack = self.stack();
-        let own = stack.iter().position(|frame| !leads_to_the_signal(frame));
-        stack.drain(..own.unwrap_or(stack.len()));
         Some(SanitizerReport {
             kind: FATAL_SIGNAL_KIND.to_owned(),
             rule_id: "BHF-210",
-            stack,
+            stack: self.stack_from(leads_to_the_signal),
             message: match runtime_words(self.before) {
                 Some(words) => format!("harness crashed with {SIGNAL}: {words}"),
                 None => format!("harness crashed with {SIGNAL} — a reachable crash"),

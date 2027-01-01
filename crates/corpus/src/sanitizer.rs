@@ -260,6 +260,9 @@ impl Sanitizer {
 /// The kind of a crash by a signal that no sanitizer reports as an error.
 pub const FATAL_SIGNAL_KIND: &str = "fatal-signal";
 
+/// The kind of an exception that nothing in a C++ target caught.
+pub(crate) const CPP_EXCEPTION_KIND: &str = "cpp-uncaught-exception";
+
 /// The report in `stderr`: a sanitizer's, or that of a language's runtime or of
 /// bhf's driver for it. An `abort()` that a sanitizer's runtime reported is what
 /// [`crate::abort`] makes of it.
@@ -373,7 +376,7 @@ fn parse_cpp_exception(stderr: &str) -> Option<SanitizerReport> {
     };
     Some(SanitizerReport {
         sanitizer: Some(Sanitizer::AddressSanitizer),
-        kind: "cpp-uncaught-exception".to_owned(),
+        kind: CPP_EXCEPTION_KIND.to_owned(),
         rule_id: "BHF-231",
         message: if what.is_empty() {
             format!("uncaught C++ exception {exception}")
