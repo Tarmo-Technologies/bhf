@@ -79,7 +79,7 @@ enum KernelCommand {
     /// virtio-serial port. Each PROGRAM (in the executor's program format,
     /// such as a finding's testcase.bin or a `bhf kernel fuzz` corpus file)
     /// runs in a child process with KCOV on. The kernel boots with `nokaslr
-    /// panic_on_warn=1 oops=panic panic=-1`, so a kernel report stops the
+    /// no5lvl panic_on_warn=1 oops=panic panic=-1`, so a kernel report stops the
     /// guest, and bhf prints the report's title. Exit 0 when every program ran
     /// with no kernel report; 1 when the kernel reported, or the guest
     /// stopped, did not answer or could not boot.
@@ -231,7 +231,7 @@ pub struct GuestArgs {
     /// Guest CPUs
     #[arg(long, value_name = "N", default_value_t = 1)]
     smp: u32,
-    /// Kernel command-line arguments added after bhf's own (console=ttyS0 nokaslr panic_on_warn=1 oops=panic panic=-1 rcupdate.rcu_cpu_stall_timeout=100)
+    /// Kernel command-line arguments added after bhf's own (console=ttyS0 nokaslr no5lvl panic_on_warn=1 oops=panic panic=-1 rcupdate.rcu_cpu_stall_timeout=100)
     #[arg(long, value_name = "ARGS")]
     append: Option<String>,
     /// An extra qemu argument (repeat for more), such as `-machine virt` for another architecture's qemu

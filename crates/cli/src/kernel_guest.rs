@@ -1356,9 +1356,12 @@ pub(crate) fn build_initramfs(
 /// The kernel command line bhf boots with, before `--append`: the console
 /// on the first serial port, PCs that do not move between boots (the edge
 /// ids are PCs), and every report a panic, so the guest stops at the first
-/// one and QEMU (`-no-reboot`) exits.
-pub(crate) const BASE_APPEND: &str = "console=ttyS0 nokaslr panic_on_warn=1 oops=panic panic=-1 \
-                                      rcupdate.rcu_cpu_stall_timeout=100";
+/// one and QEMU (`-no-reboot`) exits. Four-level page tables (`no5lvl`) also
+/// where the CPU has five: while an x86 kernel identifies its CPU it clears the
+/// feature bit that says which are in use, and a timer interrupt just then makes
+/// KASAN report a valid access as wild, which is a panic here.
+pub(crate) const BASE_APPEND: &str = "console=ttyS0 nokaslr no5lvl panic_on_warn=1 oops=panic \
+                                      panic=-1 rcupdate.rcu_cpu_stall_timeout=100";
 
 /// The name of the executor's virtio-serial port.
 pub(crate) const PORT_NAME: &str = "org.bhf.executor";
@@ -1646,8 +1649,8 @@ impl Guest {
     /// Boot `setup`, its console appended to `console_log` when given, and
     /// wait for the executor's HELLO. A guest whose kernel goes down before it
     /// runs /init is booted again, within `setup`'s boot timeout: nothing of
-    /// bhf's or of the user's ran in it, and on some hosts a stray interrupt
-    /// does it to one boot in fifteen.
+    /// bhf's or of the user's ran in it, so what stopped it is the kernel's own
+    /// start, such as an interrupt that came at a bad moment.
     pub(crate) fn boot(setup: &GuestSetup, console_log: Option<&Path>) -> anyhow::Result<Self> {
         let deadline = std::time::Instant::now() + setup.boot_timeout.min(MAX_WAIT);
         let mut again = 0;
@@ -1917,6 +1920,11 @@ impl GuestParts {
         let mut message = format!("the guest did not start: {what}");
         if !stderr.is_empty() {
             let _ = write!(message, "\nqemu: {stderr}");
+        }
+        // The console's end is often the report's trace, without its title.
+        let report = results::import_syzkaller::console_report(&self.console.since(0));
+        if let Some(report) = report {
+            let _ = write!(message, "\nthe guest's kernel reported: {}", report.title);
         }
         let tail = self.console.tail(30);
         if !tail.trim().is_empty() {
@@ -3875,7 +3883,8 @@ mod tests {
         assert_eq!(after("-serial"), "stdio");
         assert_eq!(
             after("-append"),
-            format!("{BASE_APPEND} kasan.fault=report")
+            "console=ttyS0 nokaslr no5lvl panic_on_warn=1 oops=panic panic=-1 \
+             rcupdate.rcu_cpu_stall_timeout=100 kasan.fault=report"
         );
         assert!(args.contains(&"-no-reboot".to_owned()));
         assert!(args.contains(&"socket,id=bhfexec,path=/tmp/bhf-kg-1/executor.sock".to_owned()));
@@ -3970,6 +3979,7 @@ if step.endswith("crash"):
     if step == "init-crash":
         print("[    1.904511] Run /init as init process")
     print("[    2.018844] BUG: KASAN: null-ptr-deref in _raw_spin_lock+0x71/0xe0")
+    print("[    2.018844] filler\n" * 40)
     sys.exit(0)
 channel.sendall(open(os.path.join(state, "hello.bin"), "rb").read())
 
@@ -4057,8 +4067,7 @@ while True:
     }
 
     /// A kernel that goes down before it runs /init has run nothing of bhf's
-    /// or of the user's: on some hosts a stray interrupt does it to one boot
-    /// in fifteen. The guest is booted again, a limited number of times.
+    /// or of the user's. The guest is booted again, a limited number of times.
     #[cfg(unix)]
     #[test]
     fn a_guest_whose_kernel_goes_down_before_init_is_booted_again() {
@@ -4084,7 +4093,10 @@ while True:
         };
         assert_eq!(stub_launches(dir.path()), 1 + MAX_BOOTS_AGAIN);
         assert!(error.contains("booted 5 times"), "{error}");
-        assert!(error.contains("BUG: KASAN: null-ptr-deref"), "{error}");
+        assert!(
+            error.contains("the guest's kernel reported: KASAN: null-ptr-deref in _raw_spin_lock"),
+            "{error}"
+        );
     }
 
     /// What happens once /init ran is the guest's doing, such as a `--module`
@@ -4101,7 +4113,10 @@ while True:
             Err(error) => format!("{error:#}"),
         };
         assert_eq!(stub_launches(dir.path()), 1);
-        assert!(error.contains("BUG: KASAN: null-ptr-deref"), "{error}");
+        assert!(
+            error.contains("KASAN: null-ptr-deref in _raw_spin_lock"),
+            "{error}"
+        );
     }
 
     /// A campaign in `dir/work` against the stand-in in `dir/stub`, with one
