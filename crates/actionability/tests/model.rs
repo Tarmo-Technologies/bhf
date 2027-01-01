@@ -1043,3 +1043,90 @@ fn a_frame_of_the_cpp_runtime_is_no_sink() {
         );
     }
 }
+
+fn violated_contract(check: &str, callers: &[(&str, &str)]) -> serde_json::Value {
+    let stack: Vec<serde_json::Value> = callers
+        .iter()
+        .map(|(function, file)| json!({ "function": function, "file": file, "line": 3 }))
+        .collect();
+    json!({
+        "id": "F-0022-0a0b0c0d", "rule_id": "BHF-415", "harness_id": "H-X0022",
+        "input_reachability": "attacker_reachable",
+        "exception": {
+            "name": "CONTRACT_VIOLATION", "check": check, "stack": stack,
+            "message": format!("contract violation in int grade(int): {check}"),
+            "location": { "file": "grades.cpp", "line": 3 }
+        }
+    })
+}
+
+/// The caller answers for a precondition. Of the target it is the harness, which
+/// calls it with any value; of what the target calls, the target.
+#[test]
+fn a_precondition_that_the_harness_violated_is_lab_only() {
+    let harness = ("bhf_run_one", "/w/auto/H-X0022/main.cpp");
+    let (grade, score) = (
+        ("grade(int)", "/src/grades.cpp"),
+        ("score(unsigned)", "/src/grades.cpp"),
+    );
+    let judged = |check: &str, callers: &[(&str, &str)]| {
+        let raw = violated_contract(check, callers);
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        (record.verdict, record.verdict_reason)
+    };
+    let by_the_harness = (Verdict::LabOnly, Some("contract_assertion".to_owned()));
+    let by_the_target = (Verdict::LikelyReachable, None);
+    assert_eq!(judged("pre(x != 1)", &[grade, harness]), by_the_harness);
+    assert_eq!(
+        judged("pre(x != 1)", &[grade, score, harness]),
+        by_the_target
+    );
+    assert_eq!(judged("post(r != 2)", &[grade, harness]), by_the_target);
+    assert_eq!(
+        judged("contract_assert(x != 1)", &[grade, harness]),
+        by_the_target
+    );
+    // Without a stack nothing says who called.
+    assert_eq!(judged("pre(x != 1)", &[]), by_the_target);
+}
+
+/// An Ada `Pre` is checked before the target's first statement, which is its first
+/// breadcrumb. One of a subprogram it calls is not.
+#[test]
+fn an_ada_precondition_that_the_harness_violated_is_lab_only() {
+    let judged = |message: &str, breadcrumb: u32| {
+        let raw = json!({
+            "id": "F-0023-0a0b0c0d", "rule_id": "BHF-557", "harness_id": "H-A0023",
+            "input_reachability": "attacker_reachable",
+            "last_breadcrumb": breadcrumb,
+            "exception": {
+                "name": "ADA.ASSERTIONS.ASSERTION_ERROR", "message": message,
+                "source_file": "/src/grades.ads", "source_line": 3
+            },
+            "target": { "source_path": "/src/grades.ads", "line": 2, "subprogram": "grade" }
+        });
+        let record = backfill_actionability(RunMode::Reporting, &raw, None);
+        (record.verdict, record.verdict_reason)
+    };
+    let by_the_target = (Verdict::LikelyReachable, None);
+    assert_eq!(
+        judged("failed precondition from grades.ads:3", 0),
+        (Verdict::LabOnly, Some("contract_assertion".to_owned()))
+    );
+    assert_eq!(
+        judged("failed precondition from grades.ads:3", 2),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed precondition from other.ads:3", 0),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed precondition from grades.ads:1", 0),
+        by_the_target
+    );
+    assert_eq!(
+        judged("failed postcondition from grades.ads:3", 0),
+        by_the_target
+    );
+}

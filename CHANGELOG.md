@@ -5,7 +5,7 @@
 ## Unreleased
 
 ### Changed
-- A C++26 contract that does not hold (`pre`, `post`, `contract_assert`; GCC 16 with `-fcontracts`) is a BHF-415 finding with the contract, its function and its line. It was a BHF-210 abort without a place, so all contracts of a function were one finding, and an input that violated one replayed as a match for another. A contract finding of an earlier release replays as UNVERIFIED; fuzz the target again to record it by its contract.
+- A C++26 contract that does not hold (`pre`, `post`, `contract_assert`; GCC 16 with `-fcontracts`) is a BHF-415 finding with the contract, its function and its line. It was a BHF-210 abort without a place, so all contracts of a function were one finding, and an input that violated one replayed as a match for another. A contract finding of an earlier release replays as UNVERIFIED; fuzz the target again to record it by its contract. A `pre` of the function that the harness calls itself is `lab_only`, since its caller is the harness, and so is an Ada `Pre`.
 
 ### Fixed
 - `contract_assert` is no longer defined away as an unknown macro when the build lacks contracts. The target fails to build, and the reason names what it needs (GCC 16 or later with `--cxx-std c++26 --cxxflags=-fcontracts`), also when only the violation handler is missing at link time. C++20 coroutines are reported the same way.

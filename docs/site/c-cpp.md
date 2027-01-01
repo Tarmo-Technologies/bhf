@@ -490,6 +490,8 @@ Exceptions that escape two `noexcept` functions are two findings, each with the 
 
 A `pre`, `post` or `contract_assert` that does not hold is a BHF-415 finding of its own, with the contract, its function and its line. It takes a compiler with contracts, GCC 16 or later, and its flags for them: the project's own, or `--cxx-std c++26 --cxxflags=-fcontracts`. Without them the target fails to build, and the reason names the flags; bhf does not remove the checks.
 
+- **Preconditions of the target.** The harness calls the target with any value the input gives, also one that its own `pre` rules out. Such a finding is `lab_only` with the reason `contract_assertion`. A `pre` that the target's own code violates in a call is a finding like any other.
+
 ### Runtime oracles
 
 When `bhf auto` runs a harness with the runtrace shim, the builtin engine also checks each input against executable oracles. They turn these observations into `classification: "oracle_hit"` findings that carry the oracle name, the API and the runtime evidence:

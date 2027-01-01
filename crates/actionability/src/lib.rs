@@ -401,9 +401,10 @@ pub fn classify_verdict_with_reason(
     // (byteorder-style documented length precondition, #467). Reproducible in the
     // lab but not an attacker-reachable bug — demote so they don't read as real
     // findings (still surfaced, not dropped).
-    let demoting: [DemotingRule; 8] = [
+    let demoting: [DemotingRule; 9] = [
         (is_rust_alloc_only_leak, "allocator_only_leak"),
         (is_relational_contract_panic, "contract_assertion"),
+        (is_precondition_of_the_entry, "contract_assertion"),
         (is_fixed_width_slice_read_panic, "short_slice_precondition"),
         (is_harness_cleanup_artifact, "harness_cleanup"),
         (is_go_must_panic, "must_panic"),
@@ -2060,6 +2061,46 @@ fn is_named_enum_constant(s: &str) -> bool {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
         && s.chars().any(|c| c.is_ascii_uppercase())
+}
+
+/// A precondition (a C++26 `pre`, an Ada `Pre`) of the function that the harness
+/// calls. The caller has to meet it, and the harness calls with any value; when the
+/// target's own code is the caller, that is a bug of the target.
+fn is_precondition_of_the_entry(raw: &Value) -> bool {
+    let exception = |field: &str| string_at(raw, &["exception", field]).unwrap_or_default();
+    if exception("name") == "CONTRACT_VIOLATION" {
+        let frames = raw.pointer("/exception/stack").and_then(Value::as_array);
+        let mut frames = frames.into_iter().flatten().filter_map(|frame| {
+            let function = string_at(frame, &["function"])?;
+            let file = string_at(frame, &["file"]);
+            (!is_runtime_frame(&function)).then_some((function, file))
+        });
+        let mut in_harness = || {
+            frames
+                .next()
+                .map(|(function, file)| is_harness_frame(&function, file.as_deref()))
+        };
+        return exception("check").starts_with("pre(")
+            && in_harness() == Some(false)
+            && in_harness() == Some(true);
+    }
+    // Ada checks one before the first statement, and with it the first breadcrumb.
+    let message = exception("message");
+    let Some((file, line)) = message
+        .strip_prefix("failed precondition from ")
+        .and_then(|place| place.split_once(':'))
+    else {
+        return false;
+    };
+    let line = line.split(|c: char| !c.is_ascii_digit()).next();
+    let line = line.and_then(|line| line.parse::<u64>().ok());
+    let declared = raw.pointer("/target/line").and_then(Value::as_u64);
+    raw.get("last_breadcrumb").and_then(Value::as_u64) == Some(0)
+        && string_at(raw, &["target", "source_path"])
+            .is_some_and(|path| path.rsplit(['/', '\\']).next() == Some(file))
+        && declared
+            .zip(line)
+            .is_some_and(|(declared, line)| declared <= line)
 }
 
 /// A Rust `assert!`-style RELATIONAL contract panic: the panic message ties two
